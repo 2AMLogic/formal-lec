@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["formal-lec"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/2AMLogic/formal-lec"
+homepage = "https://github.com/2AMLogic/formal-lec"
+authors = ["Two AM Logic, Inc"]

@@ -1,0 +1,28 @@
+# formal-lec
+
+A from-scratch, MIT-licensed Rust logical equivalence checker (LEC) and bounded SystemVerilog Assertion (SVA) property-checking engine for RTL and gate-level netlists.
+
+**Status: seed skeleton only.** This repository holds the plan, the clean-room
+MIT licence boundary, and the Cargo workspace skeleton.
+
+## Why build this
+
+Synthesis transformations, buffer trees, ECO netlist repairs, and multi-PDK retargets need mathematical equivalence proofs rather than simulation sampling alone. Today [klayout-tools](https://github.com/2AMLogic/klayout-tools) shells out to external subprocesses for equivalence checks while [iapyx](https://github.com/2AMLogic/iapyx) and [chronos](https://github.com/2AMLogic/chronos) already process structural Verilog and SystemVerilog in Rust. `formal-lec` provides a clean-room MIT Rust miter, AIG/fraig, CDCL SAT, and `k`-induction engine with deterministic JSON counterexamples.
+
+## The plan
+
+1. **Licence gate and black-box differential miter harness.** Enforce `cargo-deny`, copyleft notice checks, and spec-route PR isolation alongside differential tests against external black-box Yosys (`equiv_simple`/`equiv_induct`) and ABC (`cec`).
+2. **And-Inverter Graph (AIG) and clean-room CDCL SAT core.** Structural hashing, constant propagation, Tseitin CNF encoding, watched-literal CDCL solver, and UNSAT DRAT proof emission.
+3. **Combinational LEC miter builder.** Structural Verilog + Liberty cell Boolean function ingestion, key-point matching (ports and state elements), fraiging/sweeping, and minimal counterexample vector extraction.
+4. **Sequential LEC (`k`-induction and bounded model checking).** Latch/flip-flop state-correspondence unrolling, reset initialization, and invariant induction across retimed or clock-gated pipelines.
+5. **Bounded SVA safety property checker.** Concurrent `assert property` / `assume property` sequence compilation (`|->`, `|=>`, `##N`, `$past`, `$rose`, `$fell`) producing VCD counterexample traces readable by [wavequery](https://github.com/2AMLogic/wavequery).
+
+## Correctness
+
+Every module is tested against analytical / synthetic cases with known exact
+answers and differentially checked against Yosys, ABC, and external SAT solvers run as black-box oracle binaries — sharing zero
+oracle source code.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
