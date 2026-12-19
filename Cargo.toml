@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["formal-lec"]
+members = ["formal-lec", "formal-lec-harness"]
 
 [workspace.package]
 version = "0.0.0"

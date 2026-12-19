@@ -1,0 +1,658 @@
+//! The optional black-box Yosys oracle.
+//!
+//! The oracle runs `yosys -s <script>` on the embedded Verilog sources of a
+//! pair and reads its log; it shares no code or state with the independent
+//! evaluator. Only an explicit proof or a witness that replays to a differing
+//! output counts as agreement — a missing executable, a crash, a timeout, an
+//! unrecognized log or an inconclusive search never does.
+
+mod yosys;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::check::{self, CheckError};
+use crate::design::{Expectation, Pair};
+use crate::logic::{Bit, Signal, SignalMap};
+use crate::verdict::{Bound, Counterexample};
+
+/// The largest slice of a log that is read back for parsing.
+const CAPTURE_BYTES: u64 = 1 << 20;
+/// The end of each log that is kept in the report.
+const TAIL_BYTES: usize = 8 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OracleLimits {
+    /// The wall-clock budget for one `yosys` process.
+    pub timeout: Duration,
+    /// The `-seq` depth given to `equiv_induct`.
+    pub induction_steps: u32,
+}
+
+impl Default for OracleLimits {
+    fn default() -> Self {
+        OracleLimits {
+            timeout: Duration::from_secs(120),
+            induction_steps: 4,
+        }
+    }
+}
+
+/// A usable oracle executable, or the reason there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Discovery {
+    Found(YosysOracle),
+    Unavailable { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YosysOracle {
+    program: PathBuf,
+    limits: OracleLimits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Prove,
+    Witness,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Phase::Prove => "proof",
+            Phase::Witness => "witness",
+        }
+    }
+}
+
+/// The bounded end of one oracle process's output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostics {
+    pub phase: Phase,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+    /// `true` when the tails hold only the end of a longer output.
+    pub truncated: bool,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+impl Diagnostics {
+    fn empty(phase: Phase) -> Diagnostics {
+        Diagnostics {
+            phase,
+            exit_code: None,
+            timed_out: false,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum OracleOutcome {
+    Skipped {
+        reason: String,
+    },
+    ProvenEquivalent {
+        proven_cells: usize,
+        unproven_cells: usize,
+        diagnostics: Vec<Diagnostics>,
+    },
+    Mismatch {
+        /// The oracle's witness, after an independent replay confirmed it.
+        counterexample: Counterexample,
+        diagnostics: Vec<Diagnostics>,
+    },
+    Unknown {
+        bound: Bound,
+        reason: String,
+        diagnostics: Vec<Diagnostics>,
+    },
+    Failed {
+        reason: String,
+        diagnostics: Vec<Diagnostics>,
+    },
+}
+
+/// Whether the oracle's outcome matches the fixture's expectation. Only a
+/// proof or a replayed mismatch can agree; anything else is undetermined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Agreement {
+    Agrees,
+    Contradicts,
+    Undetermined,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OracleReport {
+    pub fixture: String,
+    pub program: String,
+    pub expected: Expectation,
+    pub outcome: OracleOutcome,
+    pub agreement: Agreement,
+}
+
+impl YosysOracle {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        YosysOracle {
+            program: program.into(),
+            limits: OracleLimits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: OracleLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// `YOSYS_BIN` when it names an executable file, else the first `yosys`
+    /// on `PATH`, else the reason no oracle is available.
+    pub fn discover() -> Discovery {
+        Self::discover_in(std::env::var_os("YOSYS_BIN"), std::env::var_os("PATH"))
+    }
+
+    pub fn discover_in(yosys_bin: Option<OsString>, path: Option<OsString>) -> Discovery {
+        if let Some(yosys_bin) = yosys_bin {
+            let program = absolute(PathBuf::from(&yosys_bin));
+            if is_executable(&program) {
+                return Discovery::Found(Self::new(program));
+            }
+            return Discovery::Unavailable {
+                reason: format!(
+                    "YOSYS_BIN is not an executable file: {}",
+                    yosys_bin.to_string_lossy()
+                ),
+            };
+        }
+        let Some(path) = path else {
+            return Discovery::Unavailable {
+                reason: "no yosys executable on PATH".to_string(),
+            };
+        };
+        for directory in std::env::split_paths(&path) {
+            let program = absolute(directory.join("yosys"));
+            if is_executable(&program) {
+                return Discovery::Found(Self::new(program));
+            }
+        }
+        Discovery::Unavailable {
+            reason: "no yosys executable on PATH".to_string(),
+        }
+    }
+
+    /// Compare the pair's Verilog designs and set the outcome against the
+    /// pair's expectation.
+    pub fn check(&self, pair: &Pair) -> OracleReport {
+        let outcome = self.outcome(pair);
+        OracleReport {
+            fixture: pair.name.to_string(),
+            program: self.program.display().to_string(),
+            expected: pair.expected,
+            agreement: agreement(&outcome, pair.expected),
+            outcome,
+        }
+    }
+
+    fn outcome(&self, pair: &Pair) -> OracleOutcome {
+        let failed = |reason: String| OracleOutcome::Failed {
+            reason,
+            diagnostics: Vec::new(),
+        };
+        if !is_executable(&self.program) {
+            return OracleOutcome::Skipped {
+                reason: format!("not an executable file: {}", self.program.display()),
+            };
+        }
+        if let Err(mismatch) = pair.check_interface() {
+            return failed(format!("the designs do not share an interface: {mismatch}"));
+        }
+        let scripts = yosys::prove_script(
+            pair.gold.module,
+            pair.gate.module,
+            self.limits.induction_steps,
+        )
+        .and_then(|prove| {
+            yosys::witness_script(pair.gold.module, pair.gate.module)
+                .map(|witness| (prove, witness))
+        });
+        let (prove, witness) = match scripts {
+            Ok(scripts) => scripts,
+            Err(error) => return failed(format!("cannot script the comparison: {error}")),
+        };
+        let run_dir = match RunDir::create() {
+            Ok(run_dir) => run_dir,
+            Err(error) => return failed(format!("could not create a run directory: {error}")),
+        };
+        let setup = run_dir
+            .write("gold.v", pair.gold.source)
+            .and_then(|()| run_dir.write("gate.v", pair.gate.source))
+            .and_then(|()| run_dir.write("prove.ys", &prove))
+            .and_then(|()| run_dir.write("witness.ys", &witness));
+        if let Err(error) = setup {
+            return failed(format!(
+                "could not write the fixture into {}: {error}",
+                run_dir.path.display()
+            ));
+        }
+        self.compare(pair, &run_dir)
+    }
+
+    fn compare(&self, pair: &Pair, run_dir: &RunDir) -> OracleOutcome {
+        let mut diagnostics = Vec::new();
+        let proof = match self.invoke(run_dir, Phase::Prove, "prove", &mut diagnostics) {
+            Ok(run) => run,
+            Err(failed) => return failed,
+        };
+        if proof.timed_out {
+            return self.unknown_timeout(&diagnostics, Phase::Prove);
+        }
+        if proof.exit_code != Some(0) {
+            return OracleOutcome::Failed {
+                reason: format!("the proof {}", exited(proof.exit_code)),
+                diagnostics,
+            };
+        }
+        let Some(status) = yosys::parse_proof_status(&proof.stdout.text) else {
+            return OracleOutcome::Failed {
+                reason: "the proof phase printed no equiv_status summary".to_string(),
+                diagnostics,
+            };
+        };
+        if status.total > 0 && status.unproven == 0 {
+            return OracleOutcome::ProvenEquivalent {
+                proven_cells: status.proven,
+                unproven_cells: 0,
+                diagnostics,
+            };
+        }
+
+        let witness = match self.invoke(run_dir, Phase::Witness, "witness", &mut diagnostics) {
+            Ok(run) => run,
+            Err(failed) => return failed,
+        };
+        if witness.timed_out {
+            return self.unknown_timeout(&diagnostics, Phase::Witness);
+        }
+        if witness.exit_code != Some(0) {
+            return OracleOutcome::Failed {
+                reason: format!("the witness {}", exited(witness.exit_code)),
+                diagnostics,
+            };
+        }
+        match yosys::parse_sat_model(&witness.stdout.text) {
+            None => OracleOutcome::Failed {
+                reason: "the witness phase printed no SAT result".to_string(),
+                diagnostics,
+            },
+            Some(yosys::SatOutcome::NoModel) => OracleOutcome::Unknown {
+                bound: Bound::Steps {
+                    steps: self.limits.induction_steps,
+                },
+                reason: format!(
+                    "{} of {} $equiv cells remain unproven after equiv_simple and equiv_induct, \
+                     and the SAT search found no concrete mismatch",
+                    status.unproven, status.total
+                ),
+                diagnostics,
+            },
+            Some(yosys::SatOutcome::Model(model)) => confirm_witness(pair, &model, diagnostics),
+        }
+    }
+
+    fn invoke(
+        &self,
+        run_dir: &RunDir,
+        phase: Phase,
+        script: &str,
+        diagnostics: &mut Vec<Diagnostics>,
+    ) -> Result<ProcessRun, OracleOutcome> {
+        match self.process(run_dir, script) {
+            Ok(run) => {
+                diagnostics.push(run.diagnostics(phase));
+                Ok(run)
+            }
+            Err(error) => {
+                diagnostics.push(Diagnostics::empty(phase));
+                Err(OracleOutcome::Failed {
+                    reason: format!(
+                        "could not run {} for the {} phase: {error}",
+                        self.program.display(),
+                        phase.name()
+                    ),
+                    diagnostics: std::mem::take(diagnostics),
+                })
+            }
+        }
+    }
+
+    fn process(&self, run_dir: &RunDir, script: &str) -> io::Result<ProcessRun> {
+        let stdout = run_dir.path.join(format!("{script}.out.log"));
+        let stderr = run_dir.path.join(format!("{script}.err.log"));
+        let mut command = Command::new(&self.program);
+        command
+            .arg("-s")
+            .arg(format!("{script}.ys"))
+            .current_dir(&run_dir.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&stdout)?))
+            .stderr(Stdio::from(File::create(&stderr)?));
+        let mut child = spawn(&mut command)?;
+        let started = Instant::now();
+        let (exit_code, timed_out) = loop {
+            if let Some(status) = child.try_wait()? {
+                break (status.code(), false);
+            }
+            if started.elapsed() >= self.limits.timeout {
+                let _ = child.kill();
+                let status = child.wait()?;
+                break (status.code(), true);
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+        Ok(ProcessRun {
+            exit_code,
+            timed_out,
+            stdout: Log::read(&stdout)?,
+            stderr: Log::read(&stderr)?,
+        })
+    }
+
+    fn unknown_timeout(&self, diagnostics: &[Diagnostics], phase: Phase) -> OracleOutcome {
+        OracleOutcome::Unknown {
+            bound: Bound::Seconds {
+                seconds: self.limits.timeout.as_secs(),
+            },
+            reason: format!(
+                "the {} phase exceeded its {} s time limit",
+                phase.name(),
+                self.limits.timeout.as_secs()
+            ),
+            diagnostics: diagnostics.to_vec(),
+        }
+    }
+}
+
+fn agreement(outcome: &OracleOutcome, expected: Expectation) -> Agreement {
+    let proven = matches!(
+        outcome,
+        OracleOutcome::ProvenEquivalent {
+            unproven_cells: 0,
+            ..
+        }
+    );
+    let mismatch = matches!(outcome, OracleOutcome::Mismatch { .. });
+    match (expected, proven, mismatch) {
+        (Expectation::Equivalent, true, _) | (Expectation::NonEquivalent, _, true) => {
+            Agreement::Agrees
+        }
+        (Expectation::Equivalent, _, true) | (Expectation::NonEquivalent, true, _) => {
+            Agreement::Contradicts
+        }
+        _ => Agreement::Undetermined,
+    }
+}
+
+fn exited(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("phase exited with status {code}"),
+        None => "phase was terminated by a signal".to_string(),
+    }
+}
+
+fn confirm_witness(
+    pair: &Pair,
+    model: &BTreeMap<String, String>,
+    diagnostics: Vec<Diagnostics>,
+) -> OracleOutcome {
+    let failed = |reason: String| OracleOutcome::Failed {
+        reason,
+        diagnostics: diagnostics.clone(),
+    };
+    if model.get("trigger").map(String::as_str) != Some("1") {
+        return failed("the SAT model does not raise the trigger".to_string());
+    }
+    let mut witness = SignalMap::new();
+    for port in pair.gold.input_ports() {
+        let Some(digits) = model.get(port.name) else {
+            return failed(format!(
+                "the SAT model names no value for input `{}`",
+                port.name
+            ));
+        };
+        if digits.len() != port.width || !digits.chars().all(|digit| digit == '0' || digit == '1') {
+            return failed(format!(
+                "the SAT model gives `{}` = `{digits}`, not a concrete {}-bit value",
+                port.name, port.width
+            ));
+        }
+        let bits = digits
+            .chars()
+            .rev()
+            .map(|digit| if digit == '1' { Bit::One } else { Bit::Zero })
+            .collect();
+        witness.insert(port.name.to_string(), Signal::new(bits));
+    }
+    match check::replay(pair, &witness) {
+        Ok(counterexample) => OracleOutcome::Mismatch {
+            counterexample,
+            diagnostics,
+        },
+        Err(CheckError::WitnessNoDifference) => failed(
+            "the SAT witness does not produce a differing output under the independent evaluator"
+                .to_string(),
+        ),
+        Err(error) => failed(format!(
+            "the independent evaluator rejected the SAT witness: {error}"
+        )),
+    }
+}
+
+struct ProcessRun {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stdout: Log,
+    stderr: Log,
+}
+
+impl ProcessRun {
+    fn diagnostics(&self, phase: Phase) -> Diagnostics {
+        Diagnostics {
+            phase,
+            exit_code: self.exit_code,
+            timed_out: self.timed_out,
+            stdout_bytes: self.stdout.bytes,
+            stderr_bytes: self.stderr.bytes,
+            truncated: self.stdout.truncated || self.stderr.truncated,
+            stdout_tail: self.stdout.tail.clone(),
+            stderr_tail: self.stderr.tail.clone(),
+        }
+    }
+}
+
+/// One output stream of a process, read back from its log file.
+struct Log {
+    bytes: usize,
+    text: String,
+    tail: String,
+    truncated: bool,
+}
+
+impl Log {
+    fn read(path: &Path) -> io::Result<Log> {
+        let mut file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        let captured = bytes.min(CAPTURE_BYTES);
+        file.seek(SeekFrom::Start(bytes - captured))?;
+        let mut buffer = vec![0; captured as usize];
+        file.read_exact(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer).into_owned();
+        let end = buffer.len();
+        let mut start = end.saturating_sub(TAIL_BYTES);
+        if start > 0 {
+            start += buffer[start..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(0, |newline| newline + 1);
+        }
+        let tail = String::from_utf8_lossy(&buffer[start..]).into_owned();
+        let truncated = start > 0 || bytes > captured;
+        Ok(Log {
+            bytes: bytes as usize,
+            text,
+            tail,
+            truncated,
+        })
+    }
+}
+
+struct RunDir {
+    path: PathBuf,
+}
+
+static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl RunDir {
+    fn create() -> io::Result<RunDir> {
+        let sequence = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "formal-lec-harness-run-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(RunDir { path })
+    }
+
+    fn write(&self, name: &str, contents: &str) -> io::Result<()> {
+        std::fs::write(self.path.join(name), contents)
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// `ETXTBSY`: the executable is still open for writing. That lasts only a
+/// moment when the program was just replaced or installed, or when a
+/// concurrent `fork` inherited a freshly written executable's descriptor.
+const ETXTBSY: i32 = 26;
+const SPAWN_RETRY: Duration = Duration::from_secs(5);
+
+/// Start the command, waiting out a transient `ETXTBSY`.
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    let started = Instant::now();
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.raw_os_error() == Some(ETXTBSY) && started.elapsed() < SPAWN_RETRY =>
+            {
+                thread::sleep(POLL_INTERVAL);
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_log_is_read_from_its_end_for_parsing_and_kept_as_a_bounded_tail() {
+        let path =
+            std::env::temp_dir().join(format!("formal-lec-harness-log-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            format!("{}\nfinal line\n", "padding line\n".repeat(2000)),
+        )
+        .expect("log");
+        let log = Log::read(&path).expect("read back");
+        std::fs::remove_file(&path).expect("remove");
+        assert!(log.text.ends_with("final line\n"));
+        assert_eq!(log.bytes, log.text.len());
+        assert!(log.truncated);
+        assert!(log.tail.ends_with("final line\n"));
+        assert!(log.tail.starts_with("padding line\n"));
+        assert!(log.tail.len() <= TAIL_BYTES);
+    }
+
+    #[test]
+    fn a_short_log_is_kept_whole() {
+        let path = std::env::temp_dir().join(format!(
+            "formal-lec-harness-log-short-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, "all of it\n").expect("log");
+        let log = Log::read(&path).expect("read back");
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(log.text, "all of it\n");
+        assert_eq!(log.tail, log.text);
+        assert_eq!(log.bytes, 10);
+        assert!(!log.truncated);
+    }
+
+    #[test]
+    fn a_run_directory_is_unique_and_removed_on_drop() {
+        let first = RunDir::create().expect("run directory");
+        let second = RunDir::create().expect("run directory");
+        assert_ne!(first.path, second.path);
+        first.write("file", "contents").expect("write");
+        let path = first.path.clone();
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.path.exists());
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "formal-lec-harness"
+description = "Differential LEC benchmark harness: original structural Verilog pairs, an independent four-state evaluator and an optional black-box Yosys oracle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["formal-verification", "lec", "equivalence-checking", "benchmark", "eda"]
+categories = ["science", "development-tools"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
