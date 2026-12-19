@@ -31,6 +31,12 @@ readonly source_licence="((GNU${space})?(${copyleft_ids})(-[[:alnum:].+-]+)?|${c
 readonly attribution_tail="${space}(is|was)${space}(${grant_phrase}|${source_licence}(-licen[cs]ed)?)"
 readonly policy_object='(code|sources?|software|libraries|files?)'
 readonly prohibition="${word_start}(do${space}not|never|must${space}not|may${space}not)${space}(copy|include|import|vendor|incorporate|use)${space}(${licenced}${space}${policy_object}${word_end}|${policy_object}${space}${grant_phrase})"
+# The adjective can describe a tool used externally. Match only that use so
+# declarations about bundled tools and separate project grants are still seen.
+readonly qualified_tool="((an?|the)${space})?${licenced}${space}(tools?|programs?|engines?|solvers?|binar(y|ies))"
+readonly run_mode="(only${space})?(externally|as${space}(an?${space})?(external|black[ -]box))${word_end}"
+readonly tool_runs="((may|can|must|should)${space})?(only${space})?(run|operate|be${space}(run|used|invoked|executed))"
+readonly external_tool_use="((^[[:space:]]*|[.!?:;|]${space})${qualified_tool}${space}${tool_runs}|${word_start}(run|use|invoke|execute)${space}${qualified_tool})${space}${run_mode}"
 
 readonly spec_dir='docs/specs'
 readonly spec_inventory='docs/sources.md'
@@ -44,10 +50,11 @@ usage: scripts/licence-gate.sh notice
 
 notice
     Scan tracked content and reject copyleft notices. A notice declares a
-    copyleft licence: an SPDX tag, a Licence:/License: key, a grant
-    such as "under the terms of the ... License", or text of a copyleft
-    licence. Grants may span comment or prose lines. Policy and spec prose
-    may describe external licences and prohibit use of copyleft code. A spec's
+    copyleft licence: a standalone identifier in a licence file, an SPDX tag,
+    a Licence:/License: key, a grant such as "under the terms of the ...
+    License", or text of a copyleft licence. Grants may span comment or prose
+    lines. Policy and spec prose may describe external licences and prohibit
+    use of copyleft code. A spec's
     Source/Revision/Licence header describes the reference source. The
     gate scans both scripts, including their own licence declarations.
 
@@ -135,7 +142,7 @@ collect_grants() {
     allowed=''
     case "$path" in
       README.md|CONTRIBUTING.md|"$spec_inventory"|"$spec_dir"/*)
-        allowed="${word_start}(${subjects})${attribution_tail}|${prohibition}"
+        allowed="${word_start}(${subjects})${attribution_tail}|${prohibition}|${external_tool_use}"
         ;;
     esac
     # Pass regexes through the environment so awk does not reinterpret escapes.
@@ -145,7 +152,7 @@ collect_grants() {
         allowed = tolower(ENVIRON["GATE_ALLOWED"])
       }
 
-      # Mask only the matched external attribution or prohibition. Keep character
+      # Mask only the matched external attribution or policy clause. Keep character
       # offsets so a separate declaration in the same paragraph is reported.
       function mask(text, regex,    result) {
         while (match(text, regex)) {
@@ -218,10 +225,12 @@ collect_grants() {
 
 scan() {
   local kind=$1 pattern=$2 status=0 path number line total=0
+  shift 2
+  if [ "$#" -eq 0 ]; then set -- .; fi
   if [ "$kind" = grant ]; then
     collect_grants "$pattern"
   else
-    git grep --no-color --no-heading --no-break --no-column -n -z -I -i -E -e "$pattern" -- . > "$gate_buffer" || status=$?
+    git grep --no-color --no-heading --no-break --no-column -n -z -I -i -E -e "$pattern" -- "$@" > "$gate_buffer" || status=$?
     case $status in
       0) ;;
       1) return 0 ;;
@@ -260,6 +269,12 @@ scan() {
 }
 
 notice() {
+  local name
+  local -a licence_files=()
+  for name in LICENSE LICENCE COPYING COPYING.LESSER; do
+    licence_files+=(":(icase,glob)**/$name"{,.txt,.md,.rst})
+  done
+  scan 'licence file' "^[[:space:]]*${source_licence}[[:space:]]*$" "${licence_files[@]}"
   scan 'licence text' "$licence_text"
   scan 'SPDX tag' "$spdx_tag"
   scan 'licence key' "$licence_key"

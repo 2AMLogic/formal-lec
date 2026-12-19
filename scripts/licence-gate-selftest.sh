@@ -132,6 +132,8 @@ pub fn x() {}
 EOF
 write "$repo/notes/guide.md" <<'EOF'
 # Reading notes
+
+GPL-3.0-only
 EOF
 write "$repo/scripts/oracle.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -243,6 +245,18 @@ Version 3, 29 June 2007
 
 Everyone is permitted to copy and distribute verbatim copies of this license document.
 EOF
+append_case 'notice: a bare copyleft identifier in the root LICENSE is rejected' LICENSE <<'EOF'
+GPL-3.0-only
+EOF
+notice_case 'notice: a bare identifier in COPYING is rejected' COPYING "$repo" 'COPYING:1:' <<'EOF'
+GPL-3.0-or-later
+EOF
+notice_case 'notice: a vendored LICENSE is checked' vendor/component/LICENSE "$repo" 'vendor/component/LICENSE:1:' <<'EOF'
+GPL-3.0-only
+EOF
+notice_case 'notice: a mixed-case licence filename with an extension is checked' vendor/tool/Licence.txt <<'EOF'
+  MPL-2.0
+EOF
 notice_case 'notice: a copyleft licence named as the licence of a file is rejected' vendor/adapter.v <<'EOF'
 // This adapter is GPL-licensed.
 EOF
@@ -254,6 +268,9 @@ append_case 'notice: licence text is rejected even in policy prose' README.md <<
 This program is free software; you can redistribute it and/or modify it.
 EOF
 for path in README.md CONTRIBUTING.md docs/specs/tool.md docs/sources.md; do
+  append_allowed_case "notice: an external tool policy in $path is permitted" "$path" <<'EOF'
+GPL-licensed tools may run as external black boxes.
+EOF
   append_allowed_case "notice: a policy prohibition in $path is permitted" "$path" <<'EOF'
 Do not copy GPL-licensed code into this repository.
 EOF
@@ -267,7 +284,20 @@ EOF
   append_case "notice: a project grant in $path is rejected" "$path" <<'EOF'
 This project is licensed under the GNU General Public License.
 EOF
+  append_case "notice: an adjectival project grant in $path is rejected" "$path" <<'EOF'
+This project is GPL-licensed.
+EOF
 done
+append_allowed_case 'notice: an instruction to run an external solver is permitted' README.md <<'EOF'
+Run MPL-licensed solvers
+only as black-box oracles.
+EOF
+append_case 'notice: an external tool policy cannot hide a separate project grant' CONTRIBUTING.md <<'EOF'
+GPL-licensed tools may run as external black boxes. This project is GPL-licensed.
+EOF
+append_case 'notice: a declaration about bundled tools is rejected' README.md <<'EOF'
+This project includes GPL-licensed tools.
+EOF
 append_allowed_case 'notice: a source name with spaces and a URL in its header is permitted' docs/specs/tool.md <<'EOF'
 Example Tool is licensed under the terms of the GNU General Public License.
 EOF
