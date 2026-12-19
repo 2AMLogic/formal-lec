@@ -76,10 +76,10 @@ start_pr() {
 
 notice_case() {
   local name=$1 path=$2
-  local scan_dir=${3:-$repo}
+  local scan_dir=${3:-$repo} wanted=${4:-$path}
   write "$repo/$path"
   track
-  expect_reject "$name" "$scan_dir" "$path" notice
+  expect_reject "$name" "$scan_dir" "$wanted" notice
   rm -f "$repo/$path"
   track
 }
@@ -89,6 +89,13 @@ append_case() {
   shift 2
   cat >> "$repo/$path"
   expect_reject "$name" "$repo" "$path" notice
+  git -C "$repo" checkout -q -- "$path"
+}
+
+append_allowed_case() {
+  local name=$1 path=$2
+  cat >> "$repo/$path"
+  expect_pass "$name" "$repo" notice
   git -C "$repo" checkout -q -- "$path"
 }
 
@@ -160,6 +167,11 @@ The tool is GPL-3.0-or-later, so it is run as a black box and only its
 behaviour is recorded here.
 The reference tool is licensed under the GNU General Public License, so we run it externally.
 EOF
+write "$repo/docs/specs/example.md" <<'EOF'
+Source:    ExampleTool
+Revision:  v1.1
+Licence:   GPL-3.0-only
+EOF
 write "$repo/docs/specs/old.md" <<'EOF'
 Source:    Example Tool
 Licence:   ISC
@@ -196,6 +208,9 @@ notice_case 'notice: a Licence key in code is rejected' src/port.rs <<'EOF'
 //! License: LGPL-2.1-or-later
 pub fn port() {}
 EOF
+notice_case 'notice: a GNU-prefixed licence key is rejected' debian/copyright "$repo" 'debian/copyright:1:' <<'EOF'
+License: GNU GPLv3
+EOF
 notice_case 'notice: a package manifest declaring copyleft is rejected' vendor/dep/Cargo.toml <<'EOF'
 [package]
 name = "dep"
@@ -204,6 +219,17 @@ license = "GPL-3.0-only"
 EOF
 notice_case 'notice: a grant in a vendored file is rejected' vendor/driver.c <<'EOF'
 /* This file is distributed under the terms of the Mozilla Public License, v. 2.0. */
+EOF
+notice_case 'notice: a wrapped line-comment grant is rejected' vendor/wrapped.rs "$repo" 'vendor/wrapped.rs:1:' <<'EOF'
+// This file is licensed under the GNU General Public
+// License version 3.
+EOF
+notice_case 'notice: a grant wrapped over several block-comment lines is rejected' vendor/wrapped.c "$repo" 'vendor/wrapped.c:2:' <<'EOF'
+/*
+ * This file is licensed under
+ * the GNU General
+ * Public License version 3.
+ */
 EOF
 notice_case 'notice: licence grant boilerplate is rejected' vendor/wrapper.v <<'EOF'
 // This program is free software; you can redistribute it and/or modify
@@ -228,10 +254,42 @@ append_case 'notice: licence text is rejected even in policy prose' README.md <<
 This program is free software; you can redistribute it and/or modify it.
 EOF
 for path in README.md CONTRIBUTING.md docs/specs/tool.md docs/sources.md; do
+  append_allowed_case "notice: a policy prohibition in $path is permitted" "$path" <<'EOF'
+Do not copy GPL-licensed code into this repository.
+EOF
+  append_allowed_case "notice: a named external-source attribution in $path is permitted" "$path" <<'EOF'
+ExampleTool is licensed under the GNU General Public License.
+EOF
+  append_case "notice: a wrapped project grant in $path is rejected" "$path" <<'EOF'
+This project is licensed under the GNU General Public
+License.
+EOF
   append_case "notice: a project grant in $path is rejected" "$path" <<'EOF'
 This project is licensed under the GNU General Public License.
 EOF
 done
+append_allowed_case 'notice: a source name with spaces and a URL in its header is permitted' docs/specs/tool.md <<'EOF'
+Example Tool is licensed under the terms of the GNU General Public License.
+EOF
+append_allowed_case 'notice: a policy prohibition with a grant phrase is permitted' CONTRIBUTING.md <<'EOF'
+Do not copy code licensed under the GNU General Public License into this repository.
+EOF
+append_allowed_case 'notice: a wrapped source attribution is permitted' docs/specs/tool.md <<'EOF'
+ExampleTool is licensed under the GNU General
+Public License.
+EOF
+append_allowed_case 'notice: a wrapped policy prohibition is permitted' CONTRIBUTING.md <<'EOF'
+Do not copy
+GPL-licensed code into this repository.
+EOF
+append_case 'notice: a policy prohibition cannot hide a project grant' CONTRIBUTING.md <<'EOF'
+Do not copy GPL-licensed code into this repository. This project is licensed under the GNU General
+Public License.
+EOF
+append_case 'notice: a named attribution cannot hide a project grant' docs/specs/tool.md <<'EOF'
+ExampleTool is licensed under the GNU General Public License. This project is licensed under the GNU General
+Public License.
+EOF
 append_case 'notice: an external attribution cannot hide a project grant on the same line' docs/specs/tool.md <<'EOF'
 The reference tool is GPL-licensed. This project is licensed under the GNU General Public License.
 EOF
