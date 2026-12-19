@@ -2,8 +2,12 @@
 
 A from-scratch, MIT-licensed Rust logical equivalence checker (LEC) and bounded SystemVerilog Assertion (SVA) property-checking engine for RTL and gate-level netlists.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary, and the Cargo workspace skeleton.
+**Status: foundational work in progress.** The Cargo workspace skeleton and
+clean-room MIT licence gate are in place. The differential harness and proof
+engine are under development.
+
+See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
+[WORK_LOG.md](WORK_LOG.md) for completed work.
 
 ## Why build this
 
