@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+gate=$(cd "$(dirname "$0")" && pwd)/licence-gate.sh
+passed=0
+failed=0
+output=''
+status=0
+
+pass() {
+  printf 'ok - %s\n' "$1"
+  passed=$((passed + 1))
+}
+
+fail() {
+  printf 'not ok - %s: %s\n' "$1" "$2"
+  failed=$((failed + 1))
+}
+
+run_gate() {
+  local dir=$1
+  shift
+  output=$(cd "$dir" && "$gate" "$@" 2>&1) && status=0 || status=$?
+}
+
+expect_pass() {
+  local name=$1 dir=$2
+  shift 2
+  run_gate "$dir" "$@"
+  if [ "$status" -eq 0 ]; then
+    pass "$name"
+  else
+    fail "$name" "expected exit 0, got $status: $output"
+  fi
+}
+
+expect_reject() {
+  local name=$1 dir=$2 wanted=$3
+  shift 3
+  run_gate "$dir" "$@"
+  if [ "$status" -eq 1 ] && printf '%s\n' "$output" | grep -q -F -- "$wanted"; then
+    pass "$name"
+  else
+    fail "$name" "expected exit 1 mentioning $wanted, got $status: $output"
+  fi
+}
+
+expect_usage_error() {
+  local name=$1 dir=$2
+  shift 2
+  run_gate "$dir" "$@"
+  if [ "$status" -eq 2 ]; then
+    pass "$name"
+  else
+    fail "$name" "expected exit 2, got $status: $output"
+  fi
+}
+
+write() {
+  mkdir -p "$(dirname "$1")"
+  cat > "$1"
+}
+
+track() {
+  git -C "$repo" add -A
+}
+
+commit() {
+  git -C "$repo" commit -q -m "$1"
+}
+
+start_pr() {
+  git -C "$repo" checkout -q -B "$1" main
+}
+
+notice_case() {
+  local name=$1 path=$2
+  shift 2
+  write "$repo/$path"
+  track
+  expect_reject "$name" "$repo" "$path" notice
+  rm -f "$repo/$path"
+  track
+}
+
+append_case() {
+  local name=$1 path=$2
+  shift 2
+  cat >> "$repo/$path"
+  expect_reject "$name" "$repo" "$path" notice
+  git -C "$repo" checkout -q -- "$path"
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+repo=$work/repo
+git init -q -b main "$repo"
+git -C "$repo" config user.name 'licence gate selftest'
+git -C "$repo" config user.email 'selftest@localhost'
+git -C "$repo" config commit.gpgsign false
+git -C "$repo" config core.hooksPath /dev/null
+
+write "$repo/Cargo.toml" <<'EOF'
+[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+EOF
+write "$repo/LICENSE" <<'EOF'
+MIT License
+EOF
+write "$repo/src/lib.rs" <<'EOF'
+// SPDX-License-Identifier: MIT
+pub fn placeholder() {}
+EOF
+write "$repo/src/old.rs" <<'EOF'
+pub fn old() {}
+EOF
+write "$repo/src/x.rs" <<'EOF'
+pub fn x() {}
+EOF
+write "$repo/notes/guide.md" <<'EOF'
+# Reading notes
+EOF
+write "$repo/scripts/oracle.sh" <<'EOF'
+#!/usr/bin/env bash
+# GPL tools run as black-box oracles; none of their source is read here.
+EOF
+write "$repo/CONTRIBUTING.md" <<'EOF'
+## The one hard rule: written from scratch, and MIT-clean
+
+| Source | Licence | Rule |
+|---|---|---|
+| Copyleft SAT/SMT/model-checking engines or GPL synthesis/formal codebases | GPL / LGPL / AGPL | Run as external black-box programs only |
+EOF
+write "$repo/README.md" <<'EOF'
+## Licence
+
+MIT.
+EOF
+write "$repo/docs/specs/README.md" <<'EOF'
+A specification starts with a header:
+
+    Source:    <project and URL>
+    Revision:  <tag or commit read>
+    Licence:   <licence of the source>
+EOF
+write "$repo/docs/specs/tool.md" <<'EOF'
+Source:    Example Tool, https://example.invalid/tool
+Revision:  v1.0
+Licence:   GPL-3.0-or-later
+Read on:   2026-01-01
+Scope:     Output of the tool's `-print` mode.
+
+The tool is GPL-3.0-or-later, so it is run as a black box and only its
+behaviour is recorded here.
+EOF
+write "$repo/docs/specs/old.md" <<'EOF'
+Source:    Example Tool
+Licence:   ISC
+EOF
+write "$repo/docs/sources.md" <<'EOF'
+| Source | Revision | Licence |
+|---|---|---|
+| Example Tool | v1.0 | GPL-3.0-or-later |
+EOF
+track
+commit 'base'
+git -C "$repo" update-ref refs/remotes/origin/main main
+
+expect_pass 'notice: a clean repository passes with policy and spec prose naming copyleft licences' "$repo" notice
+
+notice_case 'notice: an SPDX tag in code is rejected' src/vendored.rs <<'EOF'
+// SPDX-License-Identifier: GPL-2.0-or-later
+pub fn vendored() {}
+EOF
+notice_case 'notice: a Licence key in code is rejected' src/port.rs <<'EOF'
+//! License: LGPL-2.1-or-later
+pub fn port() {}
+EOF
+notice_case 'notice: a package manifest declaring copyleft is rejected' vendor/dep/Cargo.toml <<'EOF'
+[package]
+name = "dep"
+version = "0.0.0"
+license = "GPL-3.0-only"
+EOF
+notice_case 'notice: a grant in a vendored file is rejected' vendor/driver.c <<'EOF'
+/* This file is distributed under the terms of the Mozilla Public License, v. 2.0. */
+EOF
+notice_case 'notice: licence grant boilerplate is rejected' vendor/wrapper.v <<'EOF'
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+EOF
+notice_case 'notice: pasted licence text is rejected' COPYING <<'EOF'
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+Everyone is permitted to copy and distribute verbatim copies of this license document.
+EOF
+notice_case 'notice: a copyleft licence named as the licence of a file is rejected' vendor/adapter.v <<'EOF'
+// This adapter is GPL-licensed.
+EOF
+notice_case 'notice: an SPDX tag is rejected even in spec prose' docs/specs/bad.md <<'EOF'
+SPDX-License-Identifier: AGPL-3.0-only
+EOF
+append_case 'notice: licence text is rejected even in policy prose' README.md <<'EOF'
+
+This program is free software; you can redistribute it and/or modify it.
+EOF
+expect_pass 'notice: the repository is clean again after the fixtures are removed' "$repo" notice
+
+start_pr spec-only
+write "$repo/docs/specs/timing.md" <<'EOF'
+Source:    Example Tool
+Revision:  v1.0
+Licence:   GPL-3.0-or-later
+Read on:   2026-01-02
+Scope:     Timing of the tool's `-timing` mode.
+EOF
+printf '%s\n' '| Example Tool | v1.0 | GPL-3.0-or-later |' >> "$repo/docs/sources.md"
+track
+commit 'spec: add timing spec'
+expect_pass 'spec-route: a spec-only change with the source inventory is permitted (default base)' "$repo" spec-route
+
+start_pr spec-moves
+git -C "$repo" mv docs/specs/old.md docs/specs/moved.md
+rm "$repo/docs/specs/tool.md"
+track
+commit 'spec: move and drop specs'
+expect_pass 'spec-route: deleting and renaming inside docs/specs is permitted' "$repo" spec-route --base main
+
+start_pr code
+printf 'pub fn extra() {}\n' >> "$repo/src/lib.rs"
+rm "$repo/src/old.rs"
+git -C "$repo" mv src/x.rs src/y.rs
+write "$repo/src/new.rs" <<'EOF'
+pub fn new() {}
+EOF
+write "$repo/docs/guide.md" <<'EOF'
+# Guide
+EOF
+track
+commit 'feat: ordinary code change'
+expect_pass 'spec-route: an ordinary code change is permitted' "$repo" spec-route --base main
+
+start_pr mixed
+write "$repo/docs/specs/extra.md" <<'EOF'
+Source:    Example Tool
+Licence:   ISC
+EOF
+printf '// touched\n' >> "$repo/src/lib.rs"
+track
+commit 'spec: add a spec and touch code'
+expect_reject 'spec-route: a mixed spec and code change is rejected' "$repo" src/lib.rs spec-route --base main
+
+start_pr split
+printf '// touched\n' >> "$repo/src/lib.rs"
+track
+commit 'code: first commit'
+write "$repo/docs/specs/late.md" <<'EOF'
+Source:    Example Tool
+Licence:   ISC
+EOF
+track
+commit 'spec: second commit'
+expect_reject 'spec-route: commits are judged on the whole diff, not the last commit' "$repo" src/lib.rs spec-route --base main
+
+start_pr spec-delete
+write "$repo/docs/specs/delete.md" <<'EOF'
+Source:    Example Tool
+Licence:   ISC
+EOF
+rm "$repo/README.md"
+track
+commit 'spec: add a spec and delete a readme'
+expect_reject 'spec-route: a deletion outside docs/specs is rejected' "$repo" README.md spec-route --base main
+
+start_pr rename-in
+git -C "$repo" mv notes/guide.md docs/specs/guide.md
+track
+commit 'spec: move notes into docs/specs'
+expect_reject 'spec-route: both paths of a rename into docs/specs are rejected' "$repo" notes/guide.md spec-route --base main
+
+start_pr rename-out
+git -C "$repo" mv docs/specs/old.md docs/old.md
+track
+commit 'spec: move a spec out of docs/specs'
+expect_reject 'spec-route: both paths of a rename out of docs/specs are rejected' "$repo" docs/old.md spec-route --base main
+
+start_pr empty
+expect_pass 'spec-route: no change against the base passes' "$repo" spec-route --base main
+
+expect_usage_error 'usage: an unknown mode is a usage error' "$repo" bogus
+expect_usage_error 'usage: an unknown base is an error' "$repo" spec-route --base no-such-ref
+expect_usage_error 'usage: an unknown argument is a usage error' "$repo" spec-route --no-such-flag
+
+printf '%d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]
