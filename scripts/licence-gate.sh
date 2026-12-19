@@ -3,9 +3,6 @@ set -euo pipefail
 export LC_ALL=C
 
 readonly max_findings=40
-readonly gate_self=(':(exclude)scripts/licence-gate.sh' ':(exclude)scripts/licence-gate-selftest.sh')
-readonly licence_prose=(':(exclude)CONTRIBUTING.md' ':(exclude)README.md' ':(exclude)docs/sources.md' ':(exclude,glob)docs/specs/**')
-
 readonly space='[[:space:]]+'
 readonly word_start='(^|[^A-Za-z0-9])'
 readonly word_end='([^A-Za-z]|$)'
@@ -17,11 +14,19 @@ readonly copyleft="(${copyleft_id}|${copyleft_names})"
 readonly filler='(the|terms|of|in|either|version|or|and|any|later|v\.?|by|gnu|a|an|under|this|file|form|source|code|dual|library|affero|lesser|free|documentation|mit|apache|bsd|isc|licen[cs]e[ds]?|[0-9.]+|creative|commons|international)[,;]?'
 
 readonly licence_text='(free software[;:,][[:space:]]+you can redistribute|either version [0-9.]+ of the licen[cs]e|at your option\)[[:space:]]+any later version|any later version published by the free software foundation|everyone is permitted to copy and distribute verbatim copies|terms and conditions for copying, distribution and modification|copy of the mpl was not distributed)'
-readonly licence_expr="([A-Za-z0-9.+-]+[[:space:]]+(OR|AND)[[:space:]]+){0,3}"
-readonly spdx_tag="spdx-license-identifier[[:space:]]*:[[:space:]]*([(][[:space:]]*)?${licence_expr}${copyleft}"
-readonly licence_key="${word_start}(spdx-)?licen[cs]e[A-Za-z_]*[\"']?[[:space:]]*([:=]|[[:space:]]+(is|was)[[:space:]]+)[\"'[:space:]]*([(][[:space:]]*)?([A-Za-z0-9.+-]+[\"'[:space:]]+(OR|AND)[\"'[:space:]]+){0,3}${copyleft}"
+# A preceding SPDX operand can have any number of surrounding parentheses.
+readonly expr_gap="[()'\"[:space:]]+"
+readonly expr_token='[A-Za-z0-9.:+-]+'
+readonly expr_prefix="[()[:space:]]*(${expr_token}${expr_gap}(WITH${expr_gap}${expr_token}${expr_gap})?(OR|AND)${expr_gap})*"
+readonly spdx_tag="spdx-license-identifier[[:space:]]*:[[:space:]]*${expr_prefix}${copyleft}"
+readonly licence_key="${word_start}(spdx-)?licen[cs]e[A-Za-z_]*[\"']?[[:space:]]*([:=]|[[:space:]]+(is|was)[[:space:]]+)[\"'[:space:]]*${expr_prefix}${copyleft}"
 readonly grant="${word_start}((dual-?)?licen[cs]ed|under|subject[[:space:]]+to|distributed|released|governed|covered)([[:space:]]+${filler})*[[:space:]]+${copyleft}"
 readonly licenced="(${copyleft_ids}|${copyleft_names})[[:space:]-]+licen[cs]ed"
+
+# Remove explicit attributions before checking the remaining prose for grants.
+readonly source_subject="(reference|upstream|external|third-party)${space}(tool|source|project|library|program)"
+readonly source_licence="((${copyleft_ids})(-[[:alnum:].+-]+)?|${copyleft_names})"
+readonly attribution="${word_start}${source_subject}${space}(is|was)${space}((licen[cs]ed|released|distributed)${space}under${space}(the${space})?)?${source_licence}(-licen[cs]ed)?"
 
 readonly spec_dir='docs/specs'
 readonly spec_inventory='docs/sources.md'
@@ -37,11 +42,9 @@ notice
     Scan tracked content and reject copyleft notices. A notice is a line that
     declares a copyleft licence: an SPDX tag, a Licence:/License: key, a grant
     such as "under the terms of the ... License", or text of a copyleft
-    licence. Naming a copyleft licence in running prose is not a notice. The
-    key and grant forms are tolerated in the licence policy (CONTRIBUTING.md,
-    README.md) and the spec prose (docs/specs/, docs/sources.md), where a
-    spec header records the licence of its source. An SPDX tag or licence
-    text is rejected everywhere. The two gate scripts are not scanned.
+    licence. Policy and spec prose may name external licences. A spec's
+    Source/Revision/Licence header describes the reference source. The
+    gate scans both scripts, including their own licence declarations.
 
 spec-route
     Check the diff from the merge base with <ref> (default origin/main) to
@@ -58,40 +61,82 @@ die() {
   exit 2
 }
 
+# Only the input to fixture-writing helpers is test data. Other lines in the
+# self-test (including its own header) are project content.
+fixture_line() {
+  awk -v target="$1" '
+    NR == target { exit }
+    /^[[:space:]]*(write|notice_case|append_case) .*<<\047EOF\047$/ { fixture = 1 }
+    /^EOF$/ { fixture = 0 }
+    END { exit !fixture }
+  ' scripts/licence-gate-selftest.sh
+}
+
+source_header() {
+  awk -v target="$2" '
+    NR == target {
+      header = tolower($0) ~ /^[[:space:]]*licen[cs]e[[:space:]]*:/ &&
+               (previous == "source" || (previous == "revision" && earlier == "source"))
+      exit
+    }
+    { earlier = previous; previous = "" }
+    /^[[:space:]]*Source:[[:space:]]*[^[:space:]]/ { previous = "source" }
+    /^[[:space:]]*Revision:[[:space:]]*[^[:space:]]/ { previous = "revision" }
+    END { exit !header }
+  ' "$1"
+}
+
 scan() {
-  local kind=$1 pattern=$2
-  shift 2
-  local hits status=0
-  hits=$(git grep -n -I -i -E -e "$pattern" -- . "$@") || status=$?
+  local kind=$1 pattern=$2 status=0 path number line remainder total=0
+  git grep --no-color --no-heading --no-break --no-column -n -z -I -i -E -e "$pattern" -- . > "$gate_buffer" || status=$?
   case $status in
     0) ;;
     1) return 0 ;;
-    *)
-      printf 'licence-gate: %s scan failed\n%s\n' "$kind" "$hits" >&2
-      exit 2
-      ;;
+    *) die "$kind scan failed" ;;
   esac
-  findings=1
-  local total shown=0 line
-  total=$(printf '%s\n' "$hits" | wc -l)
-  while IFS= read -r line; do
-    shown=$((shown + 1))
-    if [ "$shown" -gt "$max_findings" ]; then
-      break
+  while IFS= read -r -d '' path && IFS= read -r -d '' number && IFS= read -r line; do
+    case "$kind:$path" in
+      *:scripts/licence-gate-selftest.sh)
+        if fixture_line "$number"; then
+          continue
+        fi
+        ;;
+      'licence text:scripts/licence-gate.sh')
+        if [[ $line == "readonly licence_text='$licence_text'" ]]; then
+          continue
+        fi
+        ;;
+      "licence key:$spec_dir"/*)
+        if source_header "$path" "$number"; then
+          continue
+        fi
+        ;;
+      grant:README.md|grant:CONTRIBUTING.md|"grant:$spec_inventory"|"grant:$spec_dir"/*)
+        remainder=$(sed -E "s~$attribution~ ~gI" <<< "$line")
+        if [[ $remainder != "$line" ]] && ! grep -Eiq -e "$pattern" <<< "$remainder"; then
+          continue
+        fi
+        ;;
+    esac
+    total=$((total + 1))
+    if [ "$total" -le "$max_findings" ]; then
+      printf 'copyleft notice, %s: %s:%s:%s\n' "$kind" "$path" "$number" "$line" >&2
     fi
-    printf 'copyleft notice, %s: %s\n' "$kind" "$line" >&2
-  done <<< "$hits"
+  done < "$gate_buffer"
+  if [ "$total" -gt 0 ]; then
+    findings=1
+  fi
   if [ "$total" -gt "$max_findings" ]; then
     printf 'copyleft notice, %s: %d more not shown\n' "$kind" "$((total - max_findings))" >&2
   fi
 }
 
 notice() {
-  scan 'licence text' "$licence_text" "${gate_self[@]}"
-  scan 'SPDX tag' "$spdx_tag" "${gate_self[@]}"
-  scan 'licence key' "$licence_key" "${gate_self[@]}" "${licence_prose[@]}"
-  scan 'grant' "$grant" "${gate_self[@]}" "${licence_prose[@]}"
-  scan 'grant' "$licenced" "${gate_self[@]}" "${licence_prose[@]}"
+  scan 'licence text' "$licence_text"
+  scan 'SPDX tag' "$spdx_tag"
+  scan 'licence key' "$licence_key"
+  scan 'grant' "$grant"
+  scan 'grant' "$licenced"
   if [ "$findings" -ne 0 ]; then
     printf 'notice: copyleft notices found in tracked content\n' >&2
     return 1
@@ -128,13 +173,10 @@ spec_route() {
     die 'no base found: pass --base <ref>'
   fi
   git rev-parse --verify --quiet "${base}^{commit}" >/dev/null || die "unknown base: $base"
-  local paths path touched_specs=0
-  paths=$(git diff --no-renames --name-only "${base}...HEAD") || die "cannot diff $base...HEAD"
+  local path touched_specs=0
+  git diff --no-renames --name-only -z "${base}...HEAD" -- > "$gate_buffer" || die "cannot diff $base...HEAD"
   local -a outside=()
-  while IFS= read -r path; do
-    if [ -z "$path" ]; then
-      continue
-    fi
+  while IFS= read -r -d '' path; do
     case $path in
       "$spec_dir" | "$spec_dir"/*)
         touched_specs=1
@@ -146,7 +188,7 @@ spec_route() {
         outside+=("$path")
         ;;
     esac
-  done <<< "$paths"
+  done < "$gate_buffer"
   if [ "$touched_specs" -eq 0 ]; then
     printf 'spec-route: ok, %s unchanged\n' "$spec_dir"
     return 0
@@ -162,7 +204,7 @@ spec_route() {
     if [ "$shown" -gt "$max_findings" ]; then
       break
     fi
-    printf '  %s\n' "$path" >&2
+    printf '  %q\n' "$path" >&2
   done
   if [ "${#outside[@]}" -gt "$max_findings" ]; then
     printf '  %d more\n' "$(( ${#outside[@]} - max_findings ))" >&2
@@ -187,7 +229,11 @@ main() {
       die "unknown mode: ${mode:-<none>}"
       ;;
   esac
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die 'not a git work tree'
+  local root
+  root=$(git rev-parse --show-toplevel) || die 'not a git work tree'
+  cd -- "$root" || die 'cannot enter the work tree'
+  gate_buffer=$(mktemp) || die 'cannot create temporary file'
+  trap 'rm -f -- "$gate_buffer"' EXIT
   if [ "$mode" = notice ]; then
     if [ $# -gt 0 ]; then
       die "unknown argument: $1"

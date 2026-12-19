@@ -76,10 +76,10 @@ start_pr() {
 
 notice_case() {
   local name=$1 path=$2
-  shift 2
+  local scan_dir=${3:-$repo}
   write "$repo/$path"
   track
-  expect_reject "$name" "$repo" "$path" notice
+  expect_reject "$name" "$scan_dir" "$path" notice
   rm -f "$repo/$path"
   track
 }
@@ -99,6 +99,7 @@ git init -q -b main "$repo"
 git -C "$repo" config user.name 'licence gate selftest'
 git -C "$repo" config user.email 'selftest@localhost'
 git -C "$repo" config commit.gpgsign false
+git -C "$repo" config core.quotePath true
 git -C "$repo" config core.hooksPath /dev/null
 
 write "$repo/Cargo.toml" <<'EOF'
@@ -112,7 +113,8 @@ write "$repo/LICENSE" <<'EOF'
 MIT License
 EOF
 write "$repo/src/lib.rs" <<'EOF'
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: (MIT OR Apache-2.0) AND BSD-3-Clause
+// SPDX-License-Identifier: MIT WITH GPL-3.0-linking-exception
 pub fn placeholder() {}
 EOF
 write "$repo/src/old.rs" <<'EOF'
@@ -156,6 +158,7 @@ Scope:     Output of the tool's `-print` mode.
 
 The tool is GPL-3.0-or-later, so it is run as a black box and only its
 behaviour is recorded here.
+The reference tool is licensed under the GNU General Public License, so we run it externally.
 EOF
 write "$repo/docs/specs/old.md" <<'EOF'
 Source:    Example Tool
@@ -166,15 +169,28 @@ write "$repo/docs/sources.md" <<'EOF'
 |---|---|---|
 | Example Tool | v1.0 | GPL-3.0-or-later |
 EOF
+cp "$gate" "$(dirname "$gate")/licence-gate-selftest.sh" "$repo/scripts/"
 track
 commit 'base'
 git -C "$repo" update-ref refs/remotes/origin/main main
 
-expect_pass 'notice: a clean repository passes with policy and spec prose naming copyleft licences' "$repo" notice
+expect_pass 'notice: permissive SPDX expressions, source headers and policy prose pass' "$repo" notice
 
 notice_case 'notice: an SPDX tag in code is rejected' src/vendored.rs <<'EOF'
 // SPDX-License-Identifier: GPL-2.0-or-later
 pub fn vendored() {}
+EOF
+notice_case 'notice: an SPDX expression is checked after any number of alternatives' src/long.rs <<'EOF'
+// SPDX-License-Identifier: MIT OR ISC OR Apache-2.0 OR BSD-3-Clause OR (Zlib AND GPL-2.0-only)
+EOF
+notice_case 'notice: a grouped SPDX expression naming copyleft is rejected' src/group.rs <<'EOF'
+// SPDX-License-Identifier: (MIT OR Apache-2.0) AND MPL-2.0
+EOF
+notice_case 'notice: a late copyleft alternative in a manifest is rejected' vendor/pkg.toml <<'EOF'
+license = "(MIT OR ISC) AND (BSD-2-Clause OR Zlib OR LGPL-2.1-only)"
+EOF
+notice_case 'notice: a subdirectory invocation checks the entire repository' src/copied.rs "$repo/docs/specs" <<'EOF'
+// SPDX-License-Identifier: GPL-3.0-only
 EOF
 notice_case 'notice: a Licence key in code is rejected' src/port.rs <<'EOF'
 //! License: LGPL-2.1-or-later
@@ -211,6 +227,25 @@ append_case 'notice: licence text is rejected even in policy prose' README.md <<
 
 This program is free software; you can redistribute it and/or modify it.
 EOF
+for path in README.md CONTRIBUTING.md docs/specs/tool.md docs/sources.md; do
+  append_case "notice: a project grant in $path is rejected" "$path" <<'EOF'
+This project is licensed under the GNU General Public License.
+EOF
+done
+append_case 'notice: an external attribution cannot hide a project grant on the same line' docs/specs/tool.md <<'EOF'
+The reference tool is GPL-licensed. This project is licensed under the GNU General Public License.
+EOF
+append_case 'notice: a licence key outside the spec source header is rejected' docs/specs/tool.md <<'EOF'
+Licence: GPL-3.0-only
+EOF
+for path in scripts/licence-gate.sh scripts/licence-gate-selftest.sh; do
+  write "$repo/$path" <<'EOF'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+EOF
+  expect_reject "notice: an SPDX header in $path is rejected" "$repo" "$path" notice
+  git -C "$repo" checkout -q -- "$path"
+done
 expect_pass 'notice: the repository is clean again after the fixtures are removed' "$repo" notice
 
 start_pr spec-only
@@ -257,6 +292,13 @@ track
 commit 'spec: add a spec and touch code'
 expect_reject 'spec-route: a mixed spec and code change is rejected' "$repo" src/lib.rs spec-route --base main
 
+start_pr quoted
+printf '%s\n' 'Timing.' > "$repo/docs/specs/résumé.md"
+printf '// touched\n' >> "$repo/src/lib.rs"
+track
+commit 'spec: add a non-ASCII spec and edit code'
+expect_reject 'spec-route: a Git-quoted spec path still triggers isolation' "$repo" src/lib.rs spec-route --base main
+
 start_pr split
 printf '// touched\n' >> "$repo/src/lib.rs"
 track
@@ -293,6 +335,9 @@ expect_reject 'spec-route: both paths of a rename out of docs/specs are rejected
 
 start_pr empty
 expect_pass 'spec-route: no change against the base passes' "$repo" spec-route --base main
+
+unrelated=$(git -C "$repo" -c commit.gpgsign=false commit-tree 'main^{tree}' -m unrelated)
+expect_usage_error 'spec-route: a failed three-dot diff is an error' "$repo" spec-route --base "$unrelated"
 
 expect_usage_error 'usage: an unknown mode is a usage error' "$repo" bogus
 expect_usage_error 'usage: an unknown base is an error' "$repo" spec-route --base no-such-ref
