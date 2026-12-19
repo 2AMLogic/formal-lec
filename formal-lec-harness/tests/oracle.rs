@@ -59,12 +59,15 @@ struct StubDir {
 #[cfg(unix)]
 impl StubDir {
     fn new(name: &str) -> StubDir {
-        let dir = std::env::temp_dir().join(format!(
+        Self::in_dir(&std::env::temp_dir(), name)
+    }
+
+    fn in_dir(parent: &Path, name: &str) -> StubDir {
+        let dir = parent.join(format!(
             "formal-lec-harness-stub-{}-{name}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("stub directory");
+        std::fs::create_dir(&dir).expect("stub directory");
         StubDir { dir }
     }
 
@@ -198,6 +201,18 @@ fn discovery_prefers_yosys_bin_then_path() {
         Discovery::Found(oracle) => assert!(oracle.program().is_absolute()),
         Discovery::Unavailable { reason } => assert!(!reason.is_empty()),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_oracle_path_works_in_the_fixture_directory() {
+    let stubs = StubDir::in_dir(Path::new("."), "relative");
+    let oracle = stubs.oracle(PROVEN, NO_MODEL, 0);
+    let report = oracle.check(corpus::get("demorgan").expect("fixture"));
+    assert!(
+        matches!(report.outcome, OracleOutcome::ProvenEquivalent { .. }),
+        "{report:?}"
+    );
 }
 
 #[cfg(unix)]

@@ -126,12 +126,12 @@ fn an_input_space_beyond_u64_is_sampled_without_overflow() {
         Port {
             name: "lo",
             direction: Direction::Input,
-            width: 64,
+            width: 65,
         },
         Port {
             name: "hi",
             direction: Direction::Input,
-            width: 8,
+            width: 7,
         },
         Port {
             name: "y",

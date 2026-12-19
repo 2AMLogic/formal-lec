@@ -1,9 +1,8 @@
 //! Four-state logic values and bit-vectors.
 //!
-//! Gate semantics follow the primitive tables of IEEE Std 1364: a `z` on the
-//! input of a logic gate (`and`, `nand`, `or`, `nor`, `xor`, `xnor`, `not`) is
-//! read as `x`, `buf` forwards its input unchanged, and the conditional
-//! operator merges equal data bits under an unknown select.
+//! Gate semantics follow the primitive tables of IEEE Std 1364. Logic gates,
+//! including `buf`, read a `z` input as `x`. The conditional operator forwards
+//! the selected bit and preserves equal data bits under an unknown select.
 
 use std::fmt;
 use std::str::FromStr;
@@ -62,9 +61,12 @@ impl Bit {
         }
     }
 
-    /// The output of a `buf` gate: every value, including `z`, passes through.
+    /// A `buf` gate passes concrete bits through and maps `x` and `z` to `x`.
     pub const fn buf(self) -> Bit {
-        self
+        match self {
+            Bit::HighImpedance => Bit::Unknown,
+            bit => bit,
+        }
     }
 
     /// The output of an `and` gate: `0` dominates, an unknown loses only to it.
@@ -197,11 +199,13 @@ impl Signal {
         Signal::filled(width, Bit::Zero)
     }
 
-    /// The low `width` bits of `value`, as a concrete signal.
+    /// A concrete signal of `width` bits, truncating or zero-extending `value`.
     pub fn from_uint(width: usize, value: u64) -> Signal {
         Signal {
             bits: (0..width)
-                .map(|index| Bit::from_bool(value >> index & 1 == 1))
+                .map(|index| {
+                    Bit::from_bool(index < u64::BITS as usize && (value >> index) & 1 != 0)
+                })
                 .collect(),
         }
     }
@@ -333,7 +337,7 @@ mod tests {
             assert_eq!(o.nor(unknown), z);
             assert_eq!(z.xnor(unknown), x);
             assert_eq!(unknown.not(), x);
-            assert_eq!(unknown.buf(), unknown);
+            assert_eq!(unknown.buf(), x);
         }
         assert_eq!(z.and(o), z);
         assert_eq!(o.and(o), o);
@@ -344,6 +348,7 @@ mod tests {
         assert_eq!(z.nand(z), o);
         assert_eq!(z.nor(z), o);
         assert_eq!(z.not(), o);
+        assert_eq!(z.buf(), z);
         assert_eq!(o.buf(), o);
     }
 
@@ -394,6 +399,9 @@ mod tests {
         assert_eq!(signal.to_uint(), Some(10));
         assert_eq!(Signal::from_uint(4, 10), signal);
         assert_eq!(Signal::from_uint(4, 0x1a), signal);
+        let wide = Signal::from_uint(65, u64::MAX);
+        assert_eq!(wide.bit(63), Bit::One);
+        assert_eq!(wide.bit(64), Bit::Zero);
         assert_eq!(Signal::from_uint(4, 10).to_uint(), Some(10));
         assert_eq!(Signal::zero(3), Signal::parse("3'b000").unwrap());
         assert_eq!(

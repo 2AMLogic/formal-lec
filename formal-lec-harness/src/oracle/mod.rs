@@ -153,9 +153,10 @@ pub struct OracleReport {
 }
 
 impl YosysOracle {
+    /// Resolve a relative executable path against the caller's current directory.
     pub fn new(program: impl Into<PathBuf>) -> Self {
         YosysOracle {
-            program: program.into(),
+            program: absolute(program.into()),
             limits: OracleLimits::default(),
         }
     }
@@ -177,9 +178,9 @@ impl YosysOracle {
 
     pub fn discover_in(yosys_bin: Option<OsString>, path: Option<OsString>) -> Discovery {
         if let Some(yosys_bin) = yosys_bin {
-            let program = absolute(PathBuf::from(&yosys_bin));
-            if is_executable(&program) {
-                return Discovery::Found(Self::new(program));
+            let oracle = Self::new(&yosys_bin);
+            if is_executable(oracle.program()) {
+                return Discovery::Found(oracle);
             }
             return Discovery::Unavailable {
                 reason: format!(
@@ -194,9 +195,9 @@ impl YosysOracle {
             };
         };
         for directory in std::env::split_paths(&path) {
-            let program = absolute(directory.join("yosys"));
-            if is_executable(&program) {
-                return Discovery::Found(Self::new(program));
+            let oracle = Self::new(directory.join("yosys"));
+            if is_executable(oracle.program()) {
+                return Discovery::Found(oracle);
             }
         }
         Discovery::Unavailable {

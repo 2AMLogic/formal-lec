@@ -18,11 +18,11 @@ the model claims is the one the header declares.
 ## Four-state behavior
 
 The models evaluate `0`, `1`, `x` and `z` with the primitive gate tables of
-IEEE Std 1364: a logic gate reads `z` as `x`, a `buf` passes it through, and
-the conditional operator keeps the data bits that agree under an unknown
-select. The 2:1 multiplexer leaf of `mux4` is the only behavioral module in
-the corpus (`assign y = s ? b : a;`); every other design is gate primitives
-alone.
+IEEE Std 1364. Logic gates, including `buf`, read `z` as `x`. The conditional
+operator forwards the selected data bit, including `z`, and keeps matching
+data bits under an unknown select. The 2:1 multiplexer leaf of `mux4` is the
+only behavioral module in the corpus (`assign y = s ? b : a;`). Every other
+design uses only gate primitives.
 
 Two-state equivalent designs need not agree in four-state logic, so each
 vector in `src/corpus/` records the expected output of each design separately:
