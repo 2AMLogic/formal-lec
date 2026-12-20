@@ -200,31 +200,9 @@ impl YosysOracle {
     }
 
     pub fn discover_in(yosys_bin: Option<OsString>, path: Option<OsString>) -> Discovery {
-        if let Some(yosys_bin) = yosys_bin {
-            let oracle = Self::new(&yosys_bin);
-            if is_executable(oracle.program()) {
-                return Discovery::Found(oracle);
-            }
-            return Discovery::Unavailable {
-                reason: format!(
-                    "YOSYS_BIN is not an executable file: {}",
-                    yosys_bin.to_string_lossy()
-                ),
-            };
-        }
-        let Some(path) = path else {
-            return Discovery::Unavailable {
-                reason: "no yosys executable on PATH".to_string(),
-            };
-        };
-        for directory in std::env::split_paths(&path) {
-            let oracle = Self::new(directory.join("yosys"));
-            if is_executable(oracle.program()) {
-                return Discovery::Found(oracle);
-            }
-        }
-        Discovery::Unavailable {
-            reason: "no yosys executable on PATH".to_string(),
+        match resolve_program("YOSYS_BIN", yosys_bin, path, &["yosys"]) {
+            Ok(program) => Discovery::Found(Self::new(program)),
+            Err(reason) => Discovery::Unavailable { reason },
         }
     }
 
@@ -642,6 +620,29 @@ fn is_executable(path: &Path) -> bool {
     {
         true
     }
+}
+
+fn resolve_program(
+    variable: &str,
+    value: Option<OsString>,
+    path: Option<OsString>,
+    names: &[&str],
+) -> Result<PathBuf, String> {
+    if let Some(value) = value {
+        let reason = format!(
+            "{variable} is not an executable file: {}",
+            value.to_string_lossy()
+        );
+        let program = absolute(value.into());
+        return is_executable(&program).then_some(program).ok_or(reason);
+    }
+    path.and_then(|path| {
+        std::env::split_paths(&path)
+            .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+            .map(absolute)
+            .find(|program| is_executable(program))
+    })
+    .ok_or_else(|| format!("no {} executable on PATH", names[0]))
 }
 
 /// `ETXTBSY`: the executable is still open for writing. That lasts only a
