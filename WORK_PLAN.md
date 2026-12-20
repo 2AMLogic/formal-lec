@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T00:58:48Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T04:13:13Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -25,6 +25,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 `loom:important`; taken before unlabelled work.
 
 - **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker *(held)*
+- **#9**: Parse structural Verilog into bit-resolved netlists
 
 ## Ready
 
@@ -44,7 +45,6 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#8**: Add the differential LEC benchmark harness and optional Yosys oracle
-- **#10**: Parse Liberty pin functions and sequential cell models
 
 ## PRs Awaiting Review
 
@@ -65,7 +65,6 @@ Issues carrying `loom:curated`.
 - **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes *(curated)*
 - **#8**: Add the differential LEC benchmark harness and optional Yosys oracle *(curated)*
 - **#9**: Parse structural Verilog into bit-resolved netlists *(curated)*
-- **#10**: Parse Liberty pin functions and sequential cell models *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -81,13 +80,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 1 |
-| Important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 2 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 5 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
