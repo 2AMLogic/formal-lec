@@ -295,9 +295,43 @@ fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
 
     let prefixed = Stubs::new("discovery-yosys-abc");
     let yosys_abc = prefixed.comparer("yosys-abc", None, EQUIVALENT, 0);
-    let path = format!("{}:{}", prefixed.dir.display(), yosys_dir.to_string_lossy());
-    let found = AbcOracle::discover_in(None, None, Some(path.into()));
-    assert!(matches!(&found, Discovery::Found(oracle) if oracle.program() == yosys_abc));
+    let both = Stubs::new("discovery-both-names");
+    let plain = both.comparer("abc", None, EQUIVALENT, 0);
+    both.comparer("yosys-abc", None, EQUIVALENT, 0);
+    let on_path = |directories: &[&PathBuf]| {
+        std::env::join_paths(
+            directories
+                .iter()
+                .copied()
+                .chain(std::iter::once(&yosys_stubs.dir))
+                .map(|directory| directory.display().to_string()),
+        )
+        .expect("a searchable PATH")
+    };
+    for (directories, program) in [
+        (vec![&both.dir], &plain),
+        (vec![&prefixed.dir], &yosys_abc),
+        (vec![&prefixed.dir, &both.dir], &yosys_abc),
+        (vec![&both.dir, &prefixed.dir], &plain),
+    ] {
+        let path = on_path(&directories);
+        let found = AbcOracle::discover_in(None, None, Some(path.clone()));
+        assert!(
+            matches!(&found, Discovery::Found(oracle) if oracle.program() == *program && oracle.converter() == yosys),
+            "{path:?}: {found:?}"
+        );
+    }
+    let found = AbcOracle::discover_in(
+        None,
+        Some("/nonexistent/yosys".into()),
+        Some(on_path(&[&abc_stubs.dir])),
+    );
+    assert_eq!(
+        found,
+        Discovery::Unavailable {
+            reason: "YOSYS_BIN is not an executable file: /nonexistent/yosys".to_string()
+        }
+    );
     match AbcOracle::discover() {
         Discovery::Found(oracle) => {
             assert!(oracle.program().is_absolute());

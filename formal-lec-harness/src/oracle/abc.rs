@@ -12,7 +12,7 @@
 //! the run directory can redefine the comparison.
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::yosys::ScriptError;
 use super::{
-    abc_agreement, absolute, exited, is_executable, run, time_limit, yosys, Agreement, Diagnostics,
-    Discovery, Phase, ProcessRun, RunDir, YosysOracle,
+    abc_agreement, absolute, exited, is_executable, resolve_program, run, time_limit, yosys,
+    Agreement, Diagnostics, Discovery, Phase, ProcessRun, RunDir,
 };
 use crate::check::{self, CheckError};
 use crate::design::{Expectation, Pair, Port};
@@ -130,39 +130,15 @@ impl AbcOracle {
         yosys_bin: Option<OsString>,
         path: Option<OsString>,
     ) -> Discovery<AbcOracle> {
-        let program = match abc_bin {
-            Some(abc_bin) => {
-                let reason = format!(
-                    "ABC_BIN is not an executable file: {}",
-                    abc_bin.to_string_lossy()
-                );
-                let program = absolute(abc_bin.into());
-                if !is_executable(&program) {
-                    return Discovery::Unavailable { reason };
-                }
-                program
-            }
-            None => match path
-                .as_deref()
-                .and_then(|path| find_on_path(path, &["abc", "yosys-abc"]))
-            {
-                Some(program) => program,
-                None => {
-                    return Discovery::Unavailable {
-                        reason: "no abc executable on PATH".to_string(),
-                    }
-                }
-            },
-        };
-        let converter = match YosysOracle::discover_in(yosys_bin, path) {
-            Discovery::Found(yosys) => yosys.program().to_path_buf(),
-            Discovery::Unavailable { reason } => return Discovery::Unavailable { reason },
-        };
-        Discovery::Found(AbcOracle {
-            program,
-            converter,
-            limits: AbcLimits::default(),
-        })
+        let oracle = resolve_program("ABC_BIN", abc_bin, path.clone(), &["abc", "yosys-abc"])
+            .and_then(|program| {
+                resolve_program("YOSYS_BIN", yosys_bin, path, &["yosys"])
+                    .map(|converter| Self::new(program, converter))
+            });
+        match oracle {
+            Ok(oracle) => Discovery::Found(oracle),
+            Err(reason) => Discovery::Unavailable { reason },
+        }
     }
 
     /// Compare the pair's designs with `cec` and set the outcome against the
@@ -394,19 +370,6 @@ impl Side {
     fn network(self) -> String {
         format!("{}.blif", self.file())
     }
-}
-
-/// The first executable called `names`, in a directory of `path`, in order.
-fn find_on_path(path: &OsStr, names: &[&str]) -> Option<PathBuf> {
-    for directory in std::env::split_paths(path) {
-        for name in names {
-            let program = directory.join(name);
-            if is_executable(&program) {
-                return Some(absolute(program));
-            }
-        }
-    }
-    None
 }
 
 /// Whether Yosys wrote a network to `path`: a non-empty file.
