@@ -1,0 +1,122 @@
+/* Original sequential cells for the formal-lec Liberty reader. The ff and latch
+   groups name their state symbols; the present clock, enable, and asynchronous
+   control attributes are what the reader must retain. */
+library ( lec_seq_fixture ) {
+  delay_model : table;
+  time_unit : "1ns";
+  capacitive_load_unit ( 1, pf );
+
+  lu_table_template ( delay_2d ) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ( "0.01, 0.1" );
+    index_2 ( "0.01, 0.1" );
+  }
+
+  cell ( DFF ) {
+    ff ( IQ, IQN ) {
+      next_state : "D";
+      clocked_on : "CK";
+      clear : "RN";
+      timing () {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_rise ( delay_2d ) {
+          index_1 ( "0.01" );
+          index_2 ( "0.01" );
+          values ( "0.08" );
+        }
+      }
+    }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( CK ) { direction : input; clock : true; capacitance : 0.002; }
+    pin ( RN ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) {
+      direction : output;
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        cell_fall ( delay_2d ) {
+          index_1 ( "0.01" );
+          index_2 ( "0.01" );
+          values ( "0.09" );
+        }
+      }
+    }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  cell ( DFFRP ) {
+    ff ( IQ, IQN ) {
+      next_state : "D";
+      clocked_on : "CK";
+      clear : "RN";
+      preset : "SN";
+    }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( CK ) { direction : input; clock : true; capacitance : 0.002; }
+    pin ( RN ) { direction : input; capacitance : 0.002; }
+    pin ( SN ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  cell ( MUXFF ) {
+    ff ( IQ, IQN ) {
+      next_state : "S & D + S' * SI";
+      clocked_on : "CK";
+      clear : "RN";
+    }
+    pin ( S ) { direction : input; capacitance : 0.002; }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( SI ) { direction : input; capacitance : 0.002; }
+    pin ( CK ) { direction : input; clock : true; capacitance : 0.002; }
+    pin ( RN ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQ'"; }
+  }
+
+  cell ( LDEN ) {
+    latch ( IQ, IQN ) {
+      data_in : "D";
+      enable : "E";
+    }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( E ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  cell ( LDRS ) {
+    latch ( IQ, IQN ) {
+      data_in : "D";
+      enable : "E";
+      clear : "R";
+      preset : "S";
+    }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( E ) { direction : input; capacitance : 0.002; }
+    pin ( R ) { direction : input; capacitance : 0.002; }
+    pin ( S ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  /* A transparent latch whose data and enable are functions, and whose data
+     reads back its own state symbol. */
+  cell ( LOOP ) {
+    latch ( IQ, IQN ) {
+      data_in : "HOLD & IQ | HOLD' & D";
+      enable : "!G & E";
+      clear : "RN";
+    }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( E ) { direction : input; capacitance : 0.002; }
+    pin ( G ) { direction : input; capacitance : 0.002; }
+    pin ( HOLD ) { direction : input; capacitance : 0.002; }
+    pin ( RN ) { direction : input; capacitance : 0.002; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+}
