@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T04:13:13Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T07:43:21Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,20 +18,18 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes
+- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker *(held)*
 - **#9**: Parse structural Verilog into bit-resolved netlists
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes
 - **#9**: Parse structural Verilog into bit-resolved netlists
 
 ## Issues with Open PRs (Not Dispatchable)
@@ -44,6 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
+- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
 - **#8**: Add the differential LEC benchmark harness and optional Yosys oracle
 
 ## PRs Awaiting Review
@@ -62,7 +61,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes *(curated)*
+- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker *(curated)*
 - **#8**: Add the differential LEC benchmark harness and optional Yosys oracle *(curated)*
 - **#9**: Parse structural Verilog into bit-resolved netlists *(curated)*
 
@@ -80,9 +79,9 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 1 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 1 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 5 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
