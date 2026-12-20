@@ -69,14 +69,7 @@ pub fn witness_script(gold: &str, gate: &str) -> Result<String, ScriptError> {
 
 fn comparison_prelude(gold: &str, gate: &str) -> Result<String, ScriptError> {
     for module in [gold, gate] {
-        let mut chars = module.chars();
-        let head_ok = matches!(chars.next(), Some('$' | '_' | 'a'..='z' | 'A'..='Z'));
-        if !head_ok || !chars.all(|ch| matches!(ch, '$' | '_' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
-        {
-            return Err(ScriptError::NotAnIdentifier {
-                module: module.to_string(),
-            });
-        }
+        plain_identifier(module)?;
     }
     Ok(format!(
         "read_verilog gate.v\n\
@@ -92,6 +85,19 @@ fn comparison_prelude(gold: &str, gate: &str) -> Result<String, ScriptError> {
          equiv_make ref dut equiv\n\
          hierarchy -top equiv\n"
     ))
+}
+
+/// Reject anything but a plain Verilog identifier, which is safe to place on
+/// a script line.
+pub(super) fn plain_identifier(module: &str) -> Result<(), ScriptError> {
+    let mut chars = module.chars();
+    let head_ok = matches!(chars.next(), Some('$' | '_' | 'a'..='z' | 'A'..='Z'));
+    if !head_ok || !chars.all(|ch| matches!(ch, '$' | '_' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
+        return Err(ScriptError::NotAnIdentifier {
+            module: module.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Read the last `equiv_status` summary in `log`.

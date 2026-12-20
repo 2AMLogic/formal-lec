@@ -40,3 +40,42 @@ compares each pair with the `equiv_make`, `equiv_simple`, `equiv_induct` and
 and `sat` for a concrete input assignment on which an output differs, and that
 assignment is replayed through the Rust models before it counts. Without Yosys
 those tests skip.
+
+## ABC oracle
+
+With both an ABC executable and Yosys, `tests/abc_oracle.rs` adds a second,
+independent comparison. When set, `ABC_BIN` and `YOSYS_BIN` must each name an
+executable file. An invalid override skips the check. For each unset variable,
+the harness searches `PATH` for the corresponding tool, trying `abc` then
+`yosys-abc` in each directory for ABC, and `yosys` for the converter.
+
+For each side of a fixture Yosys runs `read_verilog`, `hierarchy -top` with the
+module the fixture metadata declares, `flatten`, `synth -noabc` and
+`write_blif`, so the BLIF networks keep the names of their primary inputs and
+outputs (`cin`, `data[3]`), and `abc` compares the two networks with `cec`,
+which matches them by name. The result goes into its own `AbcReport`, separate
+from the Yosys `OracleReport`:
+
+- `equivalent`: the `cec` output states `Networks are equivalent`, with or
+  without `after structural hashing`;
+- `mismatch`: it states `Networks are NOT EQUIVALENT` and prints one
+  `Input pattern:` line. The pattern is mapped back onto the fixture's named
+  inputs and replayed through the Rust models, and the mismatch counts only
+  when an output differs there;
+- `failed`, `unknown` or `skipped` for anything else: a conversion that exits
+  non-zero or writes no network, a process that exceeds its time limit, an
+  unrecognized or self-contradictory log, or a missing, incomplete or
+  non-concrete pattern.
+
+`abc` exits with status 0 whether the networks are equal, unequal or
+unreadable, so the exit status alone never establishes a result. Every report
+keeps the tail of each process log, bounded as for the Yosys oracle. If the
+comparison prints more than 1 MiB to stdout, the report records a failure
+with undetermined agreement because earlier verdicts may be missing.
+
+Run the ABC corpus check with both executables installed:
+
+    cargo test -p formal-lec-harness --test abc_oracle -- --nocapture
+
+`ABC_BIN` and `YOSYS_BIN` select executables that are not on `PATH`. Without
+the tools the live check prints `skipping: ...` and passes.
