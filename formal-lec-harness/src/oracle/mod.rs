@@ -1,12 +1,17 @@
-//! The optional black-box Yosys oracle.
+//! The optional black-box oracles.
 //!
-//! The oracle runs `yosys -s <script>` on the embedded Verilog sources of a
-//! pair and reads its log; it shares no code or state with the independent
-//! evaluator. Only an explicit proof or a witness that replays to a differing
-//! output counts as agreement — a missing executable, a crash, a timeout, an
-//! unrecognized log or an inconclusive search never does.
+//! The Yosys oracle runs `yosys -s <script>` on the embedded Verilog sources
+//! of a pair and reads its log; the ABC oracle has Yosys convert each side to
+//! BLIF and runs `abc` on the pair of networks. Neither shares code or state
+//! with the independent evaluator. Only an explicit proof or a witness that
+//! replays to a differing output counts as agreement — a missing executable,
+//! a crash, a timeout, an unrecognized log or an inconclusive search never
+//! does.
 
+mod abc;
 mod yosys;
+
+pub use abc::{AbcLimits, AbcOracle, AbcOutcome, AbcReport};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -48,10 +53,10 @@ impl Default for OracleLimits {
     }
 }
 
-/// A usable oracle executable, or the reason there is none.
+/// A usable oracle, or the reason there is none.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Discovery {
-    Found(YosysOracle),
+pub enum Discovery<Oracle = YosysOracle> {
+    Found(Oracle),
     Unavailable { reason: String },
 }
 
@@ -61,11 +66,15 @@ pub struct YosysOracle {
     limits: OracleLimits,
 }
 
+/// One process of an oracle comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Prove,
     Witness,
+    ConvertGold,
+    ConvertGate,
+    Cec,
 }
 
 impl Phase {
@@ -73,6 +82,20 @@ impl Phase {
         match self {
             Phase::Prove => "proof",
             Phase::Witness => "witness",
+            Phase::ConvertGold => "gold conversion",
+            Phase::ConvertGate => "gate conversion",
+            Phase::Cec => "cec",
+        }
+    }
+
+    /// The stem of the process's two log files.
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Prove => "prove",
+            Phase::Witness => "witness",
+            Phase::ConvertGold => "gold",
+            Phase::ConvertGate => "gate",
+            Phase::Cec => "cec",
         }
     }
 }
@@ -351,47 +374,16 @@ impl YosysOracle {
     }
 
     fn process(&self, run_dir: &RunDir, script: &str) -> io::Result<ProcessRun> {
-        let stdout = run_dir.path.join(format!("{script}.out.log"));
-        let stderr = run_dir.path.join(format!("{script}.err.log"));
         let mut command = Command::new(&self.program);
-        command
-            .arg("-s")
-            .arg(format!("{script}.ys"))
-            .current_dir(&run_dir.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(File::create(&stdout)?))
-            .stderr(Stdio::from(File::create(&stderr)?));
-        let mut child = spawn(&mut command)?;
-        let started = Instant::now();
-        let (exit_code, timed_out) = loop {
-            if let Some(status) = child.try_wait()? {
-                break (status.code(), false);
-            }
-            if started.elapsed() >= self.limits.timeout {
-                let _ = child.kill();
-                let status = child.wait()?;
-                break (status.code(), true);
-            }
-            thread::sleep(POLL_INTERVAL);
-        };
-        Ok(ProcessRun {
-            exit_code,
-            timed_out,
-            stdout: Log::read(&stdout)?,
-            stderr: Log::read(&stderr)?,
-        })
+        command.arg("-s").arg(format!("{script}.ys"));
+        run(&mut command, run_dir, script, self.limits.timeout)
     }
 
     fn unknown_timeout(&self, diagnostics: &[Diagnostics], phase: Phase) -> OracleOutcome {
+        let (bound, reason) = time_limit(phase, self.limits.timeout);
         OracleOutcome::Unknown {
-            bound: Bound::Seconds {
-                seconds: self.limits.timeout.as_secs(),
-            },
-            reason: format!(
-                "the {} phase exceeded its {} s time limit",
-                phase.name(),
-                self.limits.timeout.as_secs()
-            ),
+            bound,
+            reason,
             diagnostics: diagnostics.to_vec(),
         }
     }
@@ -406,6 +398,18 @@ fn agreement(outcome: &OracleOutcome, expected: Expectation) -> Agreement {
         }
     );
     let mismatch = matches!(outcome, OracleOutcome::Mismatch { .. });
+    verdict_agreement(proven, mismatch, expected)
+}
+
+fn abc_agreement(outcome: &AbcOutcome, expected: Expectation) -> Agreement {
+    let proven = matches!(outcome, AbcOutcome::Equivalent { .. });
+    let mismatch = matches!(outcome, AbcOutcome::Mismatch { .. });
+    verdict_agreement(proven, mismatch, expected)
+}
+
+/// Whether a proof or a replayed mismatch matches `expected`. Anything else is
+/// undetermined.
+fn verdict_agreement(proven: bool, mismatch: bool, expected: Expectation) -> Agreement {
     match (expected, proven, mismatch) {
         (Expectation::Equivalent, true, _) | (Expectation::NonEquivalent, _, true) => {
             Agreement::Agrees
@@ -422,6 +426,57 @@ fn exited(exit_code: Option<i32>) -> String {
         Some(code) => format!("phase exited with status {code}"),
         None => "phase was terminated by a signal".to_string(),
     }
+}
+
+/// The bound and reason of a phase that ran out of time.
+fn time_limit(phase: Phase, timeout: Duration) -> (Bound, String) {
+    (
+        Bound::Seconds {
+            seconds: timeout.as_secs(),
+        },
+        format!(
+            "the {} phase exceeded its {} s time limit",
+            phase.name(),
+            timeout.as_secs()
+        ),
+    )
+}
+
+/// Run `command` in `run_dir` until it exits or `timeout` passes, with its
+/// output written to `<label>.out.log` and `<label>.err.log` and read back.
+/// A process that outlives `timeout` is killed.
+fn run(
+    command: &mut Command,
+    run_dir: &RunDir,
+    label: &str,
+    timeout: Duration,
+) -> io::Result<ProcessRun> {
+    let stdout = run_dir.path.join(format!("{label}.out.log"));
+    let stderr = run_dir.path.join(format!("{label}.err.log"));
+    command
+        .current_dir(&run_dir.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(&stdout)?))
+        .stderr(Stdio::from(File::create(&stderr)?));
+    let mut child = spawn(command)?;
+    let started = Instant::now();
+    let (exit_code, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (status.code(), false);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let status = child.wait()?;
+            break (status.code(), true);
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    Ok(ProcessRun {
+        exit_code,
+        timed_out,
+        stdout: Log::read(&stdout)?,
+        stderr: Log::read(&stderr)?,
+    })
 }
 
 fn confirm_witness(
