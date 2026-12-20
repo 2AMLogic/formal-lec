@@ -1,0 +1,31 @@
+//! `formal_lec_harness` — differential LEC benchmark harness.
+//!
+//! The harness holds six original structural Verilog pairs, classifies every
+//! pair over its shared primary inputs with an independent four-state
+//! evaluator and, when a Yosys executable is available, cross-checks the
+//! verdicts and replays the oracle's witnesses:
+//!
+//! - [`logic`] is the four-state value type the evaluator computes with;
+//! - [`design`] binds a Verilog module to its ports and its evaluated behavior;
+//! - [`verilog`] reads a module header so that binding can be checked;
+//! - [`corpus`] holds the fixtures and their four-state vectors;
+//! - [`check`] classifies a pair, replays witnesses and checks the vectors;
+//! - [`oracle`] runs Yosys as a black-box subprocess;
+//! - [`verdict`] is the JSON verdict schema both sides emit;
+//! - [`report`] is the per-fixture summary of a full run.
+//!
+//! Lists in the JSON surfaces are bounded: a counterexample names the
+//! differing outputs only, and an oracle report keeps at most the last 8 KiB
+//! of each process log.
+
+pub mod check;
+pub mod corpus;
+pub mod design;
+pub mod logic;
+pub mod oracle;
+pub mod report;
+pub mod verdict;
+pub mod verilog;
+
+pub use logic::{Signal, SignalMap};
+pub use verdict::Verdict;
