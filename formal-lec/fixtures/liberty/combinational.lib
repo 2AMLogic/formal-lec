@@ -172,6 +172,39 @@ library ( lec_comb_fixture ) {
     pin ( Y ) { direction : output; function : "A ^ (B | C)"; }
   }
 
+  /* A blank space between operands is AND at the binding strength of * and &:
+     each space-separated function groups like its explicit "&" form. */
+  cell ( AND_SPACE ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A B"; }
+  }
+
+  cell ( AND_SPACE_OF_XOR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A B ^ C"; }
+  }
+
+  cell ( OR_OF_AND_SPACE ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A B | C"; }
+  }
+
+  cell ( MIXED_SPACE ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "(A | B) C'"; }
+  }
+
   cell ( MIXED ) {
     area : 1.0;
     pin ( A ) { direction : input; capacitance : 0.002; }

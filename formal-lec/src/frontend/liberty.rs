@@ -4,7 +4,8 @@
 //! the group and attribute file syntax; the `library`, `cell`, `pin`, `ff`,
 //! and `latch` groups; the Boolean operators of the `function` attribute).
 //! Operator precedence, tightest first: NOT (`!` prefix or `'` postfix), XOR
-//! (`^`), AND (`*`, `&`), OR (`+`, `|`); parentheses group.
+//! (`^`), AND (`*`, `&`, or a blank between operands), OR (`+`, `|`);
+//! parentheses group.
 //!
 //! The reader keeps what equivalence checking needs: cell and pin names, pin
 //! directions, pin `function` expressions, and each `ff` / `latch` group with
@@ -39,6 +40,7 @@
 //! };
 //! assert_eq!(next_state.to_string(), "D");
 //! assert!(matches!(Expr::parse("(A & B) ^ C").unwrap(), Expr::Xor(..)));
+//! assert!(matches!(Expr::parse("A B ^ C").unwrap(), Expr::And(..)));
 //! ```
 
 use std::borrow::Cow;
@@ -76,12 +78,15 @@ impl std::error::Error for ExprError {}
 
 impl Expr {
     /// Parses a `function`-style expression. Names are identifiers; `!` and
-    /// `'` complement, `*` and `&` intersect, `+` and `|` unite, `^` is
-    /// exclusive OR, and `0` and `1` are constants.
+    /// `'` complement, `*`, `&`, and a blank between operands intersect, `+`
+    /// and `|` unite, `^` is exclusive OR, and `0` and `1` are constants.
+    /// Operands that touch without an operator or a blank, as in `1A`, are
+    /// malformed.
     pub fn parse(text: &str) -> Result<Self, ExprError> {
         let mut parser = ExprParser {
             text: text.as_bytes(),
             pos: 0,
+            blank: false,
         };
         let expr = parser.or()?;
         if parser.peek().is_some() {
@@ -190,17 +195,32 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Whether `byte` can open an operand, so that a blank before it ANDs.
+fn starts_operand(byte: u8) -> bool {
+    matches!(byte, b'!' | b'(' | b'0' | b'1') || is_name_start(byte)
+}
+
 struct ExprParser<'a> {
     text: &'a [u8],
     pos: usize,
+    /// Whether a blank separates the byte at `pos` from the last one read.
+    blank: bool,
 }
 
 impl ExprParser<'_> {
+    /// The next byte, past any blank.
     fn peek(&mut self) -> Option<u8> {
         while matches!(self.text.get(self.pos), Some(byte) if byte.is_ascii_whitespace()) {
             self.pos += 1;
+            self.blank = true;
         }
         self.text.get(self.pos).copied()
+    }
+
+    /// Reads the byte that `peek` returned.
+    fn bump(&mut self) {
+        self.pos += 1;
+        self.blank = false;
     }
 
     fn error(&self, message: &'static str) -> ExprError {
@@ -213,7 +233,7 @@ impl ExprParser<'_> {
     fn or(&mut self) -> Result<Expr, ExprError> {
         let mut left = self.and()?;
         while let Some(b'+' | b'|') = self.peek() {
-            self.pos += 1;
+            self.bump();
             left = Expr::Or(Box::new(left), Box::new(self.and()?));
         }
         Ok(left)
@@ -221,17 +241,20 @@ impl ExprParser<'_> {
 
     fn and(&mut self) -> Result<Expr, ExprError> {
         let mut left = self.xor()?;
-        while let Some(b'*' | b'&') = self.peek() {
-            self.pos += 1;
+        loop {
+            match self.peek() {
+                Some(b'*' | b'&') => self.bump(),
+                Some(byte) if self.blank && starts_operand(byte) => {}
+                _ => return Ok(left),
+            }
             left = Expr::And(Box::new(left), Box::new(self.xor()?));
         }
-        Ok(left)
     }
 
     fn xor(&mut self) -> Result<Expr, ExprError> {
         let mut left = self.unary()?;
         while let Some(b'^') = self.peek() {
-            self.pos += 1;
+            self.bump();
             left = Expr::Xor(Box::new(left), Box::new(self.unary()?));
         }
         Ok(left)
@@ -239,12 +262,12 @@ impl ExprParser<'_> {
 
     fn unary(&mut self) -> Result<Expr, ExprError> {
         if let Some(b'!') = self.peek() {
-            self.pos += 1;
+            self.bump();
             return Ok(Expr::Not(Box::new(self.unary()?)));
         }
         let mut operand = self.primary()?;
         while let Some(b'\'') = self.peek() {
-            self.pos += 1;
+            self.bump();
             operand = Expr::Not(Box::new(operand));
         }
         Ok(operand)
@@ -254,14 +277,14 @@ impl ExprParser<'_> {
         match self.peek() {
             Some(b'0' | b'1') => {
                 let constant = self.text[self.pos] == b'1';
-                self.pos += 1;
+                self.bump();
                 Ok(Expr::Const(constant))
             }
             Some(b'(') => {
-                self.pos += 1;
+                self.bump();
                 let inner = self.or()?;
                 if let Some(b')') = self.peek() {
-                    self.pos += 1;
+                    self.bump();
                     Ok(inner)
                 } else {
                     Err(self.error("expected ')'"))
@@ -269,12 +292,12 @@ impl ExprParser<'_> {
             }
             Some(byte) if is_name_start(byte) => {
                 let start = self.pos;
-                self.pos += 1;
+                self.bump();
                 while let Some(byte) = self.text.get(self.pos) {
                     if !is_name_byte(*byte) {
                         break;
                     }
-                    self.pos += 1;
+                    self.bump();
                 }
                 let name = str::from_utf8(&self.text[start..self.pos]).unwrap_or("");
                 Ok(Expr::Ref(name.to_owned()))
