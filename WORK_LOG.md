@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #26**: feat: add an optional ABC cec oracle to the LEC harness
+- **Issue #1** (closed): Add an optional ABC cec oracle to the differential LEC harness
 - **PR #15**: feat: add differential LEC benchmark harness with Yosys oracle
 - **PR #23**: feat: add structurally hashed AIGs and seeded simulation
 - **PR #21**: feat: read a blank between Liberty function operands as AND
