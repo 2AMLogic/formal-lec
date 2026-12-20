@@ -1,5 +1,6 @@
 //! `formal_lec` — clean-room mit rust combinational/sequential equivalence checker (lec) and bounded sva property engine.
-//! Seed crate skeleton; implementation follows the workspace plan.
+
+pub mod sat;
 
 #[cfg(test)]
 mod tests {
