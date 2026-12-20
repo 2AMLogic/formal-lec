@@ -1,0 +1,221 @@
+/* Original combinational cells for the formal-lec Liberty reader.
+   Each Boolean operator of the function syntax appears in at least one cell,
+   together with groupings that depend on operator precedence. Timing, power,
+   bus, bundle, and template content is present only to be skipped. */
+library ( lec_comb_fixture ) {
+  delay_model : table;
+  time_unit : "1ns";
+  capacitive_load_unit ( 1, pf );
+  pulling_resistance_unit ( 1, kohm );
+  nom_process : 1.0;
+  nom_voltage : 1.0;
+  nom_temperature : 25.0;
+  description : "Generic examples written from scratch for the \"function\" reader.";
+  default_operating_conditions : typical;
+
+  operating_conditions ( typical ) {
+    process : 1.0;
+    voltage : 1.0;
+    temperature : 25.0;
+  }
+
+  type ( BUS2 ) {
+    base_type : array;
+    data_type : bit;
+    bit_width : 2;
+    bit_from : 1;
+    bit_to : 0;
+    downto : true;
+  }
+
+  lu_table_template ( delay_2d ) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ( "0.01, 0.1" );
+    index_2 ( "0.01, 0.1" );
+  }
+
+  cell ( INV ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : input;
+      capacitance : 0.002;
+    }
+    pin ( Y ) {
+      direction : output;
+      function : "!A";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        cell_rise ( delay_2d ) {
+          index_1 ( "0.01" );
+          index_2 ( "0.01" );
+          values ( "0.03" );
+        }
+        cell_fall ( delay_2d ) {
+          index_1 ( "0.01" );
+          index_2 ( "0.01" );
+          values ( "0.03" );
+        }
+      }
+      internal_power () {
+        related_pin : "A";
+        fall_power ( scalar ) {
+          values ( "0.0" );
+        }
+      }
+    }
+  }
+
+  cell ( INV_POSTFIX ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A'"; }
+  }
+
+  cell ( AND_STAR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A * B"; }
+  }
+
+  cell ( AND_AMP ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A & B"; }
+  }
+
+  cell ( OR_PLUS ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A + B"; }
+  }
+
+  cell ( OR_PIPE ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A | B"; }
+  }
+
+  cell ( XOR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A ^ B"; }
+  }
+
+  cell ( NAND_PARENS ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "!(A & B)"; }
+  }
+
+  cell ( NOR_PARENS ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "(A | B)'"; }
+  }
+
+  /* XOR binds tighter than AND, which binds tighter than OR. Each unparenthesized
+     function is paired with the opposite parenthesized grouping. */
+  cell ( OR_OF_AND ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A | B & C"; }
+  }
+
+  cell ( AND_OF_OR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "(A | B) & C"; }
+  }
+
+  cell ( XOR_OF_AND ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "(A & B) ^ C"; }
+  }
+
+  cell ( AND_OF_XOR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A & B ^ C"; }
+  }
+
+  cell ( XOR_OF_OR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A ^ B | C"; }
+  }
+
+  cell ( OR_OF_XOR ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A ^ (B | C)"; }
+  }
+
+  cell ( MIXED ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( D ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "!A & B' | (C ^ D)"; }
+  }
+
+  cell ( TIE_LO ) {
+    area : 1.0;
+    pin ( Y ) { direction : output; function : "0"; }
+  }
+
+  cell ( TIE_HI ) {
+    area : 1.0;
+    pin ( Y ) { direction : output; function : "1"; }
+  }
+
+  /* An internal pin carries a shared sub-function that another pin reads. */
+  cell ( SPLIT ) {
+    area : 1.0;
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( B ) { direction : input; capacitance : 0.002; }
+    pin ( C ) { direction : input; capacitance : 0.002; }
+    pin ( N1 ) { direction : internal; function : "A & B"; }
+    pin ( Y ) { direction : output; function : "N1 | C"; }
+  }
+
+  /* Bits and bundles are not cell pins: only A and Y belong to BUSY. */
+  cell ( BUSY ) {
+    area : 2.0;
+    bus ( D ) {
+      bus_type : BUS2;
+      direction : input;
+      capacitance : 0.004;
+      pin ( D[0] ) { direction : input; capacitance : 0.002; }
+      pin ( D[1] ) { direction : input; capacitance : 0.002; }
+    }
+    bundle ( F ) {
+      members_of_bundle : "D, A";
+      direction : input;
+    }
+    pin ( A ) { direction : input; capacitance : 0.002; }
+    pin ( Y ) { direction : output; function : "A"; } // a comment after a statement
+  }
+}
