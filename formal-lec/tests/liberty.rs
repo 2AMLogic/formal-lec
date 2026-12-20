@@ -93,6 +93,7 @@ fn functions_evaluate_to_fixed_truth_tables() {
         ("INV_POSTFIX", "Y", vec!["A"], "10"),
         ("AND_STAR", "Y", vec!["A", "B"], "0001"),
         ("AND_AMP", "Y", vec!["A", "B"], "0001"),
+        ("AND_SPACE", "Y", vec!["A", "B"], "0001"),
         ("OR_PLUS", "Y", vec!["A", "B"], "0111"),
         ("OR_PIPE", "Y", vec!["A", "B"], "0111"),
         ("XOR", "Y", vec!["A", "B"], "0110"),
@@ -102,9 +103,12 @@ fn functions_evaluate_to_fixed_truth_tables() {
         ("AND_OF_OR", "Y", vec!["A", "B", "C"], "00010101"),
         ("XOR_OF_AND", "Y", vec!["A", "B", "C"], "01010110"),
         ("AND_OF_XOR", "Y", vec!["A", "B", "C"], "00000110"),
+        ("AND_SPACE_OF_XOR", "Y", vec!["A", "B", "C"], "00000110"),
         ("XOR_OF_OR", "Y", vec!["A", "B", "C"], "01111101"),
         ("OR_OF_XOR", "Y", vec!["A", "B", "C"], "01111000"),
+        ("OR_OF_AND_SPACE", "Y", vec!["A", "B", "C"], "01010111"),
         ("MIXED", "Y", vec!["A", "B", "C", "D"], "1111011001100110"),
+        ("MIXED_SPACE", "Y", vec!["A", "B", "C"], "00101010"),
         ("TIE_LO", "Y", vec![], "0"),
         ("TIE_HI", "Y", vec![], "1"),
         ("SPLIT", "N1", vec!["A", "B"], "0001"),
@@ -143,6 +147,28 @@ fn parentheses_group_against_operator_precedence() {
             "{flat} and {grouped} must be different groupings"
         );
     }
+    // A blank space is AND at the binding strength of * and &: each
+    // space-separated function equals its explicit "&" form, whether read
+    // from the fixture or on its own.
+    let spaced = [
+        ("AND_SPACE", "A B", "A & B"),
+        ("AND_SPACE_OF_XOR", "A B ^ C", "A & B ^ C"),
+        ("OR_OF_AND_SPACE", "A B | C", "A & B | C"),
+        ("MIXED_SPACE", "(A | B) C'", "(A | B) & !C"),
+    ];
+    for (cell, text, explicit) in spaced {
+        let explicit = Expr::parse(explicit).unwrap();
+        assert_eq!(output(&library, cell, "Y"), explicit, "{cell}");
+        assert_eq!(Expr::parse(text).unwrap(), explicit, "{text}");
+    }
+    // Against XOR and OR it binds as an explicit AND does.
+    for (text, other) in [("A B ^ C", "(A & B) ^ C"), ("A B | C", "A & (B | C)")] {
+        assert_ne!(
+            truth_table(&Expr::parse(text).unwrap()),
+            truth_table(&Expr::parse(other).unwrap()),
+            "{text} must bind like its explicit AND"
+        );
+    }
     let printed = [
         ("A' + !B * C", "!A | !B & C"),
         ("(A | B) ^ C & D", "(A | B) ^ C & D"),
@@ -154,6 +180,12 @@ fn parentheses_group_against_operator_precedence() {
         ("(A'')''", "!!!!A"),
         ("0 & A", "0 & A"),
         ("1 ^ A'", "1 ^ !A"),
+        ("!A B'", "!A & !B"),
+        ("A1 B2", "A1 & B2"),
+        ("A1B2", "A1B2"),
+        ("A 1", "A & 1"),
+        ("(A' B) (C | D)", "!A & B & (C | D)"),
+        ("A B C D", "A & B & C & D"),
     ];
     for (text, canonical) in printed {
         assert_eq!(Expr::parse(text).unwrap().to_string(), canonical, "{text}");
@@ -166,10 +198,6 @@ fn malformed_expressions_report_their_position() {
         ("", "expected an operand at column 1"),
         ("A +", "expected an operand at column 4"),
         ("*A", "expected an operand at column 1"),
-        (
-            "A B",
-            "expected an operator or the end of the expression at column 3",
-        ),
         ("A & | B", "expected an operand at column 5"),
         ("(A", "expected ')' at column 3"),
         ("A + (B", "expected ')' at column 7"),
@@ -178,6 +206,15 @@ fn malformed_expressions_report_their_position() {
             "expected an operator or the end of the expression at column 2",
         ),
         ("!'", "expected an operand at column 2"),
+        // Operands need a blank between them to be ANDed.
+        (
+            "(A B)C",
+            "expected an operator or the end of the expression at column 6",
+        ),
+        (
+            "A!B",
+            "expected an operator or the end of the expression at column 2",
+        ),
         (
             "A $ B",
             "expected an operator or the end of the expression at column 3",
@@ -209,14 +246,18 @@ fn non_functional_groups_are_skipped() {
             "AND_AMP",
             "AND_OF_OR",
             "AND_OF_XOR",
+            "AND_SPACE",
+            "AND_SPACE_OF_XOR",
             "AND_STAR",
             "BUSY",
             "INV",
             "INV_POSTFIX",
             "MIXED",
+            "MIXED_SPACE",
             "NAND_PARENS",
             "NOR_PARENS",
             "OR_OF_AND",
+            "OR_OF_AND_SPACE",
             "OR_OF_XOR",
             "OR_PIPE",
             "OR_PLUS",
@@ -433,16 +474,6 @@ fn malformed_expressions_and_unresolved_references_are_diagnosed() {
         ),
         (
             "  cell ( C ) {\n\
-             \x20   pin ( Y ) { direction : output; function : \"A B\"; }\n\
-             \x20 }\n",
-            error(
-                3,
-                "malformed function expression \"A B\" on pin \"Y\" in cell \"C\": \
-                 expected an operator or the end of the expression at column 3",
-            ),
-        ),
-        (
-            "  cell ( C ) {\n\
              \x20   pin ( Y ) { direction : output; function : \"\"; }\n\
              \x20 }\n",
             error(
@@ -480,6 +511,16 @@ fn malformed_expressions_and_unresolved_references_are_diagnosed() {
             error(
                 4,
                 "unresolved reference \"X\" in function of pin \"Y\" in cell \"C\"",
+            ),
+        ),
+        (
+            "  cell ( C ) {\n\
+             \x20   pin ( A ) { direction : input; }\n\
+             \x20   pin ( Y ) { direction : output; function : \"A B\"; }\n\
+             \x20 }\n",
+            error(
+                4,
+                "unresolved reference \"B\" in function of pin \"Y\" in cell \"C\"",
             ),
         ),
         (
