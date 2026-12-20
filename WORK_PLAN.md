@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T23:28:37Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T00:58:48Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,14 +24,13 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:important`; taken before unlabelled work.
 
-- **#5**: Add clean-room CDCL SAT solver with incremental assumptions and DIMACS I/O
+- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker *(held)*
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes
-- **#5**: Add clean-room CDCL SAT solver with incremental assumptions and DIMACS I/O
 - **#9**: Parse structural Verilog into bit-resolved netlists
 
 ## Issues with Open PRs (Not Dispatchable)
@@ -64,7 +63,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 Issues carrying `loom:curated`.
 
 - **#4**: Add structural And-Inverter Graph (AIG) with hashing, folding and simulation classes *(curated)*
-- **#5**: Add clean-room CDCL SAT solver with incremental assumptions and DIMACS I/O *(curated)*
 - **#8**: Add the differential LEC benchmark harness and optional Yosys oracle *(curated)*
 - **#9**: Parse structural Verilog into bit-resolved netlists *(curated)*
 - **#10**: Parse Liberty pin functions and sequential cell models *(curated)*
@@ -84,12 +82,12 @@ _None._
 | Operator merge-risk holds | 1 |
 | Very important | 1 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
 | In Progress (`loom:building`) | 2 |
-| Held, no other bucket | 6 |
+| Held, no other bucket | 5 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 5 |
+| Curated | 4 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
