@@ -379,6 +379,44 @@ fn references_may_be_forward_and_may_name_a_pin_like_the_state() {
 }
 
 #[test]
+fn duplicate_state_symbols_report_the_conflicting_declaration() {
+    let cases = [
+        (
+            "ff ( S, T ) { next_state : \"A\"; }",
+            "ff ( U, S ) { next_state : \"B\"; }",
+        ),
+        (
+            "ff ( U, S ) { next_state : \"B\"; }",
+            "ff ( S, T ) { next_state : \"A\"; }",
+        ),
+        (
+            "ff ( T, S ) { next_state : \"A\"; }",
+            "latch ( U, S ) { data_in : \"B\"; }",
+        ),
+        (
+            "latch ( T, U ) { data_in : \"A\"; }",
+            "latch ( S, S ) { data_in : \"B\"; }",
+        ),
+    ];
+    for (first, second) in cases {
+        let body = format!(
+            "  cell ( C ) {{\n\
+             \x20   pin ( A ) {{ direction : input; }}\n\
+             \x20   pin ( B ) {{ direction : input; }}\n\
+             \x20   pin ( Y ) {{ direction : output; function : \"S\"; }}\n\
+             \x20   {first}\n\
+             \x20   {second}\n\
+             \x20 }}\n"
+        );
+        assert_eq!(
+            diagnostic(&body),
+            Err(error(7, "duplicate state symbol \"S\" in cell \"C\"")),
+            "{first} followed by {second}"
+        );
+    }
+}
+
+#[test]
 fn malformed_expressions_and_unresolved_references_are_diagnosed() {
     let cases = [
         // Malformed expressions name the attribute, its owner, and the column.
@@ -638,9 +676,36 @@ fn syntax_errors_are_reported_at_their_line() {
             4,
             "expected ';' after the attribute value",
         ),
+        (
+            "library ( L ) {\n  cell ( C ) {\n    pin ( A ) {\n      function : \\\n        \"A\"\n    }\n  }\n}\n",
+            6,
+            "expected ';' after the attribute value",
+        ),
     ];
     for (text, line, message) in cases {
         assert_eq!(Library::parse(text), Err(error(line, message)), "{text:?}");
+    }
+}
+
+#[test]
+fn line_continuations_separate_liberty_tokens() {
+    let text = r#"library ( continued ) {
+  capacitive_load_unit ( 1, \
+    pf\
+  );
+  cell ( BUF ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) {
+      direction : output;
+      function : \
+        "A";
+    }
+  }
+}
+"#;
+    for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+        let library = Library::parse(&text).unwrap();
+        assert_eq!(truth_table(&output(&library, "BUF", "Y")), "01");
     }
 }
 

@@ -384,8 +384,8 @@ impl Library {
     /// Reads one `library` group. Timing, power, and other non-functional
     /// groups and attributes are skipped. A syntax error stops the read at
     /// its line; within a cell, a malformed expression, an unresolved pin or
-    /// state reference, or a duplicate name is reported from its earliest
-    /// line.
+    /// state reference, or a duplicate pin or state name is reported from its
+    /// earliest line.
     pub fn parse(text: &str) -> Result<Self, LibertyError> {
         Parser::new(text.strip_prefix('\u{feff}').unwrap_or(text))?.library()
     }
@@ -513,6 +513,14 @@ fn is_delimiter(byte: u8) -> bool {
         || matches!(byte, b'{' | b'}' | b'(' | b')' | b':' | b';' | b',' | b'"')
 }
 
+fn line_continuation_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    match bytes.get(pos..)? {
+        [b'\\', b'\n', ..] => Some(2),
+        [b'\\', b'\r', b'\n', ..] => Some(3),
+        _ => None,
+    }
+}
+
 fn unescape(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -537,6 +545,11 @@ impl<'a> Lexer<'a> {
     fn next(&mut self) -> Result<Token<'a>, LibertyError> {
         let bytes = self.text.as_bytes();
         loop {
+            if let Some(len) = line_continuation_len(bytes, self.pos) {
+                self.pos += len;
+                self.line += 1;
+                continue;
+            }
             match bytes.get(self.pos) {
                 Some(b'\n') => {
                     self.line += 1;
@@ -588,6 +601,7 @@ impl<'a> Lexer<'a> {
                 let start = self.pos;
                 while let Some(byte) = bytes.get(self.pos).copied() {
                     if is_delimiter(byte)
+                        || (byte == b'\\' && line_continuation_len(bytes, self.pos).is_some())
                         || (byte == b'/'
                             && matches!(bytes.get(self.pos + 1), Some(b'/') | Some(b'*')))
                     {
@@ -680,6 +694,7 @@ struct SequentialBuilder {
 #[derive(Default)]
 struct CellBuilder {
     pins: BTreeMap<String, PinBuilder>,
+    state_symbols: BTreeSet<String>,
     sequential: Vec<SequentialBuilder>,
     diagnostics: Vec<LibertyError>,
 }
@@ -751,13 +766,8 @@ fn check_references(
 impl CellBuilder {
     /// Reports each unresolved pin or state reference at its attribute.
     fn validate(&mut self, cell: &str) {
-        let resolves = |name: &str| {
-            self.pins.contains_key(name)
-                || self
-                    .sequential
-                    .iter()
-                    .any(|element| element.states.iter().any(|state| state == name))
-        };
+        let resolves =
+            |name: &str| self.pins.contains_key(name) || self.state_symbols.contains(name);
         for (name, pin) in &self.pins {
             if let Some(Located { line, expr }) = &pin.function {
                 check_references(
@@ -1138,6 +1148,14 @@ impl<'a> Parser<'a> {
                 message: format!("the {kind} group needs exactly two state names"),
             });
         };
+        for symbol in [first, second] {
+            if !builder.state_symbols.insert(symbol.text.to_string()) {
+                builder.diagnostics.push(LibertyError {
+                    line,
+                    message: format!("duplicate state symbol {:?} in cell {cell:?}", symbol.text),
+                });
+            }
+        }
         let keywords: &[&'static str] = if kind == "ff" {
             &["next_state", "clocked_on", "clear", "preset"]
         } else {
