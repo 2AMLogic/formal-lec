@@ -114,9 +114,9 @@ impl AbcOracle {
         &self.converter
     }
 
-    /// `ABC_BIN` and `YOSYS_BIN` when they name executable files, else the
-    /// first `abc` or `yosys-abc` and the first `yosys` on `PATH`, else the
-    /// reason no oracle is available.
+    /// Each of `ABC_BIN` and `YOSYS_BIN`, when set, must name an executable.
+    /// For each unset variable, search `PATH` for `abc` or `yosys-abc`, or
+    /// for `yosys`, respectively.
     pub fn discover() -> Discovery<AbcOracle> {
         Self::discover_in(
             std::env::var_os("ABC_BIN"),
@@ -257,9 +257,15 @@ impl AbcOracle {
         if let Some(unfinished) = self.unfinished(&cec, Phase::Cec, &diagnostics) {
             return unfinished;
         }
+        if !cec.stdout.capture_complete {
+            return AbcOutcome::Failed {
+                reason: "the cec stdout exceeded the verdict capture limit".to_string(),
+                diagnostics,
+            };
+        }
         match parse_cec(&cec.stdout.text) {
             CecReading::Equivalent => AbcOutcome::Equivalent { diagnostics },
-            CecReading::Mismatch(pattern) => confirm_witness(pair, &pattern, diagnostics),
+            CecReading::Mismatch(pattern) => confirm_witness(pair, pattern, diagnostics),
             CecReading::Refuted => AbcOutcome::Failed {
                 reason: "the cec phase refutes the comparison but prints no input pattern"
                     .to_string(),
@@ -452,24 +458,33 @@ const VERIFICATION_FAILED: &str = "Verification failed";
 /// Read the `cec` output: its one verdict line and, for a refutation, the one
 /// `Input pattern:` line that follows.
 pub fn parse_cec(log: &str) -> CecReading {
-    let lines: Vec<&str> = log.lines().map(str::trim_start).collect();
-    let verdicts: Vec<Verdict> = lines.iter().filter_map(|line| verdict_of(line)).collect();
-    let [verdict] = verdicts.as_slice() else {
+    let mut lines = log.lines().map(str::trim);
+    // Count status lines before interpreting them so an unfamiliar status
+    // cannot disappear alongside a recognized verdict.
+    let mut statuses = lines
+        .clone()
+        .enumerate()
+        .filter(|(_, line)| line.split_whitespace().next() == Some("Networks"));
+    let (Some((position, line)), None) = (statuses.next(), statuses.next()) else {
         return CecReading::Unrecognized;
     };
-    let mut patterns = lines.iter().filter(|line| line.starts_with(INPUT_PATTERN));
+    let Some(verdict) = verdict_of(line) else {
+        return CecReading::Unrecognized;
+    };
+    let mut patterns = lines
+        .clone()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with(INPUT_PATTERN));
     match verdict {
         Verdict::Equivalent
-            if !lines
-                .iter()
-                .any(|line| line.starts_with(VERIFICATION_FAILED))
+            if !lines.any(|line| line.starts_with(VERIFICATION_FAILED))
                 && patterns.next().is_none() =>
         {
             CecReading::Equivalent
         }
         Verdict::Equivalent => CecReading::Unrecognized,
         Verdict::NotEquivalent => match (patterns.next(), patterns.next()) {
-            (Some(line), None) => match parse_input_pattern(line) {
+            (Some((index, line)), None) if index > position => match parse_input_pattern(line) {
                 Some(pattern) => CecReading::Mismatch(pattern),
                 None => CecReading::Refuted,
             },
@@ -478,17 +493,72 @@ pub fn parse_cec(log: &str) -> CecReading {
     }
 }
 
-/// The verdict a line states. The line must consist of the verdict, the
-/// optional `after structural hashing` qualifier and anything that does not
-/// continue the word.
+/// A complete verdict sentence, optionally followed by a runtime or the
+/// inline input/output summary printed for a structural mismatch.
 fn verdict_of(line: &str) -> Option<Verdict> {
-    let rest = line.strip_prefix(VERDICT_PREFIX)?;
-    let (verdict, rest) = match rest.strip_prefix("NOT EQUIVALENT") {
-        Some(rest) => (Verdict::NotEquivalent, rest),
-        None => (Verdict::Equivalent, rest.strip_prefix("equivalent")?),
+    let status = line.strip_prefix(VERDICT_PREFIX)?;
+    let (statement, detail) = status.split_once('.').unwrap_or((status, ""));
+    let verdict = match statement.strip_suffix(HASHING_SUFFIX).unwrap_or(statement) {
+        "equivalent" => Verdict::Equivalent,
+        "NOT EQUIVALENT" => Verdict::NotEquivalent,
+        _ => return None,
     };
-    let rest = rest.strip_prefix(HASHING_SUFFIX).unwrap_or(rest);
-    (!rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')).then_some(verdict)
+    let detail = detail.trim();
+    if detail.is_empty() || is_runtime(detail) {
+        return Some(verdict);
+    }
+    (verdict == Verdict::NotEquivalent
+        && statement.ends_with(HASHING_SUFFIX)
+        && is_io_summary(detail))
+    .then_some(verdict)
+}
+
+fn decimal_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_runtime(detail: &str) -> bool {
+    let Some(seconds) = detail
+        .strip_prefix("Time =")
+        .and_then(|s| s.strip_suffix(" sec"))
+    else {
+        return false;
+    };
+    let seconds = seconds.trim();
+    match seconds.split_once('.') {
+        Some((whole, fraction)) => decimal_digits(whole) && decimal_digits(fraction),
+        None => decimal_digits(seconds),
+    }
+}
+
+fn is_io_summary(detail: &str) -> bool {
+    let Some((inputs, outputs)) = detail
+        .strip_prefix("INPUT: ")
+        .and_then(|s| s.split_once(".  OUTPUT: "))
+    else {
+        return false;
+    };
+    let Some((gold, gate)) = outputs
+        .strip_suffix(" (gate).")
+        .and_then(|s| s.split_once(" (gold), "))
+    else {
+        return false;
+    };
+    [inputs, gold, gate]
+        .into_iter()
+        .flat_map(|list| list.split(", "))
+        .all(|entry| {
+            let Some((name, literal)) = entry.split_once(" = ") else {
+                return false;
+            };
+            let Some((width, hex)) = literal.split_once("'h") else {
+                return false;
+            };
+            yosys::plain_identifier(name).is_ok()
+                && decimal_digits(width)
+                && !hex.is_empty()
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// The bits an `Input pattern:` line names, when every entry has the form
@@ -513,7 +583,7 @@ fn parse_input_pattern(line: &str) -> Option<InputPattern> {
 /// reported mismatch counts only when the evaluator finds a differing output.
 fn confirm_witness(
     pair: &Pair,
-    pattern: &InputPattern,
+    mut pattern: InputPattern,
     diagnostics: Vec<Diagnostics>,
 ) -> AbcOutcome {
     let failed = |reason: String| AbcOutcome::Failed {
@@ -525,21 +595,16 @@ fn confirm_witness(
         let mut bits = Vec::with_capacity(port.width);
         for index in 0..port.width {
             let indexed = bit_name(port, index);
-            let (name, digit) = match pattern.get(port.name) {
-                Some(digit) if port.width == 1 => (port.name, *digit),
-                _ => match pattern.get(&indexed) {
-                    Some(digit) => (indexed.as_str(), *digit),
-                    None => {
-                        return failed(format!(
-                            "the input pattern names no value for `{}`",
-                            if port.width == 1 {
-                                port.name
-                            } else {
-                                indexed.as_str()
-                            }
-                        ))
-                    }
-                },
+            let assignment = if port.width == 1 {
+                pattern
+                    .remove_entry(port.name)
+                    .or_else(|| pattern.remove_entry(&indexed))
+            } else {
+                pattern.remove_entry(&indexed)
+            };
+            let Some((name, digit)) = assignment else {
+                let name = if port.width == 1 { port.name } else { &indexed };
+                return failed(format!("the input pattern names no value for `{name}`"));
             };
             bits.push(match digit {
                 '0' => Bit::Zero,
@@ -552,6 +617,11 @@ fn confirm_witness(
             });
         }
         witness.insert(port.name.to_string(), Signal::new(bits));
+    }
+    if let Some((name, _)) = pattern.first_key_value() {
+        return failed(format!(
+            "the input pattern contains an extra assignment for `{name}`"
+        ));
     }
     match check::replay(pair, &witness) {
         Ok(counterexample) => AbcOutcome::Mismatch {
@@ -678,6 +748,10 @@ Time =     0.00 sec
             "Input pattern:  a=0 b=0 cin=0\nInput pattern:  a=1 b=0 cin=0\n",
         );
         assert_eq!(parse_cec(&twice), CecReading::Refuted);
+        assert_eq!(
+            parse_cec("Input pattern: a=1\nNetworks are NOT EQUIVALENT.\n"),
+            CecReading::Refuted
+        );
     }
 
     #[test]
@@ -689,6 +763,8 @@ Time =     0.00 sec
             "Io_MvLoadFile(): The file is empty.\nReading network from file has failed.\n",
             "Networks are undetermined.  Time =     5.00 sec\n",
             "Networks are equivalently yours\n",
+            "Networks are equivalent.\nNetworks could not be compared.\n",
+            "Networks are NOT EQUIVALENT after structural hashing.  INPUT: sampled only\nInput pattern: a=0\n",
             "Networks are NOT EQUIVALENT\nNetworks are equivalent.\n",
             "Networks are equivalent.  Time =     0.02 sec\nInput pattern:  a=0 b=0 cin=0\n",
             "Verification failed for at least 1 outputs:  cout\nNetworks are equivalent.  Time =     0.02 sec\n",

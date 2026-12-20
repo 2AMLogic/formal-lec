@@ -463,6 +463,20 @@ fn a_missing_or_non_concrete_input_pattern_is_rejected() {
         report.outcome
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
+
+    let indexed = check(&CARRY_MISMATCH.replace(" a=0", " a[0]=0"));
+    assert!(matches!(indexed.outcome, AbcOutcome::Mismatch { .. }));
+    assert_eq!(indexed.agreement, Agreement::Agrees);
+
+    for extra in ["a[0]=1", "a[0]=0", "other=x", "cout=1", "cin[1]=0"] {
+        let log = CARRY_MISMATCH.replace("cin=0", &format!("cin=0 {extra}"));
+        let report = check(&log);
+        assert!(
+            matches!(report.outcome, AbcOutcome::Failed { .. }),
+            "{extra}"
+        );
+        assert_eq!(report.agreement, Agreement::Undetermined, "{extra}");
+    }
 }
 
 #[cfg(unix)]
@@ -476,6 +490,11 @@ fn unrecognized_or_contradictory_output_is_a_failure_and_never_agreement() {
         "nothing recognizable here\n".to_string(),
         "Cannot open input file \"gold.blif\". \n".to_string(),
         "Networks are undetermined.  Time =     5.00 sec\n".to_string(),
+        "Networks are equivalent on the sampled inputs only.\n".to_string(),
+        "Networks are equivalent. Time = 0.02 sec on sampled inputs only.\n".to_string(),
+        "Networks are equivalent. Time = invalid sec\n".to_string(),
+        format!("{EQUIVALENT}Networks are undetermined.\n"),
+        format!("Networks are undetermined.\n{EQUIVALENT}"),
         "Networks are equivalent\nNetworks are NOT EQUIVALENT.\n".to_string(),
         format!("{EQUIVALENT}{EQUIVALENT}"),
         format!("{EQUIVALENT}Input pattern:  a=0 b=0 c=0 d=0\n"),
@@ -507,6 +526,35 @@ fn unrecognized_or_contradictory_output_is_a_failure_and_never_agreement() {
         report.outcome
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_omitted_verdict_cannot_be_hidden_before_the_capture_window() {
+    let stubs = Stubs::new("truncated-verdict");
+    let yosys = stubs.converter(None, 0, 0, true);
+    let demorgan = corpus::get("demorgan").expect("fixture");
+    let check = |log: &str| {
+        stubs
+            .oracle(&stubs.comparer("abc", None, log, 0), &yosys)
+            .check(demorgan)
+    };
+
+    let padding = "diagnostic\n".repeat(100_000);
+    let log = format!("Networks are NOT EQUIVALENT.\n{padding}{EQUIVALENT}");
+    let report = check(&log);
+    assert_eq!(report.agreement, Agreement::Undetermined);
+    let AbcOutcome::Failed { diagnostics, .. } = report.outcome else {
+        panic!("expected an incomplete log to fail");
+    };
+    let cec = &diagnostics[2];
+    assert!(cec.truncated);
+    assert_eq!(cec.stdout_bytes, log.len());
+    assert!(cec.stdout_tail.ends_with(EQUIVALENT));
+
+    // Shortening the diagnostic tail alone still leaves the full log for parsing.
+    let report = check(&format!("{}{EQUIVALENT}", "diagnostic\n".repeat(1000)));
+    assert_eq!(report.agreement, Agreement::Agrees);
 }
 
 #[cfg(unix)]

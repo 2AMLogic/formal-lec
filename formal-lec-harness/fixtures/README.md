@@ -44,10 +44,10 @@ those tests skip.
 ## ABC oracle
 
 With both an ABC executable and Yosys, `tests/abc_oracle.rs` adds a second,
-independent comparison. `AbcOracle::discover` takes ABC from `ABC_BIN` when it
-names an executable file, else the first `abc`, or `yosys-abc`, on `PATH`, and
-takes Yosys as the Yosys oracle does (`YOSYS_BIN`, else `yosys` on `PATH`).
-Either executable missing is a skip, not a failure.
+independent comparison. When set, `ABC_BIN` and `YOSYS_BIN` must each name an
+executable file. An invalid override skips the check. For each unset variable,
+the harness searches `PATH` for the corresponding tool, trying `abc` then
+`yosys-abc` in each directory for ABC, and `yosys` for the converter.
 
 For each side of a fixture Yosys runs `read_verilog`, `hierarchy -top` with the
 module the fixture metadata declares, `flatten`, `synth -noabc` and
@@ -69,7 +69,9 @@ from the Yosys `OracleReport`:
 
 `abc` exits with status 0 whether the networks are equal, unequal or
 unreadable, so the exit status alone never establishes a result. Every report
-keeps the tail of each process log, bounded as for the Yosys oracle.
+keeps the tail of each process log, bounded as for the Yosys oracle. If the
+comparison prints more than 1 MiB to stdout, the report records a failure
+with undetermined agreement because earlier verdicts may be missing.
 
 Run the ABC corpus check with both executables installed:
 

@@ -193,8 +193,8 @@ impl YosysOracle {
         &self.program
     }
 
-    /// `YOSYS_BIN` when it names an executable file, else the first `yosys`
-    /// on `PATH`, else the reason no oracle is available.
+    /// Use the executable named by `YOSYS_BIN` when set. Search `PATH` for
+    /// `yosys` only when the variable is unset.
     pub fn discover() -> Discovery {
         Self::discover_in(std::env::var_os("YOSYS_BIN"), std::env::var_os("PATH"))
     }
@@ -553,6 +553,8 @@ impl ProcessRun {
 struct Log {
     bytes: usize,
     text: String,
+    /// Whether `text` covers the whole stream, independently of the report tail.
+    capture_complete: bool,
     tail: String,
     truncated: bool,
 }
@@ -579,6 +581,7 @@ impl Log {
         Ok(Log {
             bytes: bytes as usize,
             text,
+            capture_complete: bytes == captured,
             tail,
             truncated,
         })
