@@ -2,7 +2,9 @@
 
 pub mod aig;
 pub mod frontend;
+pub mod rup;
 pub mod sat;
+pub mod tseitin;
 
 #[cfg(test)]
 mod tests {

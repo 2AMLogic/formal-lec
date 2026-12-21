@@ -13,6 +13,10 @@
 //! (1993). [`Cnf`] retains the input for serialization or independent model
 //! evaluation. [`Solver`] can also be populated directly, clause by clause.
 //!
+//! [`Proof`] holds the learned clauses in the DRAT format of Wetzler, Heule and
+//! Hunt, *DRAT-trim: Efficient Checking and Trimming Using Expressive Clausal
+//! Proofs* (SAT 2014). [`crate::rup`] checks one without consulting the solver.
+//!
 //! ```
 //! use formal_lec::sat::{Solver, SolveResult};
 //!
@@ -74,7 +78,7 @@ pub struct Cnf {
     clauses: Vec<Vec<Lit>>,
 }
 
-/// A syntax or consistency error in a DIMACS formula.
+/// A syntax or consistency error in a DIMACS formula or a DRAT proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DimacsError {
     pub line: usize,
@@ -175,10 +179,129 @@ impl Cnf {
     pub fn write_dimacs(&self, mut out: impl io::Write) -> io::Result<()> {
         writeln!(out, "p cnf {} {}", self.num_vars, self.clauses.len())?;
         for clause in &self.clauses {
-            for lit in clause {
-                write!(out, "{} ", lit.to_dimacs())?;
+            write_clause(&mut out, clause)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_clause(out: &mut impl io::Write, clause: &[Lit]) -> io::Result<()> {
+    for lit in clause {
+        write!(out, "{} ", lit.to_dimacs())?;
+    }
+    writeln!(out, "0")
+}
+
+/// One line of a DRAT proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofStep {
+    /// A lemma that follows from the formula and the earlier lemmas.
+    Add(Vec<Lit>),
+    /// A clause that no later step relies on.
+    Delete(Vec<Lit>),
+}
+
+/// A clausal proof in DRAT form. A refutation ends with the empty clause.
+///
+/// Pass [`Proof::add`] as the sink of [`Solver::solve_with_sink`], starting
+/// with the solver's first call. Every learned clause then follows by unit
+/// propagation from the formula and the lemmas before it, which
+/// [`crate::rup::check`] confirms without consulting the solver.
+///
+/// The lemmas hold for the formula alone, so a verdict that rests on
+/// assumptions leaves the proof without the empty clause. To certify one,
+/// add the assumptions to the formula as unit clauses and append the empty
+/// clause to the proof.
+///
+/// ```
+/// use formal_lec::rup;
+/// use formal_lec::sat::{Cnf, Proof, SolveResult, Solver};
+///
+/// let cnf = Cnf::parse_dimacs("p cnf 2 4\n1 2 0 -1 2 0 1 -2 0 -1 -2 0").unwrap();
+/// let mut proof = Proof::new();
+/// let result = Solver::from(&cnf).solve_with_sink(&[], |lemma| proof.add(lemma));
+/// assert_eq!(result, SolveResult::Unsat);
+/// assert_eq!(rup::check(&cnf, &proof), Ok(()));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Proof {
+    steps: Vec<ProofStep>,
+}
+
+impl Proof {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// All steps in derivation order.
+    pub fn steps(&self) -> &[ProofStep] {
+        &self.steps
+    }
+
+    /// Append a lemma.
+    pub fn add(&mut self, clause: &[Lit]) {
+        self.steps.push(ProofStep::Add(clause.to_vec()));
+    }
+
+    /// Append the deletion of a clause.
+    pub fn delete(&mut self, clause: &[Lit]) {
+        self.steps.push(ProofStep::Delete(clause.to_vec()));
+    }
+
+    /// Read text DRAT. A zero ends a step even across lines, and a leading
+    /// `d` makes the step a deletion.
+    pub fn parse_drat(input: &str) -> Result<Self, DimacsError> {
+        let mut proof = Self::new();
+        let mut clause = Vec::new();
+        // Whether a step has started, and whether it started with `d`.
+        let (mut open, mut delete) = (false, false);
+        let mut line = 0;
+        for raw in input.lines() {
+            line += 1;
+            let error = |message| DimacsError { line, message };
+            for token in raw.split_ascii_whitespace() {
+                if token == "d" {
+                    if open {
+                        return Err(error("deletion marker inside a step"));
+                    }
+                    (open, delete) = (true, true);
+                    continue;
+                }
+                let n = token.parse::<i32>().map_err(|_| error("invalid literal"))?;
+                if n == 0 {
+                    let clause = std::mem::take(&mut clause);
+                    proof.steps.push(if delete {
+                        ProofStep::Delete(clause)
+                    } else {
+                        ProofStep::Add(clause)
+                    });
+                    (open, delete) = (false, false);
+                } else {
+                    clause.push(Lit::from_dimacs(n).ok_or_else(|| error("invalid literal"))?);
+                    open = true;
+                }
             }
-            writeln!(out, "0")?;
+        }
+        if open {
+            return Err(DimacsError {
+                line: line + 1,
+                message: "missing step terminator",
+            });
+        }
+        Ok(proof)
+    }
+
+    /// Write text DRAT with one step per line.
+    pub fn write_drat(&self, mut out: impl io::Write) -> io::Result<()> {
+        for step in &self.steps {
+            let clause = match step {
+                ProofStep::Add(clause) => clause,
+                ProofStep::Delete(clause) => {
+                    write!(out, "d ")?;
+                    clause
+                }
+            };
+            write_clause(&mut out, clause)?;
         }
         Ok(())
     }
@@ -493,6 +616,7 @@ impl Solver {
     /// Observe learned clauses in derivation order. Use the same sink from the
     /// first call to retain the full history. Only a contradiction at level
     /// zero emits the empty clause. Failed assumptions alone never emit it.
+    /// Collect the clauses in a [`Proof`] to obtain a DRAT certificate.
     pub fn solve_with_sink(
         &mut self,
         assumptions: &[Lit],
@@ -598,6 +722,7 @@ fn luby(mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rup::{self, Rejection};
 
     fn lit(n: i32) -> Lit {
         Lit::from_dimacs(n).unwrap()
@@ -613,8 +738,20 @@ mod tests {
         assumptions.iter().all(holds) && cnf.clauses().iter().all(|c| c.iter().any(holds))
     }
 
-    fn check(cnf: &Cnf, assumptions: &[Lit], result: SolveResult, expect_sat: bool) {
-        match result {
+    // Solve, then validate the verdict without trusting the solver. A model
+    // is evaluated on the input formula. A refutation goes to the independent
+    // checker as DRAT text. The solver never blames the formula for failed
+    // assumptions, so they join the formula as unit clauses and the empty
+    // clause is appended for the checker to derive from them. `proof` must
+    // have observed every call on `solver`.
+    fn check(
+        cnf: &Cnf,
+        solver: &mut Solver,
+        proof: &mut Proof,
+        assumptions: &[Lit],
+        expect_sat: bool,
+    ) {
+        match solver.solve_with_sink(assumptions, |lemma| proof.add(lemma)) {
             SolveResult::Sat(model) => {
                 assert!(model.values().len() >= cnf.num_vars());
                 assert!(satisfied(cnf, assumptions, model.values()));
@@ -625,7 +762,17 @@ mod tests {
                 );
             }
             SolveResult::Unsat => {
-                assert!(!expect_sat, "lost model for {cnf:?} under {assumptions:?}")
+                assert!(!expect_sat, "lost model for {cnf:?} under {assumptions:?}");
+                let (mut cnf, mut proof) = (cnf.clone(), proof.clone());
+                for &lit in assumptions {
+                    cnf.add_clause(&[lit]);
+                }
+                if !assumptions.is_empty() {
+                    proof.add(&[]);
+                }
+                let parsed = Proof::parse_drat(&drat(&proof)).unwrap();
+                assert_eq!(parsed, proof);
+                assert_eq!(rup::check(&cnf, &parsed), Ok(()));
             }
         }
     }
@@ -636,6 +783,12 @@ mod tests {
         let parsed = Cnf::parse_dimacs(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(&parsed, cnf);
         parsed
+    }
+
+    fn drat(proof: &Proof) -> String {
+        let mut bytes = Vec::new();
+        proof.write_drat(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
@@ -652,7 +805,8 @@ mod tests {
                 vec![lit(4), lit(-4)]
             ]
         );
-        check(&cnf, &[], Solver::from(&round_trip(&cnf)).solve(), true);
+        let mut solver = Solver::from(&round_trip(&cnf));
+        check(&cnf, &mut solver, &mut Proof::new(), &[], true);
     }
 
     #[test]
@@ -689,7 +843,8 @@ mod tests {
             ("p cnf 2 4\n1 2 0 -1 2 0 1 -2 0 -1 -2 0", false),
         ] {
             let cnf = Cnf::parse_dimacs(input).unwrap();
-            check(&cnf, &[], Solver::from(&round_trip(&cnf)).solve(), sat);
+            let mut solver = Solver::from(&round_trip(&cnf));
+            check(&cnf, &mut solver, &mut Proof::new(), &[], sat);
         }
     }
 
@@ -699,6 +854,7 @@ mod tests {
         let mut cnf =
             Cnf::parse_dimacs("p cnf 3 4\n-1 2 3 0\n-1 -2 3 0\n-1 2 -3 0\n-1 -2 -3 0").unwrap();
         let mut solver = Solver::from(&cnf);
+        let mut proof = Proof::new();
         let (a, b, c) = (lit(1), lit(2), lit(3));
         for (assumptions, sat) in [
             (vec![!a, b], true),
@@ -708,12 +864,7 @@ mod tests {
             (vec![!a, !a, !c], true),
             (vec![], true),
         ] {
-            check(
-                &cnf,
-                &assumptions,
-                solver.solve_with_assumptions(&assumptions),
-                sat,
-            );
+            check(&cnf, &mut solver, &mut proof, &assumptions, sat);
         }
         let fresh = solver.new_var();
         assert_eq!(fresh, cnf.new_var());
@@ -721,11 +872,11 @@ mod tests {
             solver.add_clause(&clause);
             cnf.add_clause(&clause);
         }
-        check(&cnf, &[!c], solver.solve_with_assumptions(&[!c]), false);
-        check(&cnf, &[], solver.solve(), true);
+        check(&cnf, &mut solver, &mut proof, &[!c], false);
+        check(&cnf, &mut solver, &mut proof, &[], true);
         solver.add_clause(&[!c]);
         cnf.add_clause(&[!c]);
-        check(&cnf, &[], solver.solve(), false);
+        check(&cnf, &mut solver, &mut proof, &[], false);
     }
 
     fn pigeonhole(pigeons: usize, holes: usize) -> Cnf {
@@ -750,24 +901,95 @@ mod tests {
             for pigeons in [holes, holes + 1] {
                 let cnf = pigeonhole(pigeons, holes);
                 let mut solver = Solver::from(&round_trip(&cnf));
-                check(&cnf, &[], solver.solve(), pigeons == holes);
+                let mut proof = Proof::new();
+                check(&cnf, &mut solver, &mut proof, &[], pigeons == holes);
+                // Only a refutation may end with the empty clause. Without
+                // one, the lemmas of a satisfiable search certify nothing.
+                if pigeons == holes {
+                    assert_eq!(rup::check(&cnf, &proof), Err(Rejection::NoRefutation));
+                } else {
+                    assert_eq!(proof.steps().last(), Some(&ProofStep::Add(Vec::new())));
+                }
             }
         }
+    }
+
+    #[test]
+    fn drat_text_keeps_step_order_and_deletions() {
+        let mut proof = Proof::new();
+        proof.add(&[lit(1), lit(-2)]);
+        proof.delete(&[lit(3), lit(3)]);
+        proof.add(&[]);
+        proof.delete(&[]);
+        assert_eq!(drat(&proof), "1 -2 0\nd 3 3 0\n0\nd 0\n");
+        assert_eq!(Proof::parse_drat(&drat(&proof)).unwrap(), proof);
+        let spread = Proof::parse_drat(" 1\r\n-2 0 d\n3 3 0 0\n\nd 0").unwrap();
+        assert_eq!(spread, proof);
+        assert_eq!(Proof::parse_drat("").unwrap(), Proof::new());
+    }
+
+    #[test]
+    fn rejects_malformed_drat() {
+        for (input, line) in [
+            ("1", 2),
+            ("1 0\nd", 3),
+            ("1 0\n2 d 3 0", 2),
+            ("d d 1 0", 1),
+            ("x 0", 1),
+            ("1 0\n\n1.5 0", 3),
+            ("-2147483648 0", 1),
+            ("p cnf 1 1\n1 0", 1),
+        ] {
+            let error = Proof::parse_drat(input).unwrap_err();
+            assert_eq!(error.line, line, "{input:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn corrupted_proofs_are_rejected() {
+        let cnf = pigeonhole(5, 4);
+        let mut proof = Proof::new();
+        check(&cnf, &mut Solver::from(&cnf), &mut proof, &[], false);
+        let text = drat(&proof);
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines.len() > 2 && lines.last() == Some(&"0"));
+        let verdict = |text: &str| rup::check(&cnf, &Proof::parse_drat(text).unwrap());
+        assert_eq!(verdict(&text), Ok(()));
+
+        // Cut off before the contradiction.
+        let truncated = lines[..lines.len() - 1].join("\n");
+        assert_eq!(verdict(&truncated), Err(Rejection::NoRefutation));
+        // Claim the contradiction without the lemmas that lead to it.
+        assert_eq!(verdict("0"), Err(Rejection::NotImplied { step: 0 }));
+        // Replace the first lemma with a fact about an unconstrained variable.
+        let forged = format!("{} 0\n{}", cnf.num_vars() + 1, lines[1..].join("\n"));
+        assert_eq!(verdict(&forged), Err(Rejection::NotImplied { step: 0 }));
+        // Retract a clause that was never there.
+        let unknown = format!("d 1 -1 0\n{text}");
+        assert_eq!(
+            verdict(&unknown),
+            Err(Rejection::UnknownDeletion { step: 0 })
+        );
+        // Without the first pigeon's clause the others fit, so no sound
+        // checker can accept any refutation of what is left.
+        let dropped = format!("d 1 2 3 4 0\n{text}");
+        assert!(matches!(
+            verdict(&dropped),
+            Err(Rejection::NotImplied { step }) if step > 0
+        ));
     }
 
     #[test]
     fn proof_hook_distinguishes_a_failed_assumption_from_root_conflict() {
         let mut solver = Solver::new();
         let a = solver.new_var();
-        let mut steps = Vec::new();
-        let result = solver.solve_with_sink(&[a, !a], |c| steps.push(c.to_vec()));
-        check(&Cnf::new(), &[a, !a], result, false);
-        assert!(steps.is_empty());
+        let mut proof = Proof::new();
+        check(&Cnf::new(), &mut solver, &mut proof, &[a, !a], false);
+        assert!(proof.steps().is_empty());
         let cnf = pigeonhole(4, 3);
-        let result = Solver::from(&cnf).solve_with_sink(&[], |c| steps.push(c.to_vec()));
-        check(&cnf, &[], result, false);
-        assert!(steps.len() > 1);
-        assert!(steps.last().unwrap().is_empty());
+        check(&cnf, &mut Solver::from(&cnf), &mut proof, &[], false);
+        assert!(proof.steps().len() > 1);
+        assert_eq!(proof.steps().last(), Some(&ProofStep::Add(Vec::new())));
     }
 
     #[test]
@@ -776,13 +998,11 @@ mod tests {
         // Stop at x (before d), resolve away b and jump past the unused level.
         let cnf = Cnf::parse_dimacs("p cnf 6 4\n-1 2 0\n-3 4 0\n-1 -4 5 0\n-2 -4 -5 0").unwrap();
         let mut solver = Solver::from(&cnf);
+        let mut proof = Proof::new();
         let (a, d, x) = (lit(1), lit(3), lit(4));
-        let assumptions = [a, lit(6), d];
-        let mut steps = Vec::new();
-        let result = solver.solve_with_sink(&assumptions, |c| steps.push(c.to_vec()));
-        check(&cnf, &assumptions, result, false);
-        assert_eq!(steps, [vec![!x, !a]]);
-        check(&cnf, &[d], solver.solve_with_assumptions(&[d]), true);
+        check(&cnf, &mut solver, &mut proof, &[a, lit(6), d], false);
+        assert_eq!(proof.steps(), [ProofStep::Add(vec![!x, !a])]);
+        check(&cnf, &mut solver, &mut proof, &[d], true);
     }
 
     #[test]
@@ -808,19 +1028,12 @@ mod tests {
             clause.push(!enable);
         }
         let mut solver = Solver::from(&cnf);
-        let mut learned = 0;
-        let result = solver.solve_with_sink(&[enable], |c| {
-            assert!(!c.is_empty());
-            learned += 1;
-        });
-        check(&cnf, &[enable], result, false);
-        assert!(learned > 32, "must cross the first restart budget");
-        check(
-            &cnf,
-            &[!enable],
-            solver.solve_with_assumptions(&[!enable]),
-            true,
-        );
+        let mut proof = Proof::new();
+        check(&cnf, &mut solver, &mut proof, &[enable], false);
+        let learned = proof.steps();
+        assert!(!learned.contains(&ProofStep::Add(Vec::new())));
+        assert!(learned.len() > 32, "must cross the first restart budget");
+        check(&cnf, &mut solver, &mut proof, &[!enable], true);
     }
 
     #[test]
@@ -834,6 +1047,7 @@ mod tests {
             let mut cnf = Cnf::new();
             let vars: Vec<_> = (0..6).map(|_| cnf.new_var()).collect();
             let mut solver = Solver::from(&cnf);
+            let mut proof = Proof::new();
             let mut random_lit = || {
                 let l = vars[next() as usize % vars.len()];
                 if next() % 2 == 0 {
@@ -853,12 +1067,7 @@ mod tests {
                     let values: [bool; 6] = std::array::from_fn(|i| bits & (1 << i) != 0);
                     satisfied(&cnf, &assumptions, &values)
                 });
-                check(
-                    &cnf,
-                    &assumptions,
-                    solver.solve_with_assumptions(&assumptions),
-                    sat,
-                );
+                check(&cnf, &mut solver, &mut proof, &assumptions, sat);
             }
         }
     }
