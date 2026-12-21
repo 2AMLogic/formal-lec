@@ -54,6 +54,11 @@ impl Lit {
             word
         }
     }
+
+    /// Read this literal from the per-node values of [`Aig::evaluate`].
+    pub fn eval(self, values: &[bool]) -> bool {
+        values[self.node_id()] != self.is_complemented()
+    }
 }
 
 impl ops::Not for Lit {
@@ -160,17 +165,29 @@ impl Aig {
     }
 
     // Each bit position is one input assignment shared by the entire graph.
-    fn simulate(&self, mut seed: u64) -> Vec<u64> {
+    fn simulate_with(&self, mut input: impl FnMut(Lit) -> u64) -> Vec<u64> {
         let mut words = Vec::with_capacity(self.nodes.len());
-        for &node in &self.nodes {
+        for (id, &node) in self.nodes.iter().enumerate() {
             let word = match node {
                 Node::Const0 => 0,
-                Node::Input => next_word(&mut seed),
+                Node::Input => input(Lit::positive(id)),
                 Node::And(lhs, rhs) => lhs.value(&words) & rhs.value(&words),
             };
             words.push(word);
         }
         words
+    }
+
+    fn simulate(&self, mut seed: u64) -> Vec<u64> {
+        self.simulate_with(|_| next_word(&mut seed))
+    }
+
+    /// The value of every node under one input assignment, indexed by
+    /// [`Lit::node_id`]. `input` is asked for each primary input in node
+    /// order, by its positive literal. Read the result with [`Lit::eval`].
+    pub fn evaluate(&self, mut input: impl FnMut(Lit) -> bool) -> Vec<bool> {
+        let words = self.simulate_with(|lit| u64::from(input(lit)));
+        words.iter().map(|word| word & 1 != 0).collect()
     }
 
     /// Group literals that agree on 64 pseudorandom assignments for `seed`.
@@ -308,6 +325,33 @@ mod tests {
         assert_ne!(x, y);
         assert_eq!(words[gate.node_id()], !x & y);
         assert!(aig.simulation_classes(0).is_empty());
+    }
+
+    #[test]
+    fn evaluates_one_assignment_through_complemented_edges() {
+        let mut aig = Aig::new();
+        let a = aig.new_input();
+        let b = aig.new_input();
+        let gate = aig.and(!a, b);
+        let root = aig.and(!gate, a);
+        for bits in 0..4 {
+            let (x, y) = (bits & 1 != 0, bits & 2 != 0);
+            let mut asked = Vec::new();
+            let values = aig.evaluate(|input| {
+                asked.push(input);
+                if input == a {
+                    x
+                } else {
+                    y
+                }
+            });
+            assert_eq!(asked, [a, b]);
+            assert_eq!(values.len(), aig.nodes().len());
+            assert!(!Lit::ZERO.eval(&values) && Lit::ONE.eval(&values));
+            assert_eq!((a.eval(&values), (!b).eval(&values)), (x, !y));
+            assert_eq!(gate.eval(&values), !x && y);
+            assert_eq!((!root).eval(&values), !x);
+        }
     }
 
     #[test]
