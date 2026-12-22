@@ -13,8 +13,9 @@
 //! Eén and Sörensson, *An Extensible SAT-solver* (SAT 2003), so that one
 //! solver and its learned clauses serve every query. A disjunct proved
 //! unsatisfiable is added as a unit clause for the queries that follow.
-//! Before any of this the graph is swept, so that the internal nodes the
-//! two sides share in function are shared in the graph as well.
+//! If structural hashing gives both sides the same literals at every
+//! endpoint, the checker returns immediately. Otherwise the default checker
+//! sweeps the graph before building the miter.
 //!
 //! # Key points
 //!
@@ -93,7 +94,7 @@
 //!
 //! Two further choices are the checker's own:
 //!
-//! * **The unswept path is public.** [`check`] always sweeps.
+//! * **The unswept path is public.** [`check`] enables sweeping by default.
 //!   [`check_with`] takes [`Options`], whose `sweep` is the seed of the
 //!   simulation, or `None` to query the graph as it was lowered. The tests
 //!   of this crate compare the two paths through this interface. The swept
@@ -369,9 +370,8 @@ impl Report {
     }
 }
 
-/// Compares `gold` with `gate` at every matched key point, on the swept
-/// graph: [`check_with`] under `limits` and otherwise the default
-/// [`Options`].
+/// Compares `gold` with `gate` at every matched key point using
+/// [`check_with`] under `limits` and otherwise the default [`Options`].
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, limits: &Limits) -> Report {
     let options = Options {
         limits: *limits,
@@ -385,6 +385,11 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
     let limits = &options.limits;
     let mut diagnostics = Vec::new();
     match Product::build(gold, gate, &mut diagnostics) {
+        Some(product) if product.probes.iter().all(|probe| probe.gold == probe.gate) => {
+            Report::Equivalent {
+                endpoints: product.probes.len(),
+            }
+        }
         Some(mut product) => {
             if let Some(seed) = options.sweep {
                 product.sweep(seed);
@@ -528,6 +533,8 @@ impl<'a> Product<'a> {
     /// Replaces the graph by its sweep under `seed`, and the literals of
     /// every key point by their images. Each name stays with its literals.
     fn sweep(&mut self, seed: u64) {
+        #[cfg(test)]
+        tests::SWEEP_CALLS.set(tests::SWEEP_CALLS.get() + 1);
         let swept = sweep::sweep(&self.aig, seed);
         let probes = self.probes.iter_mut();
         let words = probes.flat_map(|probe| [&mut probe.gold, &mut probe.gate]);
@@ -1452,6 +1459,11 @@ impl<'a> Lowering<'a> {
 mod tests {
     use super::*;
     use crate::aig::Node;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static SWEEP_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
 
     const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
     const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -1482,6 +1494,40 @@ mod tests {
         let apart = |probe: &&Probe| probe.gold != probe.gate;
         let name = |probe: &'p Probe| probe.endpoint.name.as_str();
         product.probes.iter().filter(apart).map(name).collect()
+    }
+
+    #[test]
+    fn checker_skips_sweeping_only_when_every_endpoint_word_matches() {
+        let source = "module m (input a, input b, output both, output [1:0] y);
+            and (both, a, b);
+            assign y[1] = a;
+            assign y[0] = b;
+        endmodule";
+        let library = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(source).unwrap();
+        let identical = Design::parse(source).unwrap();
+        let changed = Design::parse(&source.replace("y[0] = b;", "y[0] = both;")).unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &library,
+            top: None,
+        };
+        SWEEP_CALLS.set(0);
+        let report = check(&side(&gold), &side(&identical), &Limits::default());
+        assert_eq!(report, Report::Equivalent { endpoints: 2 });
+        assert_eq!(SWEEP_CALLS.get(), 0);
+
+        // Only the low bit of the second endpoint differs.
+        let report = check(&side(&gold), &side(&changed), &Limits::default());
+        assert!(matches!(
+            report,
+            Report::NonEquivalent {
+                endpoints: 2,
+                differing: 1,
+                ..
+            }
+        ));
+        assert_eq!(SWEEP_CALLS.get(), 1);
     }
 
     #[test]
