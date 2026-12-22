@@ -2,6 +2,7 @@
 
 pub mod aig;
 pub mod frontend;
+pub mod lec;
 pub mod rup;
 pub mod sat;
 pub mod tseitin;

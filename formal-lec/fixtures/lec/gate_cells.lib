@@ -1,0 +1,88 @@
+/* Original cells for the side under test of the formal-lec checker fixtures.
+   The cell, pin and state names differ from those of the reference library,
+   and functions are written with the postfix complement, a blank for AND and
+   a plus for OR. */
+library ( lec_gate_cells ) {
+  cell ( inv1 ) {
+    pin ( I ) { direction : input; }
+    pin ( ZN ) { direction : output; function : "I'"; }
+  }
+
+  cell ( an2 ) {
+    pin ( A1 ) { direction : input; }
+    pin ( A2 ) { direction : input; }
+    pin ( Z ) { direction : output; function : "A1 A2"; }
+  }
+
+  cell ( nd2 ) {
+    pin ( A1 ) { direction : input; }
+    pin ( A2 ) { direction : input; }
+    pin ( ZN ) { direction : output; function : "(A1 A2)'"; }
+  }
+
+  cell ( nr2 ) {
+    pin ( A1 ) { direction : input; }
+    pin ( A2 ) { direction : input; }
+    pin ( ZN ) { direction : output; function : "(A1 + A2)'"; }
+  }
+
+  cell ( xr2 ) {
+    pin ( A1 ) { direction : input; }
+    pin ( A2 ) { direction : input; }
+    pin ( Z ) { direction : output; function : "A1 ^ A2"; }
+  }
+
+  cell ( xn2 ) {
+    pin ( A1 ) { direction : input; }
+    pin ( A2 ) { direction : input; }
+    pin ( ZN ) { direction : output; function : "(A1 ^ A2)'"; }
+  }
+
+  cell ( mx2 ) {
+    pin ( I0 ) { direction : input; }
+    pin ( I1 ) { direction : input; }
+    pin ( S ) { direction : input; }
+    pin ( Z ) { direction : output; function : "S I1 + S' I0"; }
+  }
+
+  cell ( fa1 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( CI ) { direction : input; }
+    pin ( S ) { direction : output; function : "A ^ B ^ CI"; }
+    pin ( CO ) { direction : output; function : "A B + A CI + B CI"; }
+  }
+
+  cell ( dfq ) {
+    ff ( q_int, q_bar ) {
+      next_state : "D";
+      clocked_on : "CP";
+    }
+    pin ( D ) { direction : input; }
+    pin ( CP ) { direction : input; }
+    pin ( Q ) { direction : output; function : "q_int"; }
+  }
+
+  cell ( dfqr ) {
+    ff ( q_int, q_bar ) {
+      next_state : "D";
+      clocked_on : "CP";
+      clear : "CDN'";
+    }
+    pin ( D ) { direction : input; }
+    pin ( CP ) { direction : input; }
+    pin ( CDN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "q_int"; }
+    pin ( QN ) { direction : output; function : "q_bar"; }
+  }
+
+  cell ( latq ) {
+    latch ( q_int, q_bar ) {
+      data_in : "D";
+      enable : "E";
+    }
+    pin ( D ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( Q ) { direction : output; function : "q_int"; }
+  }
+}
