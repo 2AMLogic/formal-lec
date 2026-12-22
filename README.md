@@ -3,10 +3,10 @@
 A from-scratch, MIT-licensed Rust logical equivalence checker (LEC) and bounded SystemVerilog Assertion (SVA) property-checking engine for RTL and gate-level netlists.
 
 **Status: foundational work in progress.** The clean-room MIT licence gate,
-structurally hashed AIG, incremental CDCL SAT solver, Liberty cell-function
-parser, and differential harness with an optional Yosys oracle are in place.
-The AIG-to-SAT encoder, proof checking, structural Verilog parser, and
-combinational miter are under development.
+structurally hashed AIG, incremental CDCL SAT solver, Tseitin AIG-to-SAT
+encoder, RUP-checked DRAT proofs, Liberty cell-function parser, and
+differential harness with optional Yosys and ABC oracles are in place.
+The structural Verilog parser and combinational miter are not yet in place.
 
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.
