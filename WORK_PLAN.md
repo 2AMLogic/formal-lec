@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T18:35:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T21:36:54Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,14 +18,15 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#9**: Parse structural Verilog into bit-resolved netlists
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses *(held)*
+- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses
 - **#12**: Add SAT-proved AIG sweeping to the combinational checker *(held)*
+- **#51**: lec: clocked_on_also and x_function are skipped, and the checker still says equivalent
 
 ## Ready
 
@@ -43,13 +44,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#9**: Parse structural Verilog into bit-resolved netlists
+- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#47**: feat: check mapped netlists with a SAT miter and JSON witnesses *(held)*
 
 ## Approved (Awaiting Merge)
 
@@ -61,11 +62,12 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#9**: Parse structural Verilog into bit-resolved netlists *(curated)*
+- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses *(curated)*
+- **#50**: Align the package README and crate-level Rustdoc with implemented capabilities *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#43**: Share executable stub setup across the three oracle test suites *(hermit)*
+_None._
 
 ## Epics
 
@@ -76,14 +78,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 1 |
-| Very important | 1 |
-| Important | 2 |
+| Very important | 0 |
+| Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| Curated | 2 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
