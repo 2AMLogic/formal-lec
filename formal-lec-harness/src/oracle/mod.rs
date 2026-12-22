@@ -185,6 +185,9 @@ pub enum Agreement {
 pub struct OracleReport {
     pub fixture: String,
     pub program: String,
+    /// The version line the Yosys process printed, cut to at most 200 bytes.
+    /// `None` when no process ran or its log shows no such line.
+    pub version: Option<String>,
     pub expected: Expectation,
     pub outcome: OracleOutcome,
     pub agreement: Agreement,
@@ -224,17 +227,19 @@ impl YosysOracle {
     /// Compare the pair's Verilog designs and set the outcome against the
     /// pair's expectation.
     pub fn check(&self, pair: &Pair) -> OracleReport {
-        let outcome = self.outcome(pair);
+        let mut version = None;
+        let outcome = self.outcome(pair, &mut version);
         OracleReport {
             fixture: pair.name.to_string(),
             program: self.program.display().to_string(),
+            version,
             expected: pair.expected,
             agreement: agreement(&outcome, pair.expected),
             outcome,
         }
     }
 
-    fn outcome(&self, pair: &Pair) -> OracleOutcome {
+    fn outcome(&self, pair: &Pair, version: &mut Option<String>) -> OracleOutcome {
         let failed = |reason: String| OracleOutcome::Failed {
             reason,
             diagnostics: Vec::new(),
@@ -275,12 +280,17 @@ impl YosysOracle {
                 run_dir.path.display()
             ));
         }
-        self.compare(pair, &run_dir)
+        self.compare(pair, &run_dir, version)
     }
 
-    fn compare(&self, pair: &Pair, run_dir: &RunDir) -> OracleOutcome {
+    fn compare(
+        &self,
+        pair: &Pair,
+        run_dir: &RunDir,
+        version: &mut Option<String>,
+    ) -> OracleOutcome {
         let mut diagnostics = Vec::new();
-        let proof = match self.invoke(run_dir, Phase::Prove, "prove", &mut diagnostics) {
+        let proof = match self.invoke(run_dir, Phase::Prove, "prove", &mut diagnostics, version) {
             Ok(run) => run,
             Err(failed) => return failed,
         };
@@ -307,7 +317,13 @@ impl YosysOracle {
             };
         }
 
-        let witness = match self.invoke(run_dir, Phase::Witness, "witness", &mut diagnostics) {
+        let witness = match self.invoke(
+            run_dir,
+            Phase::Witness,
+            "witness",
+            &mut diagnostics,
+            version,
+        ) {
             Ok(run) => run,
             Err(failed) => return failed,
         };
@@ -340,16 +356,20 @@ impl YosysOracle {
         }
     }
 
+    /// Run one script and record the process: its diagnostics and, unless an
+    /// earlier process of the comparison already gave one, the version line
+    /// in its log. A process that fails or times out is read all the same.
     fn invoke(
         &self,
         run_dir: &RunDir,
         phase: Phase,
         script: &str,
         diagnostics: &mut Vec<Diagnostics>,
+        version: &mut Option<String>,
     ) -> Result<ProcessRun, OracleOutcome> {
         let mut command = Command::new(&self.program);
         command.arg("-s").arg(format!("{script}.ys"));
-        invoke_phase(
+        let run = invoke_phase(
             &mut command,
             run_dir,
             phase,
@@ -359,7 +379,11 @@ impl YosysOracle {
         .map_err(|reason| OracleOutcome::Failed {
             reason,
             diagnostics: std::mem::take(diagnostics),
-        })
+        })?;
+        if version.is_none() {
+            *version = yosys::parse_version(&run.stdout.text);
+        }
+        Ok(run)
     }
 
     fn unknown_timeout(&self, diagnostics: &[Diagnostics], phase: Phase) -> OracleOutcome {
@@ -496,12 +520,29 @@ fn confirm_witness(
         reason,
         diagnostics: diagnostics.clone(),
     };
-    if model.get("trigger").map(String::as_str) != Some("1") {
+    if model.get(yosys::MITER_TRIGGER).map(String::as_str) != Some("1") {
         return failed("the SAT model does not raise the trigger".to_string());
+    }
+    let inputs = match yosys::miter_inputs(model) {
+        Ok(inputs) => inputs,
+        Err(signal) => {
+            return failed(format!(
+                "the SAT model shows `{signal}`, which is neither the trigger nor a miter \
+                 input named `{}<input>`",
+                yosys::MITER_INPUT_PREFIX
+            ))
+        }
+    };
+    let declared = |name: &str| pair.gold.input_ports().any(|port| port.name == name);
+    if let Some(name) = inputs.keys().find(|name| !declared(name)) {
+        return failed(format!(
+            "the SAT model shows `{}{name}`, but the designs declare no input `{name}`",
+            yosys::MITER_INPUT_PREFIX
+        ));
     }
     let mut witness = SignalMap::new();
     for port in pair.gold.input_ports() {
-        let Some(digits) = model.get(port.name) else {
+        let Some(digits) = inputs.get(port.name) else {
             return failed(format!(
                 "the SAT model names no value for input `{}`",
                 port.name
