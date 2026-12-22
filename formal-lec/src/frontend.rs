@@ -5,3 +5,4 @@
 //! symbols, modules, nets — that later stages match on.
 
 pub mod liberty;
+pub mod verilog;
