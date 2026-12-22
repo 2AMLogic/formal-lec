@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #41**: fix: build the Yosys witness miter with miter -equiv
+- **PR #35**: feat: add SAT solver and DRAT checker oracles to the LEC harness
+- **Issue #40** (closed): Yosys oracle cannot produce a counterexample with Yosys 0.71: `equiv_miter -trigger` aborts
+- **Issue #34** (closed): Check the SAT solver and its DRAT proofs against external programs
 - **PR #38**: refactor: share phase diagnostics between the Yosys and ABC oracles
 - **Issue #36** (closed): Share Yosys and ABC phase diagnostics in the oracle runner
 - **PR #30**: Bump Repo Skills 0.29.27 -> 0.29.29
