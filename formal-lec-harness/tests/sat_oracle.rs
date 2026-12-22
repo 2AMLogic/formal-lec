@@ -11,6 +11,12 @@ use formal_lec_harness::oracle::{
 };
 use formal_lec_harness::verdict::Bound;
 
+#[cfg(unix)]
+mod support;
+
+#[cfg(unix)]
+use support::StubDir;
+
 /// A small deterministic generator. The state advances by a fixed odd
 /// constant and is mixed by alternating xor-shifts and multiplications.
 struct Rng(u64);
@@ -271,35 +277,9 @@ const NOT_VERIFIED: &str = "c parsing input formula with 2 variables and 4 claus
                             s NOT VERIFIED\n\
                             c verification time: 0.05 seconds\n";
 
+/// The solver and proof checker stand-ins of this suite.
 #[cfg(unix)]
-struct Stubs {
-    dir: PathBuf,
-}
-
-#[cfg(unix)]
-impl Stubs {
-    fn new(name: &str) -> Stubs {
-        Self::in_dir(&std::env::temp_dir(), name)
-    }
-
-    fn in_dir(parent: &Path, name: &str) -> Stubs {
-        let dir = parent.join(format!(
-            "formal-lec-harness-sat-stub-{}-{name}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).expect("stub directory");
-        Stubs { dir }
-    }
-
-    fn executable(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("stub script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("executable stub");
-        path
-    }
-
+impl StubDir {
     fn emit(log: &str) -> String {
         if log.is_empty() {
             ":\n".to_string()
@@ -311,7 +291,7 @@ impl Stubs {
     /// A stand-in that prints `log` and exits with `code`.
     fn answering(&self, name: &str, log: &str, code: i32) -> PathBuf {
         let body = format!("{}exit {code}\n", Self::emit(log));
-        self.executable(name, &body)
+        self.shell(name, &body)
     }
 
     /// A stand-in that records its working directory, its arguments and the
@@ -325,7 +305,7 @@ impl Stubs {
              {}exit {code}\n",
             Self::emit(log)
         );
-        self.executable(name, &body)
+        self.shell(name, &body)
     }
 
     /// A solver stand-in that answers from the DIMACS header: satisfiable,
@@ -334,14 +314,7 @@ impl Stubs {
         let body = "n=$(awk '$1 == \"p\" { print $3; exit }' \"$1\")\n\
                     printf 's SATISFIABLE\\nv %s0\\n' \"$(seq 1 \"$n\" | tr '\\n' ' ')\"\n\
                     exit 10\n";
-        self.executable(name, body)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Stubs {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.shell(name, body)
     }
 }
 
@@ -544,7 +517,7 @@ fn discovery_reads_the_variable_and_requires_an_executable() {
 #[cfg(unix)]
 #[test]
 fn a_configured_variable_resolves_to_the_named_program() {
-    let stubs = Stubs::new("discovery");
+    let stubs = StubDir::new("discovery");
     let reference = Reference::new(satisfiable());
     let solver = stubs.answering("solver", "s UNSATISFIABLE\n", 20);
     let found = SatOracle::discover_in(Some(solver.clone().into_os_string()));
@@ -572,7 +545,7 @@ fn a_configured_variable_resolves_to_the_named_program() {
 #[cfg(unix)]
 #[test]
 fn a_relative_program_path_is_resolved_before_the_working_directory_changes() {
-    let stubs = Stubs::in_dir(Path::new("."), "relative");
+    let stubs = StubDir::in_dir(Path::new("."), "relative");
     let reference = Reference::new(satisfiable());
     let oracle = SatOracle::new(stubs.answering("solver", MODEL, 10));
     assert!(oracle.program().is_absolute());
@@ -589,7 +562,7 @@ fn a_relative_program_path_is_resolved_before_the_working_directory_changes() {
 #[cfg(unix)]
 #[test]
 fn a_verdict_agrees_only_with_the_matching_reference() {
-    let stubs = Stubs::new("verdicts");
+    let stubs = StubDir::new("verdicts");
     let sat = Reference::new(satisfiable());
     let unsat = Reference::new(unsatisfiable());
 
@@ -633,7 +606,7 @@ fn a_verdict_agrees_only_with_the_matching_reference() {
 #[cfg(unix)]
 #[test]
 fn a_model_may_span_lines_and_may_omit_its_terminator() {
-    let stubs = Stubs::new("split-model");
+    let stubs = StubDir::new("split-model");
     let reference = Reference::new(satisfiable());
     let check = |log: &str| SatOracle::new(stubs.answering("solver", log, 10)).check(&reference);
     let log = "c started\ns SATISFIABLE\nv 1 -2\nv 3 -4 0\nc finished\n\n";
@@ -670,7 +643,7 @@ fn a_model_may_span_lines_and_may_omit_its_terminator() {
 #[cfg(unix)]
 #[test]
 fn a_missing_partial_inconsistent_or_falsifying_model_is_a_failure() {
-    let stubs = Stubs::new("models");
+    let stubs = StubDir::new("models");
     let reference = Reference::new(satisfiable());
     let check = |log: &str| SatOracle::new(stubs.answering("solver", log, 10)).check(&reference);
     for (log, reason) in [
@@ -745,7 +718,7 @@ fn a_missing_partial_inconsistent_or_falsifying_model_is_a_failure() {
 #[cfg(unix)]
 #[test]
 fn the_exit_status_and_the_stated_verdict_must_agree() {
-    let stubs = Stubs::new("status");
+    let stubs = StubDir::new("status");
     let reference = Reference::new(satisfiable());
     let check = |log: &str, code: i32| {
         SatOracle::new(stubs.answering("solver", log, code)).check(&reference)
@@ -832,7 +805,7 @@ fn the_exit_status_and_the_stated_verdict_must_agree() {
 #[cfg(unix)]
 #[test]
 fn malformed_tool_output_has_a_bounded_failure_reason() {
-    let stubs = Stubs::new("malformed-output");
+    let stubs = StubDir::new("malformed-output");
     let reference = Reference::new(satisfiable());
     let token = "x".repeat(65_536);
     for (log, expected_reason) in [
@@ -863,13 +836,13 @@ fn malformed_tool_output_has_a_bounded_failure_reason() {
 #[cfg(unix)]
 #[test]
 fn a_timed_out_solver_is_unknown_while_a_crash_and_oversized_output_are_failures() {
-    let stubs = Stubs::new("limits");
+    let stubs = StubDir::new("limits");
     let reference = Reference::new(satisfiable());
     let limits = SatLimits {
         timeout: Duration::from_secs(1),
     };
 
-    let hanging = stubs.executable("solver", "exec sleep 30");
+    let hanging = stubs.shell("solver", "exec sleep 30");
     let started = Instant::now();
     let report = SatOracle::new(&hanging)
         .with_limits(limits)
@@ -892,7 +865,7 @@ fn a_timed_out_solver_is_unknown_while_a_crash_and_oversized_output_are_failures
     assert!(diagnostics[0].timed_out);
     assert_eq!(report.agreement, Agreement::Undetermined);
 
-    let crashing = stubs.executable("solver", "kill -SEGV $$");
+    let crashing = stubs.shell("solver", "kill -SEGV $$");
     let report = SatOracle::new(&crashing).check(&reference);
     assert_eq!(
         report.outcome,
@@ -943,7 +916,7 @@ fn a_timed_out_solver_is_unknown_while_a_crash_and_oversized_output_are_failures
 #[cfg(unix)]
 #[test]
 fn a_verification_result_counts_only_with_a_matching_exit_status() {
-    let stubs = Stubs::new("checker");
+    let stubs = StubDir::new("checker");
     let unsat = Reference::new(unsatisfiable());
     let checker = stubs.answering("checker", VERIFIED, 0);
     let report = DratOracle::new(&checker).check(&unsat, &unsat.proof);
@@ -1047,10 +1020,10 @@ fn a_verification_result_counts_only_with_a_matching_exit_status() {
 #[cfg(unix)]
 #[test]
 fn a_proof_check_of_a_satisfiable_reference_is_undetermined() {
-    let stubs = Stubs::new("inapplicable");
+    let stubs = StubDir::new("inapplicable");
     let sat = Reference::new(satisfiable());
     for (log, code) in [(VERIFIED, 0), (NOT_VERIFIED, 1)] {
-        let record = stubs.dir.join("invocations.txt");
+        let record = stubs.dir().join("invocations.txt");
         let checker = stubs.recording("checker", &record, log, code);
         let report = DratOracle::new(&checker).check(&sat, &sat.proof);
         assert_eq!(
@@ -1068,13 +1041,13 @@ fn a_proof_check_of_a_satisfiable_reference_is_undetermined() {
 #[cfg(unix)]
 #[test]
 fn a_crashed_timed_out_or_oversized_checker_is_a_failure_and_never_a_rejection() {
-    let stubs = Stubs::new("checker-limits");
+    let stubs = StubDir::new("checker-limits");
     let unsat = Reference::new(unsatisfiable());
     let limits = DratLimits {
         timeout: Duration::from_secs(1),
     };
 
-    let hanging = stubs.executable("checker", "exec sleep 30");
+    let hanging = stubs.shell("checker", "exec sleep 30");
     let started = Instant::now();
     let report = DratOracle::new(&hanging)
         .with_limits(limits)
@@ -1095,7 +1068,7 @@ fn a_crashed_timed_out_or_oversized_checker_is_a_failure_and_never_a_rejection()
     assert!(diagnostics[0].timed_out);
     assert_eq!(report.agreement, Agreement::Undetermined);
 
-    let crashing = stubs.executable("checker", "kill -SEGV $$");
+    let crashing = stubs.shell("checker", "kill -SEGV $$");
     let report = DratOracle::new(&crashing).check(&unsat, &unsat.proof);
     assert_eq!(
         report.outcome,
@@ -1131,8 +1104,8 @@ fn a_crashed_timed_out_or_oversized_checker_is_a_failure_and_never_a_rejection()
 #[cfg(unix)]
 #[test]
 fn the_solver_receives_the_formula_and_the_checker_the_formula_and_the_proof() {
-    let stubs = Stubs::new("recording");
-    let record = stubs.dir.join("invocations.txt");
+    let stubs = StubDir::new("recording");
+    let record = stubs.dir().join("invocations.txt");
     let sat = Reference::new(satisfiable());
     let unsat = Reference::new(unsatisfiable());
 
@@ -1465,14 +1438,10 @@ fn with_a_checker_configured_every_proof_is_verified_and_a_corrupted_one_is_reje
 #[cfg(unix)]
 #[test]
 fn a_configured_path_that_cannot_be_run_fails_instead_of_skipping() {
-    let stubs = Stubs::new("unrunnable");
+    let stubs = StubDir::new("unrunnable");
     let reference = Reference::new(satisfiable());
     let refuted = Reference::new(unsatisfiable());
-    let not_a_program = stubs.dir.join("not-a-program");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(&not_a_program, "this is not an executable\n").expect("file");
-    std::fs::set_permissions(&not_a_program, std::fs::Permissions::from_mode(0o755))
-        .expect("executable bit");
+    let not_a_program = stubs.raw("not-a-program", "this is not an executable\n");
     let Discovery::Found(oracle) =
         SatOracle::discover_in(Some(not_a_program.clone().into_os_string()))
     else {

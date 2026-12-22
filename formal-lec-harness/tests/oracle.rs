@@ -12,6 +12,12 @@ use formal_lec_harness::oracle::{
 use formal_lec_harness::verdict::{Bound, Verdict};
 
 #[cfg(unix)]
+mod support;
+
+#[cfg(unix)]
+use support::StubDir;
+
+#[cfg(unix)]
 const PROVEN: &str = "\
 7. Executing EQUIV_STATUS pass.
 Found 4 $equiv cells in equiv:
@@ -175,37 +181,16 @@ fn prefixed_witness() -> SignalMap {
     logic::signals(&[("in_", "2'b10"), ("in_a", "1'b1"), ("trigger", "1'b1")]).expect("witness")
 }
 
-#[cfg(unix)]
-struct StubDir {
-    dir: PathBuf,
-}
-
+/// The Yosys stand-ins of this suite, each written as the `yosys` of its
+/// directory.
 #[cfg(unix)]
 impl StubDir {
-    fn new(name: &str) -> StubDir {
-        Self::in_dir(&std::env::temp_dir(), name)
-    }
-
-    fn in_dir(parent: &Path, name: &str) -> StubDir {
-        let dir = parent.join(format!(
-            "formal-lec-harness-stub-{}-{name}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).expect("stub directory");
-        StubDir { dir }
-    }
-
     fn write(&self, body: &str) -> YosysOracle {
-        self.script(&format!("#!/bin/sh\n{body}"))
+        YosysOracle::new(self.shell("yosys", body))
     }
 
     fn script(&self, text: &str) -> YosysOracle {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join("yosys");
-        std::fs::write(&path, text).expect("stub script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("executable stub");
-        YosysOracle::new(&path)
+        YosysOracle::new(self.raw("yosys", text))
     }
 
     fn oracle(&self, prove: &str, witness: &str, exit: i32) -> YosysOracle {
@@ -265,13 +250,6 @@ impl StubDir {
 }
 
 #[cfg(unix)]
-impl Drop for StubDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-#[cfg(unix)]
 fn carrying() -> OracleReport {
     let stubs = StubDir::new("carrying");
     stubs
@@ -311,7 +289,7 @@ fn discovery_prefers_yosys_bin_then_path() {
         }
     );
     assert_eq!(
-        YosysOracle::discover_in(None, Some(stubs.dir.join("empty").into_os_string())),
+        YosysOracle::discover_in(None, Some(stubs.dir().join("empty").into_os_string())),
         Discovery::Unavailable {
             reason: "no yosys executable on PATH".to_string()
         }
@@ -737,7 +715,7 @@ fn a_timed_out_oracle_is_unknown_under_a_seconds_bound() {
 #[test]
 fn the_oracle_is_invoked_with_scripts_and_fixture_sources() {
     let stubs = StubDir::new("recording");
-    let record = stubs.dir.join("invocations.txt");
+    let record = stubs.dir().join("invocations.txt");
     let oracle = stubs.oracle_phases(PROVEN, 0, NO_MODEL, 0, Some(&record));
     let adder = corpus::get("adder8").expect("fixture");
     oracle.check(adder);
@@ -790,7 +768,7 @@ fn the_oracle_is_invoked_with_scripts_and_fixture_sources() {
 #[test]
 fn an_unproven_pair_is_searched_with_the_miter_script() {
     let stubs = StubDir::new("recording-witness");
-    let record = stubs.dir.join("invocations.txt");
+    let record = stubs.dir().join("invocations.txt");
     let oracle = stubs.oracle_phases(UNPROVEN, 0, MODEL_FOUND, 0, Some(&record));
     oracle.check(corpus::get("carry_polarity").expect("fixture"));
     let recorded = std::fs::read_to_string(&record).expect("recorded invocations");
