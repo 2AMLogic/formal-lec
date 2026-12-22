@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #49**: docs: describe the implemented building blocks in the crate manifest
+- **PR #46**: test: share one stub executable fixture across the oracle suites
+- **PR #42**: feat: parse structural Verilog into bit-resolved netlists
+- **Issue #48** (closed): Crate description still says "no functionality yet"
+- **Issue #43** (closed): Share executable stub setup across the three oracle test suites
+- **Issue #45** (closed): Return a parser diagnostic when structural Verilog nesting exceeds the supported depth
+- **Issue #9** (closed): Parse structural Verilog into bit-resolved netlists
 - **PR #41**: fix: build the Yosys witness miter with miter -equiv
 - **PR #35**: feat: add SAT solver and DRAT checker oracles to the LEC harness
 - **Issue #40** (closed): Yosys oracle cannot produce a counterexample with Yosys 0.71: `equiv_miter -trigger` aborts
