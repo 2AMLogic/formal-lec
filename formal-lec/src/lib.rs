@@ -5,8 +5,8 @@
 //! output ([`sat`]), and an independent RUP proof checker ([`rup`]).
 //!
 //! [`lec::check`] compares mapped netlists using their Liberty cell models.
-//! Sequential equivalence checking and bounded SystemVerilog Assertion (SVA)
-//! property checking are planned.
+//! SAT sweeping of the miter, sequential equivalence checking, and bounded
+//! SystemVerilog Assertion (SVA) property checking are planned.
 
 pub mod aig;
 pub mod frontend;
