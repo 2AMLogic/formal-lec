@@ -4,6 +4,6 @@ From-scratch, MIT-licensed Rust building blocks for combinational logic equivale
 
 The combinational checker (`formal_lec::lec::check`) compares mapped netlists using their Liberty cell models. Its JSON report contains a proof result, replayable witnesses for differences, or diagnostics explaining why the comparison could not be completed.
 
-Sequential equivalence checking and bounded SystemVerilog Assertion (SVA) property checking are planned.
+SAT sweeping of the miter, sequential equivalence checking, and bounded SystemVerilog Assertion (SVA) property checking are planned.
 
 See the [workspace README](../README.md) for the architecture and plan.
