@@ -36,10 +36,22 @@ vector in `src/corpus/` records the expected output of each design separately:
 
 With a Yosys executable (`YOSYS_BIN`, or `yosys` on `PATH`), `tests/oracle.rs`
 compares each pair with the `equiv_make`, `equiv_simple`, `equiv_induct` and
-`equiv_status` passes. A pair that is not proven is searched with `equiv_miter`
-and `sat` for a concrete input assignment on which an output differs, and that
-assignment is replayed through the Rust models before it counts. Without Yosys
-those tests skip.
+`equiv_status` passes. A pair that is not proven is searched with
+`miter -equiv -flatten` and `sat` for a concrete input assignment on which an
+output differs. The miter names each input of the designs `in_<name>`. The
+harness takes exactly that one prefix off, so an input that is itself called
+`in_a` is read from `in_in_a`. The model must assign every declared input and
+show nothing else but the miter's `trigger` output. The assignment is then
+replayed through the Rust models before it counts. Without Yosys those tests
+skip.
+
+Each `OracleReport` carries the version line Yosys printed in `version`, cut
+to 200 bytes. The line is read from the first 8 KiB of a process's stdout,
+where Yosys prints it under its banner, and failing that from the last 1 MiB.
+It is `null` when no process ran or neither part shows one. A phase that exits
+non-zero is reported as `failed` together with that version, however much it
+printed first, so a break that only one release shows can be told apart in the
+report.
 
 ## ABC oracle
 

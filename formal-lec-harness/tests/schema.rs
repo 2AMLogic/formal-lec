@@ -112,6 +112,7 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         OracleReport {
             fixture: "adder8".to_string(),
             program: "yosys".to_string(),
+            version: Some("Yosys 0.71 (git sha1 b4c586fd3)".to_string()),
             expected: Expectation::Equivalent,
             outcome: OracleOutcome::ProvenEquivalent {
                 proven_cells: 25,
@@ -123,6 +124,7 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         OracleReport {
             fixture: "carry_polarity".to_string(),
             program: "yosys".to_string(),
+            version: Some("Yosys 0.71 (git sha1 b4c586fd3)".to_string()),
             expected: Expectation::NonEquivalent,
             outcome: OracleOutcome::Mismatch {
                 counterexample: counterexample(),
@@ -133,6 +135,7 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         OracleReport {
             fixture: "mux4".to_string(),
             program: "yosys".to_string(),
+            version: Some("Yosys 0.71 (git sha1 b4c586fd3)".to_string()),
             expected: Expectation::Equivalent,
             outcome: OracleOutcome::Unknown {
                 bound: Bound::Steps { steps: 4 },
@@ -144,6 +147,7 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         OracleReport {
             fixture: "demorgan".to_string(),
             program: "yosys".to_string(),
+            version: Some("Yosys 0.71 (git sha1 b4c586fd3)".to_string()),
             expected: Expectation::Equivalent,
             outcome: OracleOutcome::Failed {
                 reason: "exit code 1".to_string(),
@@ -154,6 +158,7 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         OracleReport {
             fixture: "shift_tap".to_string(),
             program: "yosys".to_string(),
+            version: None,
             expected: Expectation::NonEquivalent,
             outcome: OracleOutcome::Skipped {
                 reason: "no executable".to_string(),
@@ -167,7 +172,17 @@ fn oracle_report_json_round_trips_and_bounds_diagnostics() {
         assert_eq!(&parsed, report);
     }
     let text = serde_json::to_string(&reports[0]).unwrap();
+    assert!(text.starts_with(
+        r#"{"fixture":"adder8","program":"yosys","version":"Yosys 0.71 (git sha1 b4c586fd3)","expected":"equivalent","#
+    ));
     assert!(text.contains(r#""outcome":"proven_equivalent""#));
     assert!(text.contains(r#""phase":"prove""#));
     assert!(text.contains(r#""agreement":"agrees""#));
+    // A report with no version says so, and a document without the key reads
+    // as one.
+    let skipped = serde_json::to_string(&reports[4]).unwrap();
+    assert!(skipped.contains(r#""program":"yosys","version":null,"#));
+    let parsed: OracleReport =
+        serde_json::from_str(&skipped.replace(r#""version":null,"#, "")).expect("deserialize");
+    assert_eq!(parsed, reports[4]);
 }
