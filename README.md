@@ -5,8 +5,9 @@ A from-scratch, MIT-licensed Rust logical equivalence checker (LEC) and bounded 
 **Status: foundational work in progress.** The clean-room MIT licence gate,
 structurally hashed AIG, incremental CDCL SAT solver, Tseitin AIG-to-SAT
 encoder, RUP-checked DRAT proofs, Liberty cell-function parser, structural
-Verilog parser, and differential harness with optional Yosys and ABC oracles
-are in place. The combinational miter is not yet in place.
+Verilog parser, and differential harness with optional Yosys, ABC, SAT solver,
+and DRAT checker oracles are in place.
+The combinational miter is not yet in place.
 
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.
