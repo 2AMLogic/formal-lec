@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #47**: feat: check mapped netlists with a SAT miter and JSON witnesses
+- **PR #53**: docs: list implemented building blocks in crate README and Rustdoc
+- **Issue #51** (closed): lec: clocked_on_also and x_function are skipped, and the checker still says equivalent
+- **Issue #11** (closed): Compare mapped netlists with SAT miters and report replayable JSON witnesses
+- **Issue #50** (closed): Align the package README and crate-level Rustdoc with implemented capabilities
 - **PR #49**: docs: describe the implemented building blocks in the crate manifest
 - **PR #46**: test: share one stub executable fixture across the oracle suites
 - **PR #42**: feat: parse structural Verilog into bit-resolved netlists

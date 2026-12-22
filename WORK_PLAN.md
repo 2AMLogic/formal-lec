@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T21:36:54Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T22:50:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,15 +18,13 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#12**: Add SAT-proved AIG sweeping to the combinational checker
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses
-- **#12**: Add SAT-proved AIG sweeping to the combinational checker *(held)*
-- **#51**: lec: clocked_on_also and x_function are skipped, and the checker still says equivalent
+_None._
 
 ## Ready
 
@@ -44,13 +42,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses
+_None._
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#47**: feat: check mapped netlists with a SAT miter and JSON witnesses *(held)*
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -62,8 +60,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#11**: Compare mapped netlists with SAT miters and report replayable JSON witnesses *(curated)*
-- **#50**: Align the package README and crate-level Rustdoc with implemented capabilities *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -78,14 +75,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 1 |
-| Very important | 0 |
-| Important | 3 |
+| Very important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 2 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 2 |
+| Curated | 0 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
