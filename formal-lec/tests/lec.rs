@@ -13,8 +13,8 @@ use formal_lec::frontend::verilog::{
     BitExpr, Connection, Design, Gate, Module, PinConnection, Signal,
 };
 use formal_lec::lec::{
-    check, Diagnostic, DiagnosticKind, Endpoint, EndpointKind, Limits, Netlist, Report, Side,
-    Witness,
+    check, check_with, Diagnostic, DiagnosticKind, Endpoint, EndpointKind, Limits, Netlist,
+    Options, Report, Side, Witness,
 };
 
 const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
@@ -78,6 +78,25 @@ impl Case {
 
     fn check(&self) -> Report {
         self.check_with(&Limits::default())
+    }
+
+    /// The report under `sweep`: the simulation seed of the sweeping pass,
+    /// or `None` for the graph as it was lowered.
+    fn check_sweeping(&self, sweep: Option<u64>) -> Report {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let options = Options {
+            sweep,
+            ..Options::default()
+        };
+        check_with(
+            &side(&self.gold, &self.gold_cells),
+            &side(&self.gate, &self.gate_cells),
+            &options,
+        )
     }
 
     /// The witnesses of a report that must say the two netlists differ at
@@ -1164,6 +1183,138 @@ fn separates_outputs_that_are_constants() {
         (witnesses[0].gold.as_str(), witnesses[0].gate.as_str()),
         ("1'b1", "1'b0")
     );
+}
+
+/// What a report says whichever model the solver returned: the verdict, its
+/// counts, and the endpoints of its witnesses, without their values.
+fn outline(report: &Report) -> Report {
+    let mut outline = report.clone();
+    if let Report::NonEquivalent { witnesses, .. } = &mut outline {
+        for witness in witnesses {
+            witness.inputs.clear();
+            witness.state.clear();
+            witness.gold.clear();
+            witness.gate.clear();
+        }
+    }
+    outline
+}
+
+#[test]
+fn sweeping_preserves_every_verdict_of_the_arithmetic_and_control_fixtures() {
+    // Each pair with the number of endpoints that differ.
+    let pairs = [
+        (ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS, 0),
+        (ADDER16_GOLD, GOLD_CELLS, ADDER16_GATE, GATE_CELLS, 0),
+        (ROTATOR_GOLD, GOLD_CELLS, ROTATOR_GATE, GOLD_CELLS, 0),
+        (SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, GATE_CELLS, 0),
+        (COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS, 0),
+        (ADDER8_GOLD, GOLD_CELLS, ADDER8_BUG, GATE_CELLS, 2),
+        (COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS, 3),
+    ];
+    for (gold, gold_cells, gate, gate_cells, differing) in pairs {
+        let case = Case::new(gold, gold_cells, gate, gate_cells);
+        let unswept = case.check_sweeping(None);
+        match &unswept {
+            Report::Equivalent { .. } => assert_eq!(differing, 0),
+            Report::NonEquivalent {
+                differing: found,
+                witnesses,
+                ..
+            } => {
+                assert_eq!((*found, witnesses.len()), (differing, differing));
+                witnesses.iter().for_each(|witness| case.replay(witness));
+            }
+            Report::Unknown { .. } => panic!("{unswept:?} gives no verdict"),
+        }
+
+        // The checker sweeps under its default options.
+        let swept = case.check();
+        assert_eq!(swept, case.check_sweeping(Options::default().sweep));
+        assert_eq!(outline(&swept), outline(&unswept));
+        if let Report::NonEquivalent { witnesses, .. } = &swept {
+            witnesses.iter().for_each(|witness| case.replay(witness));
+        }
+        // Whatever simulation proposes, the swept graph is the same, and
+        // the report with it, down to the values of each witness.
+        for seed in 1..8 {
+            assert_eq!(case.check_sweeping(Some(seed)), swept, "under seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn sweeping_preserves_the_verdict_on_every_single_cell_fault_of_the_mapped_adder() {
+    // Each NAND of the mapped adder in turn becomes a NOR, as above. The
+    // faulty cell sits among nodes that the pass merges across the sides.
+    let cells: Vec<usize> = ADDER8_GATE
+        .match_indices("nd2 ")
+        .map(|(at, _)| at)
+        .collect();
+    for at in cells {
+        let mut faulty = ADDER8_GATE.to_owned();
+        faulty.replace_range(at..at + 3, "nr2");
+        let case = Case::new(ADDER8_GOLD, GOLD_CELLS, &faulty, GATE_CELLS);
+        let unswept = case.check_sweeping(None);
+        assert!(matches!(unswept, Report::NonEquivalent { .. }));
+        let swept = case.check();
+        assert_eq!(outline(&swept), outline(&unswept), "the fault at byte {at}");
+        let Report::NonEquivalent { witnesses, .. } = &swept else {
+            unreachable!("the outline is that of a difference");
+        };
+        witnesses.iter().for_each(|witness| case.replay(witness));
+        for seed in 1..4 {
+            assert_eq!(case.check_sweeping(Some(seed)), swept, "under seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn sweeping_keeps_a_conjunction_apart_from_the_constant_that_simulation_takes_it_for() {
+    // The output is 1 on one assignment in 128. The 64 samples of seed 1
+    // miss it, so that simulation proposes the output for a merge into the
+    // constant 0: a unit test of the checker shows the proposal on the
+    // graph of this pair. Here the verdict and the witness are the same
+    // with that proposal, with others and with none.
+    let gold = "module m (input [6:0] a, output y);
+        and (y, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    endmodule";
+    let zero = "module m (input [6:0] a, output y); assign y = 1'b0; endmodule";
+    // The same conjunction from cells of the other library.
+    let mapped = "module m (input [6:0] a, output y);
+        wire [2:0] n;
+        wire lo, hi, six;
+        nd2 u0 (.A1(a[0]), .A2(a[1]), .ZN(n[0]));
+        nd2 u1 (.A1(a[2]), .A2(a[3]), .ZN(n[1]));
+        nd2 u2 (.A1(a[4]), .A2(a[5]), .ZN(n[2]));
+        nr2 u3 (.A1(n[0]), .A2(n[1]), .ZN(lo));
+        inv1 u4 (.I(n[2]), .ZN(hi));
+        an2 u5 (.A1(lo), .A2(hi), .Z(six));
+        an2 u6 (.A1(six), .A2(a[6]), .Z(y));
+    endmodule";
+    for sweep in [None, Some(0), Some(1), Some(2), Some(5)] {
+        let case = Case::new(gold, GOLD_CELLS, zero, GATE_CELLS);
+        let report = case.check_sweeping(sweep);
+        let Report::NonEquivalent { witnesses, .. } = &report else {
+            panic!("{report:?} under {sweep:?} merges the conjunction into the constant");
+        };
+        let [witness] = &witnesses[..] else {
+            panic!("the one output differs");
+        };
+        case.replay(witness);
+        assert_eq!(witness.inputs["a"], "7'b1111111");
+        assert_eq!(
+            (witness.gold.as_str(), witness.gate.as_str()),
+            ("1'b1", "1'b0")
+        );
+
+        let case = Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS);
+        assert_eq!(
+            case.check_sweeping(sweep),
+            Report::Equivalent { endpoints: 1 }
+        );
+    }
+    Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS).agrees_on_samples(256);
 }
 
 /// A library whose cells exercise the corners of name resolution: a pin

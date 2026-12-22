@@ -13,6 +13,8 @@
 //! Eén and Sörensson, *An Extensible SAT-solver* (SAT 2003), so that one
 //! solver and its learned clauses serve every query. A disjunct proved
 //! unsatisfiable is added as a unit clause for the queries that follow.
+//! Before any of this the graph is swept, so that the internal nodes the
+//! two sides share in function are shared in the graph as well.
 //!
 //! # Key points
 //!
@@ -70,6 +72,40 @@
 //!   unknown value (`x_function`) gives the same diagnostic when a compared
 //!   cone reads it, as does a cell output without a `function`.
 //!
+//! # Sweeping
+//!
+//! The two sides of an endpoint may be equal for a reason that shows lower
+//! down: a carry or a decoded select that both compute, each from its own
+//! gates. The sweeping pass ([`sweep`]) finds such nodes before the
+//! miter is built. Simulation proposes internal nodes that may compute one
+//! function, as they are or complemented, and the solver is asked about
+//! each proposal in node order. A proposal that it proves is merged, and a
+//! proposal that it refutes merges nothing. Two cones that differ in
+//! structure and agree in function then end in one node, their XOR folds to
+//! the constant 0, and that bit needs no query of its own.
+//!
+//! Only proved merges change the graph, so sweeping changes no verdict. The
+//! key points keep their names: each literal held for an input, a state
+//! element or an endpoint is exchanged for its image in the swept graph,
+//! and no input or state variable is ever merged into another node. A
+//! witness is read from the swept graph under those names, and it replays
+//! on the netlists as they were given.
+//!
+//! Two further choices are the checker's own:
+//!
+//! * **The unswept path is public.** [`check`] always sweeps.
+//!   [`check_with`] takes [`Options`], whose `sweep` is the seed of the
+//!   simulation, or `None` to query the graph as it was lowered. The tests
+//!   of this crate compare the two paths through this interface. The swept
+//!   graph does not depend on the seed, so neither does the report. Without
+//!   the pass, the verdict, the counts and the endpoints that differ are
+//!   the same, and the values of a witness may be others: another formula
+//!   may give the solver another model.
+//! * **A merge shows on the pass, not in the report.** A [`Report`] says
+//!   nothing about sweeping, and its JSON is unchanged.
+//!   [`sweep::Stats`] counts what one pass merged and refuted, and
+//!   [`sweep::Swept::image`] says where a node went.
+//!
 //! # Reports
 //!
 //! A [`Report`] serializes to deterministic JSON with [`Report::to_json`].
@@ -126,6 +162,8 @@ use crate::frontend::verilog::{
 use crate::sat::{Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
+pub mod sweep;
+
 /// One side of a comparison: a design, the library of its cells, and the
 /// module to compare.
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +191,28 @@ impl Default for Limits {
         Self {
             witnesses: 8,
             diagnostics: 32,
+        }
+    }
+}
+
+/// How [`check_with`] runs a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The bounds of the report.
+    pub limits: Limits,
+    /// The seed of the simulation that proposes merges to the sweeping pass
+    /// ([`sweep::sweep`]). `None` leaves the pass out, and the endpoints are
+    /// queried on the graph as it was lowered.
+    pub sweep: Option<u64>,
+}
+
+impl Default for Options {
+    /// The options of [`check`]: the default [`Limits`], and sweeping under
+    /// seed 0.
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            sweep: Some(0),
         }
     }
 }
@@ -309,11 +369,28 @@ impl Report {
     }
 }
 
-/// Compares `gold` with `gate` at every matched key point.
+/// Compares `gold` with `gate` at every matched key point, on the swept
+/// graph: [`check_with`] under `limits` and otherwise the default
+/// [`Options`].
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, limits: &Limits) -> Report {
+    let options = Options {
+        limits: *limits,
+        ..Options::default()
+    };
+    check_with(gold, gate, &options)
+}
+
+/// Compares `gold` with `gate` at every matched key point.
+pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> Report {
+    let limits = &options.limits;
     let mut diagnostics = Vec::new();
     match Product::build(gold, gate, &mut diagnostics) {
-        Some(product) => product.decide(limits),
+        Some(mut product) => {
+            if let Some(seed) = options.sweep {
+                product.sweep(seed);
+            }
+            product.decide(limits)
+        }
         None => {
             diagnostics.sort();
             diagnostics.dedup();
@@ -448,6 +525,20 @@ impl<'a> Product<'a> {
         })
     }
 
+    /// Replaces the graph by its sweep under `seed`, and the literals of
+    /// every key point by their images. Each name stays with its literals.
+    fn sweep(&mut self, seed: u64) {
+        let swept = sweep::sweep(&self.aig, seed);
+        let probes = self.probes.iter_mut();
+        let words = probes.flat_map(|probe| [&mut probe.gold, &mut probe.gate]);
+        let words = words.chain(self.inputs.iter_mut().map(|(_, word)| word));
+        let states = self.states.iter_mut().map(|(_, lit)| lit);
+        for lit in words.flatten().chain(states) {
+            *lit = swept.image(*lit);
+        }
+        self.aig = swept.aig;
+    }
+
     /// Queries the miter and reports what it finds.
     fn decide(self, limits: &Limits) -> Report {
         let Self {
@@ -459,7 +550,8 @@ impl<'a> Product<'a> {
 
         // The miter: one XOR per pair of corresponding bits, taken from the
         // least significant end of each endpoint. A pair that structural
-        // hashing already merged folds to the constant 0 and needs no query.
+        // hashing or sweeping already merged folds to the constant 0 and
+        // needs no query.
         let mut cnf = Cnf::new();
         let mut encoder = Encoder::new();
         let mut miter = Vec::new();
@@ -1353,5 +1445,128 @@ impl<'a> Lowering<'a> {
         };
         pass.report(self.unsupported(instance, detail));
         Lit::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aig::Node;
+
+    const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+    const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+    const ADDER8_GOLD: &str = include_str!("../fixtures/lec/adder8_gold.v");
+    const ADDER8_GATE: &str = include_str!("../fixtures/lec/adder8_gate.v");
+    const ADDER8_BUG: &str = include_str!("../fixtures/lec/adder8_bug.v");
+
+    /// The product of two netlists that match at every key point.
+    fn product<'a>(
+        gold: &'a Design,
+        gold_cells: &'a Library,
+        gate: &'a Design,
+        gate_cells: &'a Library,
+    ) -> Product<'a> {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let (gold, gate) = (side(gold, gold_cells), side(gate, gate_cells));
+        let mut diagnostics = Vec::new();
+        let product = Product::build(&gold, &gate, &mut diagnostics);
+        product.unwrap_or_else(|| panic!("{diagnostics:?}"))
+    }
+
+    /// The endpoints whose two sides are not one word of literals.
+    fn apart<'p>(product: &'p Product<'_>) -> Vec<&'p str> {
+        let apart = |probe: &&Probe| probe.gold != probe.gate;
+        let name = |probe: &'p Probe| probe.endpoint.name.as_str();
+        product.probes.iter().filter(apart).map(name).collect()
+    }
+
+    #[test]
+    fn sweeping_merges_the_sides_of_the_endpoints_that_agree_and_keeps_every_name() {
+        let gold_cells = Library::parse(GOLD_CELLS).unwrap();
+        let gate_cells = Library::parse(GATE_CELLS).unwrap();
+        let gold = Design::parse(ADDER8_GOLD).unwrap();
+        for (gate, differing) in [(ADDER8_GATE, &[][..]), (ADDER8_BUG, &["sum", "cout"][..])] {
+            let gate = Design::parse(gate).unwrap();
+            let mut product = product(&gold, &gold_cells, &gate, &gate_cells);
+            // The sides build their sums from different cells, and
+            // structural hashing alone merges neither endpoint.
+            assert_eq!(apart(&product), ["sum", "cout"]);
+            let stats = sweep::sweep(&product.aig, 0).stats;
+            assert!(stats.merged > 0, "{stats:?}");
+
+            let lowered = product.aig.nodes().len();
+            product.sweep(0);
+            assert_eq!(apart(&product), differing);
+            assert!(product.aig.nodes().len() < lowered);
+            // Every key point is where it was, under its name: the
+            // endpoints in their order, and each input bit an input of the
+            // swept graph in the order of its allocation.
+            let endpoints: Vec<(&str, usize)> = product
+                .probes
+                .iter()
+                .map(|probe| (probe.endpoint.name.as_str(), probe.gold.len()))
+                .collect();
+            assert_eq!(endpoints, [("sum", 8), ("cout", 1)]);
+            let widths: Vec<(&str, usize)> = product
+                .inputs
+                .iter()
+                .map(|(name, word)| (*name, word.len()))
+                .collect();
+            assert_eq!(widths, [("a", 8), ("b", 8), ("cin", 1)]);
+            let bits = product.inputs.iter().flat_map(|(_, word)| word);
+            for (position, bit) in bits.enumerate() {
+                assert_eq!(product.aig.nodes()[bit.node_id()], Node::Input);
+                assert_eq!(
+                    (bit.node_id(), bit.is_complemented()),
+                    (position + 1, false)
+                );
+            }
+            assert!(product.states.is_empty());
+        }
+    }
+
+    #[test]
+    fn sweeping_refutes_a_candidate_that_simulation_proposes_for_an_endpoint() {
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(
+            "module m (input [6:0] a, output y);
+                and (y, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+            endmodule",
+        )
+        .unwrap();
+        let gate = Design::parse("module m (input [6:0] a, output y); assign y = 1'b0; endmodule")
+            .unwrap();
+        let mut product = product(&gold, &cells, &gate, &cells);
+        let [Probe { gold, gate, .. }] = &product.probes[..] else {
+            panic!("the pair has one endpoint");
+        };
+        let (conjunction, zero) = (gold[0], gate[0]);
+        assert_eq!(zero, Lit::ZERO);
+
+        // The 64 samples of seed 1 miss the one assignment that sets the
+        // conjunction of the seven inputs, so that simulation proposes the
+        // gold side of the endpoint for a merge into the gate side. They
+        // also fail to separate two gates further down the chain.
+        let classes = product.aig.simulation_classes(1);
+        assert!(classes.contains(&vec![Lit::ZERO, conjunction]));
+        assert_eq!(classes.iter().map(Vec::len).sum::<usize>(), 4);
+        let stats = sweep::sweep(&product.aig, 1).stats;
+        assert_eq!((stats.merged, stats.refuted), (0, 2));
+
+        // The solver refutes both proposals, and the two sides stay apart.
+        product.sweep(1);
+        assert_eq!(apart(&product), ["y"]);
+        let [Probe { gold, gate, .. }] = &product.probes[..] else {
+            panic!("the pair has one endpoint");
+        };
+        assert_eq!(gate[0], Lit::ZERO);
+        assert!(matches!(
+            product.aig.nodes()[gold[0].node_id()],
+            Node::And(..)
+        ));
     }
 }
