@@ -21,7 +21,7 @@
 //!
 //! Lists in the JSON surfaces are bounded: a counterexample names the
 //! differing outputs only, and an oracle report keeps at most the last 8 KiB
-//! of each process log.
+//! of each process log and 200 bytes of the Yosys version line.
 
 pub mod check;
 pub mod corpus;

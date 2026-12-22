@@ -1,9 +1,11 @@
 //! Yosys script generation and log reading.
 //!
-//! The scripts use the documented equivalence-checking passes: `equiv_make`,
-//! `equiv_simple`, `equiv_induct` and `equiv_status` compare the two designs,
-//! and `equiv_miter` turns the output comparisons into a trigger that `sat`
-//! searches for a concrete input assignment. The readers accept only the
+//! The scripts use documented passes only. `equiv_make`, `equiv_simple`,
+//! `equiv_induct` and `equiv_status` compare the two designs. For the witness,
+//! `miter -equiv -flatten` joins them into one module whose `trigger` output
+//! goes high when an output differs, and `sat` searches it for a concrete
+//! input assignment. The miter names every input of the designs `in_<name>`;
+//! [`miter_inputs`] takes that prefix off again. The readers accept only the
 //! summary lines those passes print; anything else is left unparsed, so an
 //! unrecognized log can never be mistaken for a proof.
 
@@ -44,9 +46,16 @@ impl fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
+/// The prefix `miter` puts in front of every input of the compared designs.
+pub const MITER_INPUT_PREFIX: &str = "in_";
+/// The one output of the miter: high when an output of the designs differs.
+pub const MITER_TRIGGER: &str = "trigger";
+
 /// The script that proves or refutes the equivalence of the two modules.
 pub fn prove_script(gold: &str, gate: &str, induction_steps: u32) -> Result<String, ScriptError> {
-    let mut script = comparison_prelude(gold, gate)?;
+    let mut script = stashed_designs(gold, gate)?;
+    script.push_str("equiv_make ref dut equiv\n");
+    script.push_str("hierarchy -top equiv\n");
     script.push_str("equiv_simple\n");
     script.push_str(&format!("equiv_induct -seq {induction_steps}\n"));
     script.push_str("equiv_status\n");
@@ -55,19 +64,24 @@ pub fn prove_script(gold: &str, gate: &str, induction_steps: u32) -> Result<Stri
 
 /// The script that searches for a concrete input assignment on which an
 /// output of the two modules differs.
+///
+/// The miter is built from the two designs themselves, `ref` and `dut`. Both
+/// are gone once the `equiv_make` and `hierarchy -top equiv` lines of
+/// [`prove_script`] have run, so the two scripts share only the lines before
+/// those.
 pub fn witness_script(gold: &str, gate: &str) -> Result<String, ScriptError> {
-    let mut script = comparison_prelude(gold, gate)?;
+    let mut script = stashed_designs(gold, gate)?;
     script.push_str(
-        "select -clear\n\
-         select o:* %ci1 t:$equiv %i\n\
-         equiv_miter -trigger miter\n\
+        "miter -equiv -flatten ref dut miter\n\
          hierarchy -top miter\n\
          sat -set-def-inputs -show-inputs -show-outputs -prove trigger 0 miter\n",
     );
     Ok(script)
 }
 
-fn comparison_prelude(gold: &str, gate: &str) -> Result<String, ScriptError> {
+/// The lines both scripts start with: each design read, flattened and copied
+/// into one design as the modules `ref` and `dut`.
+fn stashed_designs(gold: &str, gate: &str) -> Result<String, ScriptError> {
     for module in [gold, gate] {
         plain_identifier(module)?;
     }
@@ -81,9 +95,7 @@ fn comparison_prelude(gold: &str, gate: &str) -> Result<String, ScriptError> {
          flatten\n\
          design -stash ref\n\
          design -copy-from ref -as ref {gold}\n\
-         design -copy-from dut -as dut {gate}\n\
-         equiv_make ref dut equiv\n\
-         hierarchy -top equiv\n"
+         design -copy-from dut -as dut {gate}\n"
     ))
 }
 
@@ -195,6 +207,50 @@ pub fn parse_sat_model(log: &str) -> Option<SatOutcome> {
     (!signals.is_empty()).then_some(SatOutcome::Model(signals))
 }
 
+/// The longest version line that is kept.
+const VERSION_BYTES: usize = 200;
+
+/// Read the version line of a Yosys log: the first line that starts with
+/// `Yosys ` and a digit, such as `Yosys 0.71 (git sha1 b4c586fd3, ...)`.
+///
+/// Yosys prints the line under its banner, before it reads the script, so a
+/// run that aborts still shows it. A run that completes prints it again at
+/// the end. The line is kept without its indentation and cut to at most
+/// [`VERSION_BYTES`] bytes.
+pub fn parse_version(log: &str) -> Option<String> {
+    let line = log.lines().map(str::trim).find(|line| {
+        line.strip_prefix("Yosys ")
+            .is_some_and(|release| release.starts_with(|first: char| first.is_ascii_digit()))
+    })?;
+    let mut end = line.len().min(VERSION_BYTES);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(line[..end].to_string())
+}
+
+/// The inputs a SAT model of the miter assigns, under the names the designs
+/// declare, with their binary digits.
+///
+/// Exactly one `in_` is taken off each signal, so `in_in_a` is the input
+/// `in_a` and `in_trigger` is an input called `trigger`. The miter's own
+/// `trigger` output is left out. The error is the first signal that is neither
+/// that output nor a prefixed name. Whether each name is an input of the
+/// designs is for the caller to check.
+pub fn miter_inputs(model: &BTreeMap<String, String>) -> Result<BTreeMap<&str, &str>, &str> {
+    model
+        .iter()
+        .filter(|(signal, _)| *signal != MITER_TRIGGER)
+        .map(|(signal, digits)| {
+            signal
+                .strip_prefix(MITER_INPUT_PREFIX)
+                .filter(|name| !name.is_empty())
+                .map(|name| (name, digits.as_str()))
+                .ok_or(signal.as_str())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,17 +357,15 @@ SAT proof finished - model found: FAIL!
 
   Signal Name             Dec       Hex           Bin
   --------------- ----------- --------- -------------
-  \\data                     2         2      00000010
-  \\out                      0         0             0
-  \\sel                      0         0           000
+  \\in_data                 32        20      00100000
+  \\in_sel                   4         4           100
   \\trigger                  1         1             1
 
 End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
 ";
         let mut expected = BTreeMap::new();
-        expected.insert("data".to_string(), "00000010".to_string());
-        expected.insert("out".to_string(), "0".to_string());
-        expected.insert("sel".to_string(), "000".to_string());
+        expected.insert("in_data".to_string(), "00100000".to_string());
+        expected.insert("in_sel".to_string(), "100".to_string());
         expected.insert("trigger".to_string(), "1".to_string());
         assert_eq!(parse_sat_model(LOG), Some(SatOutcome::Model(expected)));
         assert_eq!(
@@ -322,6 +376,92 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
         assert_eq!(parse_sat_model("Executing SAT pass (solving SAT problems in the circuit).\nSolving problem with 4 variables.\nSAT proof finished - time limit reached\n"), None);
         assert_eq!(parse_sat_model("Executing SAT pass (solving SAT problems in the circuit).\nSAT proof finished - model found: FAIL!\n\n  Signal Name             Dec       Hex           Bin\n\n"), None);
         assert_eq!(parse_sat_model(&format!("{LOG}13. Executing SAT pass (solving SAT problems in the circuit).\nSAT proof finished - no model found: SUCCESS!\n")), Some(SatOutcome::NoModel));
+    }
+
+    #[test]
+    fn the_version_line_is_read_from_under_the_banner_and_bounded() {
+        const LINE: &str =
+            "Yosys 0.71 (git sha1 b4c586fd3, Release, Clang /usr/bin/clang++ 22.1.0)";
+        let aborted = format!(
+            "\n /{rule}\\\n |  yosys -- Yosys Open SYnthesis Suite  |\n \\{rule}/\n {LINE}\n\n\
+             -- Executing script file `witness.ys' --\n\n1. Executing Verilog-2005 frontend: gate.v\n",
+            rule = "-".repeat(36)
+        );
+        assert_eq!(parse_version(&aborted), Some(LINE.to_string()));
+        let completed = format!("{aborted}End of script. Logfile hash: 3670dd9f7d\n{LINE}\n");
+        assert_eq!(parse_version(&completed), Some(LINE.to_string()));
+        // A capture that starts after the banner still ends in the line.
+        assert_eq!(
+            parse_version(&format!(
+                "9. Executing SAT pass.\n{LINE}\nTime spent: 1 sec\n"
+            )),
+            Some(LINE.to_string())
+        );
+        assert_eq!(
+            parse_version("Yosys 0.9+4081 (git sha1 862e84eb)\r\n"),
+            Some("Yosys 0.9+4081 (git sha1 862e84eb)".to_string())
+        );
+
+        for unversioned in [
+            "",
+            "7. Executing EQUIV_STATUS pass.\n",
+            " |  yosys -- Yosys Open SYnthesis Suite  |\n",
+            "Yosys\n",
+            "Yosys Open SYnthesis Suite\n",
+            "yosys 0.71\n",
+            "ERROR: Yosys 0.71 aborted\n",
+        ] {
+            assert_eq!(parse_version(unversioned), None, "{unversioned:?}");
+        }
+
+        let long = format!("Yosys 0.71 (git sha1 b4c586fd3, {})", "x".repeat(600));
+        let kept = parse_version(&long).expect("a version");
+        assert_eq!(kept.len(), VERSION_BYTES);
+        assert!(long.starts_with(&kept));
+        // The cut never splits a character.
+        let wide = format!("Yosys 0.71 {}", "é".repeat(300));
+        let kept = parse_version(&wide).expect("a version");
+        assert_eq!(kept.len(), VERSION_BYTES - 1);
+        assert!(wide.starts_with(&kept));
+    }
+
+    fn model(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
+        rows.iter()
+            .map(|(signal, digits)| (signal.to_string(), digits.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn miter_signals_lose_exactly_one_input_prefix() {
+        let shown = model(&[("in_data", "00100000"), ("in_sel", "100"), ("trigger", "1")]);
+        assert_eq!(
+            miter_inputs(&shown),
+            Ok([("data", "00100000"), ("sel", "100")].into_iter().collect())
+        );
+
+        // Inputs that carry the prefix, or the name of the output, themselves.
+        let prefixed = model(&[
+            ("in_in_", "10"),
+            ("in_in_a", "1"),
+            ("in_trigger", "0"),
+            ("trigger", "1"),
+        ]);
+        assert_eq!(
+            miter_inputs(&prefixed),
+            Ok([("in_", "10"), ("in_a", "1"), ("trigger", "0")]
+                .into_iter()
+                .collect())
+        );
+
+        assert_eq!(
+            miter_inputs(&model(&[("trigger", "1")])),
+            Ok(BTreeMap::new())
+        );
+        assert_eq!(miter_inputs(&BTreeMap::new()), Ok(BTreeMap::new()));
+        for stray in ["data", "cout", "in", "in_", "IN_a", "gold_y", "\\in_a"] {
+            let shown = model(&[("in_a", "1"), (stray, "0"), ("trigger", "1")]);
+            assert_eq!(miter_inputs(&shown), Err(stray), "{stray}");
+        }
     }
 
     #[test]
@@ -346,10 +486,22 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
              equiv_status\n"
         );
         let witness = witness_script("mux4_tree", "mux4_decoder").unwrap();
-        assert!(witness.starts_with(
-            &prove[..prove.len() - "equiv_simple\nequiv_induct -seq 4\nequiv_status\n".len()]
-        ));
-        assert!(witness.ends_with("equiv_miter -trigger miter\nhierarchy -top miter\nsat -set-def-inputs -show-inputs -show-outputs -prove trigger 0 miter\n"));
+        assert_eq!(
+            witness,
+            "read_verilog gate.v\n\
+             hierarchy -top mux4_decoder\n\
+             flatten\n\
+             design -stash dut\n\
+             read_verilog gold.v\n\
+             hierarchy -top mux4_tree\n\
+             flatten\n\
+             design -stash ref\n\
+             design -copy-from ref -as ref mux4_tree\n\
+             design -copy-from dut -as dut mux4_decoder\n\
+             miter -equiv -flatten ref dut miter\n\
+             hierarchy -top miter\n\
+             sat -set-def-inputs -show-inputs -show-outputs -prove trigger 0 miter\n"
+        );
         assert_eq!(
             witness
                 .lines()
