@@ -2,7 +2,7 @@
 
 From-scratch, MIT-licensed Rust building blocks for combinational logic equivalence checking (LEC): structural Verilog and Liberty readers, structurally hashed And-Inverter Graphs (AIGs), Tseitin CNF encoding, an incremental CDCL SAT solver with DRAT proof output, and an independent RUP proof checker.
 
-The combinational checker (`formal_lec::lec::check`) compares mapped netlists using their Liberty cell models. Its JSON report contains a proof result, replayable witnesses for differences, or diagnostics explaining why the comparison could not be completed.
+The combinational checker (`formal_lec::lec::check`) compares mapped netlists using their Liberty cell models. Before it queries the endpoints, a SAT sweeping pass (`formal_lec::lec::sweep`) merges the internal nodes that the solver proves equal. Its JSON report contains a proof result, replayable witnesses for differences, or diagnostics explaining why the comparison could not be completed.
 
 Sequential equivalence checking and bounded SystemVerilog Assertion (SVA) property checking are planned.
 
