@@ -7,11 +7,20 @@
 //! replays to a differing output counts as agreement — a missing executable,
 //! a crash, a timeout, an unrecognized log or an inconclusive search never
 //! does.
+//!
+//! The SAT solver and DRAT checker oracles apply the same rule to the crate's
+//! own solver: an external SAT solver checks its verdicts on seeded formulas,
+//! and an external DRAT checker checks the proofs it emits.
 
 mod abc;
+mod sat;
 mod yosys;
 
 pub use abc::{AbcLimits, AbcOracle, AbcOutcome, AbcReport};
+pub use sat::{
+    Case, DratLimits, DratOracle, DratOutcome, DratReport, Reference, SatLimits, SatOracle,
+    SatOutcome, SatReport, SatVerdict,
+};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -75,6 +84,8 @@ pub enum Phase {
     ConvertGold,
     ConvertGate,
     Cec,
+    Solve,
+    CheckProof,
 }
 
 impl Phase {
@@ -85,6 +96,8 @@ impl Phase {
             Phase::ConvertGold => "gold conversion",
             Phase::ConvertGate => "gate conversion",
             Phase::Cec => "cec",
+            Phase::Solve => "solve",
+            Phase::CheckProof => "proof check",
         }
     }
 
@@ -96,6 +109,8 @@ impl Phase {
             Phase::ConvertGold => "gold",
             Phase::ConvertGate => "gate",
             Phase::Cec => "cec",
+            Phase::Solve => "solve",
+            Phase::CheckProof => "check",
         }
     }
 }

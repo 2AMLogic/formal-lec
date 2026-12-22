@@ -79,3 +79,67 @@ Run the ABC corpus check with both executables installed:
 
 `ABC_BIN` and `YOSYS_BIN` select executables that are not on `PATH`. Without
 the tools the live check prints `skipping: ...` and passes.
+
+## SAT solver and DRAT checker oracles
+
+`tests/sat_oracle.rs` turns the same differential check on the checker's own
+SAT solver, `formal_lec::sat`. Its corpus is generated, not stored: random
+3-SAT near the satisfiability threshold (4.26 clauses per variable, 30 to 50
+variables, three seeds each), the pigeonhole principle with as many pigeons as
+holes and with one more, and Tseitin encodings built on the AIG API of a
+ripple-carry adder against a majority-carry adder that is sound or drops one
+term of its carry. Each formula is first solved by a fresh instance of the
+crate's solver. For SAT, the harness checks the assignment length against the
+DIMACS header and evaluates every original clause. For UNSAT, it keeps the
+lemmas of that solve as the DRAT proof.
+
+Each external program then answers for the same formula:
+
+- With `SAT_SOLVER_BIN` naming a solver that follows the SAT Competition
+  conventions, the oracle writes the formula in DIMACS, runs the solver on
+  that one file argument and reads its exit status together with its `s`
+  line. For `s SATISFIABLE`, the `v` lines must give a model that assigns
+  every variable of the header exactly once and satisfies every original
+  clause. The model may span multiple `v` lines. An optional `0` ends the
+  whole assignment. The two solvers may choose different valid assignments.
+- With `DRAT_CHECKER_BIN` naming a `drat-trim`-compatible checker, the oracle
+  writes the formula and the crate's proof as two files, runs the checker on
+  them and reads `s VERIFIED` or `s NOT VERIFIED` together with the exit
+  status. An additional or unrecognized `s` line fails the check. The proof of
+  every unsatisfiable formula must be verified. On every case that needs a
+  lemma, the checker must reject the same proof with every lemma dropped.
+  A satisfiable formula has no refutation, so the checker is not run on it:
+  the report is `skipped` and its agreement undetermined.
+
+Each report goes into its own `SatReport` or `DratReport`:
+
+- `satisfiable`: `s SATISFIABLE`, exit status 10 and a complete, valid model;
+- `unsatisfiable`: `s UNSATISFIABLE` with exit status 20 and no `v` line;
+- `unknown`: `s UNKNOWN` with exit status 0, or a solver that ran out of time;
+- `verified` and `rejected`: the checker's stated result, with exit status 0
+  and a nonzero status respectively;
+- `failed`: anything else — an exit status that contradicts the `s` line, no
+  `s` line or two of them, a missing, partial, inconsistent or falsifying
+  model, any other exit status, a process killed by a signal, a checker that
+  timed out or printed no result, or more than 1 MiB of stdout, since an
+  earlier verdict may then be missing from the capture;
+- `skipped`: the executable is missing, or a proof check was asked for a
+  satisfiable formula.
+
+A disagreement fails the test with the case identifier, its seed where it has
+one and the bounded diagnostics of each process, as for the other oracles.
+Nothing is searched for on `PATH`: with a variable unset that tool's test
+prints `skipping: ...` and passes, while a variable that names no executable
+file, or a program that cannot be run, fails it. Without both tools the
+stand-in executables in the test file still cover every outcome. Run the
+corpus with both configured:
+
+    cargo test -p formal-lec-harness --test sat_oracle -- --nocapture
+
+Only the conventions matter, not the program: the solver must take one DIMACS
+file argument, exit with 10 or 20, and print `s SATISFIABLE` or
+`s UNSATISFIABLE` with `v` lines for a model; the checker must take the
+formula and the proof as file arguments and print `s VERIFIED` or
+`s NOT VERIFIED`. A program that does not, such as a solver that prints its
+verdict without the `s` prefix or omits the model, is reported as `failed`,
+never as agreement.

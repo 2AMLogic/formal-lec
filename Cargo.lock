@@ -10,6 +10,7 @@ version = "0.0.0"
 name = "formal-lec-harness"
 version = "0.0.0"
 dependencies = [
+ "formal-lec",
  "serde",
  "serde_json",
 ]
