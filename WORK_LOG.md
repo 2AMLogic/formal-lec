@@ -10,8 +10,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #30**: Bump Repo Skills 0.29.27 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #32**: feat: add Tseitin AIG encoding and RUP-checked DRAT proofs
+- **Issue #2** (closed): Implement structural And-Inverter Graph (AIG) with hashing/sweeping and clean-room CDCL SAT solver with DRAT proofs
+- **Issue #6** (closed): Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
+
 ### 2026-12-20
 
+- **PR #29**: refactor: share executable discovery between the oracles
+- **Issue #27** (closed): Share executable discovery between the ABC and Yosys oracles
 - **PR #26**: feat: add an optional ABC cec oracle to the LEC harness
 - **Issue #1** (closed): Add an optional ABC cec oracle to the differential LEC harness
 - **PR #15**: feat: add differential LEC benchmark harness with Yosys oracle
