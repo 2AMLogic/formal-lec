@@ -54,7 +54,9 @@
 //!   design with none or several such modules is a diagnostic.
 //! * **Hierarchy.** Instances resolve against the Liberty library only. An
 //!   instance of another module of the design is not flattened: it is an
-//!   [`DiagnosticKind::UnresolvedCell`] diagnostic that says so.
+//!   [`DiagnosticKind::UnresolvedCell`] diagnostic that says so. The design
+//!   is asked first, so a library cell that shares the name of a module of
+//!   the design never stands in for that module.
 //! * **Clock, enable, clear and preset.** They are compared, as endpoints of
 //!   their own. A control that one side lacks is the constant 0 there, so a
 //!   flip-flop without `clear` matches one whose `clear` is tied off. A
@@ -62,9 +64,11 @@
 //!   or neither of `data_in` and `enable`.
 //! * **Not covered.** The value of a state element whose clear and preset
 //!   are both active is not compared: the second state symbol is always the
-//!   complement of the first. Three-state outputs and timing are not
-//!   modelled. A cell output without a `function` cannot be lowered and is a
-//!   diagnostic when a compared cone reads it.
+//!   complement of the first. Timing is not modelled, and neither is high
+//!   impedance: a cell pin with a `three_state` condition does not always
+//!   drive its `function`, so it is a [`DiagnosticKind::UnsupportedCell`]
+//!   diagnostic when a compared cone reads it. So is a cell output without a
+//!   `function`, which cannot be lowered.
 //!
 //! # Reports
 //!
@@ -224,8 +228,8 @@ pub enum DiagnosticKind {
     /// A state element that is a flip-flop on one side and a latch on the
     /// other.
     StateKind,
-    /// An instance whose cell the library does not hold. `name` is the
-    /// instance.
+    /// An instance whose cell the library does not hold, or whose type is a
+    /// module of the design. `name` is the instance.
     UnresolvedCell,
     /// An instance that the library model cannot give a function. `name` is
     /// the instance.
@@ -570,6 +574,15 @@ fn constant(word: &[Lit], values: &[bool]) -> String {
     format!("{}'b{digits}", word.len())
 }
 
+/// Why a pin with a `three_state` condition is not lowered: its `function`
+/// is its value only while the condition is false, and a graph of two-valued
+/// functions has nothing to stand for high impedance.
+fn three_state_detail(pin: &str, cell: &str) -> String {
+    format!(
+        "pin `{pin}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
+    )
+}
+
 /// The module `netlist` asks to compare.
 fn top_module<'a>(
     netlist: &Netlist<'a>,
@@ -869,22 +882,34 @@ impl<'a> Lowering<'a> {
         connections: &'a [PinConnection],
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let Some(cell) = netlist.library.cell(cell_name) else {
-            let detail = if netlist.design.module(cell_name).is_some() {
-                format!("`{cell_name}` is a module of the design, and hierarchy is not flattened")
-            } else {
-                format!(
-                    "`{cell_name}` is not a cell of library `{}`",
-                    netlist.library.name()
-                )
-            };
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::UnresolvedCell,
-                Some(self.side),
-                name,
-                detail,
-            ));
-            return;
+        // The design is asked before the library. A module of the design is
+        // what its instance means, whatever a library cell of the same name
+        // computes, and binding the cell would compare the wrong function.
+        let cell = match (
+            netlist.design.module(cell_name),
+            netlist.library.cell(cell_name),
+        ) {
+            (None, Some(cell)) => cell,
+            (module, cell) => {
+                let library = netlist.library.name();
+                let detail = match (module, cell) {
+                    (Some(_), Some(_)) => format!(
+                        "`{cell_name}` is a module of the design, and hierarchy is not flattened: \
+                         the cell of that name in library `{library}` does not stand in for it"
+                    ),
+                    (Some(_), None) => format!(
+                        "`{cell_name}` is a module of the design, and hierarchy is not flattened"
+                    ),
+                    (None, _) => format!("`{cell_name}` is not a cell of library `{library}`"),
+                };
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::UnresolvedCell,
+                    Some(self.side),
+                    name,
+                    detail,
+                ));
+                return;
+            }
         };
         let side = self.side;
         let mut unsupported = |detail: String| {
@@ -1178,16 +1203,16 @@ impl<'a> Lowering<'a> {
                 let Instance {
                     cell, cell_name, ..
                 } = self.instances[instance];
-                match cell.pin(pin_name).and_then(liberty::Pin::function) {
-                    Some(function) => self.cell_expr(pass, instance, function, 0),
-                    None => {
-                        pass.report(self.unsupported(
-                            instance,
-                            format!("pin `{pin_name}` of cell `{cell_name}` has no function"),
-                        ));
-                        Lit::ZERO
+                let pin = cell.pin(pin_name);
+                let detail = match pin.and_then(liberty::Pin::function) {
+                    _ if pin.is_some_and(|pin| pin.three_state().is_some()) => {
+                        three_state_detail(pin_name, cell_name)
                     }
-                }
+                    Some(function) => return self.cell_expr(pass, instance, function, 0),
+                    None => format!("pin `{pin_name}` of cell `{cell_name}` has no function"),
+                };
+                pass.report(self.unsupported(instance, detail));
+                Lit::ZERO
             }
             None => {
                 pass.report(Diagnostic::new(
@@ -1290,6 +1315,7 @@ impl<'a> Lowering<'a> {
                 };
             }
             Some(Reference::Pin(pin)) => match pin.function() {
+                _ if pin.three_state().is_some() => three_state_detail(name, cell_name),
                 Some(_) if depth >= cell.pins().count() => {
                     format!("the function of pin `{name}` of cell `{cell_name}` reads itself")
                 }

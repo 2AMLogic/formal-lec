@@ -295,6 +295,53 @@ fn non_functional_groups_are_skipped() {
 }
 
 #[test]
+fn three_state_conditions_are_retained_and_checked_like_functions() {
+    let cell = |pin_y: &str| {
+        format!(
+            "  cell ( C ) {{\n\
+             \x20   pin ( A ) {{ direction : input; }}\n\
+             \x20   pin ( E ) {{ direction : input; }}\n\
+             \x20   pin ( Y ) {{ direction : output; function : \"A\"; {pin_y} }}\n\
+             \x20   pin ( Z ) {{ direction : output; function : \"A\"; }}\n\
+             \x20 }}\n"
+        )
+    };
+
+    // The condition stays with its pin, next to the function it qualifies.
+    let library = diagnostic(&cell("three_state : \"!E\";")).unwrap();
+    let pins = library.cell("C").unwrap();
+    let y = pins.pin("Y").unwrap();
+    assert_eq!(y.function().unwrap().to_string(), "A");
+    assert_eq!(y.three_state().unwrap().to_string(), "!E");
+    assert_eq!(pins.pin("Z").unwrap().three_state(), None);
+    assert_eq!(pins.pin("A").unwrap().three_state(), None);
+
+    // It is an expression of the cell like any other.
+    assert_eq!(
+        diagnostic(&cell("three_state : \"!X\";")),
+        Err(error(
+            5,
+            "unresolved reference \"X\" in three_state of pin \"Y\" in cell \"C\"",
+        ))
+    );
+    assert_eq!(
+        diagnostic(&cell("three_state : \"!E\"; three_state : \"E\";")),
+        Err(error(
+            5,
+            "duplicate three_state attribute on pin \"Y\" in cell \"C\"",
+        ))
+    );
+    let malformed = diagnostic(&cell("three_state : \"E +\";")).unwrap_err();
+    assert_eq!(malformed.line, 5);
+    assert!(
+        malformed
+            .message
+            .starts_with("malformed three_state expression \"E +\" on pin \"Y\" in cell \"C\": "),
+        "{malformed}"
+    );
+}
+
+#[test]
 fn sequential_groups_retain_state_and_control_expressions() {
     let library = Library::parse(SEQUENTIAL).unwrap();
     assert_eq!(library.name(), "lec_seq_fixture");

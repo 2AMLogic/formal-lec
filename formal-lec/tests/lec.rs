@@ -1248,6 +1248,129 @@ fn reports_cell_functions_that_cannot_be_lowered() {
     );
 }
 
+/// A buffer with an enable that its `function` ignores, and a cell whose
+/// second output repeats the first through a pin reference.
+const DRIVER_CELLS: &str = r#"library ( lec_driver_cells ) {
+  cell ( TBUF ) {
+    pin ( A ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+  }
+  cell ( TPAIR ) {
+    pin ( A ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+    pin ( W ) { direction : output; function : "Y"; }
+  }
+}"#;
+
+#[test]
+fn reports_a_three_state_output_that_a_cone_reads() {
+    let netlist = "module m (input a, input e, output y);
+        TBUF u0 (.A(a), .E(e), .Y(y));
+    endmodule";
+    // The same library, but `Y` of either cell is at high impedance while
+    // `E` is low: at `a = 1, e = 0` it no longer drives the 1 of `function`.
+    let three_state = DRIVER_CELLS.replace(
+        "pin ( Y ) { direction : output; function : \"A\"; }",
+        "pin ( Y ) { direction : output; function : \"A\"; three_state : \"!E\"; }",
+    );
+    let unsupported = |side: Side, name: &str, pin: &str, cell: &str| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(side),
+            name,
+            &format!(
+                "pin `{pin}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
+            ),
+        )
+    };
+
+    // Always driven on both sides, the two netlists are one function.
+    let case = Case::new(netlist, DRIVER_CELLS, netlist, DRIVER_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+
+    // An always-driven output is not proved equal to a three-state one,
+    // whichever side holds it, although the two `function`s are the same.
+    let case = Case::new(netlist, DRIVER_CELLS, netlist, &three_state);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gate, "u0", "Y", "TBUF")]
+    );
+    let case = Case::new(netlist, &three_state, netlist, DRIVER_CELLS);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gold, "u0", "Y", "TBUF")]
+    );
+
+    // Nor are two three-state outputs: neither side was lowered.
+    let case = Case::new(netlist, &three_state, netlist, &three_state);
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            unsupported(Side::Gold, "u0", "Y", "TBUF"),
+            unsupported(Side::Gate, "u0", "Y", "TBUF"),
+        ]
+    );
+
+    // A pin whose `function` reads the three-state pin is no better off.
+    let through = "module m (input a, input e, output y);
+        TPAIR u1 (.A(a), .E(e), .W(y));
+    endmodule";
+    let case = Case::new(through, DRIVER_CELLS, through, &three_state);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gate, "u1", "Y", "TPAIR")]
+    );
+
+    // A three-state pin that no compared cone reads costs nothing.
+    let beside = "module m (input a, input e, output y);
+        wire spare;
+        TBUF u0 (.A(a), .E(e), .Y(spare));
+        assign y = a;
+    endmodule";
+    let case = Case::new(beside, DRIVER_CELLS, beside, &three_state);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn never_binds_an_instance_of_a_design_module_to_a_library_cell() {
+    let gold = "module m (input a, output y); assign y = a; endmodule";
+    // The design says `BUF1` inverts. The library has a cell of that name
+    // that does not, and under it the instance would equal the wire.
+    let instance = "module m (input a, output y);
+        BUF1 u0 (.A(a), .Y(y));
+    endmodule";
+    let gate = format!("{instance}\nmodule BUF1 (input A, output Y); assign Y = ~A; endmodule");
+    let cells = r#"library ( lec_shadow_cells ) {
+  cell ( BUF1 ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+  }
+}"#;
+    let hierarchy = |side: Side| {
+        diagnostic(
+            DiagnosticKind::UnresolvedCell,
+            Some(side),
+            "u0",
+            "`BUF1` is a module of the design, and hierarchy is not flattened: \
+             the cell of that name in library `lec_shadow_cells` does not stand in for it",
+        )
+    };
+    let case = Case::new(gold, cells, &gate, cells);
+    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gate)]);
+    assert_eq!(
+        diagnostics(case.check_tops(Some("m"), Some("m"), &Limits::default())),
+        [hierarchy(Side::Gate)]
+    );
+    let case = Case::new(&gate, cells, gold, cells);
+    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gold)]);
+
+    // With no module of that name in the design, the instance is the cell.
+    let case = Case::new(gold, cells, instance, cells);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
 #[test]
 fn names_each_state_element_of_a_cell_that_holds_several() {
     let gold = "module m (input a, input b, input clk, output q, output r);
