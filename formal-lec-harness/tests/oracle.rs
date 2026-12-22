@@ -72,9 +72,13 @@ impl StubDir {
     }
 
     fn write(&self, body: &str) -> YosysOracle {
+        self.script(&format!("#!/bin/sh\n{body}"))
+    }
+
+    fn script(&self, text: &str) -> YosysOracle {
         use std::os::unix::fs::PermissionsExt;
         let path = self.dir.join("yosys");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("stub script");
+        std::fs::write(&path, text).expect("stub script");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("executable stub");
         YosysOracle::new(&path)
@@ -370,6 +374,43 @@ fn a_tool_failure_preserves_diagnostics_and_never_agrees() {
     let report = witness_crash.check(corpus::get("carry_polarity").expect("fixture"));
     assert!(
         matches!(&report.outcome, OracleOutcome::Failed { reason, diagnostics } if reason.contains("witness phase") && diagnostics.len() == 2)
+    );
+    assert_eq!(report.agreement, Agreement::Undetermined);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_that_cannot_be_started_fails_with_one_empty_diagnostic() {
+    let stubs = StubDir::new("unlaunchable");
+    let oracle = stubs.script("#!/nonexistent/formal-lec-harness/interpreter\n");
+    let report = oracle.check(corpus::get("demorgan").expect("fixture"));
+    let OracleOutcome::Failed {
+        reason,
+        diagnostics,
+    } = &report.outcome
+    else {
+        panic!("expected a failure, got {:?}", report.outcome);
+    };
+    let launched = format!(
+        "could not run {} for the proof phase: ",
+        oracle.program().display()
+    );
+    assert!(
+        reason.starts_with(&launched) && reason.len() > launched.len(),
+        "{reason}"
+    );
+    assert_eq!(
+        diagnostics.as_slice(),
+        &[formal_lec_harness::oracle::Diagnostics {
+            phase: Phase::Prove,
+            exit_code: None,
+            timed_out: false,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+        }]
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
 }
