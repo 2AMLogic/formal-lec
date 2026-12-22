@@ -101,6 +101,43 @@ fn source(lines: &[&str]) -> String {
     lines.join("\n")
 }
 
+/// The value of a bit function when exactly the bits of `ones` are one.
+fn value(function: &BitExpr, ones: &[Bit]) -> bool {
+    match function {
+        BitExpr::Const(value) => *value,
+        BitExpr::Net(bit) => ones.contains(bit),
+        BitExpr::Not(operand) => !value(operand, ones),
+        BitExpr::And(left, right) => value(left, ones) && value(right, ones),
+        BitExpr::Or(left, right) => value(left, ones) || value(right, ones),
+        BitExpr::Xor(left, right) => value(left, ones) != value(right, ones),
+    }
+}
+
+/// The bits of `net` that are one when the net holds `number`, whose bit
+/// zero is the right bound of the net.
+fn ones(module: &Module, net: &str, number: u32) -> Vec<Bit> {
+    let net = module.net(net).unwrap();
+    net.bits()
+        .enumerate()
+        .filter(|&(position, _)| number >> (net.width() - 1 - position) & 1 == 1)
+        .map(|(_, bit)| bit)
+        .collect()
+}
+
+/// The number the continuous assignments of `module` drive onto the bits
+/// `targets`, most significant first, when exactly the bits of `ones` are
+/// one.
+fn driven(module: &Module, targets: &[Bit], ones: &[Bit]) -> u32 {
+    let assignments = assignments(module);
+    targets.iter().fold(0, |number, target| {
+        let (_, function) = assignments
+            .iter()
+            .find(|(driven, _)| driven == target)
+            .unwrap_or_else(|| panic!("{target:?} is not driven"));
+        number << 1 | u32::from(value(function, ones))
+    })
+}
+
 fn diagnostic(source: &str) -> VerilogError {
     Design::parse(source).unwrap_err()
 }
@@ -164,7 +201,7 @@ fn gate_instances_keep_their_terminals_in_order() {
         let Connection::Gate {
             name: found,
             gate: found_gate,
-            output: found_output,
+            outputs: found_outputs,
             inputs: found_inputs,
         } = connection
         else {
@@ -172,7 +209,7 @@ fn gate_instances_keep_their_terminals_in_order() {
         };
         assert_eq!(found.as_deref(), name, "{gate:?} name");
         assert_eq!(*found_gate, gate);
-        assert_eq!(*found_output, scalar(&module, output), "{gate:?} output");
+        assert_eq!(*found_outputs, [scalar(&module, output)], "{gate:?} output");
         let expected: Vec<Bit> = inputs.iter().map(|&input| scalar(&module, input)).collect();
         assert_eq!(*found_inputs, expected, "{gate:?} inputs");
     }
@@ -266,7 +303,7 @@ fn bus_selects_keep_declared_indices_and_ordering() {
     for (connection, (output_net, output, inputs)) in module.connections().iter().zip(&gates) {
         let Connection::Gate {
             gate,
-            output: found,
+            outputs: found,
             inputs: found_inputs,
             ..
         } = connection
@@ -277,7 +314,7 @@ fn bus_selects_keep_declared_indices_and_ordering() {
             Some(index) => bit(&module, output_net, *index),
             None => scalar(&module, output_net),
         };
-        assert_eq!(*found, expected, "output of {connection:?}");
+        assert_eq!(*found, [expected], "output of {connection:?}");
         assert_eq!(
             *gate,
             if output.is_none() {
@@ -410,10 +447,10 @@ fn continuous_assignments_extend_narrow_operands_with_zeros_and_cut_wide_results
     let zero = BitExpr::Const(false);
     let found = assignments(&module);
     let mut expected = Vec::new();
-    // `a & b` is two bits wide: a is extended with a zero above its bit, and
-    // the result is extended with zeros above that.
+    // Both operands of `a & b` take the four bits of `y`: each is extended
+    // with zeros above its own bits, and the operator is applied there too.
     for i in [3, 2] {
-        expected.push((bit(&module, "y", i), zero.clone()));
+        expected.push((bit(&module, "y", i), and(zero.clone(), zero.clone())));
     }
     expected.push((bit(&module, "y", 1), and(zero.clone(), net(b1))));
     expected.push((bit(&module, "y", 0), and(net(a), net(b0))));
@@ -753,6 +790,262 @@ fn ansi_headers_declare_outputs_before_inputs() {
 }
 
 #[test]
+fn operands_take_the_width_of_their_context_before_an_operator_applies() {
+    let module = module(
+        &source(&[
+            "module t (",
+            "  input a, input [1:0] b, input [3:0] x,",
+            "  output [3:0] y_not, output [3:0] y_xnor, output [3:0] y_or,",
+            "  output [3:0] y_nested, output [3:0] y_group, output [1:0] y_cut,",
+            "  output [3:0] y_slice, output [3:0] y_one",
+            ");",
+            "  assign y_not = ~a;",
+            "  assign y_xnor = a ^~ 1'b0;",
+            "  assign y_or = (~a) | 1'b0;",
+            "  assign y_nested = ~(a & b) ^ ~x;",
+            "  assign y_group = ~(~a | b) & x;",
+            "  assign y_cut = ~x;",
+            "  assign y_slice[2:1] = ~a;",
+            "  assign y_slice[3] = ~b;",
+            "  assign y_slice[0] = ~x ^ a;",
+            "  assign y_one = ~1'b1;",
+            "endmodule",
+        ]),
+        "t",
+    );
+
+    // The complement reaches the bits above its operand: the operand is
+    // extended with zeros first, and the operator is applied to every bit.
+    let (a, zero) = (scalar(&module, "a"), BitExpr::Const(false));
+    assert_eq!(
+        assignments(&module)[..4],
+        [
+            (bit(&module, "y_not", 3), not(zero.clone())),
+            (bit(&module, "y_not", 2), not(zero.clone())),
+            (bit(&module, "y_not", 1), not(zero.clone())),
+            (bit(&module, "y_not", 0), not(net(a))),
+        ]
+    );
+
+    let whole = |name: &str| module.net(name).unwrap().bits().collect::<Vec<_>>();
+    let slice = |left: i32, right: i32| indices(&module, "y_slice", left, right);
+    for (a, b, x) in (0..2).flat_map(|a| (0..4).flat_map(move |b| (0..16).map(move |x| (a, b, x))))
+    {
+        let inputs = [
+            ones(&module, "a", a),
+            ones(&module, "b", b),
+            ones(&module, "x", x),
+        ]
+        .concat();
+        // Each expected number is the expression over operands of the width
+        // of its context, kept to the bits of the target.
+        let cases = [
+            ("y_not", whole("y_not"), !a & 0xf),
+            ("y_xnor", whole("y_xnor"), !a & 0xf),
+            ("y_or", whole("y_or"), !a & 0xf),
+            ("y_nested", whole("y_nested"), (!(a & b) ^ !x) & 0xf),
+            ("y_group", whole("y_group"), !(!a | b) & x & 0xf),
+            ("y_cut", whole("y_cut"), !x & 0x3),
+            ("y_slice[2:1]", slice(2, 1), !a & 0x3),
+            ("y_slice[3]", slice(3, 3), !b & 0x1),
+            ("y_slice[0]", slice(0, 0), (!x ^ a) & 0x1),
+            ("y_one", whole("y_one"), !1 & 0xf),
+        ];
+        for (name, targets, expected) in cases {
+            assert_eq!(
+                driven(&module, &targets, &inputs),
+                expected,
+                "{name} with a={a} b={b:#04b} x={x:#06b}"
+            );
+        }
+    }
+    // The values an event-driven simulator settles on for a = 0 and a = 1.
+    assert_eq!(driven(&module, &whole("y_not"), &[]), 0b1111);
+    assert_eq!(driven(&module, &whole("y_not"), &[a]), 0b1110);
+    assert_eq!(driven(&module, &whole("y_xnor"), &[]), 0b1111);
+    assert_eq!(driven(&module, &whole("y_or"), &[]), 0b1111);
+    assert_eq!(driven(&module, &whole("y_one"), &[]), 0b1110);
+}
+
+#[test]
+fn adjacent_operators_are_separate_tokens() {
+    let module = module(
+        &source(&[
+            "module t (input a, input b, output [9:0] y);",
+            "  assign y[0]=~a;",
+            "  assign y[1] = a&~a;",
+            "  assign y[2]=/*invert*/~a;",
+            "  assign y[3]=a^~b;",
+            "  assign y[4]=a~^b;",
+            "  assign y[5]=a|~b;",
+            "  assign y[6]=a^~~b;",
+            "  assign y[7]=~(~a);",
+            "  assign y[8]=a&~b|~a&b;",
+            "  assign y[9]=a//|b",
+            "    ^b;",
+            "endmodule",
+        ]),
+        "t",
+    );
+    let (a, b) = (scalar(&module, "a"), scalar(&module, "b"));
+    let expected = [
+        not(net(a)),
+        and(net(a), not(net(a))),
+        not(net(a)),
+        not(xor(net(a), net(b))),
+        not(xor(net(a), net(b))),
+        or(net(a), not(net(b))),
+        // The longest operator is taken first: `^~`, then `~`.
+        not(xor(net(a), not(net(b)))),
+        not(not(net(a))),
+        or(and(net(a), not(net(b))), and(not(net(a)), net(b))),
+        xor(net(a), net(b)),
+    ];
+    let found = assignments(&module);
+    assert_eq!(found.len(), expected.len());
+    for (index, ((target, function), expected)) in found.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            *target,
+            bit(&module, "y", index as i32),
+            "y[{index}] target"
+        );
+        assert_eq!(function, expected, "y[{index}]");
+    }
+}
+
+#[test]
+fn plain_headers_join_the_direction_and_the_net_type_of_a_port() {
+    // A port declared in two parts, as a netlist writer emits them: its
+    // direction and its net type, in either order.
+    let module = module(
+        &source(&[
+            "module t (a, b, y, z);",
+            "  input a;",
+            "  wire a;",
+            "  wire [3:0] b;",
+            "  wire w;",
+            "  input [3:0] b;",
+            "  output [3:0] y;",
+            "  wire [3:0] y;",
+            "  output z;",
+            "  wire z;",
+            "  assign w = a;",
+            "  assign y = b;",
+            "  assign z = w;",
+            "endmodule",
+        ]),
+        "t",
+    );
+    assert_eq!(
+        ports(&module),
+        [
+            ("a", Direction::Input, None),
+            ("b", Direction::Input, Some((3, 0))),
+            ("y", Direction::Output, Some((3, 0))),
+            ("z", Direction::Output, None),
+        ]
+    );
+    // One net for each name, in the place and with the bits of its first
+    // declaration.
+    assert_eq!(names(module.nets().iter()), ["a", "b", "w", "y", "z"]);
+    assert_eq!(module.bit_count(), 11);
+    assert_eq!(scalar(&module, "a").index(), 0);
+    assert_eq!(
+        module
+            .net("b")
+            .unwrap()
+            .bits()
+            .map(Bit::index)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(module.net("b").unwrap().direction(), Some(Direction::Input));
+    assert_eq!(module.net("w").unwrap().direction(), None);
+    assert_eq!(scalar(&module, "w").index(), 5);
+    assert_eq!(module.net("y").unwrap().bit(3).map(Bit::index), Some(6));
+    assert_eq!(scalar(&module, "z").index(), 10);
+    assert_eq!(names(module.inputs()), ["a", "b"]);
+    assert_eq!(names(module.outputs()), ["y", "z"]);
+
+    let mut expected = vec![(scalar(&module, "w"), net(scalar(&module, "a")))];
+    for i in (0..4).rev() {
+        expected.push((bit(&module, "y", i), net(bit(&module, "b", i))));
+    }
+    expected.push((scalar(&module, "z"), net(scalar(&module, "w"))));
+    assert_eq!(assignments(&module), expected);
+}
+
+#[test]
+fn buf_and_not_drive_every_terminal_but_the_last() {
+    let module = module(
+        &source(&[
+            "module t (input a, input [1:0] d, output y, output z, output [2:0] v, output w);",
+            "  buf g (y, z, a);",
+            "  not h (v[2], v[0], v[1], d[1]);",
+            "  buf (w, d[0]);",
+            "endmodule",
+        ]),
+        "t",
+    );
+    let cases: [(Option<&str>, Gate, Vec<Bit>, Bit); 3] = [
+        (
+            Some("g"),
+            Gate::Buf,
+            vec![scalar(&module, "y"), scalar(&module, "z")],
+            scalar(&module, "a"),
+        ),
+        (
+            Some("h"),
+            Gate::Not,
+            vec![
+                bit(&module, "v", 2),
+                bit(&module, "v", 0),
+                bit(&module, "v", 1),
+            ],
+            bit(&module, "d", 1),
+        ),
+        (
+            None,
+            Gate::Buf,
+            vec![scalar(&module, "w")],
+            bit(&module, "d", 0),
+        ),
+    ];
+    assert_eq!(module.connections().len(), cases.len());
+    for (connection, (name, gate, outputs, input)) in module.connections().iter().zip(cases) {
+        assert_eq!(
+            *connection,
+            Connection::Gate {
+                name: name.map(str::to_owned),
+                gate,
+                outputs,
+                inputs: vec![input],
+            }
+        );
+    }
+}
+
+#[test]
+fn names_that_are_not_reserved_words_are_kept() {
+    // Reserved words are lower case, and a name may hold one.
+    let module = module(
+        &source(&[
+            "module Module (input AND, output wire_1);",
+            "  wire Wire, andy, cell_1, endmodule_;",
+            "  buf Buf (Wire, AND);",
+            "  INV Not (.Input(Wire), .output_(wire_1));",
+            "endmodule",
+        ]),
+        "Module",
+    );
+    assert_eq!(
+        names(module.nets().iter()),
+        ["AND", "wire_1", "Wire", "andy", "cell_1", "endmodule_"]
+    );
+    assert_eq!(module.connections().len(), 2);
+}
+
+#[test]
 fn diagnostics_are_deterministic() {
     let header = "module t (input a, output y);";
     let cases: Vec<(Vec<&str>, usize, &str)> = vec![
@@ -1011,18 +1304,20 @@ fn diagnostics_are_deterministic() {
             "a gate terminal must be one bit",
         ),
         (
-            vec![
-                "module t (input a, output y, output z);",
-                "  buf (y, z, a);",
-                "endmodule",
-            ],
+            vec![header, "  buf (y);", "endmodule"],
             2,
-            "a `buf` instance has one output and one input",
+            "a `buf` instance has at least one output and one input",
         ),
         (
-            vec!["module t (input a, output y);", "  not (y);", "endmodule"],
+            vec![header, "  not (y);", "endmodule"],
             2,
-            "a `not` instance has one output and one input",
+            "a `not` instance has at least one output and one input",
+        ),
+        (
+            // Every terminal of a `buf` but the last is an output.
+            vec![header, "  buf (y, a, a);", "endmodule"],
+            2,
+            "the input `a` cannot be driven",
         ),
         (
             vec![header, "  xor (y);", "endmodule"],
@@ -1209,6 +1504,301 @@ fn diagnostics_are_deterministic() {
             vec![header, "  wire 'b0;", "endmodule"],
             2,
             "unexpected character U+0027",
+        ),
+        // Operators are scanned one at a time, and each keeps its meaning.
+        (
+            vec![header, "  assign y = a ~& a;", "endmodule"],
+            2,
+            "the operator `~&` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = ~|a;", "endmodule"],
+            2,
+            "the operator `~|` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = a===a;", "endmodule"],
+            2,
+            "the operator `===` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = a<<<a;", "endmodule"],
+            2,
+            "the operator `<<<` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = a&-a;", "endmodule"],
+            2,
+            "the operator `-` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = a&&~a;", "endmodule"],
+            2,
+            "the operator `&&` is not supported in a continuous assignment",
+        ),
+        (
+            vec![header, "  assign y = ~~a;", "endmodule"],
+            2,
+            "a `~` directly after `~` needs parentheses",
+        ),
+        (
+            vec![header, "  assign y = a & ~ ~a;", "endmodule"],
+            2,
+            "a `~` directly after `~` needs parentheses",
+        ),
+        // A port of a plain header is declared once in each part.
+        (
+            vec![
+                "module t (a, y);",
+                "  input a;",
+                "  wire a;",
+                "  wire a;",
+                "endmodule",
+            ],
+            4,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec!["module t (a, y);", "  input a;", "  input a;", "endmodule"],
+            3,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec!["module t (a, y);", "  input a;", "  output a;", "endmodule"],
+            3,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  input wire a;",
+                "  wire a;",
+                "endmodule",
+            ],
+            3,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  wire a;",
+                "  input wire a;",
+                "endmodule",
+            ],
+            3,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  wire a;",
+                "  input a;",
+                "  input a;",
+                "endmodule",
+            ],
+            4,
+            "the net `a` is declared twice",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  input [3:0] a;",
+                "  wire a;",
+                "endmodule",
+            ],
+            3,
+            "the declarations of the port `a` disagree: [3:0] and a scalar",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  input a;",
+                "  wire [3:0] a;",
+                "endmodule",
+            ],
+            3,
+            "the declarations of the port `a` disagree: a scalar and [3:0]",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  output [3:0] y;",
+                "  wire [0:3] y;",
+                "endmodule",
+            ],
+            3,
+            "the declarations of the port `y` disagree: [3:0] and [0:3]",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  wire [7:0] a;",
+                "  input [3:0] a;",
+                "endmodule",
+            ],
+            3,
+            "the declarations of the port `a` disagree: [7:0] and [3:0]",
+        ),
+        (
+            vec!["module t (a, y);", "  wire w;", "  input w;", "endmodule"],
+            3,
+            "the port `w` is not in the port list",
+        ),
+        (
+            // A net driven before it is declared an input.
+            vec![
+                "module t (a, y);",
+                "  output y;",
+                "  wire a;",
+                "  assign a = y;",
+                "  input a;",
+                "endmodule",
+            ],
+            4,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  output y;",
+                "  wire [1:0] a;",
+                "  not (a[0], y);",
+                "  buf (a[1], y);",
+                "  input [1:0] a;",
+                "endmodule",
+            ],
+            4,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  input a;",
+                "  wire a;",
+                "  output y;",
+                "  assign a = y;",
+                "endmodule",
+            ],
+            5,
+            "the input `a` cannot be driven",
+        ),
+        // Nets and instances share the names of a module.
+        (
+            vec![header, "  wire n;", "  buf n (y, a);", "endmodule"],
+            3,
+            "the instance `n` is already declared as a net",
+        ),
+        (
+            vec![header, "  buf n (y, a);", "  wire n;", "endmodule"],
+            3,
+            "the net `n` is already declared as an instance",
+        ),
+        (
+            vec![header, "  INV y (.A(a), .Y(y));", "endmodule"],
+            2,
+            "the instance `y` is already declared as a net",
+        ),
+        (
+            vec![
+                header,
+                "  INV u (.A(a), .Y(y));",
+                "  wire w, u;",
+                "endmodule",
+            ],
+            3,
+            "the net `u` is already declared as an instance",
+        ),
+        (
+            vec![header, "  and a (y, a);", "endmodule"],
+            2,
+            "the instance `a` is already declared as a net",
+        ),
+        (
+            vec![
+                "module t (a, y, u);",
+                "  input a;",
+                "  output y;",
+                "  INV u (.A(a), .Y(y));",
+                "  output u;",
+                "endmodule",
+            ],
+            5,
+            "the net `u` is already declared as an instance",
+        ),
+        // A reserved word names nothing, and a net type is written once.
+        (
+            vec![
+                "module t (input a, output and);",
+                "  assign and = a;",
+                "endmodule",
+            ],
+            1,
+            "the reserved word `and` cannot be used as a name",
+        ),
+        (
+            vec!["module t ();", "  wire wire w;", "endmodule"],
+            2,
+            "the reserved word `wire` cannot be used as a name",
+        ),
+        (
+            vec!["module t (input wire wire a);", "endmodule"],
+            1,
+            "the reserved word `wire` cannot be used as a name",
+        ),
+        (
+            vec!["module t (a, y);", "  output wire wire y;", "endmodule"],
+            2,
+            "the reserved word `wire` cannot be used as a name",
+        ),
+        (
+            vec!["module reg (input a);", "endmodule"],
+            1,
+            "the reserved word `reg` cannot be used as a name",
+        ),
+        (
+            vec!["module t (a, output);", "endmodule"],
+            1,
+            "the reserved word `output` cannot be used as a name",
+        ),
+        (
+            vec![header, "  wire w, for;", "endmodule"],
+            2,
+            "the reserved word `for` cannot be used as a name",
+        ),
+        (
+            vec![header, "  buf wire (y, a);", "endmodule"],
+            2,
+            "the reserved word `wire` cannot be used as a name",
+        ),
+        (
+            vec![header, "  INV table (.A(a), .Y(y));", "endmodule"],
+            2,
+            "the reserved word `table` cannot be used as a name",
+        ),
+        (
+            vec![header, "  INV u (.and(a), .Y(y));", "endmodule"],
+            2,
+            "the reserved word `and` cannot be used as a name",
+        ),
+        (
+            vec![header, "  assign y = or;", "endmodule"],
+            2,
+            "the reserved word `or` cannot be used as a name",
+        ),
+        (
+            vec![header, "  xor (y, a, uwire);", "endmodule"],
+            2,
+            "the reserved word `uwire` cannot be used as a name",
+        ),
+        (
+            vec![header, "  default u (.A(a), .Y(y));", "endmodule"],
+            2,
+            "`default` is not part of a structural netlist",
+        ),
+        (
+            vec![header, "  module u (.A(a), .Y(y));", "endmodule"],
+            2,
+            "`module` is not part of a structural netlist",
         ),
     ];
     for (lines, line, message) in cases {

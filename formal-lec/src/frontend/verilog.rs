@@ -18,12 +18,24 @@
 //! Every bit of a module is one [`Bit`]. Bits are numbered per module: each
 //! net takes the next bits in declaration order, from its left range bound
 //! to its right, so a scalar is one bit and `wire [7:0] w` takes `w[7]`
-//! first and `w[0]` last. Every reference in the module body is checked
-//! against the declarations before a [`Design`] is returned: a net that is
-//! not declared, a bit or slice outside its net's range, a slice that runs
-//! against the declared direction, a select on a scalar, a duplicate net or
-//! pin, a driven input and every construct outside the grammar above are
-//! reported at their line, and nothing is returned.
+//! first and `w[0]` last. A port of a plain port list may be declared in
+//! two parts, its direction (`input a;`) and its net type (`wire a;`), in
+//! either order and with the same range: the two name one net, which keeps
+//! the bits of the first.
+//!
+//! A continuous assignment is resolved bit by bit at the width of its
+//! context: every operand is extended with zeros to the wider of the two
+//! sides before an operator is applied to it, so `~a` drives ones into the
+//! bits of a target that is wider than `a`, and the bits of the right side
+//! above the target are cut.
+//!
+//! Every reference in the module body is checked against the declarations
+//! before a [`Design`] is returned: a net that is not declared, a bit or
+//! slice outside its net's range, a slice that runs against the declared
+//! direction, a select on a scalar, a duplicate net or pin, a net and an
+//! instance that share a name, a reserved word used as a name, a driven
+//! input and every construct outside the grammar above are reported at
+//! their line, and nothing is returned.
 //!
 //! ```
 //! use formal_lec::frontend::verilog::{Connection, Design, Gate};
@@ -201,9 +213,10 @@ impl Gate {
         })
     }
 
-    /// Whether the first terminal is the output and the rest the inputs;
-    /// `not` and `buf` take one input after their single output instead.
-    fn output_first(self) -> bool {
+    /// Whether the gate combines inputs: its first terminal is its output
+    /// and the rest its inputs. `not` and `buf` instead drive every terminal
+    /// but the last from the last one, their single input.
+    fn combines_inputs(self) -> bool {
         !matches!(self, Gate::Not | Gate::Buf)
     }
 }
@@ -212,7 +225,8 @@ impl Gate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BitExpr {
     /// The constant `1'b0` or `1'b1`, or a bit beyond the width of an
-    /// operand, which a continuous assignment extends with zeros.
+    /// operand, which a continuous assignment extends with zeros before it
+    /// applies an operator.
     Const(bool),
     /// A bit of a net.
     Net(Bit),
@@ -243,13 +257,18 @@ pub struct PinConnection {
 /// One statement in the body of a module that joins bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
-    /// An instance of a built-in gate primitive. `inputs` keeps the
-    /// terminals in source order after the output.
+    /// An instance of a built-in gate primitive, its terminals in source
+    /// order.
     Gate {
         /// The instance name, when the instance has one.
         name: Option<String>,
         gate: Gate,
-        output: Bit,
+        /// The terminals the gate drives: the first terminal of a gate that
+        /// combines its inputs, and every terminal but the last of a `not`
+        /// or a `buf`, which drives one or more outputs alike.
+        outputs: Vec<Bit>,
+        /// The terminals the gate reads: one or more after the output, and
+        /// the last terminal alone for a `not` or a `buf`.
         inputs: Vec<Bit>,
     },
     /// An instance of a named cell, its pins bound by name.
@@ -282,7 +301,8 @@ impl Module {
     }
 
     /// Every net in declaration order: the ports of an ANSI header first,
-    /// then each declaration of the body.
+    /// then each declaration of the body. A port declared in two parts
+    /// stands where its first part does.
     pub fn nets(&self) -> &[Net] {
         &self.nets
     }
@@ -451,6 +471,147 @@ const BEHAVIORAL: &[&str] = &[
     "endconfig",
 ];
 
+/// Whether `word` is a reserved word of the language (IEEE Std 1364-2005,
+/// Annex B), which names no module, port, net, instance, pin or cell type.
+fn is_reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "always"
+            | "and"
+            | "assign"
+            | "automatic"
+            | "begin"
+            | "buf"
+            | "bufif0"
+            | "bufif1"
+            | "case"
+            | "casex"
+            | "casez"
+            | "cell"
+            | "cmos"
+            | "config"
+            | "deassign"
+            | "default"
+            | "defparam"
+            | "design"
+            | "disable"
+            | "edge"
+            | "else"
+            | "end"
+            | "endcase"
+            | "endconfig"
+            | "endfunction"
+            | "endgenerate"
+            | "endmodule"
+            | "endprimitive"
+            | "endspecify"
+            | "endtable"
+            | "endtask"
+            | "event"
+            | "for"
+            | "force"
+            | "forever"
+            | "fork"
+            | "function"
+            | "generate"
+            | "genvar"
+            | "highz0"
+            | "highz1"
+            | "if"
+            | "ifnone"
+            | "incdir"
+            | "include"
+            | "initial"
+            | "inout"
+            | "input"
+            | "instance"
+            | "integer"
+            | "join"
+            | "large"
+            | "liblist"
+            | "library"
+            | "localparam"
+            | "macromodule"
+            | "medium"
+            | "module"
+            | "nand"
+            | "negedge"
+            | "nmos"
+            | "nor"
+            | "noshowcancelled"
+            | "not"
+            | "notif0"
+            | "notif1"
+            | "or"
+            | "output"
+            | "parameter"
+            | "pmos"
+            | "posedge"
+            | "primitive"
+            | "pull0"
+            | "pull1"
+            | "pulldown"
+            | "pullup"
+            | "pulsestyle_ondetect"
+            | "pulsestyle_onevent"
+            | "rcmos"
+            | "real"
+            | "realtime"
+            | "reg"
+            | "release"
+            | "repeat"
+            | "rnmos"
+            | "rpmos"
+            | "rtran"
+            | "rtranif0"
+            | "rtranif1"
+            | "scalared"
+            | "showcancelled"
+            | "signed"
+            | "small"
+            | "specify"
+            | "specparam"
+            | "strong0"
+            | "strong1"
+            | "supply0"
+            | "supply1"
+            | "table"
+            | "task"
+            | "time"
+            | "tran"
+            | "tranif0"
+            | "tranif1"
+            | "tri"
+            | "tri0"
+            | "tri1"
+            | "triand"
+            | "trior"
+            | "trireg"
+            | "unsigned"
+            | "use"
+            | "uwire"
+            | "vectored"
+            | "wait"
+            | "wand"
+            | "weak0"
+            | "weak1"
+            | "while"
+            | "wire"
+            | "wor"
+            | "xnor"
+            | "xor"
+    )
+}
+
+/// The operators of an expression (IEEE Std 1364-2005, 5.1) and the `=` of
+/// an assignment, the longer ones first: the scanner takes the longest
+/// operator that starts at a position and stops there, so `=~` is `=` and
+/// `~`, and `&~` is `&` and `~`.
+const OPERATORS: &[&str] = &[
+    "===", "!==", "<<<", ">>>", "==", "!=", "&&", "||", "**", "<=", ">=", "<<", ">>", "^~", "~^",
+    "~&", "~|", "~", "!", "&", "|", "^", "=", "<", ">", "+", "-", "*", "/", "%", "?",
+];
+
 fn error(line: usize, message: impl Into<String>) -> VerilogError {
     VerilogError {
         line,
@@ -528,23 +689,12 @@ fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
-fn is_operator(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'~' | b'!'
-            | b'&'
-            | b'|'
-            | b'^'
-            | b'='
-            | b'<'
-            | b'>'
-            | b'+'
-            | b'-'
-            | b'*'
-            | b'/'
-            | b'%'
-            | b'?'
-    )
+/// The longest operator that `bytes` starts with.
+fn operator(bytes: &[u8]) -> Option<&'static str> {
+    OPERATORS
+        .iter()
+        .copied()
+        .find(|operator| bytes.starts_with(operator.as_bytes()))
 }
 
 fn is_base(byte: u8) -> bool {
@@ -617,13 +767,6 @@ impl<'a> Lexer<'a> {
                     return Ok(self.token(TokenKind::Ident, start));
                 }
                 Some(&byte) if byte.is_ascii_digit() => return Ok(self.number()),
-                Some(&byte) if is_operator(byte) => {
-                    let start = self.pos;
-                    while matches!(self.bytes.get(self.pos), Some(&byte) if is_operator(byte)) {
-                        self.pos += 1;
-                    }
-                    return Ok(self.token(TokenKind::Op, start));
-                }
                 Some(&byte) if is_punctuation(byte) => {
                     let start = self.pos;
                     self.pos += 1;
@@ -636,6 +779,13 @@ impl<'a> Lexer<'a> {
                     return Err(error(self.line, "a compiler directive is not supported"))
                 }
                 Some(_) => {
+                    // One operator at a time: what follows it is scanned on
+                    // its own, be it another operator or a comment.
+                    if let Some(operator) = operator(&self.bytes[self.pos..]) {
+                        let start = self.pos;
+                        self.pos += operator.len();
+                        return Ok(self.token(TokenKind::Op, start));
+                    }
                     let character = self.text[self.pos..].chars().next().unwrap_or_default();
                     return Err(error(
                         self.line,
@@ -675,87 +825,51 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// One operand bit of an expression under construction.
-#[derive(Clone)]
-enum Operand {
+/// A continuous-assignment expression as written, before the width of its
+/// context is applied to it.
+enum Expr {
     Const(bool),
-    Net(Bit),
-    Expr(BitExpr),
+    /// A net reference: its bits from the most significant end.
+    Net(Vec<Bit>),
+    Not(Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Xor(Box<Expr>, Box<Expr>),
 }
 
-impl From<Operand> for BitExpr {
-    fn from(operand: Operand) -> Self {
-        match operand {
-            Operand::Const(value) => BitExpr::Const(value),
-            Operand::Net(bit) => BitExpr::Net(bit),
-            Operand::Expr(expr) => expr,
+impl Expr {
+    /// The function of the bit `from_right` bits from the least significant
+    /// end of the expression in its context.
+    ///
+    /// The operands of a bitwise operator take the width of their context,
+    /// the wider side of the assignment, before the operator is applied
+    /// (IEEE Std 1364-2005, 5.4 and 5.5): a net or a constant is unsigned,
+    /// so it reads as zero above its own width, and an operator is applied
+    /// at every bit of the context, the ones above its operands included.
+    fn bit(&self, from_right: usize) -> BitExpr {
+        let bit = |operand: &Expr| Box::new(operand.bit(from_right));
+        match self {
+            Expr::Const(value) => BitExpr::Const(*value && from_right == 0),
+            Expr::Net(bits) => bits
+                .len()
+                .checked_sub(1 + from_right)
+                .map_or(BitExpr::Const(false), |position| {
+                    BitExpr::Net(bits[position])
+                }),
+            Expr::Not(operand) => BitExpr::Not(bit(operand)),
+            Expr::And(left, right) => BitExpr::And(bit(left), bit(right)),
+            Expr::Or(left, right) => BitExpr::Or(bit(left), bit(right)),
+            Expr::Xor(left, right) => BitExpr::Xor(bit(left), bit(right)),
         }
     }
 }
 
-impl From<BitExpr> for Operand {
-    fn from(expr: BitExpr) -> Self {
-        match expr {
-            BitExpr::Const(value) => Operand::Const(value),
-            BitExpr::Net(bit) => Operand::Net(bit),
-            other => Operand::Expr(other),
-        }
-    }
-}
-
-/// The operand bits of an expression, from its most significant end.
-struct Value(Vec<Operand>);
-
-impl Value {
-    /// The operand bit `from_right` bits from the least significant end, zero
-    /// beyond the expression's width as a continuous assignment extends an
-    /// operand.
-    fn at(&self, from_right: usize) -> Operand {
-        self.0
-            .len()
-            .checked_sub(1 + from_right)
-            .and_then(|position| self.0.get(position).cloned())
-            .unwrap_or(Operand::Const(false))
-    }
-
-    fn unary(self, wrap: impl Fn(BitExpr) -> BitExpr) -> Self {
-        Value(
-            self.0
-                .into_iter()
-                .map(|operand| Operand::Expr(wrap(operand.into())))
-                .collect(),
-        )
-    }
-
-    /// Applies a bitwise operator operand bit by operand bit, aligned at the
-    /// least significant end of the wider one.
-    fn binary(self, right: Self, wrap: impl Fn(BitExpr, BitExpr) -> BitExpr) -> Self {
-        let width = self.0.len().max(right.0.len());
-        Value(
-            (0..width)
-                .map(|position| {
-                    let from_right = width - 1 - position;
-                    Operand::Expr(wrap(
-                        self.at(from_right).into(),
-                        right.at(from_right).into(),
-                    ))
-                })
-                .collect(),
-        )
-    }
-
-    /// Fits the expression to `width` bits: extended with zeros at its most
-    /// significant end when narrower, cut there when wider.
-    fn resize(self, width: usize) -> Vec<BitExpr> {
-        let kept = &self.0[self.0.len().saturating_sub(width)..];
-        let padding = vec![Operand::Const(false); width.saturating_sub(self.0.len())];
-        padding
-            .iter()
-            .chain(kept)
-            .cloned()
-            .map(BitExpr::from)
-            .collect()
-    }
+/// How a range reads in a diagnostic.
+fn describe(range: Option<Range>) -> String {
+    range.map_or_else(
+        || "a scalar".to_owned(),
+        |range| format!("[{}:{}]", range.msb(), range.lsb()),
+    )
 }
 
 struct ModuleBuilder<'a> {
@@ -763,6 +877,14 @@ struct ModuleBuilder<'a> {
     /// Whether the ports were declared in the module header.
     ansi: bool,
     nets: Vec<Net>,
+    /// For every net, whether its declaration is complete: it names the net
+    /// type, or stands in an ANSI header. Only a port of a plain header is
+    /// declared without one, and a `wire` declaration may then complete it.
+    typed: Vec<bool>,
+    /// Under a plain header, the line of the first connection that drives
+    /// each net declared without a direction so far: a later `input`
+    /// declaration of the same net contradicts it.
+    driven: BTreeMap<u32, usize>,
     index: BTreeMap<&'a str, u32>,
     /// The ports of a plain header: name and line, in port-list order.
     header: Vec<(&'a str, usize)>,
@@ -778,6 +900,8 @@ impl<'a> ModuleBuilder<'a> {
             name: name.to_owned(),
             ansi,
             nets: Vec::new(),
+            typed: Vec::new(),
+            driven: BTreeMap::new(),
             index: BTreeMap::new(),
             header: Vec::new(),
             ports: Vec::new(),
@@ -791,8 +915,15 @@ impl<'a> ModuleBuilder<'a> {
         self.index.get(name).map(|&net| &self.nets[net as usize])
     }
 
-    /// Records the name of an instance, which is unique within a module.
+    /// Records the name of an instance, which no other instance and no net
+    /// of the module has: the two share the name space of the module.
     fn instance(&mut self, name: &str, line: usize) -> Result<(), VerilogError> {
+        if self.index.contains_key(name) {
+            return Err(error(
+                line,
+                format!("the instance `{name}` is already declared as a net"),
+            ));
+        }
         if !self.instances.insert(name.to_owned()) {
             return Err(error(
                 line,
@@ -802,20 +933,30 @@ impl<'a> ModuleBuilder<'a> {
         Ok(())
     }
 
-    fn net_of(&self, bit: Bit) -> &Net {
-        &self.nets[self.nets.partition_point(|net| net.first <= bit.index()) - 1]
+    /// The position in `nets` of the net that holds `bit`.
+    fn net_index(&self, bit: Bit) -> usize {
+        self.nets.partition_point(|net| net.first <= bit.index()) - 1
     }
 
-    /// Declares a net; a port also joins the port list.
+    /// Declares a net, or joins the declaration to an earlier one of the
+    /// same name. `typed` tells whether the declaration is complete, as the
+    /// field of that name records.
     fn declare(
         &mut self,
         name: &'a str,
         range: Option<Range>,
         direction: Option<Direction>,
+        typed: bool,
         line: usize,
     ) -> Result<(), VerilogError> {
-        if self.index.contains_key(name) {
-            return Err(error(line, format!("the net `{name}` is declared twice")));
+        if let Some(&net) = self.index.get(name) {
+            return self.redeclare(net as usize, range, direction, typed, line);
+        }
+        if self.instances.contains(name) {
+            return Err(error(
+                line,
+                format!("the net `{name}` is already declared as an instance"),
+            ));
         }
         let first = self.bits;
         self.bits = self
@@ -831,8 +972,50 @@ impl<'a> ModuleBuilder<'a> {
             range,
             first,
         });
+        self.typed.push(typed);
         let net = u32::try_from(self.nets.len() - 1).expect("a net index fits in u32");
         self.index.insert(name, net);
+        Ok(())
+    }
+
+    /// Joins a second declaration of a net to its first. The direction of a
+    /// port and its net type may be declared apart, in either order
+    /// (`input a;` and `wire a;`), and then name one net, which keeps its
+    /// place and its bits; the two ranges are identical. A second direction
+    /// or a second net type declares the net twice.
+    fn redeclare(
+        &mut self,
+        net: usize,
+        range: Option<Range>,
+        direction: Option<Direction>,
+        typed: bool,
+        line: usize,
+    ) -> Result<(), VerilogError> {
+        let declared = &self.nets[net];
+        let name = declared.name();
+        if (direction.is_some() && declared.direction.is_some()) || (typed && self.typed[net]) {
+            return Err(error(line, format!("the net `{name}` is declared twice")));
+        }
+        if declared.range != range {
+            return Err(error(
+                line,
+                format!(
+                    "the declarations of the port `{name}` disagree: {} and {}",
+                    describe(declared.range),
+                    describe(range)
+                ),
+            ));
+        }
+        if direction == Some(Direction::Input) {
+            if let Some(&driver) = self.driven.get(&(net as u32)) {
+                return Err(error(
+                    driver,
+                    format!("the input `{name}` cannot be driven"),
+                ));
+            }
+        }
+        self.nets[net].direction = self.nets[net].direction.or(direction);
+        self.typed[net] |= typed;
         Ok(())
     }
 
@@ -857,17 +1040,30 @@ impl<'a> ModuleBuilder<'a> {
         Ok(())
     }
 
-    /// Reports an input among the bits a connection would drive.
-    fn check_drivable(&self, bits: &[Bit], line: usize) -> Result<(), VerilogError> {
-        if let Some(net) = bits
-            .iter()
-            .map(|&bit| self.net_of(bit))
-            .find(|net| net.direction == Some(Direction::Input))
-        {
-            return Err(error(
-                line,
-                format!("the input `{}` cannot be driven", net.name()),
-            ));
+    /// Reports an input among the bits a connection would drive, and notes
+    /// the nets it drives that may yet be declared an input.
+    fn check_drivable(&mut self, bits: &[Bit], line: usize) -> Result<(), VerilogError> {
+        let mut last = None;
+        for &bit in bits {
+            let net = self.net_index(bit);
+            if last == Some(net) {
+                continue;
+            }
+            last = Some(net);
+            match self.nets[net].direction {
+                Some(Direction::Input) => {
+                    return Err(error(
+                        line,
+                        format!("the input `{}` cannot be driven", self.nets[net].name()),
+                    ));
+                }
+                // Only a plain header leaves a direction to a later
+                // declaration.
+                None if !self.ansi => {
+                    self.driven.entry(net as u32).or_insert(line);
+                }
+                Some(Direction::Output) | None => {}
+            }
         }
         Ok(())
     }
@@ -957,10 +1153,17 @@ impl<'a> Parser<'a> {
         self.advance()
     }
 
-    /// Reads the current identifier, or reports `message`.
+    /// Reads the current identifier as a name, or reports `message`. A
+    /// reserved word is not a name.
     fn identifier(&mut self, message: &str) -> Result<&'a str, VerilogError> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error(message));
+        }
+        if is_reserved(self.token.text) {
+            return Err(self.error(format!(
+                "the reserved word `{}` cannot be used as a name",
+                self.token.text
+            )));
         }
         Ok(self.advance()?.text)
     }
@@ -1064,7 +1267,8 @@ impl<'a> Parser<'a> {
             let range = self.range()?;
             loop {
                 let name = self.identifier("expected a port name")?;
-                builder.declare(name, range, Some(direction), line)?;
+                // A port of an ANSI header is completely declared there.
+                builder.declare(name, range, Some(direction), true, line)?;
                 builder.ports.push(builder.index[name]);
                 // A comma followed by a direction starts the next port
                 // declaration; anything else is another name or the end.
@@ -1095,11 +1299,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Consumes the `wire` net type, and rejects every other type.
-    fn net_type(&mut self) -> Result<(), VerilogError> {
-        if self.at_keyword("wire") {
+    /// Consumes the `wire` net type of a port declaration when it is
+    /// written, and tells whether it was; rejects every other type.
+    fn net_type(&mut self) -> Result<bool, VerilogError> {
+        let wire = self.at_keyword("wire");
+        if wire {
             self.advance()?;
-        } else if self.token.kind == TokenKind::Ident && BEHAVIORAL.contains(&self.token.text) {
+        }
+        self.other_type()?;
+        Ok(wire)
+    }
+
+    /// Rejects a net or variable type where the range or the first name of
+    /// a declaration follows: nets are `wire`, written once.
+    fn other_type(&self) -> Result<(), VerilogError> {
+        if self.token.kind == TokenKind::Ident && BEHAVIORAL.contains(&self.token.text) {
             return Err(self.error(format!(
                 "the `{}` type is not supported; nets are `wire`",
                 self.token.text
@@ -1158,7 +1372,7 @@ impl<'a> Parser<'a> {
             keyword if UNSUPPORTED_GATES.contains(&keyword) => {
                 Err(self.error(format!("the `{keyword}` primitive is not supported")))
             }
-            keyword if BEHAVIORAL.contains(&keyword) => {
+            keyword if BEHAVIORAL.contains(&keyword) || is_reserved(keyword) => {
                 Err(self.error(format!("`{keyword}` is not part of a structural netlist")))
             }
             cell => self.cell_instance(builder, cell),
@@ -1168,17 +1382,17 @@ impl<'a> Parser<'a> {
     fn port_declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
         let line = self.token.line;
         let direction = self.direction()?;
-        self.net_type()?;
+        let typed = self.net_type()?;
         let range = self.range()?;
-        self.declaration_names(builder, range, Some(direction), line)
+        self.declaration_names(builder, range, Some(direction), typed, line)
     }
 
     fn wire_declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
         let line = self.token.line;
         self.advance()?;
-        self.net_type()?;
+        self.other_type()?;
         let range = self.range()?;
-        self.declaration_names(builder, range, None, line)
+        self.declaration_names(builder, range, None, true, line)
     }
 
     /// Reads `name, name, ... ;` and declares each name.
@@ -1187,6 +1401,7 @@ impl<'a> Parser<'a> {
         builder: &mut ModuleBuilder<'a>,
         range: Option<Range>,
         direction: Option<Direction>,
+        typed: bool,
         line: usize,
     ) -> Result<(), VerilogError> {
         loop {
@@ -1194,7 +1409,7 @@ impl<'a> Parser<'a> {
             if direction.is_some() {
                 builder.body_port(name, line)?;
             }
-            builder.declare(name, range, direction, line)?;
+            builder.declare(name, range, direction, typed, line)?;
             if !self.eat(",")? {
                 break;
             }
@@ -1273,34 +1488,39 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Reads a continuous Boolean expression and resolves it to `width`
-    /// bits from the most significant end: a wider expression is cut and a
-    /// narrower one extended with zeros, as a continuous assignment does.
+    /// Reads a continuous Boolean expression and resolves it to the `width`
+    /// bits of its target, from the most significant end: every operand is
+    /// extended with zeros to the width of the context before an operator
+    /// is applied to it, and the bits of the expression above the target
+    /// are cut, as a continuous assignment does.
     fn expression(
         &mut self,
         builder: &ModuleBuilder<'a>,
         width: usize,
     ) -> Result<Vec<BitExpr>, VerilogError> {
-        let value = self.or_expr(builder)?;
+        let expr = self.or_expr(builder)?;
         if self.token.kind == TokenKind::Op {
             return Err(self.error(format!(
                 "the operator `{}` is not supported in a continuous assignment",
                 self.token.text
             )));
         }
-        Ok(value.resize(width))
+        Ok((0..width)
+            .rev()
+            .map(|from_right| expr.bit(from_right))
+            .collect())
     }
 
-    fn or_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Value, VerilogError> {
+    fn or_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         let mut left = self.xor_expr(builder)?;
         while self.eat("|")? {
             let right = self.xor_expr(builder)?;
-            left = left.binary(right, |l, r| BitExpr::Or(Box::new(l), Box::new(r)));
+            left = Expr::Or(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    fn xor_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Value, VerilogError> {
+    fn xor_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         let mut left = self.and_expr(builder)?;
         loop {
             let xnor = self.eat("^~")? || self.eat("~^")?;
@@ -1309,45 +1529,46 @@ impl<'a> Parser<'a> {
                 return Ok(left);
             }
             let right = self.and_expr(builder)?;
-            left = left.binary(right, |l, r| {
-                let xor = BitExpr::Xor(Box::new(l), Box::new(r));
-                if xnor {
-                    BitExpr::Not(Box::new(xor))
-                } else {
-                    xor
-                }
-            });
+            left = Expr::Xor(Box::new(left), Box::new(right));
+            if xnor {
+                left = Expr::Not(Box::new(left));
+            }
         }
     }
 
-    fn and_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Value, VerilogError> {
+    fn and_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         let mut left = self.unary_expr(builder)?;
         while self.eat("&")? {
             let right = self.unary_expr(builder)?;
-            left = left.binary(right, |l, r| BitExpr::And(Box::new(l), Box::new(r)));
+            left = Expr::And(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    fn unary_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Value, VerilogError> {
+    /// Reads an operand with an optional `~` before it. The operand of a
+    /// unary operator is a primary (IEEE Std 1364-2005, A.8.3), so a second
+    /// `~` stands in parentheses.
+    fn unary_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         if self.eat("~")? {
-            let operand = self.unary_expr(builder)?;
-            return Ok(operand.unary(|operand| BitExpr::Not(Box::new(operand))));
+            if self.at("~") {
+                return Err(self.error("a `~` directly after `~` needs parentheses"));
+            }
+            return Ok(Expr::Not(Box::new(self.primary(builder)?)));
         }
         self.primary(builder)
     }
 
-    fn primary(&mut self, builder: &ModuleBuilder<'a>) -> Result<Value, VerilogError> {
+    fn primary(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         if self.eat("(")? {
-            let value = self.or_expr(builder)?;
+            let expr = self.or_expr(builder)?;
             self.expect(")")?;
-            return Ok(value);
+            return Ok(expr);
         }
         if self.token.kind == TokenKind::Number {
             let token = self.advance()?;
             return match token.text.to_ascii_uppercase().as_str() {
-                "1'B0" => Ok(Value(vec![Operand::Const(false)])),
-                "1'B1" => Ok(Value(vec![Operand::Const(true)])),
+                "1'B0" => Ok(Expr::Const(false)),
+                "1'B1" => Ok(Expr::Const(true)),
                 _ => Err(error(
                     token.line,
                     format!(
@@ -1358,8 +1579,7 @@ impl<'a> Parser<'a> {
             };
         }
         if self.token.kind == TokenKind::Ident {
-            let bits = self.net_reference(builder)?;
-            return Ok(Value(bits.into_iter().map(Operand::Net).collect()));
+            return Ok(Expr::Net(self.net_reference(builder)?));
         }
         if self.token.kind == TokenKind::Op {
             return Err(self.error(format!(
@@ -1399,29 +1619,38 @@ impl<'a> Parser<'a> {
         }
         self.expect(")")?;
         self.expect(";")?;
-        let (output, inputs) = match terminals.as_slice() {
-            [output, inputs @ ..] if gate.output_first() && !inputs.is_empty() => (*output, inputs),
-            [output, input] if !gate.output_first() => (*output, std::slice::from_ref(input)),
+        // A gate that combines its inputs drives its first terminal from the
+        // rest; a `not` or a `buf` drives every terminal but the last from
+        // the last (IEEE Std 1364-2005, 7.2 and 7.3).
+        let split = if gate.combines_inputs() {
+            terminals.split_at_checked(1)
+        } else {
+            terminals.split_at_checked(terminals.len().saturating_sub(1))
+        };
+        let (outputs, inputs) = match split {
+            Some((outputs, inputs)) if !outputs.is_empty() && !inputs.is_empty() => {
+                (outputs, inputs)
+            }
             _ => {
                 return Err(error(
                     line,
                     format!(
                         "a `{}` instance has {}",
                         gate.name(),
-                        if gate.output_first() {
+                        if gate.combines_inputs() {
                             "an output and at least one input"
                         } else {
-                            "one output and one input"
+                            "at least one output and one input"
                         }
                     ),
                 ))
             }
         };
-        builder.check_drivable(std::slice::from_ref(&output), line)?;
+        builder.check_drivable(outputs, line)?;
         builder.connections.push(Connection::Gate {
             name,
             gate,
-            output,
+            outputs: outputs.to_vec(),
             inputs: inputs.to_vec(),
         });
         Ok(())
