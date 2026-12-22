@@ -332,29 +332,19 @@ impl YosysOracle {
         script: &str,
         diagnostics: &mut Vec<Diagnostics>,
     ) -> Result<ProcessRun, OracleOutcome> {
-        match self.process(run_dir, script) {
-            Ok(run) => {
-                diagnostics.push(run.diagnostics(phase));
-                Ok(run)
-            }
-            Err(error) => {
-                diagnostics.push(Diagnostics::empty(phase));
-                Err(OracleOutcome::Failed {
-                    reason: format!(
-                        "could not run {} for the {} phase: {error}",
-                        self.program.display(),
-                        phase.name()
-                    ),
-                    diagnostics: std::mem::take(diagnostics),
-                })
-            }
-        }
-    }
-
-    fn process(&self, run_dir: &RunDir, script: &str) -> io::Result<ProcessRun> {
         let mut command = Command::new(&self.program);
         command.arg("-s").arg(format!("{script}.ys"));
-        run(&mut command, run_dir, script, self.limits.timeout)
+        invoke_phase(
+            &mut command,
+            run_dir,
+            phase,
+            self.limits.timeout,
+            diagnostics,
+        )
+        .map_err(|reason| OracleOutcome::Failed {
+            reason,
+            diagnostics: std::mem::take(diagnostics),
+        })
     }
 
     fn unknown_timeout(&self, diagnostics: &[Diagnostics], phase: Phase) -> OracleOutcome {
@@ -455,6 +445,31 @@ fn run(
         stdout: Log::read(&stdout)?,
         stderr: Log::read(&stderr)?,
     })
+}
+
+/// Run one process of `phase` and append its diagnostic to `diagnostics`: the
+/// captured run, or the reason a process that could not be run failed.
+fn invoke_phase(
+    command: &mut Command,
+    run_dir: &RunDir,
+    phase: Phase,
+    timeout: Duration,
+    diagnostics: &mut Vec<Diagnostics>,
+) -> Result<ProcessRun, String> {
+    match run(command, run_dir, phase.label(), timeout) {
+        Ok(run) => {
+            diagnostics.push(run.diagnostics(phase));
+            Ok(run)
+        }
+        Err(error) => {
+            diagnostics.push(Diagnostics::empty(phase));
+            Err(format!(
+                "could not run {} for the {} phase: {error}",
+                command.get_program().to_string_lossy(),
+                phase.name()
+            ))
+        }
+    }
 }
 
 fn confirm_witness(

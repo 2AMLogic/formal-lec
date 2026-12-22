@@ -65,9 +65,13 @@ impl Stubs {
     }
 
     fn executable(&self, name: &str, body: &str) -> PathBuf {
+        self.script(name, &format!("#!/bin/sh\n{body}"))
+    }
+
+    fn script(&self, name: &str, text: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = self.dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("stub script");
+        std::fs::write(&path, text).expect("stub script");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("executable stub");
         path
@@ -177,6 +181,21 @@ fn printed(phase: Phase, code: i32, log: &str) -> Diagnostics {
         stderr_bytes: 0,
         truncated: false,
         stdout_tail: log.to_string(),
+        stderr_tail: String::new(),
+    }
+}
+
+/// The diagnostics of a phase process that could not be started.
+#[cfg(unix)]
+fn unstarted(phase: Phase) -> Diagnostics {
+    Diagnostics {
+        phase,
+        exit_code: None,
+        timed_out: false,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        truncated: false,
+        stdout_tail: String::new(),
         stderr_tail: String::new(),
     }
 }
@@ -668,6 +687,57 @@ fn a_tool_failure_preserves_diagnostics_and_never_agrees() {
         report.outcome
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_that_cannot_be_started_fails_with_one_empty_diagnostic() {
+    let stubs = Stubs::new("unlaunchable");
+    let demorgan = corpus::get("demorgan").expect("fixture");
+    let unlaunchable =
+        |name: &str| stubs.script(name, "#!/nonexistent/formal-lec-harness/interpreter\n");
+    let failed_to_start =
+        |report: &AbcReport, program: &Path, phase: &str, diagnostics: &[Diagnostics]| {
+            let AbcOutcome::Failed {
+                reason,
+                diagnostics: recorded,
+            } = &report.outcome
+            else {
+                panic!("expected a failure, got {:?}", report.outcome);
+            };
+            let launched = format!(
+                "could not run {} for the {phase} phase: ",
+                program.display()
+            );
+            assert!(
+                reason.starts_with(&launched) && reason.len() > launched.len(),
+                "{reason}"
+            );
+            assert_eq!(recorded.as_slice(), diagnostics);
+            assert_eq!(report.agreement, Agreement::Undetermined);
+        };
+
+    let abc = stubs.comparer("abc", None, EQUIVALENT, 0);
+    let yosys = unlaunchable("yosys");
+    failed_to_start(
+        &AbcOracle::new(&abc, &yosys).check(demorgan),
+        &yosys,
+        "gold conversion",
+        &[unstarted(Phase::ConvertGold)],
+    );
+
+    let yosys = stubs.converter(None, 0, 0, true);
+    let abc = unlaunchable("abc");
+    failed_to_start(
+        &AbcOracle::new(&abc, &yosys).check(demorgan),
+        &abc,
+        "cec",
+        &[
+            printed(Phase::ConvertGold, 0, ""),
+            printed(Phase::ConvertGate, 0, ""),
+            unstarted(Phase::Cec),
+        ],
+    );
 }
 
 #[cfg(unix)]
