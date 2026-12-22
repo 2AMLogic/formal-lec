@@ -5,9 +5,11 @@
 //! Std 1364: the module declaration with an ANSI or a plain port list, the
 //! `input`, `output` and `wire` declarations and their `[msb:lsb]` ranges,
 //! the built-in gate primitives `and`, `or`, `nand`, `nor`, `xor`, `xnor`,
-//! `not` and `buf`, module instances with named port connections, and
-//! continuous assignments over the bitwise Boolean operators `~`, `&`, `^`,
-//! `^~` and `|`, which bind in that order, and parentheses).
+//! `not` and `buf`, module instances with named port connections, sized
+//! constants, and continuous assignments over the bitwise Boolean operators
+//! `~`, `&`, `^`, `^~` and `|`, which bind in that order, and parentheses).
+//! One `assign`, gate or instance statement may list several items apart by
+//! commas. A line ends at a line feed, a carriage return or the two together.
 //!
 //! The reader keeps what equivalence checking needs: module, port, net and
 //! instance names; the declared range of every bus, ascending or descending;
@@ -29,6 +31,13 @@
 //! bits of a target that is wider than `a`, and the bits of the right side
 //! above the target are cut.
 //!
+//! A sized constant in binary, octal, decimal or hexadecimal, such as `1'b0`
+//! or `4'ha`, may stand wherever a net is read: in an expression, at an input
+//! of a gate, at a pin of a cell instance and in a concatenation there. A
+//! connection holds it as [`Signal::Const`] bits. A constant with an `x` or
+//! `z` bit, one without a size and one whose value exceeds its size are
+//! rejected, as is a constant at an output of a gate.
+//!
 //! Every reference in the module body is checked against the declarations
 //! before a [`Design`] is returned: a net that is not declared, a bit or
 //! slice outside its net's range, a slice that runs against the declared
@@ -38,7 +47,7 @@
 //! their line, and nothing is returned.
 //!
 //! ```
-//! use formal_lec::frontend::verilog::{Connection, Design, Gate};
+//! use formal_lec::frontend::verilog::{Connection, Design, Gate, Signal};
 //!
 //! let design = Design::parse(
 //!     r#"module inv (input a, output y);
@@ -53,7 +62,8 @@
 //! let [Connection::Gate { gate: Gate::Not, inputs, .. }, ..] = module.connections() else {
 //!     panic!("the first connection is the inverter");
 //! };
-//! assert_eq!(*inputs, [module.net("a").unwrap().bits().next().unwrap()]);
+//! let a = module.net("a").unwrap().bits().next().unwrap();
+//! assert_eq!(*inputs, [Signal::Net(a)]);
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +87,15 @@ impl Bit {
     pub const fn from_index(index: u32) -> Self {
         Bit(index)
     }
+}
+
+/// What one bit of a connection is tied to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Signal {
+    /// A bit of a constant, such as `1'b1`.
+    Const(bool),
+    /// A bit of a net.
+    Net(Bit),
 }
 
 /// The declared index range of a bus: its left and right bound.
@@ -224,9 +243,9 @@ impl Gate {
 /// A Boolean function of single bits: one bit of a continuous assignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BitExpr {
-    /// The constant `1'b0` or `1'b1`, or a bit beyond the width of an
-    /// operand, which a continuous assignment extends with zeros before it
-    /// applies an operator.
+    /// A bit of a constant, or a bit beyond the width of an operand, which
+    /// a continuous assignment extends with zeros before it applies an
+    /// operator.
     Const(bool),
     /// A bit of a net.
     Net(Bit),
@@ -250,8 +269,10 @@ pub struct Assignment {
 pub struct PinConnection {
     /// The pin name of the cell.
     pub pin: String,
-    /// The bits connected to the pin, from the most significant end.
-    pub bits: Vec<Bit>,
+    /// The bits connected to the pin, from the most significant end. The
+    /// direction of the pin is unknown here, so a constant on an output pin
+    /// is for the library model to reject.
+    pub bits: Vec<Signal>,
 }
 
 /// One statement in the body of a module that joins bits.
@@ -269,7 +290,7 @@ pub enum Connection {
         outputs: Vec<Bit>,
         /// The terminals the gate reads: one or more after the output, and
         /// the last terminal alone for a `not` or a `buf`.
-        inputs: Vec<Bit>,
+        inputs: Vec<Signal>,
     },
     /// An instance of a named cell, its pins bound by name.
     Instance {
@@ -663,6 +684,69 @@ fn select_error(net: &Net, left: i32, right: Option<i32>) -> String {
         Some(right) => format!("the slice [{left}:{right}] of `{name}` is outside {declared}"),
     }
 }
+
+/// The bits of the sized constant `text`, such as `1'b0` or `4'ha`, from the
+/// most significant end (IEEE Std 1364-2005, 3.5.1), or why it cannot be tied
+/// to a net: a constant here has a size, every bit of it is 0 or 1, and its
+/// value fits that size.
+fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
+    let malformed = || format!("the constant {text} is malformed");
+    let Some((size, based)) = text.split_once('\'') else {
+        return Err(format!(
+            "the constant {text} has no size; write one such as 1'b0"
+        ));
+    };
+    let size = size
+        .replace('_', "")
+        .parse::<u64>()
+        .ok()
+        .filter(|size| (1..=MAX_NET_WIDTH).contains(size))
+        .ok_or_else(|| {
+            format!("the size of the constant {text} is not between 1 and {MAX_NET_WIDTH}")
+        })? as usize;
+    let mut digits = based.chars();
+    let radix: u32 = match digits.next().map(|base| base.to_ascii_lowercase()) {
+        Some('b') => 2,
+        Some('o') => 8,
+        Some('d') => 10,
+        Some('h') => 16,
+        _ => return Err(malformed()),
+    };
+    let digits = digits.as_str();
+    if digits.contains(['x', 'X', 'z', 'Z', '?']) {
+        return Err(format!(
+            "the constant {text} has an unknown or high-impedance bit"
+        ));
+    }
+    if digits.is_empty() || digits.starts_with('_') {
+        return Err(malformed());
+    }
+    let digits = digits.chars().filter(|&digit| digit != '_');
+    // Least significant first, until the value is checked against the size.
+    let mut bits = Vec::new();
+    if radix == 10 {
+        let digits: String = digits.collect();
+        if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(malformed());
+        }
+        let value: u128 = digits
+            .parse()
+            .map_err(|_| format!("the decimal constant {text} is too large to read"))?;
+        bits.extend((0..u128::BITS).map(|k| value >> k & 1 == 1));
+    } else {
+        for digit in digits.rev() {
+            let value = digit.to_digit(radix).ok_or_else(malformed)?;
+            bits.extend((0..radix.trailing_zeros()).map(|k| value >> k & 1 == 1));
+        }
+    }
+    if bits.iter().skip(size).any(|&bit| bit) {
+        return Err(format!("the constant {text} does not fit its size"));
+    }
+    bits.resize(size, false);
+    bits.reverse();
+    Ok(bits)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
     Ident,
@@ -712,6 +796,7 @@ fn is_punctuation(byte: u8) -> bool {
     )
 }
 
+#[derive(Clone)]
 struct Lexer<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -730,13 +815,12 @@ impl<'a> Lexer<'a> {
                         line: self.line,
                     })
                 }
-                Some(b'\n') => {
-                    self.line += 1;
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
                     self.pos += 1;
                 }
-                Some(byte) if byte.is_ascii_whitespace() => self.pos += 1,
                 Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
-                    while !matches!(self.bytes.get(self.pos), None | Some(b'\n')) {
+                    while !matches!(self.bytes.get(self.pos), None | Some(b'\n' | b'\r')) {
                         self.pos += 1;
                     }
                 }
@@ -750,11 +834,10 @@ impl<'a> Lexer<'a> {
                                 self.pos += 2;
                                 break;
                             }
-                            Some(b'\n') => {
-                                self.line += 1;
+                            Some(_) => {
+                                self.line += usize::from(self.at_line_end());
                                 self.pos += 1;
                             }
-                            Some(_) => self.pos += 1,
                         }
                     }
                 }
@@ -796,6 +879,17 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Whether the byte at `pos` is the last of a line end: a line feed, or a
+    /// carriage return that no line feed follows. LF, CR and CRLF so each end
+    /// one line.
+    fn at_line_end(&self) -> bool {
+        match self.bytes.get(self.pos) {
+            Some(b'\n') => true,
+            Some(b'\r') => self.bytes.get(self.pos + 1) != Some(&b'\n'),
+            _ => false,
+        }
+    }
+
     /// The token that starts at `start` and ends where the lexer stopped.
     fn token(&self, kind: TokenKind, start: usize) -> Token<'a> {
         Token {
@@ -828,9 +922,8 @@ impl<'a> Lexer<'a> {
 /// A continuous-assignment expression as written, before the width of its
 /// context is applied to it.
 enum Expr {
-    Const(bool),
-    /// A net reference: its bits from the most significant end.
-    Net(Vec<Bit>),
+    /// A net reference or a constant: its bits from the most significant end.
+    Operand(Vec<Signal>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -849,13 +942,15 @@ impl Expr {
     fn bit(&self, from_right: usize) -> BitExpr {
         let bit = |operand: &Expr| Box::new(operand.bit(from_right));
         match self {
-            Expr::Const(value) => BitExpr::Const(*value && from_right == 0),
-            Expr::Net(bits) => bits
+            Expr::Operand(bits) => match bits
                 .len()
                 .checked_sub(1 + from_right)
-                .map_or(BitExpr::Const(false), |position| {
-                    BitExpr::Net(bits[position])
-                }),
+                .map(|position| bits[position])
+            {
+                Some(Signal::Net(bit)) => BitExpr::Net(bit),
+                Some(Signal::Const(value)) => BitExpr::Const(value),
+                None => BitExpr::Const(false),
+            },
             Expr::Not(operand) => BitExpr::Not(bit(operand)),
             Expr::And(left, right) => BitExpr::And(bit(left), bit(right)),
             Expr::Or(left, right) => BitExpr::Or(bit(left), bit(right)),
@@ -1217,14 +1312,8 @@ impl<'a> Parser<'a> {
         if !self.at("(") {
             return false;
         }
-        let mut probe = Lexer {
-            text: self.lexer.text,
-            bytes: self.lexer.bytes,
-            pos: self.lexer.pos,
-            line: self.lexer.line,
-        };
         matches!(
-            probe.next(),
+            self.lexer.clone().next(),
             Ok(Token {
                 kind: TokenKind::Ident,
                 text: "input" | "output" | "inout",
@@ -1311,15 +1400,42 @@ impl<'a> Parser<'a> {
     }
 
     /// Rejects a net or variable type where the range or the first name of
-    /// a declaration follows: nets are `wire`, written once.
+    /// a declaration follows: nets are `wire`, written once. A word that only
+    /// SystemVerilog reserves, such as `bit`, is a name where the declaration
+    /// ends or goes on to its next name.
     fn other_type(&self) -> Result<(), VerilogError> {
-        if self.token.kind == TokenKind::Ident && BEHAVIORAL.contains(&self.token.text) {
-            return Err(self.error(format!(
-                "the `{}` type is not supported; nets are `wire`",
-                self.token.text
-            )));
+        let word = self.token.text;
+        if self.token.kind != TokenKind::Ident || !BEHAVIORAL.contains(&word) {
+            return Ok(());
         }
-        Ok(())
+        let next = self.lexer.clone().next();
+        if !is_reserved(word)
+            && matches!(
+                next,
+                Ok(Token {
+                    text: "," | ";" | ")",
+                    ..
+                })
+            )
+        {
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "the `{word}` type is not supported; nets are `wire`"
+        )))
+    }
+
+    /// Whether an instance name and `(` follow the current token, as they
+    /// follow a cell type.
+    fn instance_follows(&self) -> bool {
+        let mut ahead = self.lexer.clone();
+        matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                ..
+            })
+        ) && matches!(ahead.next(), Ok(Token { text: "(", .. }))
     }
 
     fn range(&mut self) -> Result<Option<Range>, VerilogError> {
@@ -1372,7 +1488,12 @@ impl<'a> Parser<'a> {
             keyword if UNSUPPORTED_GATES.contains(&keyword) => {
                 Err(self.error(format!("the `{keyword}` primitive is not supported")))
             }
-            keyword if BEHAVIORAL.contains(&keyword) || is_reserved(keyword) => {
+            // A word that only SystemVerilog reserves, such as `final`, may
+            // name a cell.
+            keyword
+                if is_reserved(keyword)
+                    || (BEHAVIORAL.contains(&keyword) && !self.instance_follows()) =>
+            {
                 Err(self.error(format!("`{keyword}` is not part of a structural netlist")))
             }
             cell => self.cell_instance(builder, cell),
@@ -1438,10 +1559,22 @@ impl<'a> Parser<'a> {
         select(net, left, right).ok_or_else(|| error(line, select_error(net, left, right)))
     }
 
-    /// Reads a connection: a net reference, or a concatenation of them.
-    fn connection(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Bit>, VerilogError> {
+    /// Reads the current number as a sized constant.
+    fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
+        let token = self.advance()?;
+        let bits = constant_bits(token.text).map_err(|message| error(token.line, message))?;
+        Ok(bits.into_iter().map(Signal::Const).collect())
+    }
+
+    /// Reads a connection: a net reference, a sized constant, or a
+    /// concatenation of them.
+    fn connection(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Signal>, VerilogError> {
+        if self.token.kind == TokenKind::Number {
+            return self.constant();
+        }
         if !self.eat("{")? {
-            return self.net_reference(builder);
+            let bits = self.net_reference(builder)?;
+            return Ok(bits.into_iter().map(Signal::Net).collect());
         }
         let mut bits = Vec::new();
         loop {
@@ -1455,7 +1588,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads a connection that must denote exactly one bit.
-    fn single_bit(&mut self, builder: &ModuleBuilder<'a>, what: &str) -> Result<Bit, VerilogError> {
+    fn single_bit(
+        &mut self,
+        builder: &ModuleBuilder<'a>,
+        what: &str,
+    ) -> Result<Signal, VerilogError> {
         let line = self.token.line;
         let bits = self.connection(builder)?;
         match bits.as_slice() {
@@ -1469,6 +1606,17 @@ impl<'a> Parser<'a> {
         if self.at("#") {
             return Err(self.error("a delay on `assign` is not supported"));
         }
+        loop {
+            self.net_assignment(builder)?;
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect(";").map(|_| ())
+    }
+
+    /// Reads one `target = expression` of an `assign` statement.
+    fn net_assignment(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
         let line = self.token.line;
         if self.at("{") {
             return Err(self.error("a concatenation is not supported on the left of an assignment"));
@@ -1477,7 +1625,6 @@ impl<'a> Parser<'a> {
         builder.check_drivable(&target, line)?;
         self.expect("=")?;
         let source = self.expression(builder, target.len())?;
-        self.expect(";")?;
         builder.connections.push(Connection::Assign {
             assignments: target
                 .into_iter()
@@ -1565,21 +1712,11 @@ impl<'a> Parser<'a> {
             return Ok(expr);
         }
         if self.token.kind == TokenKind::Number {
-            let token = self.advance()?;
-            return match token.text.to_ascii_uppercase().as_str() {
-                "1'B0" => Ok(Expr::Const(false)),
-                "1'B1" => Ok(Expr::Const(true)),
-                _ => Err(error(
-                    token.line,
-                    format!(
-                        "the constant {} is not supported; only 1'b0 and 1'b1 are",
-                        token.text
-                    ),
-                )),
-            };
+            return Ok(Expr::Operand(self.constant()?));
         }
         if self.token.kind == TokenKind::Ident {
-            return Ok(Expr::Net(self.net_reference(builder)?));
+            let bits = self.net_reference(builder)?;
+            return Ok(Expr::Operand(bits.into_iter().map(Signal::Net).collect()));
         }
         if self.token.kind == TokenKind::Op {
             return Err(self.error(format!(
@@ -1599,6 +1736,22 @@ impl<'a> Parser<'a> {
         if self.at("#") {
             return Err(self.error("gate delays and drive strength are not supported"));
         }
+        loop {
+            self.gate_terminals(builder, gate)?;
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect(";").map(|_| ())
+    }
+
+    /// Reads one instance of a gate statement: an optional name and the
+    /// terminals in parentheses.
+    fn gate_terminals(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        gate: Gate,
+    ) -> Result<(), VerilogError> {
         let name = match self.token.kind {
             TokenKind::Ident => {
                 let line = self.token.line;
@@ -1618,7 +1771,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(")")?;
-        self.expect(";")?;
         // A gate that combines its inputs drives its first terminal from the
         // rest; a `not` or a `buf` drives every terminal but the last from
         // the last (IEEE Std 1364-2005, 7.2 and 7.3).
@@ -1646,11 +1798,21 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
-        builder.check_drivable(outputs, line)?;
+        let outputs = outputs
+            .iter()
+            .map(|&terminal| match terminal {
+                Signal::Net(bit) => Ok(bit),
+                Signal::Const(_) => Err(error(
+                    line,
+                    format!("a `{}` instance cannot drive a constant", gate.name()),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        builder.check_drivable(&outputs, line)?;
         builder.connections.push(Connection::Gate {
             name,
             gate,
-            outputs: outputs.to_vec(),
+            outputs,
             inputs: inputs.to_vec(),
         });
         Ok(())
@@ -1663,6 +1825,21 @@ impl<'a> Parser<'a> {
     ) -> Result<(), VerilogError> {
         self.advance()?;
         self.instance_parameters()?;
+        loop {
+            self.named_instance(builder, cell)?;
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect(";").map(|_| ())
+    }
+
+    /// Reads one instance of a cell statement: its name and pin connections.
+    fn named_instance(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        cell: &str,
+    ) -> Result<(), VerilogError> {
         let name_line = self.token.line;
         let name = self.identifier(&format!(
             "expected an instance name after the cell type `{cell}`"
@@ -1715,7 +1892,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(")")?;
-        self.expect(";")?;
         builder.connections.push(Connection::Instance {
             name: name.to_owned(),
             cell: cell.to_owned(),

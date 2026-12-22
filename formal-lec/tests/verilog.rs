@@ -1,7 +1,8 @@
 //! The structural Verilog front end against original netlist fixtures.
 
 use formal_lec::frontend::verilog::{
-    Bit, BitExpr, Connection, Design, Direction, Gate, Module, Net, PinConnection, VerilogError,
+    Bit, BitExpr, Connection, Design, Direction, Gate, Module, Net, PinConnection, Signal,
+    VerilogError,
 };
 
 const GATES: &str = include_str!("../fixtures/verilog/gates.v");
@@ -65,6 +66,11 @@ fn ports(module: &Module) -> Vec<Port<'_>> {
 
 fn net(bit: Bit) -> BitExpr {
     BitExpr::Net(bit)
+}
+
+/// The connection of net bits.
+fn signals(bits: &[Bit]) -> Vec<Signal> {
+    bits.iter().copied().map(Signal::Net).collect()
 }
 
 fn not(operand: BitExpr) -> BitExpr {
@@ -211,7 +217,7 @@ fn gate_instances_keep_their_terminals_in_order() {
         assert_eq!(*found_gate, gate);
         assert_eq!(*found_outputs, [scalar(&module, output)], "{gate:?} output");
         let expected: Vec<Bit> = inputs.iter().map(|&input| scalar(&module, input)).collect();
-        assert_eq!(*found_inputs, expected, "{gate:?} inputs");
+        assert_eq!(*found_inputs, signals(&expected), "{gate:?} inputs");
     }
     assert_eq!(Gate::Xnor.name(), "xnor");
     assert_eq!(Gate::Buf.name(), "buf");
@@ -327,7 +333,11 @@ fn bus_selects_keep_declared_indices_and_ordering() {
             .iter()
             .map(|&(name, index)| bit(&module, name, index))
             .collect();
-        assert_eq!(*found_inputs, expected, "inputs of {connection:?}");
+        assert_eq!(
+            *found_inputs,
+            signals(&expected),
+            "inputs of {connection:?}"
+        );
     }
 
     // Whole buses, slices and single bits on either side, most significant
@@ -620,7 +630,7 @@ fn cell_instances_keep_named_pin_bindings() {
                 pin: pin.to_string(),
                 bits: bits
                     .iter()
-                    .map(|&(net, index)| bit(module, net, index))
+                    .map(|&(net, index)| Signal::Net(bit(module, net, index)))
                     .collect(),
             })
             .collect();
@@ -710,7 +720,7 @@ fn cell_instances_keep_named_pin_bindings() {
             .iter()
             .map(|(pin, bits)| PinConnection {
                 pin: pin.to_string(),
-                bits: bits.clone(),
+                bits: signals(bits),
             })
             .collect();
         assert_eq!(*found_pins, expected, "{name}");
@@ -1019,7 +1029,7 @@ fn buf_and_not_drive_every_terminal_but_the_last() {
                 name: name.map(str::to_owned),
                 gate,
                 outputs,
-                inputs: vec![input],
+                inputs: vec![Signal::Net(input)],
             }
         );
     }
@@ -1043,6 +1053,149 @@ fn names_that_are_not_reserved_words_are_kept() {
         ["AND", "wire_1", "Wire", "andy", "cell_1", "endmodule_"]
     );
     assert_eq!(module.connections().len(), 2);
+}
+
+#[test]
+fn every_line_ending_ends_a_comment_and_counts_as_one_line() {
+    let lines = [
+        "module t (input a, output y);",
+        "  // inverter",
+        "  assign y = ~a; /* a comment",
+        "  over two lines */",
+        "endmodule",
+    ];
+    let parsed = Design::parse(&lines.join("\n")).unwrap();
+    let module = parsed.module("t").unwrap();
+    assert_eq!(
+        assignments(module),
+        [(scalar(module, "y"), not(net(scalar(module, "a"))))]
+    );
+    for ending in ["\r\n", "\r"] {
+        assert_eq!(
+            Design::parse(&lines.join(ending)).as_ref(),
+            Ok(&parsed),
+            "{ending:?}"
+        );
+    }
+
+    let mut lines = lines.to_vec();
+    lines.insert(4, "  buf (y, b);");
+    for ending in ["\n", "\r\n", "\r"] {
+        assert_eq!(
+            diagnostic(&lines.join(ending)).line,
+            5,
+            "after comments, {ending:?}"
+        );
+    }
+}
+
+#[test]
+fn constants_tie_inputs_to_a_known_value() {
+    let module = module(
+        &source(&[
+            "module t (input a, output y, output z, output [3:0] q, output [3:0] k, output n);",
+            "  AND2 g (.A(a), .B(1'b1), .Y(y));",
+            "  AND2 h (.A(1'h0), .B(a), .Y(z));",
+            "  RAM r (.D(4'ha), .E({a, 1'h1, 2'd2}), .F({6'o52, 8'B0000_0_1}), .Q(q));",
+            "  xor (y, a, 1'b1);",
+            "  nor (z, 1'B0, a);",
+            "  not (y, 1'd1);",
+            "  assign k = 4'hA;",
+            "  assign n = a ^ 1'h1;",
+            "endmodule",
+        ]),
+        "t",
+    );
+    let a = Signal::Net(scalar(&module, "a"));
+    let (zero, one) = (Signal::Const(false), Signal::Const(true));
+    let pins = |instance: usize, pin: usize| {
+        let Connection::Instance { pins, .. } = &module.connections()[instance] else {
+            panic!("connection {instance} is an instance");
+        };
+        (pins[pin].pin.as_str(), pins[pin].bits.clone())
+    };
+    assert_eq!(pins(0, 1), ("B", vec![one]));
+    assert_eq!(pins(1, 0), ("A", vec![zero]));
+    // Most significant first, extended with zeros to the size.
+    assert_eq!(pins(2, 0), ("D", vec![one, zero, one, zero]));
+    assert_eq!(pins(2, 1), ("E", vec![a, one, one, zero]));
+    assert_eq!(
+        pins(2, 2),
+        (
+            "F",
+            vec![one, zero, one, zero, one, zero, zero, zero, zero, zero, zero, zero, zero, one]
+        )
+    );
+    let inputs: Vec<Vec<Signal>> = module
+        .connections()
+        .iter()
+        .filter_map(|connection| match connection {
+            Connection::Gate { inputs, .. } => Some(inputs.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [vec![a, one], vec![zero, a], vec![one]]);
+    let targets: Vec<Bit> = module.net("k").unwrap().bits().collect();
+    assert_eq!(driven(&module, &targets, &[]), 0b1010);
+    assert_eq!(
+        assignments(&module).last().unwrap(),
+        &(
+            scalar(&module, "n"),
+            xor(net(scalar(&module, "a")), BitExpr::Const(true))
+        )
+    );
+}
+
+#[test]
+fn one_statement_may_list_several_items() {
+    let listed = module(
+        &source(&[
+            "module t (input a, output y, output z, output v, output w);",
+            "  wire n, m;",
+            "  assign n = a, y = ~n;",
+            "  buf g1 (m, a), g2 (z, m);",
+            "  INV u1 (.A(a), .Y(v)), u2 (.A(v), .Y(w));",
+            "endmodule",
+        ]),
+        "t",
+    );
+    let apart = module(
+        &source(&[
+            "module t (input a, output y, output z, output v, output w);",
+            "  wire n, m;",
+            "  assign n = a;",
+            "  assign y = ~n;",
+            "  buf g1 (m, a);",
+            "  buf g2 (z, m);",
+            "  INV u1 (.A(a), .Y(v));",
+            "  INV u2 (.A(v), .Y(w));",
+            "endmodule",
+        ]),
+        "t",
+    );
+    assert_eq!(listed.connections().len(), 6);
+    assert_eq!(listed, apart);
+}
+
+#[test]
+fn words_only_systemverilog_reserves_are_names() {
+    let design = Design::parse(&source(&[
+        "module final (input bit, output y);",
+        "  wire logic, int;",
+        "  buf (logic, bit), (y, logic);",
+        "endmodule",
+        "module t (input a, output y);",
+        "  wire bit;",
+        "  final u (.bit(a), .y(bit));",
+        "  buf (y, bit);",
+        "endmodule",
+    ]))
+    .unwrap();
+    assert_eq!(
+        names(design.module("final").unwrap().nets().iter()),
+        ["bit", "y", "logic", "int"]
+    );
+    assert_eq!(design.module("t").unwrap().connections().len(), 2);
 }
 
 #[test]
@@ -1216,19 +1369,111 @@ fn diagnostics_are_deterministic() {
             "a concatenation is not supported on the left of an assignment",
         ),
         (
-            vec![header, "  assign y = 2'b01;", "endmodule"],
-            2,
-            "the constant 2'b01 is not supported; only 1'b0 and 1'b1 are",
-        ),
-        (
             vec![header, "  assign y = 1'bx;", "endmodule"],
             2,
-            "the constant 1'bx is not supported; only 1'b0 and 1'b1 are",
+            "the constant 1'bx has an unknown or high-impedance bit",
         ),
         (
-            vec![header, "  assign y = 8'h00;", "endmodule"],
+            vec![header, "  INV u (.A(4'hz), .Y(y));", "endmodule"],
             2,
-            "the constant 8'h00 is not supported; only 1'b0 and 1'b1 are",
+            "the constant 4'hz has an unknown or high-impedance bit",
+        ),
+        (
+            vec![header, "  assign y = 1;", "endmodule"],
+            2,
+            "the constant 1 has no size; write one such as 1'b0",
+        ),
+        (
+            vec![header, "  INV u (.A(0), .Y(y));", "endmodule"],
+            2,
+            "the constant 0 has no size; write one such as 1'b0",
+        ),
+        (
+            vec![header, "  assign y = 1'h2;", "endmodule"],
+            2,
+            "the constant 1'h2 does not fit its size",
+        ),
+        (
+            vec![header, "  xor (y, a, 3'd8);", "endmodule"],
+            2,
+            "the constant 3'd8 does not fit its size",
+        ),
+        (
+            vec![header, "  assign y = 1'b2;", "endmodule"],
+            2,
+            "the constant 1'b2 is malformed",
+        ),
+        (
+            vec![header, "  assign y = 4'da;", "endmodule"],
+            2,
+            "the constant 4'da is malformed",
+        ),
+        (
+            vec![header, "  assign y = 1'b_1;", "endmodule"],
+            2,
+            "the constant 1'b_1 is malformed",
+        ),
+        (
+            vec![header, "  assign y = 0'b0;", "endmodule"],
+            2,
+            "the size of the constant 0'b0 is not between 1 and 1048576",
+        ),
+        (
+            vec![header, "  assign y = 1048577'b0;", "endmodule"],
+            2,
+            "the size of the constant 1048577'b0 is not between 1 and 1048576",
+        ),
+        (
+            vec![header, "  and (y, a, 2'b01);", "endmodule"],
+            2,
+            "a gate terminal must be one bit",
+        ),
+        (
+            vec![header, "  and (1'b1, a, a);", "endmodule"],
+            2,
+            "a `and` instance cannot drive a constant",
+        ),
+        (
+            vec![header, "  buf (y, 1'b0, a);", "endmodule"],
+            2,
+            "a `buf` instance cannot drive a constant",
+        ),
+        (
+            vec![header, "  assign 1'b0 = a;", "endmodule"],
+            2,
+            "expected a net name",
+        ),
+        // A word only SystemVerilog reserves is a type before a name.
+        (
+            vec![header, "  wire bit w;", "endmodule"],
+            2,
+            "the `bit` type is not supported; nets are `wire`",
+        ),
+        (
+            vec!["module t (input bit [1:0] a);", "endmodule"],
+            1,
+            "the `bit` type is not supported; nets are `wire`",
+        ),
+        (
+            vec![header, "  final y = a;", "endmodule"],
+            2,
+            "`final` is not part of a structural netlist",
+        ),
+        // Every item of a list is checked.
+        (
+            vec![header, "  assign y = a,;", "endmodule"],
+            2,
+            "expected a net name",
+        ),
+        (
+            vec![header, "  buf g (y, a), g (y, a);", "endmodule"],
+            2,
+            "the instance `g` is declared twice",
+        ),
+        (
+            vec![header, "  INV u (.A(a), .Y(y)),", "  (.A(a));", "endmodule"],
+            3,
+            "expected an instance name after the cell type `INV`",
         ),
         (
             vec![header, "  assign a = y;", "endmodule"],
