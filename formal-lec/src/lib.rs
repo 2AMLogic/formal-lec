@@ -5,8 +5,10 @@
 //! output ([`sat`]), and an independent RUP proof checker ([`rup`]).
 //!
 //! [`lec::check`] compares mapped netlists using their Liberty cell models.
-//! SAT sweeping of the miter, sequential equivalence checking, and bounded
-//! SystemVerilog Assertion (SVA) property checking are planned.
+//! When structural hashing leaves endpoints unresolved, a SAT sweeping pass
+//! ([`lec::sweep`]) merges internal nodes that the solver proves equal
+//! before the checker queries the endpoints. Sequential equivalence checking
+//! and bounded SystemVerilog Assertion (SVA) property checking are planned.
 
 pub mod aig;
 pub mod frontend;
