@@ -17,7 +17,8 @@
 //! on a proof, as two file arguments, and reads its `s VERIFIED` or
 //! `s NOT VERIFIED` line together with the exit status. A crash, a timeout,
 //! an unreadable result or a status that contradicts the text is a failure,
-//! never a rejection.
+//! never a rejection. A DRAT proof refutes a formula, so the checker runs
+//! only against an unsatisfiable reference.
 //!
 //! ```
 //! use formal_lec::sat::Cnf;
@@ -440,6 +441,10 @@ impl DratOracle {
     /// Run the checker on the reference's formula and on `proof` — the
     /// reference's own proof, or one derived from it — and record whether it
     /// verified the proof. Only a verification agrees.
+    ///
+    /// A satisfiable reference has no refutation to check: the checker is not
+    /// run, the outcome is [`DratOutcome::Skipped`] and the agreement is
+    /// [`Agreement::Undetermined`].
     pub fn check(&self, reference: &Reference, proof: &Proof) -> DratReport {
         let outcome = self.outcome(reference, proof);
         DratReport {
@@ -455,6 +460,12 @@ impl DratOracle {
         if !is_executable(&self.program) {
             return DratOutcome::Skipped {
                 reason: format!("not an executable file: {}", self.program.display()),
+            };
+        }
+        if reference.verdict != SatVerdict::Unsat {
+            return DratOutcome::Skipped {
+                reason: "the reference is satisfiable, so there is no refutation to check"
+                    .to_string(),
             };
         }
         let run_dir = match RunDir::create() {

@@ -108,6 +108,8 @@ Each external program then answers for the same formula:
   status. An additional or unrecognized `s` line fails the check. The proof of
   every unsatisfiable formula must be verified. On every case that needs a
   lemma, the checker must reject the same proof with every lemma dropped.
+  A satisfiable formula has no refutation, so the checker is not run on it:
+  the report is `skipped` and its agreement undetermined.
 
 Each report goes into its own `SatReport` or `DratReport`:
 
@@ -121,7 +123,8 @@ Each report goes into its own `SatReport` or `DratReport`:
   model, any other exit status, a process killed by a signal, a checker that
   timed out or printed no result, or more than 1 MiB of stdout, since an
   earlier verdict may then be missing from the capture;
-- `skipped`: the executable is missing.
+- `skipped`: the executable is missing, or a proof check was asked for a
+  satisfiable formula.
 
 A disagreement fails the test with the case identifier, its seed where it has
 one and the bounded diagnostics of each process, as for the other oracles.

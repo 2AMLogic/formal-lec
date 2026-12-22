@@ -562,8 +562,9 @@ fn a_configured_variable_resolves_to_the_named_program() {
         panic!("the configured checker is found")
     };
     assert!(drat.program().is_absolute());
+    let refuted = Reference::new(unsatisfiable());
     assert_eq!(
-        drat.check(&reference, &reference.proof).agreement,
+        drat.check(&refuted, &refuted.proof).agreement,
         Agreement::Agrees
     );
 }
@@ -578,8 +579,9 @@ fn a_relative_program_path_is_resolved_before_the_working_directory_changes() {
     assert_eq!(oracle.check(&reference).agreement, Agreement::Agrees);
     let oracle = DratOracle::new(stubs.answering("checker", VERIFIED, 0));
     assert!(oracle.program().is_absolute());
+    let refuted = Reference::new(unsatisfiable());
     assert_eq!(
-        oracle.check(&reference, &reference.proof).agreement,
+        oracle.check(&refuted, &refuted.proof).agreement,
         Agreement::Agrees
     );
 }
@@ -1044,6 +1046,27 @@ fn a_verification_result_counts_only_with_a_matching_exit_status() {
 
 #[cfg(unix)]
 #[test]
+fn a_proof_check_of_a_satisfiable_reference_is_undetermined() {
+    let stubs = Stubs::new("inapplicable");
+    let sat = Reference::new(satisfiable());
+    for (log, code) in [(VERIFIED, 0), (NOT_VERIFIED, 1)] {
+        let record = stubs.dir.join("invocations.txt");
+        let checker = stubs.recording("checker", &record, log, code);
+        let report = DratOracle::new(&checker).check(&sat, &sat.proof);
+        assert_eq!(
+            report.outcome,
+            DratOutcome::Skipped {
+                reason: "the reference is satisfiable, so there is no refutation to check"
+                    .to_string()
+            }
+        );
+        assert_eq!(report.agreement, Agreement::Undetermined);
+        assert!(!record.exists(), "the checker is not run");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_crashed_timed_out_or_oversized_checker_is_a_failure_and_never_a_rejection() {
     let stubs = Stubs::new("checker-limits");
     let unsat = Reference::new(unsatisfiable());
@@ -1442,11 +1465,10 @@ fn with_a_checker_configured_every_proof_is_verified_and_a_corrupted_one_is_reje
 #[cfg(unix)]
 #[test]
 fn a_configured_path_that_cannot_be_run_fails_instead_of_skipping() {
+    let stubs = Stubs::new("unrunnable");
     let reference = Reference::new(satisfiable());
-    let not_a_program = std::env::temp_dir().join(format!(
-        "formal-lec-harness-sat-not-a-program-{}",
-        std::process::id()
-    ));
+    let refuted = Reference::new(unsatisfiable());
+    let not_a_program = stubs.dir.join("not-a-program");
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(&not_a_program, "this is not an executable\n").expect("file");
     std::fs::set_permissions(&not_a_program, std::fs::Permissions::from_mode(0o755))
@@ -1468,12 +1490,11 @@ fn a_configured_path_that_cannot_be_run_fails_instead_of_skipping() {
     else {
         panic!("an executable file is found");
     };
-    let report = oracle.check(&reference, &reference.proof);
+    let report = oracle.check(&refuted, &refuted.proof);
     assert!(
         matches!(&report.outcome, DratOutcome::Failed { .. }),
         "{:?}",
         report.outcome
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
-    std::fs::remove_file(&not_a_program).expect("remove");
 }
