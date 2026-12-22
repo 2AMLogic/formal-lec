@@ -1266,45 +1266,52 @@ const DRIVER_CELLS: &str = r#"library ( lec_driver_cells ) {
 
 #[test]
 fn reports_a_three_state_output_that_a_cone_reads() {
+    check_pin_condition(
+        "three_state",
+        "a `three_state` condition, and high impedance is not modelled",
+    );
+}
+
+#[test]
+fn reports_an_x_function_only_when_a_cone_reads_the_pin() {
+    check_pin_condition(
+        "x_function",
+        "an `x_function` condition, and an unknown value is not modelled",
+    );
+}
+
+fn check_pin_condition(attribute: &str, reason: &str) {
     let netlist = "module m (input a, input e, output y);
         TBUF u0 (.A(a), .E(e), .Y(y));
     endmodule";
-    // The same library, but `Y` of either cell is at high impedance while
-    // `E` is low: at `a = 1, e = 0` it no longer drives the 1 of `function`.
-    let three_state = DRIVER_CELLS.replace(
-        "pin ( Y ) { direction : output; function : \"A\"; }",
-        "pin ( Y ) { direction : output; function : \"A\"; three_state : \"!E\"; }",
+    let qualified = DRIVER_CELLS.replace(
+        r#"function : "A";"#,
+        &format!(r#"function : "A"; {attribute} : "!E";"#),
     );
     let unsupported = |side: Side, name: &str, pin: &str, cell: &str| {
         diagnostic(
             DiagnosticKind::UnsupportedCell,
             Some(side),
             name,
-            &format!(
-                "pin `{pin}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
-            ),
+            &format!("pin `{pin}` of cell `{cell}` has {reason}"),
         )
     };
 
-    // Always driven on both sides, the two netlists are one function.
     let case = Case::new(netlist, DRIVER_CELLS, netlist, DRIVER_CELLS);
     assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
 
-    // An always-driven output is not proved equal to a three-state one,
-    // whichever side holds it, although the two `function`s are the same.
-    let case = Case::new(netlist, DRIVER_CELLS, netlist, &three_state);
+    let case = Case::new(netlist, DRIVER_CELLS, netlist, &qualified);
     assert_eq!(
         diagnostics(case.check()),
         [unsupported(Side::Gate, "u0", "Y", "TBUF")]
     );
-    let case = Case::new(netlist, &three_state, netlist, DRIVER_CELLS);
+    let case = Case::new(netlist, &qualified, netlist, DRIVER_CELLS);
     assert_eq!(
         diagnostics(case.check()),
         [unsupported(Side::Gold, "u0", "Y", "TBUF")]
     );
 
-    // Nor are two three-state outputs: neither side was lowered.
-    let case = Case::new(netlist, &three_state, netlist, &three_state);
+    let case = Case::new(netlist, &qualified, netlist, &qualified);
     assert_eq!(
         diagnostics(case.check()),
         [
@@ -1313,24 +1320,68 @@ fn reports_a_three_state_output_that_a_cone_reads() {
         ]
     );
 
-    // A pin whose `function` reads the three-state pin is no better off.
+    // W reads the qualified pin Y, even though only W is connected.
     let through = "module m (input a, input e, output y);
         TPAIR u1 (.A(a), .E(e), .W(y));
     endmodule";
-    let case = Case::new(through, DRIVER_CELLS, through, &three_state);
+    let case = Case::new(through, DRIVER_CELLS, through, &qualified);
     assert_eq!(
         diagnostics(case.check()),
         [unsupported(Side::Gate, "u1", "Y", "TPAIR")]
     );
 
-    // A three-state pin that no compared cone reads costs nothing.
+    // The output of this instance lies outside the compared cone.
     let beside = "module m (input a, input e, output y);
         wire spare;
         TBUF u0 (.A(a), .E(e), .Y(spare));
         assign y = a;
     endmodule";
-    let case = Case::new(beside, DRIVER_CELLS, beside, &three_state);
+    let case = Case::new(beside, DRIVER_CELLS, beside, &qualified);
     assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn reports_flip_flops_with_clocked_on_also() {
+    let cells = r#"library (L) { cell (DFF) {
+        ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+        pin (D) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (S) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+    } }"#;
+    let dual_clock = cells.replace(
+        r#"clocked_on : "CK";"#,
+        r#"clocked_on : "CK"; clocked_on_also : "S";"#,
+    );
+    let netlist = "module m (input d, input ck, input s, output q);
+        DFF u0 (.D(d), .CK(ck), .S(s), .Q(q));
+    endmodule";
+    let rewired = netlist.replace(".S(s)", ".S(d)");
+    let unsupported = |side| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(side),
+            "u0",
+            "cell `DFF` uses `clocked_on_also`, and slave clocks are not modelled",
+        )
+    };
+
+    assert_eq!(
+        Case::new(netlist, cells, &rewired, cells).check(),
+        Report::Equivalent { endpoints: 3 }
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, &dual_clock, netlist, cells).check()),
+        [unsupported(Side::Gold)]
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, cells, netlist, &dual_clock).check()),
+        [unsupported(Side::Gate)]
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, &dual_clock, &rewired, &dual_clock).check()),
+        [unsupported(Side::Gold), unsupported(Side::Gate)]
+    );
 }
 
 #[test]

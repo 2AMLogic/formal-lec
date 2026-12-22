@@ -64,11 +64,11 @@
 //!   or neither of `data_in` and `enable`.
 //! * **Not covered.** The value of a state element whose clear and preset
 //!   are both active is not compared: the second state symbol is always the
-//!   complement of the first. Timing is not modelled, and neither is high
-//!   impedance: a cell pin with a `three_state` condition does not always
-//!   drive its `function`, so it is a [`DiagnosticKind::UnsupportedCell`]
-//!   diagnostic when a compared cone reads it. So is a cell output without a
-//!   `function`, which cannot be lowered.
+//!   complement of the first. Timing is not modelled. A flip-flop with a
+//!   slave clock (`clocked_on_also`) gives a [`DiagnosticKind::UnsupportedCell`]
+//!   diagnostic. A pin that can have high impedance (`three_state`) or an
+//!   unknown value (`x_function`) gives the same diagnostic when a compared
+//!   cone reads it, as does a cell output without a `function`.
 //!
 //! # Reports
 //!
@@ -574,13 +574,23 @@ fn constant(word: &[Lit], values: &[bool]) -> String {
     format!("{}'b{digits}", word.len())
 }
 
-/// Why a pin with a `three_state` condition is not lowered: its `function`
-/// is its value only while the condition is false, and a graph of two-valued
-/// functions has nothing to stand for high impedance.
-fn three_state_detail(pin: &str, cell: &str) -> String {
-    format!(
-        "pin `{pin}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
-    )
+/// The pin's Boolean function, if it can be read in a two-valued cone.
+fn pin_function<'a>(
+    pin: &'a liberty::Pin,
+    name: &str,
+    cell: &str,
+) -> Result<Option<&'a Expr>, String> {
+    if pin.three_state().is_some() {
+        Err(format!(
+            "pin `{name}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
+        ))
+    } else if pin.x_function().is_some() {
+        Err(format!(
+            "pin `{name}` of cell `{cell}` has an `x_function` condition, and an unknown value is not modelled"
+        ))
+    } else {
+        Ok(pin.function())
+    }
 }
 
 /// The module `netlist` asks to compare.
@@ -920,6 +930,19 @@ impl<'a> Lowering<'a> {
                 detail,
             ));
         };
+        if cell.sequential().iter().any(|group| {
+            matches!(
+                group,
+                Sequential::FlipFlop {
+                    clocked_on_also: Some(_),
+                    ..
+                }
+            )
+        }) {
+            unsupported(format!(
+                "cell `{cell_name}` uses `clocked_on_also`, and slave clocks are not modelled"
+            ));
+        }
         let instance = self.instances.len();
         let mut pins = BTreeMap::new();
         let mut driven = Vec::new();
@@ -1203,13 +1226,11 @@ impl<'a> Lowering<'a> {
                 let Instance {
                     cell, cell_name, ..
                 } = self.instances[instance];
-                let pin = cell.pin(pin_name);
-                let detail = match pin.and_then(liberty::Pin::function) {
-                    _ if pin.is_some_and(|pin| pin.three_state().is_some()) => {
-                        three_state_detail(pin_name, cell_name)
-                    }
-                    Some(function) => return self.cell_expr(pass, instance, function, 0),
-                    None => format!("pin `{pin_name}` of cell `{cell_name}` has no function"),
+                let pin = cell.pin(pin_name).expect("a bound pin belongs to its cell");
+                let detail = match pin_function(pin, pin_name, cell_name) {
+                    Err(detail) => detail,
+                    Ok(Some(function)) => return self.cell_expr(pass, instance, function, 0),
+                    Ok(None) => format!("pin `{pin_name}` of cell `{cell_name}` has no function"),
                 };
                 pass.report(self.unsupported(instance, detail));
                 Lit::ZERO
@@ -1314,16 +1335,16 @@ impl<'a> Lowering<'a> {
                     !state
                 };
             }
-            Some(Reference::Pin(pin)) => match pin.function() {
-                _ if pin.three_state().is_some() => three_state_detail(name, cell_name),
-                Some(_) if depth >= cell.pins().count() => {
+            Some(Reference::Pin(pin)) => match pin_function(pin, name, cell_name) {
+                Err(detail) => detail,
+                Ok(Some(_)) if depth >= cell.pins().count() => {
                     format!("the function of pin `{name}` of cell `{cell_name}` reads itself")
                 }
-                Some(function) => return self.cell_expr(pass, instance, function, depth + 1),
-                None if pin.direction() != Some(liberty::Direction::Input) => {
+                Ok(Some(function)) => return self.cell_expr(pass, instance, function, depth + 1),
+                Ok(None) if pin.direction() != Some(liberty::Direction::Input) => {
                     format!("pin `{name}` of cell `{cell_name}` has no function")
                 }
-                None => match pins.get(name) {
+                Ok(None) => match pins.get(name) {
                     Some(&signal) => return self.signal(pass, signal),
                     None => format!("input pin `{name}` of cell `{cell_name}` is not connected"),
                 },

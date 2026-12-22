@@ -342,6 +342,40 @@ fn three_state_conditions_are_retained_and_checked_like_functions() {
 }
 
 #[test]
+fn retains_and_resolves_x_function_and_clocked_on_also() {
+    let cell = r#"cell (C) {
+        ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; clocked_on_also : "!S"; }
+        pin (Q) { direction : output; function : "IQ"; x_function : "D & S"; }
+        pin (D) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (S) { direction : input; }
+    }"#;
+    let library = diagnostic(cell).unwrap();
+    let model = library.cell("C").unwrap();
+    assert_eq!(
+        model.pin("Q").unwrap().x_function(),
+        Some(&Expr::parse("D & S").unwrap())
+    );
+    assert_eq!(model.pin("D").unwrap().x_function(), None);
+    let [Sequential::FlipFlop {
+        clocked_on_also, ..
+    }] = model.sequential()
+    else {
+        panic!("expected a flip-flop");
+    };
+    assert_eq!(clocked_on_also.as_ref(), Some(&Expr::parse("!S").unwrap()));
+
+    for (expr, attribute) in [("D & S", "x_function"), ("!S", "clocked_on_also")] {
+        let err = diagnostic(&cell.replace(expr, "missing")).unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("unresolved reference \"missing\" in {attribute}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn sequential_groups_retain_state_and_control_expressions() {
     let library = Library::parse(SEQUENTIAL).unwrap();
     assert_eq!(library.name(), "lec_seq_fixture");
@@ -355,6 +389,7 @@ fn sequential_groups_retain_state_and_control_expressions() {
         states: [state("IQ"), state("IQN")],
         next_state: Some(Expr::parse("D").unwrap()),
         clocked_on: Some(Expr::parse("CK").unwrap()),
+        clocked_on_also: None,
         clear: Some(Expr::parse("RN").unwrap()),
         preset: None,
     };

@@ -8,11 +8,11 @@
 //! parentheses group.
 //!
 //! The reader keeps what equivalence checking needs: cell and pin names, pin
-//! directions, pin `function` and `three_state` expressions, and each `ff` /
-//! `latch` group with its state symbols and the `next_state`, `clocked_on`,
-//! `data_in`, `enable`, `clear`, and `preset` expressions that are present.
-//! A `three_state` expression is kept because it qualifies the `function` of
-//! its pin: where it holds, the pin is at high impedance and drives no value.
+//! directions and pin `function` expressions. The pin conditions `three_state`
+//! and `x_function` specify when the pin is at high impedance or its value is
+//! unknown, respectively. Each `ff` or `latch` group retains its state symbols
+//! and the `next_state`, `clocked_on`, `clocked_on_also`, `data_in`, `enable`,
+//! `clear` and `preset` expressions that are present.
 //! Timing, power, and every other non-functional group or attribute are
 //! skipped without a diagnostic.
 //!
@@ -339,6 +339,7 @@ pub struct Pin {
     direction: Option<Direction>,
     function: Option<Expr>,
     three_state: Option<Expr>,
+    x_function: Option<Expr>,
 }
 
 /// One `ff` or `latch` group: a state element with its two state symbols and
@@ -350,6 +351,8 @@ pub enum Sequential {
         states: [String; 2],
         next_state: Option<Expr>,
         clocked_on: Option<Expr>,
+        /// The slave clock of a master-slave flip-flop, when specified.
+        clocked_on_also: Option<Expr>,
         clear: Option<Expr>,
         preset: Option<Expr>,
     },
@@ -484,6 +487,11 @@ impl Pin {
     /// that always drives.
     pub fn three_state(&self) -> Option<&Expr> {
         self.three_state.as_ref()
+    }
+
+    /// The condition under which the pin's value is unknown.
+    pub fn x_function(&self) -> Option<&Expr> {
+        self.x_function.as_ref()
     }
 }
 
@@ -717,6 +725,7 @@ struct PinBuilder {
     direction: Option<Direction>,
     function: Option<Located>,
     three_state: Option<Located>,
+    x_function: Option<Located>,
 }
 
 struct SequentialBuilder {
@@ -807,6 +816,7 @@ impl CellBuilder {
             let attributes = [
                 ("function", &pin.function),
                 ("three_state", &pin.three_state),
+                ("x_function", &pin.x_function),
             ];
             for (attribute, located) in attributes {
                 if let Some(Located { line, expr }) = located {
@@ -844,14 +854,13 @@ impl CellBuilder {
                 .pins
                 .into_iter()
                 .map(|(name, pin)| {
-                    let function = pin.function.map(|located| located.expr);
-                    let three_state = pin.three_state.map(|located| located.expr);
                     (
                         name,
                         Pin {
                             direction: pin.direction,
-                            function,
-                            three_state,
+                            function: pin.function.map(|located| located.expr),
+                            three_state: pin.three_state.map(|located| located.expr),
+                            x_function: pin.x_function.map(|located| located.expr),
                         },
                     )
                 })
@@ -872,6 +881,7 @@ impl CellBuilder {
                             states,
                             next_state: take("next_state"),
                             clocked_on: take("clocked_on"),
+                            clocked_on_also: take("clocked_on_also"),
                             clear: take("clear"),
                             preset: take("preset"),
                         },
@@ -1139,7 +1149,7 @@ impl<'a> Parser<'a> {
         let context = format!("pin {name:?} in cell {cell:?}");
         let mut pin = PinBuilder::default();
         while !self.body_done()? {
-            let keywords = ["direction", "function", "three_state"];
+            let keywords = ["direction", "function", "three_state", "x_function"];
             let Some((attribute, line, head)) = self.statement(&keywords)? else {
                 continue;
             };
@@ -1165,10 +1175,12 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
-                "function" | "three_state" => {
+                _ => {
                     let slot = match attribute {
                         "function" => &mut pin.function,
-                        _ => &mut pin.three_state,
+                        "three_state" => &mut pin.three_state,
+                        "x_function" => &mut pin.x_function,
+                        _ => continue,
                     };
                     if slot.is_some() {
                         builder
@@ -1179,7 +1191,6 @@ impl<'a> Parser<'a> {
                             expression(line, &value, attribute, &context, &mut builder.diagnostics);
                     }
                 }
-                _ => {}
             }
         }
         Ok((name, pin))
@@ -1208,7 +1219,13 @@ impl<'a> Parser<'a> {
             }
         }
         let keywords: &[&'static str] = if kind == "ff" {
-            &["next_state", "clocked_on", "clear", "preset"]
+            &[
+                "next_state",
+                "clocked_on",
+                "clocked_on_also",
+                "clear",
+                "preset",
+            ]
         } else {
             &["data_in", "enable", "clear", "preset"]
         };
