@@ -12,6 +12,12 @@ use formal_lec_harness::oracle::{
 use formal_lec_harness::verdict::{Bound, Counterexample, Verdict};
 
 #[cfg(unix)]
+mod support;
+
+#[cfg(unix)]
+use support::StubDir;
+
+#[cfg(unix)]
 const EQUIVALENT: &str = "Networks are equivalent.  Time =     0.03 sec\n";
 
 #[cfg(unix)]
@@ -44,39 +50,9 @@ Verification failed for at least 1 outputs:  y0
 Input pattern:  a=0 b=0 c=0 d=0
 ";
 
+/// The Yosys and ABC stand-ins of this suite.
 #[cfg(unix)]
-struct Stubs {
-    dir: PathBuf,
-}
-
-#[cfg(unix)]
-impl Stubs {
-    fn new(name: &str) -> Stubs {
-        Self::in_dir(&std::env::temp_dir(), name)
-    }
-
-    fn in_dir(parent: &Path, name: &str) -> Stubs {
-        let dir = parent.join(format!(
-            "formal-lec-harness-abc-stub-{}-{name}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).expect("stub directory");
-        Stubs { dir }
-    }
-
-    fn executable(&self, name: &str, body: &str) -> PathBuf {
-        self.script(name, &format!("#!/bin/sh\n{body}"))
-    }
-
-    fn script(&self, name: &str, text: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
-        std::fs::write(&path, text).expect("stub script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("executable stub");
-        path
-    }
-
+impl StubDir {
     fn recorder(record: Option<&Path>) -> String {
         record
             .map(|record| format!("printf '%s\\n' \"$PWD :: $*\" >> '{}'\n", record.display()))
@@ -130,7 +106,7 @@ impl Stubs {
                  ;;\n\
              esac\n"
         ));
-        self.executable("yosys", &body)
+        self.shell("yosys", &body)
     }
 
     /// An ABC stand-in: it records which networks exist, prints `log` and
@@ -153,19 +129,12 @@ impl Stubs {
             ));
         }
         body.push_str(&format!("exit {exit}\n"));
-        self.executable(name, &body)
+        self.shell(name, &body)
     }
 
     /// An oracle that runs `abc` on the networks `yosys` converts.
     fn oracle(&self, abc: &Path, yosys: &Path) -> AbcOracle {
         AbcOracle::new(abc, yosys)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Stubs {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -218,8 +187,8 @@ fn a_missing_executable_yields_a_clean_skip() {
 
     #[cfg(unix)]
     {
-        let stubs = Stubs::new("skip");
-        let abc = stubs.executable("abc", "exit 0");
+        let stubs = StubDir::new("skip");
+        let abc = stubs.shell("abc", "exit 0");
         let report = AbcOracle::new(&abc, &yosys).check(corpus::get("adder8").expect("fixture"));
         assert_eq!(
             report.outcome,
@@ -237,12 +206,12 @@ fn a_missing_executable_yields_a_clean_skip() {
 #[cfg(unix)]
 #[test]
 fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
-    let abc_stubs = Stubs::new("discovery-abc");
-    let yosys_stubs = Stubs::new("discovery-yosys");
+    let abc_stubs = StubDir::new("discovery-abc");
+    let yosys_stubs = StubDir::new("discovery-yosys");
     let abc = abc_stubs.comparer("abc", None, EQUIVALENT, 0);
     let yosys = yosys_stubs.converter(None, 0, 0, true);
-    let abc_dir = abc_stubs.dir.clone().into_os_string();
-    let yosys_dir = yosys_stubs.dir.clone().into_os_string();
+    let abc_dir = OsString::from(abc_stubs.dir());
+    let yosys_dir = OsString::from(yosys_stubs.dir());
     assert_eq!(
         AbcOracle::discover_in(
             Some(OsString::from("/nonexistent/abc")),
@@ -267,7 +236,7 @@ fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
         AbcOracle::discover_in(
             None,
             None,
-            Some(yosys_stubs.dir.join("empty").into_os_string())
+            Some(yosys_stubs.dir().join("empty").into_os_string())
         ),
         Discovery::Unavailable {
             reason: "no abc executable on PATH".to_string()
@@ -312,26 +281,26 @@ fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
         matches!(&found, Discovery::Found(oracle) if oracle.program() == abc && oracle.converter() == yosys)
     );
 
-    let prefixed = Stubs::new("discovery-yosys-abc");
+    let prefixed = StubDir::new("discovery-yosys-abc");
     let yosys_abc = prefixed.comparer("yosys-abc", None, EQUIVALENT, 0);
-    let both = Stubs::new("discovery-both-names");
+    let both = StubDir::new("discovery-both-names");
     let plain = both.comparer("abc", None, EQUIVALENT, 0);
     both.comparer("yosys-abc", None, EQUIVALENT, 0);
-    let on_path = |directories: &[&PathBuf]| {
+    let on_path = |directories: &[&Path]| {
         std::env::join_paths(
             directories
                 .iter()
                 .copied()
-                .chain(std::iter::once(&yosys_stubs.dir))
+                .chain(std::iter::once(yosys_stubs.dir()))
                 .map(|directory| directory.display().to_string()),
         )
         .expect("a searchable PATH")
     };
     for (directories, program) in [
-        (vec![&both.dir], &plain),
-        (vec![&prefixed.dir], &yosys_abc),
-        (vec![&prefixed.dir, &both.dir], &yosys_abc),
-        (vec![&both.dir, &prefixed.dir], &plain),
+        (vec![both.dir()], &plain),
+        (vec![prefixed.dir()], &yosys_abc),
+        (vec![prefixed.dir(), both.dir()], &yosys_abc),
+        (vec![both.dir(), prefixed.dir()], &plain),
     ] {
         let path = on_path(&directories);
         let found = AbcOracle::discover_in(None, None, Some(path.clone()));
@@ -343,7 +312,7 @@ fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
     let found = AbcOracle::discover_in(
         None,
         Some("/nonexistent/yosys".into()),
-        Some(on_path(&[&abc_stubs.dir])),
+        Some(on_path(&[abc_stubs.dir()])),
     );
     assert_eq!(
         found,
@@ -363,7 +332,7 @@ fn discovery_prefers_abc_bin_then_path_and_needs_a_converter() {
 #[cfg(unix)]
 #[test]
 fn a_relative_program_path_is_resolved_before_the_working_directory_changes() {
-    let stubs = Stubs::in_dir(Path::new("."), "relative");
+    let stubs = StubDir::in_dir(Path::new("."), "relative");
     let abc = stubs.comparer("abc", None, EQUIVALENT, 0);
     let yosys = stubs.converter(None, 0, 0, true);
     assert!(!abc.is_absolute() && !yosys.is_absolute());
@@ -380,7 +349,7 @@ fn a_relative_program_path_is_resolved_before_the_working_directory_changes() {
 #[cfg(unix)]
 #[test]
 fn a_reported_equivalence_only_agrees_with_an_equivalent_expectation() {
-    let stubs = Stubs::new("equivalent");
+    let stubs = StubDir::new("equivalent");
     let yosys = stubs.converter(None, 0, 0, true);
     let oracle = stubs.oracle(
         &stubs.comparer("abc", None, EQUIVALENT_BY_HASHING, 0),
@@ -409,7 +378,7 @@ fn a_reported_equivalence_only_agrees_with_an_equivalent_expectation() {
 #[cfg(unix)]
 #[test]
 fn an_input_pattern_is_replayed_before_a_mismatch_agrees() {
-    let stubs = Stubs::new("mismatch");
+    let stubs = StubDir::new("mismatch");
     let yosys = stubs.converter(None, 0, 0, true);
     let carry = stubs
         .oracle(&stubs.comparer("abc", None, CARRY_MISMATCH, 0), &yosys)
@@ -474,7 +443,7 @@ fn an_input_pattern_is_replayed_before_a_mismatch_agrees() {
 #[cfg(unix)]
 #[test]
 fn a_missing_or_non_concrete_input_pattern_is_rejected() {
-    let stubs = Stubs::new("pattern");
+    let stubs = StubDir::new("pattern");
     let yosys = stubs.converter(None, 0, 0, true);
     let carry = || corpus::get("carry_polarity").expect("fixture");
     let check = |log: &str| {
@@ -535,7 +504,7 @@ fn a_missing_or_non_concrete_input_pattern_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn unrecognized_or_contradictory_output_is_a_failure_and_never_agreement() {
-    let stubs = Stubs::new("unrecognized");
+    let stubs = StubDir::new("unrecognized");
     let yosys = stubs.converter(None, 0, 0, true);
     let demorgan = corpus::get("demorgan").expect("fixture");
     let unrecognized = [
@@ -584,7 +553,7 @@ fn unrecognized_or_contradictory_output_is_a_failure_and_never_agreement() {
 #[cfg(unix)]
 #[test]
 fn an_omitted_verdict_cannot_be_hidden_before_the_capture_window() {
-    let stubs = Stubs::new("truncated-verdict");
+    let stubs = StubDir::new("truncated-verdict");
     let yosys = stubs.converter(None, 0, 0, true);
     let demorgan = corpus::get("demorgan").expect("fixture");
     let check = |log: &str| {
@@ -613,7 +582,7 @@ fn an_omitted_verdict_cannot_be_hidden_before_the_capture_window() {
 #[cfg(unix)]
 #[test]
 fn a_tool_failure_preserves_diagnostics_and_never_agrees() {
-    let stubs = Stubs::new("failing");
+    let stubs = StubDir::new("failing");
     let demorgan = corpus::get("demorgan").expect("fixture");
     let abc = stubs.comparer("abc", None, EQUIVALENT, 0);
     let converted = [
@@ -679,7 +648,7 @@ fn a_tool_failure_preserves_diagnostics_and_never_agrees() {
     );
     assert_eq!(report.agreement, Agreement::Undetermined);
 
-    let signalled = stubs.executable("abc", "kill -TERM $$");
+    let signalled = stubs.shell("abc", "kill -TERM $$");
     let report = AbcOracle::new(&signalled, stubs.converter(None, 0, 0, true)).check(demorgan);
     assert!(
         matches!(&report.outcome, AbcOutcome::Failed { reason, diagnostics } if reason == "the cec phase was terminated by a signal" && diagnostics.len() == 3 && diagnostics[2].exit_code.is_none()),
@@ -692,10 +661,10 @@ fn a_tool_failure_preserves_diagnostics_and_never_agrees() {
 #[cfg(unix)]
 #[test]
 fn a_process_that_cannot_be_started_fails_with_one_empty_diagnostic() {
-    let stubs = Stubs::new("unlaunchable");
+    let stubs = StubDir::new("unlaunchable");
     let demorgan = corpus::get("demorgan").expect("fixture");
     let unlaunchable =
-        |name: &str| stubs.script(name, "#!/nonexistent/formal-lec-harness/interpreter\n");
+        |name: &str| stubs.raw(name, "#!/nonexistent/formal-lec-harness/interpreter\n");
     let failed_to_start =
         |report: &AbcReport, program: &Path, phase: &str, diagnostics: &[Diagnostics]| {
             let AbcOutcome::Failed {
@@ -743,13 +712,13 @@ fn a_process_that_cannot_be_started_fails_with_one_empty_diagnostic() {
 #[cfg(unix)]
 #[test]
 fn a_timed_out_process_is_unknown_under_a_seconds_bound() {
-    let stubs = Stubs::new("timeout");
+    let stubs = StubDir::new("timeout");
     let limits = AbcLimits {
         timeout: Duration::from_secs(1),
     };
     let mux = corpus::get("mux4").expect("fixture");
 
-    let hanging_converter = stubs.executable("yosys", "exec sleep 30");
+    let hanging_converter = stubs.shell("yosys", "exec sleep 30");
     let abc = stubs.comparer("abc", None, EQUIVALENT, 0);
     let started = Instant::now();
     let report = AbcOracle::new(&abc, &hanging_converter)
@@ -774,7 +743,7 @@ fn a_timed_out_process_is_unknown_under_a_seconds_bound() {
     assert_eq!(report.agreement, Agreement::Undetermined);
 
     let yosys = stubs.converter(None, 0, 0, true);
-    let hanging_abc = stubs.executable("abc", "exec sleep 30");
+    let hanging_abc = stubs.shell("abc", "exec sleep 30");
     let started = Instant::now();
     let report = AbcOracle::new(&hanging_abc, &yosys)
         .with_limits(limits)
@@ -807,8 +776,8 @@ fn a_timed_out_process_is_unknown_under_a_seconds_bound() {
 #[cfg(unix)]
 #[test]
 fn the_runner_converts_each_declared_top_and_compares_the_networks() {
-    let stubs = Stubs::new("recording");
-    let record = stubs.dir.join("invocations.txt");
+    let stubs = StubDir::new("recording");
+    let record = stubs.dir().join("invocations.txt");
     let yosys = stubs.converter(Some(&record), 0, 0, true);
     let abc = stubs.comparer("abc", Some(&record), EQUIVALENT, 0);
     let adder = corpus::get("adder8").expect("fixture");
