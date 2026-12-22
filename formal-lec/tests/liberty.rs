@@ -295,6 +295,87 @@ fn non_functional_groups_are_skipped() {
 }
 
 #[test]
+fn three_state_conditions_are_retained_and_checked_like_functions() {
+    let cell = |pin_y: &str| {
+        format!(
+            "  cell ( C ) {{\n\
+             \x20   pin ( A ) {{ direction : input; }}\n\
+             \x20   pin ( E ) {{ direction : input; }}\n\
+             \x20   pin ( Y ) {{ direction : output; function : \"A\"; {pin_y} }}\n\
+             \x20   pin ( Z ) {{ direction : output; function : \"A\"; }}\n\
+             \x20 }}\n"
+        )
+    };
+
+    // The condition stays with its pin, next to the function it qualifies.
+    let library = diagnostic(&cell("three_state : \"!E\";")).unwrap();
+    let pins = library.cell("C").unwrap();
+    let y = pins.pin("Y").unwrap();
+    assert_eq!(y.function().unwrap().to_string(), "A");
+    assert_eq!(y.three_state().unwrap().to_string(), "!E");
+    assert_eq!(pins.pin("Z").unwrap().three_state(), None);
+    assert_eq!(pins.pin("A").unwrap().three_state(), None);
+
+    // It is an expression of the cell like any other.
+    assert_eq!(
+        diagnostic(&cell("three_state : \"!X\";")),
+        Err(error(
+            5,
+            "unresolved reference \"X\" in three_state of pin \"Y\" in cell \"C\"",
+        ))
+    );
+    assert_eq!(
+        diagnostic(&cell("three_state : \"!E\"; three_state : \"E\";")),
+        Err(error(
+            5,
+            "duplicate three_state attribute on pin \"Y\" in cell \"C\"",
+        ))
+    );
+    let malformed = diagnostic(&cell("three_state : \"E +\";")).unwrap_err();
+    assert_eq!(malformed.line, 5);
+    assert!(
+        malformed
+            .message
+            .starts_with("malformed three_state expression \"E +\" on pin \"Y\" in cell \"C\": "),
+        "{malformed}"
+    );
+}
+
+#[test]
+fn retains_and_resolves_x_function_and_clocked_on_also() {
+    let cell = r#"cell (C) {
+        ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; clocked_on_also : "!S"; }
+        pin (Q) { direction : output; function : "IQ"; x_function : "D & S"; }
+        pin (D) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (S) { direction : input; }
+    }"#;
+    let library = diagnostic(cell).unwrap();
+    let model = library.cell("C").unwrap();
+    assert_eq!(
+        model.pin("Q").unwrap().x_function(),
+        Some(&Expr::parse("D & S").unwrap())
+    );
+    assert_eq!(model.pin("D").unwrap().x_function(), None);
+    let [Sequential::FlipFlop {
+        clocked_on_also, ..
+    }] = model.sequential()
+    else {
+        panic!("expected a flip-flop");
+    };
+    assert_eq!(clocked_on_also.as_ref(), Some(&Expr::parse("!S").unwrap()));
+
+    for (expr, attribute) in [("D & S", "x_function"), ("!S", "clocked_on_also")] {
+        let err = diagnostic(&cell.replace(expr, "missing")).unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("unresolved reference \"missing\" in {attribute}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn sequential_groups_retain_state_and_control_expressions() {
     let library = Library::parse(SEQUENTIAL).unwrap();
     assert_eq!(library.name(), "lec_seq_fixture");
@@ -308,6 +389,7 @@ fn sequential_groups_retain_state_and_control_expressions() {
         states: [state("IQ"), state("IQN")],
         next_state: Some(Expr::parse("D").unwrap()),
         clocked_on: Some(Expr::parse("CK").unwrap()),
+        clocked_on_also: None,
         clear: Some(Expr::parse("RN").unwrap()),
         preset: None,
     };

@@ -4,12 +4,13 @@
 //! CNF encoding ([`tseitin`]), an incremental CDCL SAT solver with DRAT proof
 //! output ([`sat`]), and an independent RUP proof checker ([`rup`]).
 //!
-//! The equivalence check that composes them, sequential equivalence checking,
-//! and bounded SystemVerilog Assertion (SVA) property checking are planned and
-//! not yet implemented.
+//! [`lec::check`] compares mapped netlists using their Liberty cell models.
+//! Sequential equivalence checking and bounded SystemVerilog Assertion (SVA)
+//! property checking are planned.
 
 pub mod aig;
 pub mod frontend;
+pub mod lec;
 pub mod rup;
 pub mod sat;
 pub mod tseitin;

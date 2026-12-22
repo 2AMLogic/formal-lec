@@ -1,0 +1,85 @@
+/* Original cells for the reference side of the formal-lec checker fixtures.
+   Functions are written with the prefix complement and the symbolic AND and
+   OR operators. */
+library ( lec_gold_cells ) {
+  cell ( INV ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : "!A"; }
+  }
+
+  cell ( BUF ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+  }
+
+  cell ( AND2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A & B"; }
+  }
+
+  cell ( OR2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A | B"; }
+  }
+
+  cell ( NAND2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( Y ) { direction : output; function : "!(A & B)"; }
+  }
+
+  cell ( NOR2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( Y ) { direction : output; function : "!(A | B)"; }
+  }
+
+  cell ( XOR2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A ^ B"; }
+  }
+
+  cell ( MUX2 ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( S ) { direction : input; }
+    pin ( Y ) { direction : output; function : "(S & B) | (!S & A)"; }
+  }
+
+  cell ( DFF ) {
+    ff ( IQ, IQN ) {
+      next_state : "D";
+      clocked_on : "CK";
+    }
+    pin ( D ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  cell ( DFFR ) {
+    ff ( IQ, IQN ) {
+      next_state : "D";
+      clocked_on : "CK";
+      clear : "!RN";
+    }
+    pin ( D ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( RN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+    pin ( QN ) { direction : output; function : "IQN"; }
+  }
+
+  cell ( LATCH ) {
+    latch ( IQ, IQN ) {
+      data_in : "D";
+      enable : "G";
+    }
+    pin ( D ) { direction : input; }
+    pin ( G ) { direction : input; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+  }
+}
