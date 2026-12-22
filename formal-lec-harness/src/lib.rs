@@ -4,15 +4,18 @@
 //! pair over its shared primary inputs with an independent four-state
 //! evaluator and, when a Yosys executable is available, cross-checks the
 //! verdicts and replays the oracle's witnesses. A second oracle compares BLIF
-//! networks that Yosys converts with ABC `cec`:
+//! networks that Yosys converts with ABC `cec`, and two more check the
+//! crate's SAT solver against an external solver and an external DRAT
+//! checker:
 //!
 //! - [`logic`] is the four-state value type the evaluator computes with;
 //! - [`design`] binds a Verilog module to its ports and its evaluated behavior;
 //! - [`verilog`] reads a module header so that binding can be checked;
 //! - [`corpus`] holds the fixtures and their four-state vectors;
 //! - [`check`] classifies a pair, replays witnesses and checks the vectors;
-//! - [`oracle`] runs Yosys, and ABC on networks Yosys converts, as black-box
-//!   subprocesses;
+//! - [`oracle`] runs Yosys, ABC on networks Yosys converts, and a SAT solver
+//!   and a DRAT checker on the crate's own CNF formulas and proofs, as
+//!   black-box subprocesses;
 //! - [`verdict`] is the JSON verdict schema both sides emit;
 //! - [`report`] is the per-fixture summary of a full run.
 //!
