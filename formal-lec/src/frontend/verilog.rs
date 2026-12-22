@@ -34,9 +34,13 @@
 //! A sized constant in binary, octal, decimal or hexadecimal, such as `1'b0`
 //! or `4'ha`, may stand wherever a net is read: in an expression, at an input
 //! of a gate, at a pin of a cell instance and in a concatenation there. A
-//! connection holds it as [`Signal::Const`] bits. A constant with an `x` or
-//! `z` bit, one without a size and one whose value exceeds its size are
-//! rejected, as is a constant at an output of a gate.
+//! connection holds it as [`Signal::Const`] bits. The size, the base and the
+//! digits are three tokens: white space or a comment may stand between the
+//! size and the base, and white space between the base and the digits, so
+//! `1 'b 1` is `1'b1`. The value is read at the size of the constant, however
+//! wide. A constant with an `x` or `z` bit, one without a size and one whose
+//! value exceeds its size are rejected, as is a constant at an output of a
+//! gate.
 //!
 //! Every reference in the module body is checked against the declarations
 //! before a [`Design`] is returned: a net that is not declared, a bit or
@@ -685,17 +689,19 @@ fn select_error(net: &Net, left: i32, right: Option<i32>) -> String {
     }
 }
 
-/// The bits of the sized constant `text`, such as `1'b0` or `4'ha`, from the
-/// most significant end (IEEE Std 1364-2005, 3.5.1), or why it cannot be tied
-/// to a net: a constant here has a size, every bit of it is 0 or 1, and its
-/// value fits that size.
-fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
+/// The bits of a sized constant such as `1'b0` or `4'ha`, from the most
+/// significant end (IEEE Std 1364-2005, 3.5.1), or why it cannot be tied to
+/// a net: every bit of a constant here is 0 or 1, and its value fits its
+/// size.
+///
+/// `size` is the size as written. `based` is the rest as [`Lexer::based`]
+/// reads it: the apostrophe, the base letter, and the digits after any white
+/// space. A diagnostic spells the constant without that white space.
+fn constant_bits(size: &str, based: &str) -> Result<Vec<bool>, String> {
+    let (base, digits) = based.split_at(2);
+    let digits = digits.trim_start_matches(|space: char| space.is_ascii_whitespace());
+    let text = format!("{size}{base}{digits}");
     let malformed = || format!("the constant {text} is malformed");
-    let Some((size, based)) = text.split_once('\'') else {
-        return Err(format!(
-            "the constant {text} has no size; write one such as 1'b0"
-        ));
-    };
     let size = size
         .replace('_', "")
         .parse::<u64>()
@@ -704,15 +710,13 @@ fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
         .ok_or_else(|| {
             format!("the size of the constant {text} is not between 1 and {MAX_NET_WIDTH}")
         })? as usize;
-    let mut digits = based.chars();
-    let radix: u32 = match digits.next().map(|base| base.to_ascii_lowercase()) {
-        Some('b') => 2,
-        Some('o') => 8,
-        Some('d') => 10,
-        Some('h') => 16,
+    let radix: u32 = match base.as_bytes()[1].to_ascii_lowercase() {
+        b'b' => 2,
+        b'o' => 8,
+        b'd' => 10,
+        b'h' => 16,
         _ => return Err(malformed()),
     };
-    let digits = digits.as_str();
     if digits.contains(['x', 'X', 'z', 'Z', '?']) {
         return Err(format!(
             "the constant {text} has an unknown or high-impedance bit"
@@ -722,6 +726,7 @@ fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
         return Err(malformed());
     }
     let digits = digits.chars().filter(|&digit| digit != '_');
+    let too_large = || format!("the constant {text} does not fit its size");
     // Least significant first, until the value is checked against the size.
     let mut bits = Vec::new();
     if radix == 10 {
@@ -729,10 +734,7 @@ fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
         if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
             return Err(malformed());
         }
-        let value: u128 = digits
-            .parse()
-            .map_err(|_| format!("the decimal constant {text} is too large to read"))?;
-        bits.extend((0..u128::BITS).map(|k| value >> k & 1 == 1));
+        bits = decimal_bits(digits.as_bytes(), size).ok_or_else(too_large)?;
     } else {
         for digit in digits.rev() {
             let value = digit.to_digit(radix).ok_or_else(malformed)?;
@@ -740,17 +742,62 @@ fn constant_bits(text: &str) -> Result<Vec<bool>, String> {
         }
     }
     if bits.iter().skip(size).any(|&bit| bit) {
-        return Err(format!("the constant {text} does not fit its size"));
+        return Err(too_large());
     }
     bits.resize(size, false);
     bits.reverse();
     Ok(bits)
 }
 
+/// The bits of the decimal number `digits`, least significant first, or
+/// `None` when the number is too large for `size` bits by a whole limb or
+/// more. The caller checks the bits of the last limb against the size.
+///
+/// A decimal constant is as wide as its size says, so its value is read
+/// into as many 64-bit limbs as it takes, least significant first, and
+/// nineteen digits at a time from the most significant end: every step
+/// multiplies what was read by the power of ten of its digits and adds
+/// them. No leading part of a decimal number is larger than the number, so
+/// the reading stops at the first one that outgrows the size, and holds at
+/// most one limb more than the size takes.
+fn decimal_bits(digits: &[u8], size: usize) -> Option<Vec<bool>> {
+    // Nineteen digits are the most whose value always fits one limb.
+    const STEP: usize = 19;
+    let mut limbs: Vec<u64> = Vec::new();
+    for step in digits.chunks(STEP) {
+        let scale = 10_u128.pow(step.len() as u32);
+        let mut carry = step
+            .iter()
+            .fold(0_u128, |value, digit| value * 10 + u128::from(digit - b'0'));
+        for limb in &mut limbs {
+            // Below 2^128: a limb and a carry are below 2^64, a scale at
+            // most 10^19.
+            let wide = u128::from(*limb) * scale + carry;
+            *limb = wide as u64;
+            carry = wide >> u64::BITS;
+        }
+        if carry != 0 {
+            limbs.push(carry as u64);
+        }
+        if limbs.len() > size.div_ceil(u64::BITS as usize) {
+            return None;
+        }
+    }
+    Some(
+        limbs
+            .iter()
+            .flat_map(|limb| (0..u64::BITS).map(move |k| limb >> k & 1 == 1))
+            .collect(),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
     Ident,
+    /// An unsigned decimal number: a range bound or the size of a constant.
     Number,
+    /// The base and the digits of a sized constant, such as `'b0`.
+    Based,
     Op,
     Punct,
     Eof,
@@ -759,7 +806,8 @@ enum TokenKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Token<'a> {
     kind: TokenKind,
-    /// The text of an identifier, number, operator or punctuation.
+    /// The text of an identifier, number, operator or punctuation; of a
+    /// based token, its source from the apostrophe to the last digit.
     text: &'a str,
     /// The one-based line the token starts on.
     line: usize,
@@ -802,10 +850,19 @@ struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: usize,
+    /// Whether the last token was an unsigned number: the size that the base
+    /// of a constant may follow, after any white space and comments.
+    sized: bool,
 }
 
 impl<'a> Lexer<'a> {
     fn next(&mut self) -> Result<Token<'a>, VerilogError> {
+        let token = self.scan()?;
+        self.sized = token.kind == TokenKind::Number;
+        Ok(token)
+    }
+
+    fn scan(&mut self) -> Result<Token<'a>, VerilogError> {
         loop {
             match self.bytes.get(self.pos) {
                 None => {
@@ -850,6 +907,12 @@ impl<'a> Lexer<'a> {
                     return Ok(self.token(TokenKind::Ident, start));
                 }
                 Some(&byte) if byte.is_ascii_digit() => return Ok(self.number()),
+                Some(b'\'')
+                    if self.sized
+                        && matches!(self.bytes.get(self.pos + 1), Some(&byte) if is_base(byte)) =>
+                {
+                    return Ok(self.based())
+                }
                 Some(&byte) if is_punctuation(byte) => {
                     let start = self.pos;
                     self.pos += 1;
@@ -899,23 +962,39 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Reads a decimal number or a based literal such as `1'b0`.
+    /// Reads an unsigned decimal number.
     fn number(&mut self) -> Token<'a> {
         let start = self.pos;
         while matches!(self.bytes.get(self.pos), Some(&byte) if byte.is_ascii_digit() || byte == b'_')
         {
             self.pos += 1;
         }
-        if matches!(
-            self.bytes.get(self.pos),
-            Some(b'\'') if matches!(self.bytes.get(self.pos + 1), Some(&byte) if is_base(byte))
-        ) {
-            self.pos += 2;
-            while matches!(self.bytes.get(self.pos), Some(&byte) if is_based_digit(byte)) {
-                self.pos += 1;
-            }
-        }
         self.token(TokenKind::Number, start)
+    }
+
+    /// Reads the base and the digits of a sized constant, such as `'b0` or
+    /// `'h a5`, at the apostrophe of a base.
+    ///
+    /// The size, the base and the digits are three tokens (IEEE Std
+    /// 1364-2005, 3.5.1). The base letter follows its apostrophe with no
+    /// space, and the digits follow the base "optionally preceded by white
+    /// space", which is spaces, tabs, line ends and form feeds (3.2) but not
+    /// a comment. The digits themselves hold no space.
+    fn based(&mut self) -> Token<'a> {
+        let (start, line) = (self.pos, self.line);
+        self.pos += 2;
+        while matches!(self.bytes.get(self.pos), Some(byte) if byte.is_ascii_whitespace()) {
+            self.line += usize::from(self.at_line_end());
+            self.pos += 1;
+        }
+        while matches!(self.bytes.get(self.pos), Some(&byte) if is_based_digit(byte)) {
+            self.pos += 1;
+        }
+        Token {
+            kind: TokenKind::Based,
+            text: &self.text[start..self.pos],
+            line,
+        }
     }
 }
 
@@ -1207,6 +1286,7 @@ impl<'a> Parser<'a> {
             bytes: text.as_bytes(),
             pos: 0,
             line: 1,
+            sized: false,
         };
         let token = lexer.next()?;
         Ok(Self { lexer, token })
@@ -1460,11 +1540,8 @@ impl<'a> Parser<'a> {
             return Err(self.error("a range bound is a decimal number"));
         }
         let token = self.advance()?;
-        if !token
-            .text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'_')
-        {
+        // A base after the number makes it a sized constant.
+        if self.token.kind == TokenKind::Based {
             return Err(error(token.line, "a range bound is a decimal number"));
         }
         let magnitude: i64 = token
@@ -1559,10 +1636,23 @@ impl<'a> Parser<'a> {
         select(net, left, right).ok_or_else(|| error(line, select_error(net, left, right)))
     }
 
-    /// Reads the current number as a sized constant.
+    /// Reads the current number as the size of a sized constant, and the
+    /// base and the digits after it. The constant is reported at the line of
+    /// its size.
     fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
-        let token = self.advance()?;
-        let bits = constant_bits(token.text).map_err(|message| error(token.line, message))?;
+        let size = self.advance()?;
+        if self.token.kind != TokenKind::Based {
+            return Err(error(
+                size.line,
+                format!(
+                    "the constant {} has no size; write one such as 1'b0",
+                    size.text
+                ),
+            ));
+        }
+        let based = self.advance()?;
+        let bits =
+            constant_bits(size.text, based.text).map_err(|message| error(size.line, message))?;
         Ok(bits.into_iter().map(Signal::Const).collect())
     }
 

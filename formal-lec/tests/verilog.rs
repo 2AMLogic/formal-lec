@@ -148,6 +148,30 @@ fn diagnostic(source: &str) -> VerilogError {
     Design::parse(source).unwrap_err()
 }
 
+/// The bits that `assign y = <constant>;` drives onto a `y` of `width` bits,
+/// most significant first.
+fn constant(width: usize, constant: &str) -> Vec<bool> {
+    let module = module(
+        &format!(
+            "module t (output [{}:0] y);\n  assign y = {constant};\nendmodule\n",
+            width - 1
+        ),
+        "t",
+    );
+    assignments(&module)
+        .into_iter()
+        .map(|(_, source)| match source {
+            BitExpr::Const(value) => value,
+            function => panic!("{constant} drives {function:?}"),
+        })
+        .collect()
+}
+
+/// The bits of `number` at `width` bits, most significant first.
+fn bits(width: usize, number: u32) -> Vec<bool> {
+    (0..width).rev().map(|k| number >> k & 1 == 1).collect()
+}
+
 #[test]
 fn fixtures_exercise_the_grammar() {
     for gate in ["and", "or", "nand", "nor", "xor", "xnor", "not", "buf"] {
@@ -1147,6 +1171,180 @@ fn constants_tie_inputs_to_a_known_value() {
 }
 
 #[test]
+fn the_parts_of_a_sized_constant_may_stand_apart() {
+    // White space or a comment between the size and the base, and white
+    // space between the base and the digits.
+    let spellings = [
+        "1'b1",
+        "1'b 1",
+        "1 'b1",
+        "1 'b 1",
+        "1\t'b\t1",
+        "1\n'b\n1",
+        "1\r\n'b\r\n1",
+        "1\r'b\r1",
+        "1\x0c'b\x0c1",
+        "1/* size */'b1",
+        "1 // size\n  'b1",
+        "1 /* size */ 'b  1",
+    ];
+    for constant in spellings {
+        let module = module(
+            &source(&[
+                "module t (input a, output y, output z, output [1:0] q, output n);",
+                &format!("  assign y = {constant};"),
+                &format!("  buf (z, {constant});"),
+                &format!("  BUF2 u (.A({constant}), .B({{a, {constant}}}), .Q(q));"),
+                &format!("  assign n = a & {constant};"),
+                "endmodule",
+            ]),
+            "t",
+        );
+        let a = scalar(&module, "a");
+        let one = Signal::Const(true);
+        // The bit stays high in an assignment, at a gate input, at a pin
+        // and in a concatenation at a pin.
+        assert_eq!(
+            assignments(&module),
+            [
+                (scalar(&module, "y"), BitExpr::Const(true)),
+                (scalar(&module, "n"), and(net(a), BitExpr::Const(true))),
+            ],
+            "{constant:?}"
+        );
+        let [_, Connection::Gate { inputs, .. }, Connection::Instance { pins, .. }, _] =
+            module.connections()
+        else {
+            panic!("{constant:?}: an assignment, a gate, an instance and an assignment");
+        };
+        assert_eq!(*inputs, [one], "{constant:?}");
+        assert_eq!(pins[0].bits, [one], "{constant:?}");
+        assert_eq!(pins[1].bits, [Signal::Net(a), one], "{constant:?}");
+    }
+
+    // Every base, with digits of more than one bit.
+    assert_eq!(constant(8, "8 'h a5"), bits(8, 0xa5));
+    assert_eq!(constant(8, "8'H\tA5"), bits(8, 0xa5));
+    assert_eq!(constant(8, "8 'b 1010_0101"), bits(8, 0xa5));
+    assert_eq!(constant(6, "6 'o 52"), bits(6, 0o52));
+    assert_eq!(constant(4, "4 'd 10"), bits(4, 10));
+    assert_eq!(constant(4, "4\n'D\n1_0"), bits(4, 10));
+
+    // A line end inside a constant counts once, and a constant is reported
+    // at the line of its size, spelled without its white space.
+    for ending in ["\n", "\r\n", "\r"] {
+        let apart = ["module t (input a, output y);", "  assign y = 1", "  'b"];
+        let after = [&apart[..], &["  1;", "  buf (y, b);", "endmodule"]].concat();
+        assert_eq!(
+            diagnostic(&after.join(ending)),
+            VerilogError {
+                line: 5,
+                message: "unresolved reference to net `b`".to_owned(),
+            },
+            "{ending:?}"
+        );
+        let inside = [&apart[..], &["  2;", "endmodule"]].concat();
+        assert_eq!(
+            diagnostic(&inside.join(ending)),
+            VerilogError {
+                line: 2,
+                message: "the constant 1'b2 is malformed".to_owned(),
+            },
+            "{ending:?}"
+        );
+    }
+}
+
+#[test]
+fn decimal_constants_are_read_at_their_size() {
+    // 2^128 takes 129 bits: one, then 128 zeros.
+    let two_to_128 = constant(129, "129'd340282366920938463463374607431768211456");
+    assert_eq!(two_to_128.len(), 129);
+    assert!(two_to_128[0]);
+    assert!(two_to_128[1..].iter().all(|&bit| !bit));
+
+    // The decimal and the hexadecimal spelling of one value are the same
+    // bits: (size, decimal, hexadecimal).
+    let values = [
+        (1, "1", "1"),
+        (8, "255", "ff"),
+        // 2^63, 2^64 - 1 and 2^64: nineteen and twenty digits.
+        (64, "9223372036854775808", "8000000000000000"),
+        (64, "18446744073709551615", "ffffffffffffffff"),
+        (65, "18446744073709551616", "10000000000000000"),
+        // 10^38, 2^128 - 1 and 2^128: thirty-nine digits.
+        (
+            127,
+            "100000000000000000000000000000000000000",
+            "4b3b4ca85a86c47a098a224000000000",
+        ),
+        (
+            128,
+            "340282366920938463463374607431768211455",
+            "ffffffffffffffffffffffffffffffff",
+        ),
+        (
+            129,
+            "340282366920938463463374607431768211456",
+            "100000000000000000000000000000000",
+        ),
+        (
+            197,
+            "123456789012345678901234567890123456789012345678901234567890",
+            "13aaf504e4bc1e62173f87a4378c37b49c8ccff196ce3f0ad2",
+        ),
+        // 10^60 and 2^256.
+        (
+            200,
+            "1000000000000000000000000000000000000000000000000000000000000",
+            "9f4f2726179a224501d762422c946590d91000000000000000",
+        ),
+        (
+            257,
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+            "10000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        // Wider than the value, with zeros and underscores before it.
+        (
+            300,
+            "0000000000000000000000_340_282_366_920_938_463_463_374_607_431_768_211_456",
+            "100000000000000000000000000000000",
+        ),
+    ];
+    for (size, decimal, hexadecimal) in values {
+        assert_eq!(
+            constant(size, &format!("{size}'d{decimal}")),
+            constant(size, &format!("{size}'h{hexadecimal}")),
+            "{size}'d{decimal}"
+        );
+    }
+
+    // A value of more bits than its size is rejected in either spelling:
+    // by one bit, by a bit that starts a new limb, and by many digits.
+    let nines = "9".repeat(60);
+    let rejected = [
+        "128'd340282366920938463463374607431768211456",
+        "128'h100000000000000000000000000000000",
+        "129'd680564733841876926926749214863536422912",
+        "129'h200000000000000000000000000000000",
+        "64'd18446744073709551616",
+        "3'd8",
+        &format!("1'd{nines}"),
+    ];
+    for constant in rejected {
+        assert_eq!(
+            diagnostic(&format!(
+                "module t (output [299:0] y);\n  assign y = {constant};\nendmodule\n"
+            )),
+            VerilogError {
+                line: 2,
+                message: format!("the constant {constant} does not fit its size"),
+            }
+        );
+    }
+}
+
+#[test]
 fn one_statement_may_list_several_items() {
     let listed = module(
         &source(&[
@@ -1422,6 +1620,56 @@ fn diagnostics_are_deterministic() {
             vec![header, "  assign y = 1048577'b0;", "endmodule"],
             2,
             "the size of the constant 1048577'b0 is not between 1 and 1048576",
+        ),
+        // The base follows its apostrophe with no space, the digits hold
+        // none, and no comment stands between the base and the digits.
+        (
+            vec![header, "  assign y = 1' b1;", "endmodule"],
+            2,
+            "unexpected character U+0027",
+        ),
+        (
+            vec![header, "  assign y = 4'b 10 10;", "endmodule"],
+            2,
+            "expected `;`",
+        ),
+        (
+            vec![header, "  assign y = 1'b/* one */1;", "endmodule"],
+            2,
+            "the constant 1'b is malformed",
+        ),
+        (
+            vec![header, "  assign y = 1'b // one", "  1;", "endmodule"],
+            2,
+            "the constant 1'b is malformed",
+        ),
+        // A constant is spelled without the white space between its parts.
+        (
+            vec![header, "  assign y = 1 'h 2;", "endmodule"],
+            2,
+            "the constant 1'h2 does not fit its size",
+        ),
+        (
+            vec![header, "  INV u (.A(4 'h z), .Y(y));", "endmodule"],
+            2,
+            "the constant 4'hz has an unknown or high-impedance bit",
+        ),
+        (
+            vec![header, "  assign y = 0 'b 0;", "endmodule"],
+            2,
+            "the size of the constant 0'b0 is not between 1 and 1048576",
+        ),
+        // A base makes a number a constant wherever it stands.
+        (
+            vec!["module t (input [8 'h0:0] a, output y);", "endmodule"],
+            1,
+            "a range bound is a decimal number",
+        ),
+        // A base without a size before it is not read.
+        (
+            vec![header, "  assign y = 'b1;", "endmodule"],
+            2,
+            "unexpected character U+0027",
         ),
         (
             vec![header, "  and (y, a, 2'b01);", "endmodule"],
