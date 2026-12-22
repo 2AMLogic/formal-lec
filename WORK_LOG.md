@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #38**: refactor: share phase diagnostics between the Yosys and ABC oracles
+- **Issue #36** (closed): Share Yosys and ABC phase diagnostics in the oracle runner
 - **PR #30**: Bump Repo Skills 0.29.27 -> 0.29.29
 
 ### 2026-12-21
