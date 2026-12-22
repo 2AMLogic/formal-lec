@@ -121,10 +121,24 @@ pub struct Reference {
 }
 
 impl Reference {
+    /// Solve the case and validate a SAT assignment against its original CNF.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the case identifier and seed if the crate returns an invalid model.
     pub fn new(case: Case) -> Self {
         let mut proof = Proof::new();
         let verdict = match Solver::from(&case.cnf).solve_with_sink(&[], |lemma| proof.add(lemma)) {
-            SolveResult::Sat(_) => SatVerdict::Sat,
+            SolveResult::Sat(model) => {
+                if let Err(reason) = validate_assignment(&case.cnf, model.values(), |&value| value)
+                {
+                    panic!(
+                        "{} (seed {:?}): invalid crate model: {reason}",
+                        case.id, case.seed
+                    );
+                }
+                SatVerdict::Sat
+            }
             SolveResult::Unsat => SatVerdict::Unsat,
         };
         Reference {
@@ -614,33 +628,33 @@ pub fn parse_sat_output(log: &str, cnf: &Cnf) -> Result<SatReading, String> {
         [verdict] => verdict,
         more => return Err(format!("the solve phase prints {} `s` lines", more.len())),
     };
-    let no_verdict = || {
-        Err(format!(
-            "the `s` line `{}` states no verdict",
-            joined("s", verdict)
-        ))
-    };
     match verdict.as_slice() {
         ["SATISFIABLE"] => {}
         ["UNSATISFIABLE"] if models.is_empty() => return Ok(SatReading::Unsatisfiable),
         ["UNSATISFIABLE"] => return Err("a `v` line accompanies `s UNSATISFIABLE`".to_string()),
         ["UNKNOWN"] if models.is_empty() => return Ok(SatReading::Unknown),
         ["UNKNOWN"] => return Err("a `v` line accompanies `s UNKNOWN`".to_string()),
-        _ => return no_verdict(),
+        _ => return Err("the solve phase prints an unrecognized `s` line".to_string()),
     }
     if models.is_empty() {
         return Err("the solver states `s SATISFIABLE` but prints no `v` line".to_string());
     }
-    // The lines share one model; a `0` may end each line.
+    // The first zero terminates the model across all its lines.
     let mut literals = Vec::new();
+    let mut terminated = false;
     for tokens in &models {
         let Some((last, head)) = tokens.split_last() else {
             return Err("a `v` line holds no token".to_string());
         };
+        if terminated && tokens.as_slice() != ["0"] {
+            return Err("the solver prints model literals after the terminating zero".to_string());
+        }
         for token in head {
             literals.push(literal(token)?);
         }
-        if *last != "0" {
+        if *last == "0" {
+            terminated = true;
+        } else {
             literals.push(literal(last)?);
         }
     }
@@ -649,20 +663,13 @@ pub fn parse_sat_output(log: &str, cnf: &Cnf) -> Result<SatReading, String> {
     })
 }
 
-fn joined(head: &str, tokens: &[&str]) -> String {
-    std::iter::once(head)
-        .chain(tokens.iter().copied())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// A nonzero DIMACS literal.
 fn literal(token: &str) -> Result<i32, String> {
     token
         .parse::<i32>()
         .ok()
         .filter(|lit| *lit != 0)
-        .ok_or_else(|| format!("a `v` line holds `{token}`, which is no literal"))
+        .ok_or_else(|| "a `v` line contains an invalid literal".to_string())
 }
 
 /// Check that `literals` assign every variable of `cnf` exactly once and
@@ -689,15 +696,33 @@ fn complete_model(literals: &[i32], cnf: &Cnf) -> Result<Vec<i32>, String> {
             index + 1
         ));
     }
+    validate_assignment(cnf, &model, |&lit| lit > 0)?;
+    Ok(model)
+}
+
+/// Validate a dense assignment in DIMACS variable order.
+fn validate_assignment<T>(
+    cnf: &Cnf,
+    model: &[T],
+    is_true: impl Fn(&T) -> bool,
+) -> Result<(), String> {
+    if model.len() != cnf.num_vars() {
+        return Err(format!(
+            "the model has {} values for {} variables",
+            model.len(),
+            cnf.num_vars()
+        ));
+    }
     for (index, clause) in cnf.clauses().iter().enumerate() {
-        let satisfied = clause
-            .iter()
-            .any(|&lit| model[lit.to_dimacs().unsigned_abs() as usize - 1] == lit.to_dimacs());
+        let satisfied = clause.iter().any(|lit| {
+            let lit = lit.to_dimacs();
+            is_true(&model[lit.unsigned_abs() as usize - 1]) == (lit > 0)
+        });
         if !satisfied {
             return Err(format!("the model falsifies clause {}", index + 1));
         }
     }
-    Ok(model)
+    Ok(())
 }
 
 /// How the output of a DRAT checker reads.
@@ -708,20 +733,20 @@ pub enum CheckReading {
 }
 
 /// Read the one verification result of a checker's output: `s VERIFIED` or
-/// `s NOT VERIFIED`, with or without the leading `s`. Every other line is a
-/// comment.
+/// `s NOT VERIFIED`, with or without the leading `s`. An unrecognized `s`
+/// line makes the check inconclusive.
 pub fn parse_check_output(log: &str) -> Result<CheckReading, String> {
     let mut results = Vec::new();
     for line in log.lines() {
         let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
-        let words = if tokens.first() == Some(&"s") {
-            &tokens[1..]
-        } else {
-            &tokens[..]
-        };
-        match words {
-            ["VERIFIED"] => results.push(CheckReading::Verified),
-            ["NOT", "VERIFIED"] => results.push(CheckReading::NotVerified),
+        match tokens.as_slice() {
+            ["VERIFIED"] | ["s", "VERIFIED"] => results.push(CheckReading::Verified),
+            ["NOT", "VERIFIED"] | ["s", "NOT", "VERIFIED"] => {
+                results.push(CheckReading::NotVerified)
+            }
+            ["s", ..] => {
+                return Err("the proof check phase prints an unrecognized `s` line".to_string())
+            }
             _ => {}
         }
     }
@@ -751,6 +776,21 @@ mod tests {
         SatReading::Satisfiable {
             model: vec![1, -2, 3, -4],
         }
+    }
+
+    #[test]
+    fn crate_models_must_cover_unused_variables_and_satisfy_every_clause() {
+        let cnf = Cnf::parse_dimacs("p cnf 3 2\n1 0\n-2 0\n").unwrap();
+        let check = |values: &[bool]| validate_assignment(&cnf, values, |&value| value);
+        for values in [&[][..], &[true, false], &[true, false, true, false]] {
+            assert!(check(values).is_err());
+        }
+        assert_eq!(
+            check(&[true, true, false]),
+            Err("the model falsifies clause 2".to_string())
+        );
+        assert_eq!(check(&[true, false, false]), Ok(()));
+        assert_eq!(check(&[true, false, true]), Ok(()));
     }
 
     #[test]
@@ -805,19 +845,19 @@ mod tests {
             ("s SATISFIABLE\nv\n", "holds no token"),
             (
                 "s SATISFIABLE\nv 1 0 -2 3 -4 0\n",
-                "holds `0`, which is no literal",
+                "a `v` line contains an invalid literal",
             ),
             (
                 "s SATISFIABLE\nv 1 -2 3 -4 +0 0\n",
-                "holds `+0`, which is no literal",
+                "a `v` line contains an invalid literal",
             ),
             (
                 "s SATISFIABLE\nv 1 -2 3 -4 x\n",
-                "holds `x`, which is no literal",
+                "a `v` line contains an invalid literal",
             ),
             (
                 "s SATISFIABLE\nv 1 -2 3 -4 2147483648\n",
-                "which is no literal",
+                "a `v` line contains an invalid literal",
             ),
             (
                 "s UNSATISFIABLE\nv 1 -2 3 -4 0\n",
@@ -841,11 +881,14 @@ mod tests {
             ("c s SATISFIABLE\n", "prints no `s` line"),
             ("s SATISFIABLE\ns SATISFIABLE\n", "prints 2 `s` lines"),
             ("s SATISFIABLE\ns UNKNOWN\n", "prints 2 `s` lines"),
-            ("s\n", "the `s` line `s` states no verdict"),
-            ("s MAYBE\n", "the `s` line `s MAYBE` states no verdict"),
+            ("s\n", "the solve phase prints an unrecognized `s` line"),
+            (
+                "s MAYBE\n",
+                "the solve phase prints an unrecognized `s` line",
+            ),
             (
                 "s SATISFIABLE extra\n",
-                "the `s` line `s SATISFIABLE extra` states no verdict",
+                "the solve phase prints an unrecognized `s` line",
             ),
             ("satisfiable\n", "prints no `s` line"),
         ] {
@@ -903,7 +946,10 @@ mod tests {
             ),
             ("c VERIFIED\n", "prints no verification result"),
             ("VERIFIED 100 lemmas\n", "prints no verification result"),
-            ("s UNDETERMINED\n", "prints no verification result"),
+            (
+                "s UNDETERMINED\n",
+                "the proof check phase prints an unrecognized `s` line",
+            ),
             (
                 "s VERIFIED\ns NOT VERIFIED\n",
                 "prints 2 verification results",

@@ -689,6 +689,10 @@ fn a_missing_partial_inconsistent_or_falsifying_model_is_a_failure() {
             "the model assigns no value to variable 4",
         ),
         (
+            "s SATISFIABLE\nv 1 -2 0\nv 3 -4 0\n",
+            "the solver prints model literals after the terminating zero",
+        ),
+        (
             "s SATISFIABLE\nv 1 -2 3 -4 5 0\n",
             "the model assigns variable 5, which the formula does not declare",
         ),
@@ -698,15 +702,15 @@ fn a_missing_partial_inconsistent_or_falsifying_model_is_a_failure() {
         ),
         (
             "s SATISFIABLE\nv 0 1 -2 3 -4 0\n",
-            "a `v` line holds `0`, which is no literal",
+            "a `v` line contains an invalid literal",
         ),
         (
             "s SATISFIABLE\nv 1 -2 3 -4 x 0\n",
-            "a `v` line holds `x`, which is no literal",
+            "a `v` line contains an invalid literal",
         ),
         (
             "s SATISFIABLE\nv 1 -2 3 -4.0 0\n",
-            "a `v` line holds `-4.0`, which is no literal",
+            "a `v` line contains an invalid literal",
         ),
         ("s SATISFIABLE\nv\n", "a `v` line holds no token"),
         (
@@ -798,8 +802,8 @@ fn the_exit_status_and_the_stated_verdict_must_agree() {
         ("c nothing\n", 10, "the solve phase prints no `s` line"),
         (MODEL, 0, "the solve phase exited with status 0, which claims no verdict, but states `s SATISFIABLE`"),
         ("SATISFIABLE\nv 1 -2 3 -4 0\n", 10, "the solve phase prints no `s` line"),
-        ("s MAYBE\n", 0, "the `s` line `s MAYBE` states no verdict"),
-        ("s SATISFIABLE extra\n", 10, "the `s` line `s SATISFIABLE extra` states no verdict"),
+        ("s MAYBE\n", 0, "the solve phase prints an unrecognized `s` line"),
+        ("s SATISFIABLE extra\n", 10, "the solve phase prints an unrecognized `s` line"),
         ("s SATISFIABLE\ns SATISFIABLE\n", 10, "the solve phase prints 2 `s` lines"),
         (
             "s UNSATISFIABLE\ns SATISFIABLE\n",
@@ -820,6 +824,37 @@ fn the_exit_status_and_the_stated_verdict_must_agree() {
             report.outcome
         );
         assert_eq!(report.agreement, Agreement::Undetermined, "{log:?} exit {code}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_tool_output_has_a_bounded_failure_reason() {
+    let stubs = Stubs::new("malformed-output");
+    let reference = Reference::new(satisfiable());
+    let token = "x".repeat(65_536);
+    for (log, expected_reason) in [
+        (
+            format!("s {token}\n"),
+            "the solve phase prints an unrecognized `s` line",
+        ),
+        (
+            format!("s SATISFIABLE\nv {token}\n"),
+            "a `v` line contains an invalid literal",
+        ),
+    ] {
+        let solver = SatOracle::new(stubs.answering("solver", &log, 10));
+        let report = solver.check(&reference);
+        assert_eq!(report.agreement, Agreement::Undetermined);
+        let SatOutcome::Failed { reason, .. } = report.outcome else {
+            panic!("expected malformed tool output to fail");
+        };
+        assert!(
+            reason.len() <= 8 * 1024,
+            "failure reason was {} bytes",
+            reason.len()
+        );
+        assert_eq!(reason, expected_reason);
     }
 }
 
@@ -974,7 +1009,17 @@ fn a_verification_result_counts_only_with_a_matching_exit_status() {
         (
             "s UNDETERMINED\n",
             1,
-            "the proof check phase prints no verification result",
+            "the proof check phase prints an unrecognized `s` line",
+        ),
+        (
+            "s VERIFIED\ns UNKNOWN\n",
+            0,
+            "the proof check phase prints an unrecognized `s` line",
+        ),
+        (
+            "s UNKNOWN\ns NOT VERIFIED\n",
+            1,
+            "the proof check phase prints an unrecognized `s` line",
         ),
         (
             "s VERIFIED\ns NOT VERIFIED\n",

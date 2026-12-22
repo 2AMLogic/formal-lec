@@ -88,8 +88,10 @@ SAT solver, `formal_lec::sat`. Its corpus is generated, not stored: random
 variables, three seeds each), the pigeonhole principle with as many pigeons as
 holes and with one more, and Tseitin encodings built on the AIG API of a
 ripple-carry adder against a majority-carry adder that is sound or drops one
-term of its carry. Each formula is first solved by the crate's solver on a
-fresh instance, and the lemmas of that one solve are kept as its DRAT proof.
+term of its carry. Each formula is first solved by a fresh instance of the
+crate's solver. For SAT, the harness checks the assignment length against the
+DIMACS header and evaluates every original clause. For UNSAT, it keeps the
+lemmas of that solve as the DRAT proof.
 
 Each external program then answers for the same formula:
 
@@ -98,15 +100,14 @@ Each external program then answers for the same formula:
   that one file argument and reads its exit status together with its `s`
   line. For `s SATISFIABLE`, the `v` lines must give a model that assigns
   every variable of the header exactly once and satisfies every original
-  clause. The model may span as many `v` lines as the solver prints, with or
-  without a terminating `0`, and it need not match the crate's model: only the
-  verdict has to agree.
+  clause. The model may span multiple `v` lines. An optional `0` ends the
+  whole assignment. The two solvers may choose different valid assignments.
 - With `DRAT_CHECKER_BIN` naming a `drat-trim`-compatible checker, the oracle
   writes the formula and the crate's proof as two files, runs the checker on
   them and reads `s VERIFIED` or `s NOT VERIFIED` together with the exit
-  status. The proof of every unsatisfiable formula must be verified, and the
-  same proof with every lemma dropped — a bare claim of the contradiction —
-  must be rejected on every case that needs a lemma.
+  status. An additional or unrecognized `s` line fails the check. The proof of
+  every unsatisfiable formula must be verified. On every case that needs a
+  lemma, the checker must reject the same proof with every lemma dropped.
 
 Each report goes into its own `SatReport` or `DratReport`:
 
