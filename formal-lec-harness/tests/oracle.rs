@@ -584,6 +584,72 @@ fn an_aborted_witness_phase_fails_with_the_yosys_version_and_bounded_logs() {
 
 #[cfg(unix)]
 #[test]
+fn a_phase_that_aborts_after_a_megabyte_of_output_keeps_the_yosys_version() {
+    let stubs = StubDir::new("verbose-abort");
+    let carry = corpus::get("carry_polarity").expect("fixture");
+    // Yosys prints its version once, under the banner. A run that aborts
+    // never prints the closing lines that would repeat it, and here more than
+    // the 1 MiB that is read back for parsing follows the banner.
+    let noise = "the pass printed this line before it aborted\n".repeat(24_000);
+    assert!(noise.len() > 1 << 20);
+    let aborted = under_banner(VERSION, &noise);
+
+    // The proof phase aborts, so no earlier process showed the version.
+    let report = stubs.oracle_phases(&aborted, 1, "", 0, None).check(carry);
+    let OracleOutcome::Failed {
+        reason,
+        diagnostics,
+    } = &report.outcome
+    else {
+        panic!("expected a failure, got {:?}", report.outcome);
+    };
+    assert_eq!(reason, "the proof phase exited with status 1");
+    assert_eq!(report.agreement, Agreement::Undetermined);
+    assert_eq!(report.version.as_deref(), Some(VERSION));
+    let json = serde_json::to_value(&report).expect("serialize");
+    assert_eq!(json["version"], VERSION);
+    assert_eq!(json["outcome"]["outcome"], "failed");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].stdout_bytes, aborted.len());
+    assert!(diagnostics[0].truncated);
+    assert!(diagnostics[0].stdout_tail.len() <= 8 * 1024);
+    assert!(noise.ends_with(&diagnostics[0].stdout_tail));
+
+    // The witness phase aborts after a proof whose log shows no version.
+    let report = stubs
+        .oracle_phases(UNPROVEN, 0, &aborted, 1, None)
+        .check(carry);
+    assert!(
+        matches!(&report.outcome, OracleOutcome::Failed { reason, diagnostics } if reason == "the witness phase exited with status 1" && diagnostics.len() == 2),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(report.version.as_deref(), Some(VERSION));
+    assert_eq!(report.agreement, Agreement::Undetermined);
+
+    // The line read from the start of a long log is cut like any other.
+    let long = format!("Yosys 0.71 (git sha1 b4c586fd3, {})", "x".repeat(600));
+    let report = stubs
+        .oracle_phases(&under_banner(&long, &noise), 1, "", 0, None)
+        .check(carry);
+    let version = report.version.as_deref().expect("a version");
+    assert_eq!(version.len(), 200);
+    assert!(long.starts_with(version));
+    assert!(matches!(report.outcome, OracleOutcome::Failed { .. }));
+
+    // A long log with no version line fails as before.
+    let unversioned = stubs.oracle_phases(&noise, 1, "", 0, None).check(carry);
+    assert_eq!(unversioned.version, None);
+    assert!(
+        matches!(&unversioned.outcome, OracleOutcome::Failed { reason, diagnostics } if reason == "the proof phase exited with status 1" && diagnostics.len() == 1),
+        "{:?}",
+        unversioned.outcome
+    );
+    assert_eq!(unversioned.agreement, Agreement::Undetermined);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_process_that_cannot_be_started_fails_with_one_empty_diagnostic() {
     let stubs = StubDir::new("unlaunchable");
     let oracle = stubs.script("#!/nonexistent/formal-lec-harness/interpreter\n");

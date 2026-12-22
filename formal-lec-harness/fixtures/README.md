@@ -46,9 +46,12 @@ replayed through the Rust models before it counts. Without Yosys those tests
 skip.
 
 Each `OracleReport` carries the version line Yosys printed in `version`, cut
-to 200 bytes, or `null` when no process ran or none printed one. A phase that
-exits non-zero is reported as `failed` together with that version, so a break
-that only one release shows can be told apart in the report.
+to 200 bytes. The line is read from the first 8 KiB of a process's stdout,
+where Yosys prints it under its banner, and failing that from the last 1 MiB.
+It is `null` when no process ran or neither part shows one. A phase that exits
+non-zero is reported as `failed` together with that version, however much it
+printed first, so a break that only one release shows can be told apart in the
+report.
 
 ## ABC oracle
 

@@ -41,6 +41,9 @@ use crate::verdict::{Bound, Counterexample};
 
 /// The largest slice of a log that is read back for parsing.
 const CAPTURE_BYTES: u64 = 1 << 20;
+/// The start of each log that is read back as well, for what a tool prints
+/// before it does any work.
+const HEAD_BYTES: u64 = 8 * 1024;
 /// The end of each log that is kept in the report.
 const TAIL_BYTES: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -186,7 +189,8 @@ pub struct OracleReport {
     pub fixture: String,
     pub program: String,
     /// The version line the Yosys process printed, cut to at most 200 bytes.
-    /// `None` when no process ran or its log shows no such line.
+    /// `None` when no process ran, or when neither the first 8 KiB nor the
+    /// last 1 MiB of its log shows such a line.
     pub version: Option<String>,
     pub expected: Expectation,
     pub outcome: OracleOutcome,
@@ -359,6 +363,10 @@ impl YosysOracle {
     /// Run one script and record the process: its diagnostics and, unless an
     /// earlier process of the comparison already gave one, the version line
     /// in its log. A process that fails or times out is read all the same.
+    ///
+    /// The line is looked for at the start of the log first. Yosys prints it
+    /// there, under its banner, and repeats it at the end only when the run
+    /// completes, so the captured end of a long log that aborts has no copy.
     fn invoke(
         &self,
         run_dir: &RunDir,
@@ -381,7 +389,8 @@ impl YosysOracle {
             diagnostics: std::mem::take(diagnostics),
         })?;
         if version.is_none() {
-            *version = yosys::parse_version(&run.stdout.text);
+            *version = yosys::parse_version(&run.stdout.head)
+                .or_else(|| yosys::parse_version(&run.stdout.text));
         }
         Ok(run)
     }
@@ -601,6 +610,11 @@ impl ProcessRun {
 /// One output stream of a process, read back from its log file.
 struct Log {
     bytes: usize,
+    /// The start of the stream: all of it when it is at most [`HEAD_BYTES`]
+    /// long, and otherwise the whole lines within its first [`HEAD_BYTES`].
+    /// A line the bound would cut is left out, so no line is read short.
+    head: String,
+    /// The end of the stream, at most [`CAPTURE_BYTES`] long.
     text: String,
     /// Whether `text` covers the whole stream, independently of the report tail.
     capture_complete: bool,
@@ -612,6 +626,16 @@ impl Log {
     fn read(path: &Path) -> io::Result<Log> {
         let mut file = File::open(path)?;
         let bytes = file.metadata()?.len();
+        let mut head = vec![0; bytes.min(HEAD_BYTES) as usize];
+        file.read_exact(&mut head)?;
+        if bytes > HEAD_BYTES {
+            let whole_lines = head
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |newline| newline + 1);
+            head.truncate(whole_lines);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
         let captured = bytes.min(CAPTURE_BYTES);
         file.seek(SeekFrom::Start(bytes - captured))?;
         let mut buffer = vec![0; captured as usize];
@@ -629,6 +653,7 @@ impl Log {
         let truncated = start > 0 || bytes > captured;
         Ok(Log {
             bytes: bytes as usize,
+            head,
             text,
             capture_complete: bytes == captured,
             tail,
@@ -770,9 +795,49 @@ mod tests {
         let log = Log::read(&path).expect("read back");
         std::fs::remove_file(&path).expect("remove");
         assert_eq!(log.text, "all of it\n");
+        assert_eq!(log.head, log.text);
         assert_eq!(log.tail, log.text);
         assert_eq!(log.bytes, 10);
         assert!(!log.truncated);
+    }
+
+    #[test]
+    fn the_start_of_a_log_is_kept_apart_from_its_captured_end() {
+        let path = std::env::temp_dir().join(format!(
+            "formal-lec-harness-log-head-{}",
+            std::process::id()
+        ));
+        let read = |contents: &str| {
+            std::fs::write(&path, contents).expect("log");
+            let log = Log::read(&path).expect("read back");
+            std::fs::remove_file(&path).expect("remove");
+            log
+        };
+
+        let padding = "padding line\n".repeat(90_000);
+        assert!(padding.len() as u64 > CAPTURE_BYTES);
+        let log = read(&format!("first line\n{padding}final line\n"));
+        // The captured end no longer reaches the first line. The start does.
+        assert!(!log.capture_complete);
+        assert_eq!(log.text.len() as u64, CAPTURE_BYTES);
+        assert!(!log.text.contains("first line"));
+        assert!(log.text.ends_with("final line\n"));
+        assert!(log.head.starts_with("first line\npadding line\n"));
+        // The start is bounded and ends on the last line that fits whole.
+        let bound = HEAD_BYTES as usize;
+        let whole_lines = (bound - "first line\n".len()) / "padding line\n".len();
+        assert_eq!(
+            log.head.len(),
+            "first line\n".len() + whole_lines * "padding line\n".len()
+        );
+        assert!(log.head.len() < bound);
+        assert!(log.head.ends_with("padding line\n"));
+
+        // A stream that fits is kept whole, with or without a final newline.
+        let fits = "x".repeat(bound);
+        assert_eq!(read(&fits).head, fits);
+        // A first line that the bound would cut is not read short.
+        assert_eq!(read(&"x".repeat(bound + 1)).head, "");
     }
 
     #[test]
