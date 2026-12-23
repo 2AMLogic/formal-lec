@@ -9,7 +9,8 @@ Verilog parser, combinational miter checker with replayable JSON witnesses,
 SAT sweeping of the miter, and differential harness with optional Yosys,
 ABC, SAT solver, and DRAT checker oracles are in place.
 
-See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
+See [ROADMAP.md](ROADMAP.md) for direction, [WORK_PLAN.md](WORK_PLAN.md) for
+the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.
 
 ## Why build this

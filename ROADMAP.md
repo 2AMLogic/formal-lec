@@ -13,7 +13,7 @@ that replays, and every module is tested on cases with known exact answers and
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
-Status as of 2026-12-21, `main` @ `faaf59d`. This file orders the work. It is
+Status as of 2026-12-23, `main` @ `0a10bf5`. This file orders the work. It is
 not the evidence: what has landed is in the code, its tests and
 [`WORK_LOG.md`](WORK_LOG.md); the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md). [`WORK_PLAN.md`](WORK_PLAN.md) is a
@@ -22,14 +22,14 @@ generated snapshot of tracker labels, not direction.
 ## Where it stands
 
 The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with two
-crates, the `formal-lec` library and `formal-lec-harness`. There is no
-equivalence checker yet: no `lec` module, no Verilog reader in the library, no
-AIG-to-SAT encoder and no command-line binary.
+crates, the `formal-lec` library and `formal-lec-harness`. Plan steps 1 to 3
+have landed. The library has a combinational equivalence checker,
+`formal_lec::lec`; there is no command-line binary.
 
 Plan step 1, licence gate and differential harness: landed.
 
 - The CI `licence` job runs `cargo deny check licenses sources`, a copyleft
-  notice scan and the spec-route pull request check
+  notice scan, the gate's self-test and the spec-route pull request check
   ([`.github/workflows/ci.yml`](.github/workflows/ci.yml),
   [`scripts/licence-gate.sh`](scripts/licence-gate.sh), [`deny.toml`](deny.toml);
   #7).
@@ -38,53 +38,48 @@ Plan step 1, licence gate and differential harness: landed.
   (`Equivalent`, `NonEquivalent`, `Unknown`), and optional Yosys and ABC `cec`
   oracles whose witnesses are replayed before they count
   ([`formal-lec-harness/fixtures/README.md`](formal-lec-harness/fixtures/README.md);
-  #8, #1, #27).
-- Not there: no external SAT solver is wired in as an oracle, though the README
-  names one. The oracle tests skip when the tools are absent, and the CI
-  workflow has no step that installs either tool. [`docs/specs/`](docs/specs/README.md) holds no
-  specification and `docs/sources.md` does not exist; nothing has used the
-  spec route yet.
+  #8, #1, #27). Optional SAT solver and DRAT checker oracles test the crate's
+  solver and its proofs.
+- Not there: the oracle tests that need external tools skip when the tools are
+  absent, and the CI workflow has no step that installs any of them. No harness
+  oracle runs against `formal_lec::lec`. [`docs/specs/`](docs/specs/README.md)
+  holds no specification and `docs/sources.md` does not exist; nothing has used
+  the spec route yet.
 
-Plan step 2, AIG and SAT core: two of three slices landed (tracker #2).
+Plan step 2, AIG and SAT core: landed (tracker #2, closed).
 
 - [`formal-lec/src/aig.rs`](formal-lec/src/aig.rs): structural hashing,
   constant and identity folding, fanout and cone-of-influence queries, and
   seeded simulation candidate classes (#4).
 - [`formal-lec/src/sat.rs`](formal-lec/src/sat.rs): incremental CDCL with
-  assumptions, DIMACS read and write, and a hook for a proof sink (#5).
-- Missing: the Tseitin encoder from the AIG to the solver, DRAT emission and
-  the independent RUP checker (#6).
+  assumptions, DIMACS read and write, and DRAT proof output (#5, #6).
+- [`formal-lec/src/tseitin.rs`](formal-lec/src/tseitin.rs): the AIG-to-CNF
+  encoder, and [`formal-lec/src/rup.rs`](formal-lec/src/rup.rs): an independent
+  RUP proof checker (#6).
 
-Plan step 3, combinational LEC: one of four slices landed (parent #3).
+Plan step 3, combinational LEC: landed (parent #3, closed).
 
-- [`formal-lec/src/frontend/liberty.rs`](formal-lec/src/frontend/liberty.rs)
-  reads cell pin functions and `ff` / `latch` state models (#10, #20).
-- Missing: the structural Verilog reader (#9), the miter and witness report
-  (#11) and SAT sweeping (#12).
+- [`formal-lec/src/frontend/`](formal-lec/src/frontend): Liberty cell pin
+  functions and `ff` / `latch` state models (#10, #20), and structural Verilog
+  parsed into bit-resolved netlists (#9).
+- [`formal-lec/src/lec.rs`](formal-lec/src/lec.rs): key points matched by name,
+  a SAT miter, and replayable JSON witnesses (#11).
+- [`formal-lec/src/lec/sweep.rs`](formal-lec/src/lec/sweep.rs): SAT sweeping,
+  which merges only solver-proved nodes and changes no verdict (#12).
+- Not there: `formal_lec::lec` does not emit or RUP-check a proof for its
+  `Equivalent` verdicts.
 
 Plan steps 4 and 5, sequential LEC and the SVA checker: not started, and no
 issue exists for either.
 
 ## Now
 
-Both items are approved for building and have no open pull request. Each has
-had several build attempts end without one (see the issue threads).
-
-- **#6, Tseitin AIG encoder, DRAT proof emission and independent RUP checker.**
-  The repository's one `loom:very-important` item. It is the last slice of #2
-  and makes UNSAT verdicts self-certifying; #11 depends on it.
-- **#9, parse structural Verilog into bit-resolved netlists.** `loom:important`.
-  It gates #11, and through it #3 and #12.
+No issue for a plan step is open.
 
 ## Next
 
-- **#11, compare mapped netlists with SAT miters and report replayable JSON
-  witnesses.** The first production checker, `formal_lec::lec`: match inputs,
-  outputs and state cutpoints by name, prove each endpoint with incremental
-  SAT, and return bounded JSON witnesses that replay against both netlists.
-- **#12, SAT-proved AIG sweeping in the combinational checker.** Fraiging over
-  the simulation classes from #4, with verdicts unchanged with and without it.
-- Close #3 when #9, #11 and #12 have landed, and #2 when #6 has.
+Plan steps 4 and 5, described below. Neither can be built until it has an issue
+and a scope; see open question 1.
 
 ## Later
 
@@ -101,13 +96,8 @@ has an issue or a written scope beyond the README sentence quoted here.
 
 ## Blocked and waiting
 
-- **#11** waits on #6 and #9 (its third dependency, #10, is closed).
-- **#12** waits on #11, which supplies the checker and the witness format.
-- **#3** (parent) waits on #9, #11 and #12.
-- **Steps 4 and 5** wait on step 3 by the README's ordering, and on a scope
-  being written; see the open questions.
-- Pull request #30, a tooling version bump, is approved and held for an
-  operator merge decision (digest in #14). It is not project direction.
+- **Steps 4 and 5** wait on a scope being written; see the open questions.
+  Step 3, which precedes them in the README's ordering, has landed.
 
 ## Not planned
 
@@ -136,8 +126,16 @@ Only what the repository already rules out.
 
 ## Open direction questions
 
-1. Sequential LEC and the SVA checker (plan steps 4 and 5) have no issue and no scope beyond one README sentence each. Should they be decomposed into issues now, in parallel with step 3, or only after #3 closes?
-2. The README and `CLAUDE.md` name external SAT solvers as black-box oracles, but the harness has only Yosys and ABC and no issue adds a solver. Which solver or solvers should be the oracle, and should that land before or after #6?
-3. The README says the engine covers RTL as well as gate-level netlists, while every scoped front end is structural (#9 rejects behavioural constructs). Is behavioural RTL ingestion in scope for this repository, and if so at which plan step?
-4. `CLAUDE.md` sets rules for CLI surfaces, but the workspace has no binary and no issue plans one. Is a `formal-lec` command-line tool wanted, and at which milestone (with #11, or later)?
-5. `CLAUDE.md` says to coordinate shared interchange formats with the sibling tools. For the JSON witness report in #11, is there an existing sibling schema it must follow, or does this repository define it?
+1. Sequential LEC and the SVA checker (plan steps 4 and 5) have no issue and
+   no scope beyond one README sentence each. Should they be decomposed into
+   issues now, and in what order?
+2. The README says the engine covers RTL as well as gate-level netlists, while
+   the Verilog front end is structural (#9 rejects behavioural constructs). Is
+   behavioural RTL ingestion in scope for this repository, and if so at which
+   plan step?
+3. `CLAUDE.md` sets rules for CLI surfaces, but the checker has landed as a
+   library only and no issue plans a binary. Is a `formal-lec` command-line
+   tool wanted, and at which milestone?
+4. `CLAUDE.md` says to coordinate shared interchange formats with the sibling
+   tools. `formal_lec::lec` defines its own JSON report (#11). Is there an
+   existing sibling schema it should follow instead?
