@@ -1,6 +1,6 @@
 [package]
 name = "formal-lec"
-description = "Clean-room MIT Rust combinational/sequential equivalence checker (LEC) and bounded SVA property engine. Placeholder release: no functionality yet."
+description = "Rust combinational equivalence checker for mapped netlists, with structural Verilog and Liberty readers, AIGs, Tseitin CNF encoding, CDCL SAT solving, and RUP proof checking."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,7 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["formal-verification", "lec", "sat", "aig", "eda"]
 categories = ["science", "development-tools"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

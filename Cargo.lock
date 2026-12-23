@@ -5,11 +5,16 @@ version = 4
 [[package]]
 name = "formal-lec"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "formal-lec-harness"
 version = "0.0.0"
 dependencies = [
+ "formal-lec",
  "serde",
  "serde_json",
 ]

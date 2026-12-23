@@ -1,0 +1,1614 @@
+//! The combinational checker against original netlist pairs.
+//!
+//! Every verdict is cross-checked by an evaluator of this file that shares
+//! nothing with the checker: it reads the parsed netlist and the library
+//! directly and retries each statement until no bit changes, with no graph
+//! and no solver. A witness is replayed on it, and a pair reported equal is
+//! sampled on it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use formal_lec::frontend::liberty::{Cell, Expr, Library, Reference, Sequential};
+use formal_lec::frontend::verilog::{
+    BitExpr, Connection, Design, Gate, Module, PinConnection, Signal,
+};
+use formal_lec::lec::{
+    check, check_with, Diagnostic, DiagnosticKind, Endpoint, EndpointKind, Limits, Netlist,
+    Options, Report, Side, Witness,
+};
+
+const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const ADDER8_GOLD: &str = include_str!("../fixtures/lec/adder8_gold.v");
+const ADDER8_GATE: &str = include_str!("../fixtures/lec/adder8_gate.v");
+const ADDER8_BUG: &str = include_str!("../fixtures/lec/adder8_bug.v");
+const ADDER16_GOLD: &str = include_str!("../fixtures/lec/adder16_gold.v");
+const ADDER16_GATE: &str = include_str!("../fixtures/lec/adder16_gate.v");
+const ROTATOR_GOLD: &str = include_str!("../fixtures/lec/rotator_gold.v");
+const ROTATOR_GATE: &str = include_str!("../fixtures/lec/rotator_gate.v");
+const SELECT4_GOLD: &str = include_str!("../fixtures/lec/select4_gold.v");
+const SELECT4_GATE: &str = include_str!("../fixtures/lec/select4_gate.v");
+const COUNTER_GOLD: &str = include_str!("../fixtures/lec/counter_gold.v");
+const COUNTER_GATE: &str = include_str!("../fixtures/lec/counter_gate.v");
+const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
+
+/// Named values as a report writes them: sized binary constants.
+type Values = BTreeMap<String, String>;
+
+/// A reference netlist and a netlist under test, each with its library.
+struct Case {
+    gold: Design,
+    gold_cells: Library,
+    gate: Design,
+    gate_cells: Library,
+}
+
+impl Case {
+    fn new(gold: &str, gold_cells: &str, gate: &str, gate_cells: &str) -> Self {
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
+        }
+    }
+
+    /// Both netlists in cells of the gold library.
+    fn gold_cells(gold: &str, gate: &str) -> Self {
+        Self::new(gold, GOLD_CELLS, gate, GOLD_CELLS)
+    }
+
+    fn check_tops(&self, gold: Option<&str>, gate: Option<&str>, limits: &Limits) -> Report {
+        let gold = Netlist {
+            design: &self.gold,
+            library: &self.gold_cells,
+            top: gold,
+        };
+        let gate = Netlist {
+            design: &self.gate,
+            library: &self.gate_cells,
+            top: gate,
+        };
+        check(&gold, &gate, limits)
+    }
+
+    fn check_with(&self, limits: &Limits) -> Report {
+        self.check_tops(None, None, limits)
+    }
+
+    fn check(&self) -> Report {
+        self.check_with(&Limits::default())
+    }
+
+    /// The report under `sweep`: the simulation seed of the sweeping pass,
+    /// or `None` for the graph as it was lowered.
+    fn check_sweeping(&self, sweep: Option<u64>) -> Report {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let options = Options {
+            sweep,
+            ..Options::default()
+        };
+        check_with(
+            &side(&self.gold, &self.gold_cells),
+            &side(&self.gate, &self.gate_cells),
+            &options,
+        )
+    }
+
+    /// The witnesses of a report that must say the two netlists differ at
+    /// `endpoints` endpoints, each replayed.
+    fn differing(&self, endpoints: &[(EndpointKind, &str)]) -> Vec<Witness> {
+        let Report::NonEquivalent {
+            differing,
+            truncated,
+            witnesses,
+            ..
+        } = self.check()
+        else {
+            panic!("the netlists differ");
+        };
+        let reported: Vec<(EndpointKind, &str)> = witnesses
+            .iter()
+            .map(|witness| (witness.endpoint.kind, witness.endpoint.name.as_str()))
+            .collect();
+        assert_eq!(reported, endpoints);
+        assert_eq!((differing, truncated), (endpoints.len(), false));
+        for witness in &witnesses {
+            self.replay(witness);
+        }
+        witnesses
+    }
+
+    /// Evaluates both netlists under the assignment of `witness` and
+    /// confirms the values it reports, and that they differ.
+    fn replay(&self, witness: &Witness) {
+        let value = |design: &Design, cells: &Library| {
+            let module = &design.modules()[0];
+            let bits = settle(module, cells, &witness.inputs, &witness.state);
+            endpoint_value(module, cells, &bits, &witness.state, &witness.endpoint)
+        };
+        let gold = value(&self.gold, &self.gold_cells);
+        let gate = value(&self.gate, &self.gate_cells);
+        assert_eq!((&gold, &gate), (&witness.gold, &witness.gate));
+        assert_ne!(gold, gate, "{:?} does not differ", witness.endpoint);
+    }
+
+    /// Evaluates both netlists under `samples` pseudorandom assignments and
+    /// confirms that every endpoint agrees on each.
+    fn agrees_on_samples(&self, samples: usize) {
+        let (gold, gate) = (&self.gold.modules()[0], &self.gate.modules()[0]);
+        let mut endpoints = endpoints_of(gold, &self.gold_cells);
+        endpoints.extend(endpoints_of(gate, &self.gate_cells));
+        let mut seed = 0x5eed_u64;
+        let mut draw = |width: usize| {
+            let bits: Vec<bool> = (0..width)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    seed >> 40 & 1 == 1
+                })
+                .collect();
+            sized(&bits)
+        };
+        for _ in 0..samples {
+            let inputs: Values = gold
+                .inputs()
+                .map(|net| (net.name().to_owned(), draw(net.width())))
+                .collect();
+            let state: Values = state_names(gold, &self.gold_cells)
+                .into_iter()
+                .map(|name| (name, draw(1)))
+                .collect();
+            let gold_bits = settle(gold, &self.gold_cells, &inputs, &state);
+            let gate_bits = settle(gate, &self.gate_cells, &inputs, &state);
+            for endpoint in &endpoints {
+                assert_eq!(
+                    endpoint_value(gold, &self.gold_cells, &gold_bits, &state, endpoint),
+                    endpoint_value(gate, &self.gate_cells, &gate_bits, &state, endpoint),
+                    "{endpoint:?} under {inputs:?} and {state:?}"
+                );
+            }
+        }
+    }
+}
+
+fn sized(bits: &[bool]) -> String {
+    let digits: String = bits
+        .iter()
+        .map(|&bit| if bit { '1' } else { '0' })
+        .collect();
+    format!("{}'b{digits}", bits.len())
+}
+
+/// The bits of a sized binary constant of exactly `width` bits.
+fn digits(value: &str, width: usize) -> Vec<bool> {
+    let (size, digits) = value.split_once("'b").expect("a sized binary constant");
+    assert_eq!(size.parse(), Ok(width), "the size of {value}");
+    assert_eq!(digits.len(), width, "the digits of {value}");
+    digits
+        .chars()
+        .map(|digit| match digit {
+            '0' => false,
+            '1' => true,
+            _ => panic!("{value} holds a digit that is not binary"),
+        })
+        .collect()
+}
+
+fn signal_value(bits: &[Option<bool>], signal: Signal) -> Option<bool> {
+    match signal {
+        Signal::Const(value) => Some(value),
+        Signal::Net(bit) => bits[bit.index() as usize],
+    }
+}
+
+fn bit_expr_value(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
+    Some(match expr {
+        BitExpr::Const(value) => *value,
+        BitExpr::Net(bit) => bits[bit.index() as usize]?,
+        BitExpr::Not(operand) => !bit_expr_value(bits, operand)?,
+        BitExpr::And(lhs, rhs) => bit_expr_value(bits, lhs)? & bit_expr_value(bits, rhs)?,
+        BitExpr::Or(lhs, rhs) => bit_expr_value(bits, lhs)? | bit_expr_value(bits, rhs)?,
+        BitExpr::Xor(lhs, rhs) => bit_expr_value(bits, lhs)? ^ bit_expr_value(bits, rhs)?,
+    })
+}
+
+/// A Liberty expression of one instance, once every name it reads is known.
+/// A state symbol reads the state value named after the instance.
+fn cell_expr_value(
+    bits: &[Option<bool>],
+    cell: &Cell,
+    instance: &str,
+    pins: &[PinConnection],
+    state: &Values,
+    expr: &Expr,
+) -> Option<bool> {
+    let read = |name: &str| match cell.resolve(name)? {
+        Reference::State(element) => {
+            let held = digits(&state[instance], 1)[0];
+            Some(held == (element.symbols()[0] == name))
+        }
+        Reference::Pin(_) => {
+            let connection = pins.iter().find(|connection| connection.pin == name)?;
+            signal_value(bits, *connection.bits.first()?)
+        }
+    };
+    let known = expr.supports().into_iter().all(|name| read(name).is_some());
+    known.then(|| expr.evaluate(|name| read(name).expect("every support is known")))
+}
+
+/// The value of every bit of `module` under an assignment: each statement
+/// is retried until no further bit becomes known. `inputs` must name
+/// exactly the input ports, and `state` every state element that is read.
+fn settle(module: &Module, cells: &Library, inputs: &Values, state: &Values) -> Vec<Option<bool>> {
+    let ports: BTreeSet<&str> = module.inputs().map(|net| net.name()).collect();
+    let named: BTreeSet<&str> = inputs.keys().map(String::as_str).collect();
+    assert_eq!(named, ports, "an assignment names every input port");
+    let mut bits = vec![None; module.bit_count() as usize];
+    for net in module.inputs() {
+        for (bit, value) in net.bits().zip(digits(&inputs[net.name()], net.width())) {
+            bits[bit.index() as usize] = Some(value);
+        }
+    }
+    loop {
+        let known = bits.iter().flatten().count();
+        for connection in module.connections() {
+            match connection {
+                Connection::Gate {
+                    gate,
+                    outputs,
+                    inputs,
+                    ..
+                } => {
+                    let read: Option<Vec<bool>> = inputs
+                        .iter()
+                        .map(|&input| signal_value(&bits, input))
+                        .collect();
+                    let Some(read) = read else { continue };
+                    let ones = read.iter().filter(|&&value| value).count();
+                    let value = match gate {
+                        Gate::And => ones == read.len(),
+                        Gate::Nand => ones != read.len(),
+                        Gate::Or => ones != 0,
+                        Gate::Nor => ones == 0,
+                        Gate::Xor => ones % 2 == 1,
+                        Gate::Xnor => ones % 2 == 0,
+                        Gate::Buf => read[0],
+                        Gate::Not => !read[0],
+                    };
+                    for output in outputs {
+                        bits[output.index() as usize] = Some(value);
+                    }
+                }
+                Connection::Assign { assignments } => {
+                    for assignment in assignments {
+                        if let Some(value) = bit_expr_value(&bits, &assignment.source) {
+                            bits[assignment.target.index() as usize] = Some(value);
+                        }
+                    }
+                }
+                Connection::Instance { name, cell, pins } => {
+                    let cell = cells.cell(cell).expect("a fixture cell is in its library");
+                    for connection in pins {
+                        let pin = cell.pin(&connection.pin).expect("a fixture pin exists");
+                        let (Some(function), [Signal::Net(target)]) =
+                            (pin.function(), &connection.bits[..])
+                        else {
+                            continue;
+                        };
+                        let value = cell_expr_value(&bits, cell, name, pins, state, function);
+                        if let Some(value) = value {
+                            bits[target.index() as usize] = Some(value);
+                        }
+                    }
+                }
+            }
+        }
+        if bits.iter().flatten().count() == known {
+            return bits;
+        }
+    }
+}
+
+/// The instances of `module` that hold one state element, by name.
+fn state_elements<'a>(
+    module: &'a Module,
+    cells: &'a Library,
+) -> BTreeMap<&'a str, (&'a Cell, &'a [PinConnection], &'a Sequential)> {
+    let mut elements = BTreeMap::new();
+    for connection in module.connections() {
+        if let Connection::Instance { name, cell, pins } = connection {
+            let cell = cells.cell(cell).expect("a fixture cell is in its library");
+            if let [element] = cell.sequential() {
+                elements.insert(name.as_str(), (cell, pins.as_slice(), element));
+            }
+        }
+    }
+    elements
+}
+
+fn state_names(module: &Module, cells: &Library) -> Vec<String> {
+    state_elements(module, cells)
+        .into_keys()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The expression of a state element that an endpoint kind compares.
+fn control(element: &Sequential, kind: EndpointKind) -> Option<&Expr> {
+    match (element, kind) {
+        (_, EndpointKind::Clear) => element.clear(),
+        (_, EndpointKind::Preset) => element.preset(),
+        (Sequential::FlipFlop { next_state, .. }, EndpointKind::NextState) => next_state.as_ref(),
+        (Sequential::FlipFlop { clocked_on, .. }, EndpointKind::ClockedOn) => clocked_on.as_ref(),
+        (Sequential::Latch { data_in, .. }, EndpointKind::DataIn) => data_in.as_ref(),
+        (Sequential::Latch { enable, .. }, EndpointKind::Enable) => enable.as_ref(),
+        _ => None,
+    }
+}
+
+/// Every endpoint a module offers: its outputs, and each expression that
+/// each of its state elements gives.
+fn endpoints_of(module: &Module, cells: &Library) -> BTreeSet<Endpoint> {
+    let mut endpoints: BTreeSet<Endpoint> = module
+        .outputs()
+        .map(|net| Endpoint {
+            kind: EndpointKind::Output,
+            name: net.name().to_owned(),
+        })
+        .collect();
+    for (name, (_, _, element)) in state_elements(module, cells) {
+        for kind in [
+            EndpointKind::NextState,
+            EndpointKind::ClockedOn,
+            EndpointKind::DataIn,
+            EndpointKind::Enable,
+            EndpointKind::Clear,
+            EndpointKind::Preset,
+        ] {
+            if control(element, kind).is_some() {
+                endpoints.insert(Endpoint {
+                    kind,
+                    name: name.to_owned(),
+                });
+            }
+        }
+    }
+    endpoints
+}
+
+/// The value of one endpoint in a settled module. An expression the cell
+/// does not give is the constant 0.
+fn endpoint_value(
+    module: &Module,
+    cells: &Library,
+    bits: &[Option<bool>],
+    state: &Values,
+    endpoint: &Endpoint,
+) -> String {
+    if endpoint.kind == EndpointKind::Output {
+        let net = module.net(&endpoint.name).expect("the output exists");
+        let word: Vec<bool> = net
+            .bits()
+            .map(|bit| bits[bit.index() as usize].expect("every output bit settles"))
+            .collect();
+        return sized(&word);
+    }
+    let elements = state_elements(module, cells);
+    let (cell, pins, element) = elements[endpoint.name.as_str()];
+    let value = control(element, endpoint.kind).is_some_and(|expr| {
+        cell_expr_value(bits, cell, &endpoint.name, pins, state, expr)
+            .expect("every bit a state element reads settles")
+    });
+    sized(&[value])
+}
+
+fn diagnostic(kind: DiagnosticKind, side: Option<Side>, name: &str, detail: &str) -> Diagnostic {
+    Diagnostic {
+        kind,
+        side,
+        name: name.to_owned(),
+        detail: detail.to_owned(),
+    }
+}
+
+/// The diagnostics of a report that must give no verdict and list all of
+/// them.
+fn diagnostics(report: Report) -> Vec<Diagnostic> {
+    let Report::Unknown {
+        total,
+        truncated,
+        diagnostics,
+    } = report
+    else {
+        panic!("{report:?} gives a verdict");
+    };
+    assert_eq!((total, truncated), (diagnostics.len(), false));
+    diagnostics
+}
+
+#[test]
+fn proves_refactored_adders_of_8_and_16_bits_equivalent() {
+    for (gold, gate) in [(ADDER8_GOLD, ADDER8_GATE), (ADDER16_GOLD, ADDER16_GATE)] {
+        let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+        assert_eq!(case.check(), Report::Equivalent { endpoints: 2 });
+        case.agrees_on_samples(48);
+    }
+}
+
+#[test]
+fn proves_a_barrel_rotator_with_refactored_control_equivalent() {
+    let case = Case::gold_cells(ROTATOR_GOLD, ROTATOR_GATE);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 2 });
+    case.agrees_on_samples(96);
+}
+
+#[test]
+fn proves_netlists_in_cells_of_different_libraries_equivalent() {
+    let case = Case::new(SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, GATE_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    case.agrees_on_samples(96);
+
+    // The verdict rests on the functions of the cells, not on their names:
+    // with the selector NAND read as a NOR, the same two netlists differ.
+    let swapped = GATE_CELLS.replace(r#"function : "(A1 A2)'""#, r#"function : "(A1 + A2)'""#);
+    let case = Case::new(SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, &swapped);
+    case.differing(&[
+        (EndpointKind::Output, "y"),
+        (EndpointKind::Output, "par"),
+        (EndpointKind::Output, "any"),
+    ]);
+}
+
+#[test]
+fn proves_a_counter_equivalent_at_its_outputs_and_state_elements() {
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    // Two outputs, and the next state, clock and clear of four flip-flops.
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 14 });
+    case.agrees_on_samples(128);
+}
+
+#[test]
+fn finds_and_replays_a_fault_at_primary_outputs() {
+    let case = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_BUG, GATE_CELLS);
+    let witnesses = case.differing(&[
+        (EndpointKind::Output, "sum"),
+        (EndpointKind::Output, "cout"),
+    ]);
+    for witness in &witnesses {
+        let names: Vec<&str> = witness.inputs.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "b", "cin"]);
+        assert!(witness.state.is_empty());
+    }
+}
+
+#[test]
+fn finds_and_replays_every_single_cell_fault_of_the_mapped_adder() {
+    // Each NAND of the mapped adder in turn becomes a NOR.
+    let cells: Vec<usize> = ADDER8_GATE
+        .match_indices("nd2 ")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(cells.len(), 24);
+    for at in cells {
+        let mut faulty = ADDER8_GATE.to_owned();
+        faulty.replace_range(at..at + 3, "nr2");
+        let case = Case::new(ADDER8_GOLD, GOLD_CELLS, &faulty, GATE_CELLS);
+        let Report::NonEquivalent {
+            differing,
+            witnesses,
+            ..
+        } = case.check()
+        else {
+            panic!("the fault at byte {at} changes the sum");
+        };
+        assert_eq!(differing, witnesses.len());
+        for witness in &witnesses {
+            case.replay(witness);
+        }
+    }
+}
+
+#[test]
+fn finds_and_replays_faults_in_next_state_expressions() {
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let witnesses = case.differing(&[
+        (EndpointKind::Output, "wrap"),
+        (EndpointKind::NextState, "count_reg_2"),
+        (EndpointKind::NextState, "count_reg_3"),
+    ]);
+    for witness in &witnesses {
+        let inputs: Vec<&str> = witness.inputs.keys().map(String::as_str).collect();
+        let state: Vec<&str> = witness.state.keys().map(String::as_str).collect();
+        assert_eq!(inputs, ["clk", "en", "rst_n"]);
+        assert_eq!(
+            state,
+            ["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"]
+        );
+    }
+
+    // A fault that no primary output shows: bit 0 holds when it should
+    // toggle.
+    let swapped = COUNTER_GATE.replace(".I0(count[0]), .I1(qn[0])", ".I0(qn[0]), .I1(count[0])");
+    assert_ne!(swapped, COUNTER_GATE);
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, &swapped, GATE_CELLS);
+    case.differing(&[(EndpointKind::NextState, "count_reg_0")]);
+}
+
+#[test]
+fn compares_the_clock_and_the_clear_of_a_state_element() {
+    let clock = COUNTER_GATE.replace(
+        "count_reg_1 (.D(nxt[1]), .CP(clk)",
+        "count_reg_1 (.D(nxt[1]), .CP(en)",
+    );
+    assert_ne!(clock, COUNTER_GATE);
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, &clock, GATE_CELLS);
+    case.differing(&[(EndpointKind::ClockedOn, "count_reg_1")]);
+
+    let clear = COUNTER_GATE.replace(
+        "count_reg_3 (.D(nxt[3]), .CP(clk), .CDN(rst_n)",
+        "count_reg_3 (.D(nxt[3]), .CP(clk), .CDN(1'b1)",
+    );
+    assert_ne!(clear, COUNTER_GATE);
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, &clear, GATE_CELLS);
+    let witnesses = case.differing(&[(EndpointKind::Clear, "count_reg_3")]);
+    assert_eq!(witnesses[0].inputs["rst_n"], "1'b0");
+    assert_eq!(
+        (witnesses[0].gold.as_str(), witnesses[0].gate.as_str()),
+        ("1'b1", "1'b0")
+    );
+}
+
+#[test]
+fn reads_a_clear_that_one_side_lacks_as_tied_off() {
+    let gold = "module m (input d, input clk, input rst_n, output q);
+        DFFR r (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    endmodule";
+    let tied = gold.replace(".RN(rst_n)", ".RN(1'b1)");
+    let gate = "module m (input d, input clk, input rst_n, output q);
+        dfq r (.D(d), .CP(clk), .Q(q));
+    endmodule";
+
+    // The output, and the next state, clock and clear of the flip-flop.
+    let case = Case::new(&tied, GOLD_CELLS, gate, GATE_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 4 });
+
+    let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+    let witnesses = case.differing(&[(EndpointKind::Clear, "r")]);
+    assert_eq!(witnesses[0].inputs["rst_n"], "1'b0");
+}
+
+#[test]
+fn compares_the_data_and_the_enable_of_a_latch() {
+    let gold = "module m (input d, input g, input h, output q);
+        wire both;
+        AND2 u (.A(g), .B(h), .Y(both));
+        LATCH l (.D(d), .G(both), .Q(q));
+    endmodule";
+    let gate = "module m (input d, input g, input h, output q);
+        wire some, none;
+        nd2 u (.A1(h), .A2(g), .ZN(none));
+        inv1 v (.I(none), .ZN(some));
+        latq l (.D(d), .E(some), .Q(q));
+    endmodule";
+    let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+    // The output, and the data and the enable of the latch.
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    case.agrees_on_samples(16);
+
+    let faulty = gate.replace(".E(some)", ".E(none)");
+    let case = Case::new(gold, GOLD_CELLS, &faulty, GATE_CELLS);
+    case.differing(&[(EndpointKind::Enable, "l")]);
+
+    let faulty = gate.replace(".D(d)", ".D(q)");
+    let case = Case::new(gold, GOLD_CELLS, &faulty, GATE_CELLS);
+    let witnesses = case.differing(&[(EndpointKind::DataIn, "l")]);
+    // The data of the faulty latch is its own state, so the two differ
+    // where the input and the state do.
+    assert_ne!(witnesses[0].inputs["d"], witnesses[0].state["l"]);
+}
+
+#[test]
+fn reports_ports_of_differing_width_by_name() {
+    let case = Case::gold_cells(
+        "module m (input [3:0] a, input b, output [3:0] y, output z);
+            assign y = a;
+            assign z = b;
+        endmodule",
+        "module m (input [2:0] a, input b, output [4:0] y, output z);
+            assign y[2:0] = a;
+            assign y[4:3] = 2'b00;
+            assign z = b;
+        endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            diagnostic(
+                DiagnosticKind::PortWidth,
+                None,
+                "a",
+                "gold is 4 bits wide and gate is 3"
+            ),
+            diagnostic(
+                DiagnosticKind::PortWidth,
+                None,
+                "y",
+                "gold is 4 bits wide and gate is 5"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn matches_buses_of_equal_width_from_the_most_significant_end() {
+    let case = Case::gold_cells(
+        "module m (input [3:0] a, output [3:0] y); assign y = a; endmodule",
+        "module m (input [0:3] a, output [4:1] y); assign y = a; endmodule",
+    );
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn reports_unmatched_ports_of_either_side_by_name() {
+    let case = Case::gold_cells(
+        "module m (input a, input only_gold, output y, output spare);
+            assign y = a & only_gold;
+            assign spare = a;
+        endmodule",
+        "module m (input a, input only_gate, output y, output extra);
+            assign y = a & only_gate;
+            assign extra = a;
+        endmodule",
+    );
+    let no_gate = "the gate netlist has no such port";
+    let no_gold = "the gold netlist has no such port";
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            diagnostic(
+                DiagnosticKind::UnmatchedInput,
+                Some(Side::Gold),
+                "only_gold",
+                no_gate
+            ),
+            diagnostic(
+                DiagnosticKind::UnmatchedInput,
+                Some(Side::Gate),
+                "only_gate",
+                no_gold
+            ),
+            diagnostic(
+                DiagnosticKind::UnmatchedOutput,
+                Some(Side::Gold),
+                "spare",
+                no_gate
+            ),
+            diagnostic(
+                DiagnosticKind::UnmatchedOutput,
+                Some(Side::Gate),
+                "extra",
+                no_gold
+            ),
+        ]
+    );
+}
+
+#[test]
+fn reports_unmatched_and_mismatched_state_elements_by_name() {
+    let case = Case::gold_cells(
+        "module m (input d, input clk, output [2:0] q);
+            DFF kept (.D(d), .CK(clk), .Q(q[0]));
+            DFF dropped (.D(d), .CK(clk), .Q(q[1]));
+            LATCH held (.D(d), .G(clk), .Q(q[2]));
+        endmodule",
+        "module m (input d, input clk, output [2:0] q);
+            DFF kept (.D(d), .CK(clk), .Q(q[0]));
+            DFF added (.D(d), .CK(clk), .Q(q[1]));
+            DFF held (.D(d), .CK(clk), .Q(q[2]));
+        endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            diagnostic(
+                DiagnosticKind::UnmatchedState,
+                Some(Side::Gold),
+                "dropped",
+                "the gate netlist has no such state element"
+            ),
+            diagnostic(
+                DiagnosticKind::UnmatchedState,
+                Some(Side::Gate),
+                "added",
+                "the gold netlist has no such state element"
+            ),
+            diagnostic(
+                DiagnosticKind::StateKind,
+                None,
+                "held",
+                "gold is a latch and gate is a flip-flop"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn reports_unresolved_cells_by_instance() {
+    let gold = "module m (input a, input b, output y); assign y = a & b; endmodule";
+    let gate = "module m (input a, input b, output y);
+        wire n, k;
+        MYSTERY u7 (.A(a), .Y(n));
+        AND2 u5 (.A(n), .B(k), .Y(y));
+        MYSTERY u3 (.A(b), .Y(k));
+        child u9 (.i(a));
+    endmodule
+    module child (input i); endmodule";
+    let unresolved = |name: &str, detail: &str| {
+        diagnostic(
+            DiagnosticKind::UnresolvedCell,
+            Some(Side::Gate),
+            name,
+            detail,
+        )
+    };
+    let missing = "`MYSTERY` is not a cell of library `lec_gold_cells`";
+    let expected = [
+        unresolved("u3", missing),
+        unresolved("u7", missing),
+        unresolved(
+            "u9",
+            "`child` is a module of the design, and hierarchy is not flattened",
+        ),
+    ];
+    let case = Case::gold_cells(gold, gate);
+    assert_eq!(diagnostics(case.check()), expected);
+
+    // Whichever side holds the instances, the report names that side.
+    let case = Case::gold_cells(gate, gold);
+    let flipped: Vec<Diagnostic> = expected
+        .into_iter()
+        .map(|found| Diagnostic {
+            side: Some(Side::Gold),
+            ..found
+        })
+        .collect();
+    assert_eq!(diagnostics(case.check()), flipped);
+}
+
+#[test]
+fn reports_cells_that_the_library_cannot_give_a_function() {
+    let gold = "module m (input [1:0] a, output [1:0] y, output z, output w);
+        assign y = a;
+        assign z = a[0];
+        assign w = a[1];
+    endmodule";
+    let gate = "module m (input [1:0] a, output [1:0] y, output z, output w);
+        BUF wide (.A(a), .Y(y));
+        BUF named (.I(a[0]), .Y(z));
+        AND2 open (.A(a[1]), .Y(w));
+    endmodule";
+    let unsupported = |name: &str, detail: &str| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            name,
+            detail,
+        )
+    };
+    let undriven = |name: &str| {
+        diagnostic(
+            DiagnosticKind::UndrivenNet,
+            Some(Side::Gate),
+            name,
+            "a compared cone reads this bit and nothing drives it",
+        )
+    };
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, gate).check()),
+        [
+            unsupported("named", "cell `BUF` has no pin `I`"),
+            unsupported(
+                "wide",
+                "pin `A` of cell `BUF` is one bit and is connected to 2"
+            ),
+            unsupported(
+                "wide",
+                "pin `Y` of cell `BUF` is one bit and is connected to 2"
+            ),
+        ]
+    );
+
+    // A pin that a cone reads and nothing is tied to surfaces once the
+    // structure is sound, with the nets that are left without a driver.
+    let gate = gate.replace(".A(a), .Y(y)", ".A(a[1]), .Y(y[1])");
+    let gate = gate.replace(".I(a[0])", ".A(a[0])");
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, &gate).check()),
+        [
+            unsupported("open", "input pin `B` of cell `AND2` is not connected"),
+            undriven("y[0]"),
+        ]
+    );
+}
+
+#[test]
+fn reports_nets_with_several_drivers_none_or_a_loop() {
+    let gold =
+        "module m (input a, input b, output y, output z); assign y = a; assign z = b; endmodule";
+    let gate = "module m (input a, input b, output y, output z);
+        wire twice, floating, ring, back;
+        BUF u0 (.A(a), .Y(twice));
+        BUF u1 (.A(b), .Y(twice));
+        AND2 u2 (.A(twice), .B(floating), .Y(y));
+        AND2 u3 (.A(b), .B(back), .Y(ring));
+        OR2 u4 (.A(ring), .B(a), .Y(back));
+        BUF u5 (.A(back), .Y(z));
+    endmodule";
+    let several = diagnostic(
+        DiagnosticKind::MultipleDrivers,
+        Some(Side::Gate),
+        "twice",
+        "more than one gate, assignment, cell output or input port drives this bit",
+    );
+    assert_eq!(diagnostics(Case::gold_cells(gold, gate).check()), [several]);
+
+    let gate = gate.replace("BUF u1 (.A(b), .Y(twice));", "");
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, &gate).check()),
+        [
+            diagnostic(
+                DiagnosticKind::UndrivenNet,
+                Some(Side::Gate),
+                "floating",
+                "a compared cone reads this bit and nothing drives it",
+            ),
+            diagnostic(
+                DiagnosticKind::CombinationalLoop,
+                Some(Side::Gate),
+                "back",
+                "the bit depends on itself through no state element",
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_state_element_cuts_a_loop() {
+    // The flip-flop feeds its own data through an inverter.
+    let gold = "module m (input clk, output q);
+        wire n;
+        INV u (.A(q), .Y(n));
+        DFF r (.D(n), .CK(clk), .Q(q));
+    endmodule";
+    let gate = "module m (input clk, output q);
+        wire n;
+        dfqr r (.D(n), .CP(clk), .CDN(1'b1), .Q(q), .QN(n));
+    endmodule";
+    let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 4 });
+    case.agrees_on_samples(8);
+}
+
+#[test]
+fn selects_the_compared_module() {
+    let two = "module left (input a, output y); assign y = a; endmodule
+        module right (input a, output y); assign y = ~a; endmodule";
+    let one = "module only (input a, output y); assign y = ~a; endmodule";
+    let case = Case::gold_cells(two, one);
+    let candidate = |name: &str| {
+        diagnostic(
+            DiagnosticKind::TopModule,
+            Some(Side::Gold),
+            name,
+            "one of 2 modules that no other module instantiates; name the module to compare",
+        )
+    };
+    assert_eq!(
+        diagnostics(case.check()),
+        [candidate("left"), candidate("right")]
+    );
+    assert_eq!(
+        diagnostics(case.check_tops(Some("middle"), Some("only"), &Limits::default())),
+        [diagnostic(
+            DiagnosticKind::TopModule,
+            Some(Side::Gold),
+            "middle",
+            "the design has no module of this name"
+        )]
+    );
+    let limits = Limits::default();
+    assert_eq!(
+        case.check_tops(Some("right"), None, &limits),
+        Report::Equivalent { endpoints: 1 }
+    );
+    assert!(matches!(
+        case.check_tops(Some("left"), None, &limits),
+        Report::NonEquivalent { differing: 1, .. }
+    ));
+}
+
+#[test]
+fn serializes_each_verdict_as_deterministic_json() {
+    let gold = "module m (input a, input clk, output y);
+        wire n;
+        AND2 u (.A(a), .B(y), .Y(n));
+        DFF r (.D(n), .CK(clk), .Q(y));
+    endmodule";
+    let equal = Case::gold_cells(gold, gold).check();
+    assert_eq!(equal.to_json(), r#"{"verdict":"equivalent","endpoints":3}"#);
+
+    // The next state is 1 on one assignment alone, so the witness is fixed.
+    let gate = gold.replace(".D(n)", ".D(1'b0)");
+    let case = Case::gold_cells(gold, &gate);
+    let differing = case.check();
+    assert_eq!(
+        differing.to_json(),
+        concat!(
+            r#"{"verdict":"non_equivalent","endpoints":3,"differing":1,"truncated":false,"#,
+            r#""witnesses":[{"endpoint":{"kind":"next_state","name":"r"},"#,
+            r#""inputs":{"a":"1'b1","clk":"1'b0"},"state":{"r":"1'b1"},"#,
+            r#""gold":"1'b1","gate":"1'b0"}]}"#
+        )
+    );
+    case.differing(&[(EndpointKind::NextState, "r")]);
+
+    let gate = gold
+        .replace("output y", "output z")
+        .replace(".Q(y)", ".Q(z)");
+    let unknown = Case::gold_cells(gold, &gate.replace(".B(y)", ".B(z)")).check();
+    assert_eq!(
+        unknown.to_json(),
+        concat!(
+            r#"{"verdict":"unknown","total":2,"truncated":false,"diagnostics":["#,
+            r#"{"kind":"unmatched_output","side":"gold","name":"y","#,
+            r#""detail":"the gate netlist has no such port"},"#,
+            r#"{"kind":"unmatched_output","side":"gate","name":"z","#,
+            r#""detail":"the gold netlist has no such port"}]}"#
+        )
+    );
+
+    for report in [equal, differing, unknown] {
+        let json = report.to_json();
+        assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), report);
+    }
+    let width = Case::gold_cells(
+        "module m (input a, output y); assign y = a; endmodule",
+        "module m (input [1:0] a, output y); assign y = a[0]; endmodule",
+    );
+    assert_eq!(
+        width.check().to_json(),
+        concat!(
+            r#"{"verdict":"unknown","total":1,"truncated":false,"diagnostics":["#,
+            r#"{"kind":"port_width","side":null,"name":"a","#,
+            r#""detail":"gold is 1 bits wide and gate is 2"}]}"#
+        )
+    );
+}
+
+#[test]
+fn a_witness_carries_every_input_and_state_value_at_full_width() {
+    let case = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_BUG, GATE_CELLS);
+    let json = case.check().to_json();
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let witnesses = report["witnesses"].as_array().unwrap();
+    assert_eq!(witnesses.len(), 2);
+    for witness in witnesses {
+        let inputs = witness["inputs"].as_object().unwrap();
+        let widths: Vec<(&str, usize)> = inputs
+            .iter()
+            .map(|(name, value)| {
+                let value = value.as_str().unwrap();
+                let (size, digits) = value.split_once("'b").unwrap();
+                assert_eq!(size.parse(), Ok(digits.len()));
+                assert!(digits.bytes().all(|digit| matches!(digit, b'0' | b'1')));
+                (name.as_str(), digits.len())
+            })
+            .collect();
+        assert_eq!(widths, [("a", 8), ("b", 8), ("cin", 1)]);
+        assert_eq!(witness["state"], serde_json::json!({}));
+        let width = if witness["endpoint"]["name"] == "sum" {
+            8
+        } else {
+            1
+        };
+        for side in ["gold", "gate"] {
+            digits(witness[side].as_str().unwrap(), width);
+        }
+        assert_eq!(witness["endpoint"]["kind"], "output");
+    }
+
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let Report::NonEquivalent { witnesses, .. } = case.check() else {
+        panic!("the faulty counter differs");
+    };
+    for witness in &witnesses {
+        for name in ["clk", "en", "rst_n"] {
+            digits(&witness.inputs[name], 1);
+        }
+        for name in ["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"] {
+            digits(&witness.state[name], 1);
+        }
+        assert_eq!((witness.inputs.len(), witness.state.len()), (3, 4));
+    }
+}
+
+#[test]
+fn cuts_witnesses_at_the_limit_and_says_so() {
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let Report::NonEquivalent {
+        witnesses: all,
+        differing: 3,
+        truncated: false,
+        ..
+    } = case.check()
+    else {
+        panic!("the faulty counter differs at three endpoints");
+    };
+    for limit in 0..5 {
+        let limits = Limits {
+            witnesses: limit,
+            ..Limits::default()
+        };
+        let kept = limit.min(3);
+        assert_eq!(
+            case.check_with(&limits),
+            Report::NonEquivalent {
+                endpoints: 14,
+                differing: 3,
+                truncated: limit < 3,
+                witnesses: all[..kept].to_vec(),
+            }
+        );
+    }
+    let limits = Limits {
+        witnesses: 1,
+        ..Limits::default()
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(&case.check_with(&limits).to_json()).unwrap();
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["differing"], 3);
+    assert_eq!(json["witnesses"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cuts_diagnostics_at_the_limit_and_says_so() {
+    let gold = "module m (input a, output y); assign y = a; endmodule";
+    let gate = "module m (input a, output y);
+        wire [4:0] n;
+        GONE u4 (.A(a), .Y(n[4]));
+        GONE u0 (.A(a), .Y(n[0]));
+        GONE u3 (.A(a), .Y(n[3]));
+        GONE u1 (.A(a), .Y(n[1]));
+        GONE u2 (.A(a), .Y(n[2]));
+        assign y = n[0];
+    endmodule";
+    let case = Case::gold_cells(gold, gate);
+    let all = diagnostics(case.check());
+    let names: Vec<&str> = all.iter().map(|found| found.name.as_str()).collect();
+    assert_eq!(names, ["u0", "u1", "u2", "u3", "u4"]);
+    for limit in 0..7 {
+        let limits = Limits {
+            diagnostics: limit,
+            ..Limits::default()
+        };
+        let kept = limit.min(5);
+        assert_eq!(
+            case.check_with(&limits),
+            Report::Unknown {
+                total: 5,
+                truncated: limit < 5,
+                diagnostics: all[..kept].to_vec(),
+            }
+        );
+    }
+}
+
+#[test]
+fn gives_the_same_report_every_time() {
+    for (gold, gate) in [
+        (ADDER8_GOLD, ADDER8_BUG),
+        (COUNTER_GOLD, COUNTER_BUG),
+        (COUNTER_GOLD, COUNTER_GATE),
+    ] {
+        let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+        let again = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
+        assert_eq!(case.check().to_json(), again.check().to_json());
+    }
+}
+
+#[test]
+fn lowers_every_gate_primitive_at_any_number_of_terminals() {
+    let gold = "module m (input a, input b, input c, output [8:0] y);
+        and  (y[0], a, b, c);
+        nand (y[1], a, b, c);
+        or   (y[2], a, b, c);
+        nor  (y[3], a, b, c);
+        xor  (y[4], a, b, c);
+        xnor (y[5], a, b, c);
+        not  (y[6], y[7], a);
+        buf  (y[8], b);
+    endmodule";
+    // Each bit of the inverter pair is written out: `~a` assigned to two
+    // bits would extend `a` with a zero first and drive a one into the
+    // upper bit.
+    let gate = "module m (input a, input b, input c, output [8:0] y);
+        assign y[0] = a & b & c;
+        assign y[1] = ~(a & b & c);
+        assign y[2] = a | b | c;
+        assign y[3] = ~(a | b | c);
+        assign y[4] = a ^ b ^ c;
+        assign y[5] = a ^~ b ^ c;
+        assign y[7] = ~a;
+        assign y[6] = ~a;
+        assign y[8] = b;
+    endmodule";
+    let case = Case::gold_cells(gold, gate);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    case.agrees_on_samples(32);
+
+    // The one output is one endpoint, however many of its bits differ.
+    let faulty = gate
+        .replace("y[1] = ~(a & b & c)", "y[1] = a & b & c")
+        .replace("y[5] = a ^~ b ^ c", "y[5] = a ^ b ^ c");
+    let case = Case::gold_cells(gold, &faulty);
+    let witnesses = case.differing(&[(EndpointKind::Output, "y")]);
+    digits(&witnesses[0].gold, 9);
+
+    // The width rule the note above describes, seen from the checker.
+    let extended = gate.replace(
+        "assign y[7] = ~a;\n        assign y[6] = ~a;",
+        "assign y[7:6] = ~a;",
+    );
+    assert_ne!(extended, gate);
+    let case = Case::gold_cells(gold, &extended);
+    let witnesses = case.differing(&[(EndpointKind::Output, "y")]);
+    assert_eq!(witnesses[0].inputs["a"], "1'b1");
+}
+
+#[test]
+fn separates_outputs_that_are_constants() {
+    let case = Case::gold_cells(
+        "module m (input a, output y); assign y = a | ~a; endmodule",
+        "module m (input a, output y); assign y = a & ~a; endmodule",
+    );
+    let witnesses = case.differing(&[(EndpointKind::Output, "y")]);
+    assert_eq!(
+        (witnesses[0].gold.as_str(), witnesses[0].gate.as_str()),
+        ("1'b1", "1'b0")
+    );
+}
+
+/// What a report says whichever model the solver returned: the verdict, its
+/// counts, and the endpoints of its witnesses, without their values.
+fn outline(report: &Report) -> Report {
+    let mut outline = report.clone();
+    if let Report::NonEquivalent { witnesses, .. } = &mut outline {
+        for witness in witnesses {
+            witness.inputs.clear();
+            witness.state.clear();
+            witness.gold.clear();
+            witness.gate.clear();
+        }
+    }
+    outline
+}
+
+#[test]
+fn sweeping_preserves_every_verdict_of_the_arithmetic_and_control_fixtures() {
+    // Each pair with the number of endpoints that differ.
+    let pairs = [
+        (ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS, 0),
+        (ADDER16_GOLD, GOLD_CELLS, ADDER16_GATE, GATE_CELLS, 0),
+        (ROTATOR_GOLD, GOLD_CELLS, ROTATOR_GATE, GOLD_CELLS, 0),
+        (SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, GATE_CELLS, 0),
+        (COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS, 0),
+        (ADDER8_GOLD, GOLD_CELLS, ADDER8_BUG, GATE_CELLS, 2),
+        (COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS, 3),
+    ];
+    for (gold, gold_cells, gate, gate_cells, differing) in pairs {
+        let case = Case::new(gold, gold_cells, gate, gate_cells);
+        let unswept = case.check_sweeping(None);
+        match &unswept {
+            Report::Equivalent { .. } => assert_eq!(differing, 0),
+            Report::NonEquivalent {
+                differing: found,
+                witnesses,
+                ..
+            } => {
+                assert_eq!((*found, witnesses.len()), (differing, differing));
+                witnesses.iter().for_each(|witness| case.replay(witness));
+            }
+            Report::Unknown { .. } => panic!("{unswept:?} gives no verdict"),
+        }
+
+        // The checker sweeps under its default options.
+        let swept = case.check();
+        assert_eq!(swept, case.check_sweeping(Options::default().sweep));
+        assert_eq!(outline(&swept), outline(&unswept));
+        if let Report::NonEquivalent { witnesses, .. } = &swept {
+            witnesses.iter().for_each(|witness| case.replay(witness));
+        }
+        // Whatever simulation proposes, the swept graph is the same, and
+        // the report with it, down to the values of each witness.
+        for seed in 1..8 {
+            assert_eq!(case.check_sweeping(Some(seed)), swept, "under seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn sweeping_preserves_the_verdict_on_every_single_cell_fault_of_the_mapped_adder() {
+    // Each NAND of the mapped adder in turn becomes a NOR, as above. The
+    // faulty cell sits among nodes that the pass merges across the sides.
+    let cells: Vec<usize> = ADDER8_GATE
+        .match_indices("nd2 ")
+        .map(|(at, _)| at)
+        .collect();
+    for at in cells {
+        let mut faulty = ADDER8_GATE.to_owned();
+        faulty.replace_range(at..at + 3, "nr2");
+        let case = Case::new(ADDER8_GOLD, GOLD_CELLS, &faulty, GATE_CELLS);
+        let unswept = case.check_sweeping(None);
+        assert!(matches!(unswept, Report::NonEquivalent { .. }));
+        let swept = case.check();
+        assert_eq!(outline(&swept), outline(&unswept), "the fault at byte {at}");
+        let Report::NonEquivalent { witnesses, .. } = &swept else {
+            unreachable!("the outline is that of a difference");
+        };
+        witnesses.iter().for_each(|witness| case.replay(witness));
+        for seed in 1..4 {
+            assert_eq!(case.check_sweeping(Some(seed)), swept, "under seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn sweeping_keeps_a_conjunction_apart_from_the_constant_that_simulation_takes_it_for() {
+    // The output is 1 on one assignment in 128. The 64 samples of seed 1
+    // miss it, so that simulation proposes the output for a merge into the
+    // constant 0: a unit test of the checker shows the proposal on the
+    // graph of this pair. Here the verdict and the witness are the same
+    // with that proposal, with others and with none.
+    let gold = "module m (input [6:0] a, output y);
+        and (y, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    endmodule";
+    let zero = "module m (input [6:0] a, output y); assign y = 1'b0; endmodule";
+    // The same conjunction from cells of the other library.
+    let mapped = "module m (input [6:0] a, output y);
+        wire [2:0] n;
+        wire lo, hi, six;
+        nd2 u0 (.A1(a[0]), .A2(a[1]), .ZN(n[0]));
+        nd2 u1 (.A1(a[2]), .A2(a[3]), .ZN(n[1]));
+        nd2 u2 (.A1(a[4]), .A2(a[5]), .ZN(n[2]));
+        nr2 u3 (.A1(n[0]), .A2(n[1]), .ZN(lo));
+        inv1 u4 (.I(n[2]), .ZN(hi));
+        an2 u5 (.A1(lo), .A2(hi), .Z(six));
+        an2 u6 (.A1(six), .A2(a[6]), .Z(y));
+    endmodule";
+    for sweep in [None, Some(0), Some(1), Some(2), Some(5)] {
+        let case = Case::new(gold, GOLD_CELLS, zero, GATE_CELLS);
+        let report = case.check_sweeping(sweep);
+        let Report::NonEquivalent { witnesses, .. } = &report else {
+            panic!("{report:?} under {sweep:?} merges the conjunction into the constant");
+        };
+        let [witness] = &witnesses[..] else {
+            panic!("the one output differs");
+        };
+        case.replay(witness);
+        assert_eq!(witness.inputs["a"], "7'b1111111");
+        assert_eq!(
+            (witness.gold.as_str(), witness.gate.as_str()),
+            ("1'b1", "1'b0")
+        );
+
+        let case = Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS);
+        assert_eq!(
+            case.check_sweeping(sweep),
+            Report::Equivalent { endpoints: 1 }
+        );
+    }
+    Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS).agrees_on_samples(256);
+}
+
+/// A library whose cells exercise the corners of name resolution: a pin
+/// function that reads another pin function, one that reads itself, an
+/// output without a function, and a cell that holds two state elements.
+const CORNER_CELLS: &str = r#"library ( corners ) {
+  cell ( HALF ) {
+    pin ( A ) { direction : input; }
+    pin ( B ) { direction : input; }
+    pin ( S ) { direction : output; function : "A ^ B"; }
+    pin ( CO ) { direction : output; function : "A & B"; }
+    pin ( ANY ) { direction : output; function : "S | CO"; }
+  }
+  cell ( KNOT ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A & Y"; }
+  }
+  cell ( MACRO ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; }
+  }
+  cell ( PAIR ) {
+    ff ( IQ0, IQN0 ) { next_state : "D0"; clocked_on : "CK"; }
+    ff ( IQ1, IQN1 ) { next_state : "D1 & IQ0"; clocked_on : "CK"; }
+    pin ( D0 ) { direction : input; }
+    pin ( D1 ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( Q0 ) { direction : output; function : "IQ0"; }
+    pin ( Q1 ) { direction : output; function : "IQ1"; }
+    pin ( QN1 ) { direction : output; function : "IQN1"; }
+  }
+}"#;
+
+#[test]
+fn follows_a_pin_function_that_reads_another_pin() {
+    let gold = "module m (input a, input b, output y); assign y = a | b; endmodule";
+    let gate = "module m (input a, input b, output y);
+        HALF u (.A(a), .B(b), .ANY(y));
+    endmodule";
+    let case = Case::new(gold, GOLD_CELLS, gate, CORNER_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn reports_cell_functions_that_cannot_be_lowered() {
+    let gold = "module m (input a, output y, output z); assign y = a; assign z = a; endmodule";
+    let gate = "module m (input a, output y, output z);
+        KNOT u0 (.A(a), .Y(y));
+        MACRO u1 (.A(a), .Y(z));
+        BUF u2 (.A(a), .Y(1'b0));
+    endmodule";
+    let unsupported = |name: &str, detail: &str| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            name,
+            detail,
+        )
+    };
+    let cells = format!("{CORNER_CELLS}\n").replace(
+        "  cell ( KNOT )",
+        "  cell ( BUF ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : \"A\"; }
+  }
+  cell ( KNOT )",
+    );
+    let case = Case::new(gold, GOLD_CELLS, gate, &cells);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported("u2", "pin `Y` of cell `BUF` drives a constant")]
+    );
+
+    let gate = gate.replace("BUF u2 (.A(a), .Y(1'b0));", "");
+    let case = Case::new(gold, GOLD_CELLS, &gate, &cells);
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            unsupported("u0", "the function of pin `Y` of cell `KNOT` reads itself"),
+            unsupported("u1", "pin `Y` of cell `MACRO` has no function"),
+        ]
+    );
+}
+
+/// A buffer with an enable that its `function` ignores, and a cell whose
+/// second output repeats the first through a pin reference.
+const DRIVER_CELLS: &str = r#"library ( lec_driver_cells ) {
+  cell ( TBUF ) {
+    pin ( A ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+  }
+  cell ( TPAIR ) {
+    pin ( A ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+    pin ( W ) { direction : output; function : "Y"; }
+  }
+}"#;
+
+#[test]
+fn reports_a_three_state_output_that_a_cone_reads() {
+    check_pin_condition(
+        "three_state",
+        "a `three_state` condition, and high impedance is not modelled",
+    );
+}
+
+#[test]
+fn reports_an_x_function_only_when_a_cone_reads_the_pin() {
+    check_pin_condition(
+        "x_function",
+        "an `x_function` condition, and an unknown value is not modelled",
+    );
+}
+
+fn check_pin_condition(attribute: &str, reason: &str) {
+    let netlist = "module m (input a, input e, output y);
+        TBUF u0 (.A(a), .E(e), .Y(y));
+    endmodule";
+    let qualified = DRIVER_CELLS.replace(
+        r#"function : "A";"#,
+        &format!(r#"function : "A"; {attribute} : "!E";"#),
+    );
+    let unsupported = |side: Side, name: &str, pin: &str, cell: &str| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(side),
+            name,
+            &format!("pin `{pin}` of cell `{cell}` has {reason}"),
+        )
+    };
+
+    let case = Case::new(netlist, DRIVER_CELLS, netlist, DRIVER_CELLS);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+
+    let case = Case::new(netlist, DRIVER_CELLS, netlist, &qualified);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gate, "u0", "Y", "TBUF")]
+    );
+    let case = Case::new(netlist, &qualified, netlist, DRIVER_CELLS);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gold, "u0", "Y", "TBUF")]
+    );
+
+    let case = Case::new(netlist, &qualified, netlist, &qualified);
+    assert_eq!(
+        diagnostics(case.check()),
+        [
+            unsupported(Side::Gold, "u0", "Y", "TBUF"),
+            unsupported(Side::Gate, "u0", "Y", "TBUF"),
+        ]
+    );
+
+    // W reads the qualified pin Y, even though only W is connected.
+    let through = "module m (input a, input e, output y);
+        TPAIR u1 (.A(a), .E(e), .W(y));
+    endmodule";
+    let case = Case::new(through, DRIVER_CELLS, through, &qualified);
+    assert_eq!(
+        diagnostics(case.check()),
+        [unsupported(Side::Gate, "u1", "Y", "TPAIR")]
+    );
+
+    // The output of this instance lies outside the compared cone.
+    let beside = "module m (input a, input e, output y);
+        wire spare;
+        TBUF u0 (.A(a), .E(e), .Y(spare));
+        assign y = a;
+    endmodule";
+    let case = Case::new(beside, DRIVER_CELLS, beside, &qualified);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn reports_flip_flops_with_clocked_on_also() {
+    let cells = r#"library (L) { cell (DFF) {
+        ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+        pin (D) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (S) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+    } }"#;
+    let dual_clock = cells.replace(
+        r#"clocked_on : "CK";"#,
+        r#"clocked_on : "CK"; clocked_on_also : "S";"#,
+    );
+    let netlist = "module m (input d, input ck, input s, output q);
+        DFF u0 (.D(d), .CK(ck), .S(s), .Q(q));
+    endmodule";
+    let rewired = netlist.replace(".S(s)", ".S(d)");
+    let unsupported = |side| {
+        diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(side),
+            "u0",
+            "cell `DFF` uses `clocked_on_also`, and slave clocks are not modelled",
+        )
+    };
+
+    assert_eq!(
+        Case::new(netlist, cells, &rewired, cells).check(),
+        Report::Equivalent { endpoints: 3 }
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, &dual_clock, netlist, cells).check()),
+        [unsupported(Side::Gold)]
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, cells, netlist, &dual_clock).check()),
+        [unsupported(Side::Gate)]
+    );
+    assert_eq!(
+        diagnostics(Case::new(netlist, &dual_clock, &rewired, &dual_clock).check()),
+        [unsupported(Side::Gold), unsupported(Side::Gate)]
+    );
+}
+
+#[test]
+fn never_binds_an_instance_of_a_design_module_to_a_library_cell() {
+    let gold = "module m (input a, output y); assign y = a; endmodule";
+    // The design says `BUF1` inverts. The library has a cell of that name
+    // that does not, and under it the instance would equal the wire.
+    let instance = "module m (input a, output y);
+        BUF1 u0 (.A(a), .Y(y));
+    endmodule";
+    let gate = format!("{instance}\nmodule BUF1 (input A, output Y); assign Y = ~A; endmodule");
+    let cells = r#"library ( lec_shadow_cells ) {
+  cell ( BUF1 ) {
+    pin ( A ) { direction : input; }
+    pin ( Y ) { direction : output; function : "A"; }
+  }
+}"#;
+    let hierarchy = |side: Side| {
+        diagnostic(
+            DiagnosticKind::UnresolvedCell,
+            Some(side),
+            "u0",
+            "`BUF1` is a module of the design, and hierarchy is not flattened: \
+             the cell of that name in library `lec_shadow_cells` does not stand in for it",
+        )
+    };
+    let case = Case::new(gold, cells, &gate, cells);
+    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gate)]);
+    assert_eq!(
+        diagnostics(case.check_tops(Some("m"), Some("m"), &Limits::default())),
+        [hierarchy(Side::Gate)]
+    );
+    let case = Case::new(&gate, cells, gold, cells);
+    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gold)]);
+
+    // With no module of that name in the design, the instance is the cell.
+    let case = Case::new(gold, cells, instance, cells);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+}
+
+#[test]
+fn names_each_state_element_of_a_cell_that_holds_several() {
+    let gold = "module m (input a, input b, input clk, output q, output r);
+        PAIR p (.D0(a), .D1(b), .CK(clk), .Q0(q), .Q1(r));
+    endmodule";
+    let same = Case::new(gold, CORNER_CELLS, gold, CORNER_CELLS);
+    // Two outputs, and the next state and clock of two flip-flops.
+    assert_eq!(same.check(), Report::Equivalent { endpoints: 6 });
+
+    let gate = gold.replace(".D1(b)", ".D1(a)");
+    let case = Case::new(gold, CORNER_CELLS, &gate, CORNER_CELLS);
+    let Report::NonEquivalent {
+        differing: 1,
+        witnesses,
+        ..
+    } = case.check()
+    else {
+        panic!("the second flip-flop reads another input");
+    };
+    let [witness] = &witnesses[..] else {
+        panic!("one endpoint differs");
+    };
+    assert_eq!(
+        witness.endpoint,
+        Endpoint {
+            kind: EndpointKind::NextState,
+            name: "p.IQ1".to_owned(),
+        }
+    );
+    // Its data is gated by the state of the first flip-flop of the cell.
+    let state: Vec<(&str, &str)> = witness
+        .state
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(state, [("p.IQ0", "1'b1"), ("p.IQ1", "1'b0")]);
+    assert_ne!(witness.inputs["a"], witness.inputs["b"]);
+    assert_ne!(witness.gold, witness.gate);
+}

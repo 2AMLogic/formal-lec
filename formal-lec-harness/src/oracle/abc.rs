@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::yosys::ScriptError;
 use super::{
-    abc_agreement, absolute, exited, is_executable, resolve_program, run, time_limit, yosys,
-    Agreement, Diagnostics, Discovery, Phase, ProcessRun, RunDir,
+    abc_agreement, absolute, exited, invoke_phase, is_executable, resolve_program, time_limit,
+    yosys, Agreement, Diagnostics, Discovery, Phase, ProcessRun, RunDir,
 };
 use crate::check::{self, CheckError};
 use crate::design::{Expectation, Pair, Port};
@@ -298,23 +298,17 @@ impl AbcOracle {
     ) -> Result<ProcessRun, AbcOutcome> {
         let mut command = Command::new(program);
         command.args(arguments);
-        match run(&mut command, run_dir, phase.label(), self.limits.timeout) {
-            Ok(run) => {
-                diagnostics.push(run.diagnostics(phase));
-                Ok(run)
-            }
-            Err(error) => {
-                diagnostics.push(Diagnostics::empty(phase));
-                Err(AbcOutcome::Failed {
-                    reason: format!(
-                        "could not run {} for the {} phase: {error}",
-                        program.display(),
-                        phase.name()
-                    ),
-                    diagnostics: std::mem::take(diagnostics),
-                })
-            }
-        }
+        invoke_phase(
+            &mut command,
+            run_dir,
+            phase,
+            self.limits.timeout,
+            diagnostics,
+        )
+        .map_err(|reason| AbcOutcome::Failed {
+            reason,
+            diagnostics: std::mem::take(diagnostics),
+        })
     }
 
     /// The outcome of a `phase` process that timed out or did not exit cleanly.

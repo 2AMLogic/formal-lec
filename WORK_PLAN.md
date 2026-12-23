@@ -7,31 +7,30 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T17:44:27Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T22:50:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#31**: docs: write the roadmap *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
+- **#12**: Add SAT-proved AIG sweeping to the combinational checker
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#9**: Parse structural Verilog into bit-resolved netlists
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
-- **#9**: Parse structural Verilog into bit-resolved netlists
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -43,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#1**: Add an optional ABC cec oracle to the differential LEC harness
+_None._
 
 ## PRs Awaiting Review
 
@@ -55,15 +54,13 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#31**: docs: write the roadmap — closes #3 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#1**: Add an optional ABC cec oracle to the differential LEC harness *(curated)*
-- **#6**: Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker *(curated)*
-- **#9**: Parse structural Verilog into bit-resolved netlists *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -77,15 +74,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 1 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 4 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 0 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 3 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 0 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

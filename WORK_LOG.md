@@ -10,8 +10,38 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #47**: feat: check mapped netlists with a SAT miter and JSON witnesses
+- **PR #53**: docs: list implemented building blocks in crate README and Rustdoc
+- **Issue #51** (closed): lec: clocked_on_also and x_function are skipped, and the checker still says equivalent
+- **Issue #11** (closed): Compare mapped netlists with SAT miters and report replayable JSON witnesses
+- **Issue #50** (closed): Align the package README and crate-level Rustdoc with implemented capabilities
+- **PR #49**: docs: describe the implemented building blocks in the crate manifest
+- **PR #46**: test: share one stub executable fixture across the oracle suites
+- **PR #42**: feat: parse structural Verilog into bit-resolved netlists
+- **Issue #48** (closed): Crate description still says "no functionality yet"
+- **Issue #43** (closed): Share executable stub setup across the three oracle test suites
+- **Issue #45** (closed): Return a parser diagnostic when structural Verilog nesting exceeds the supported depth
+- **Issue #9** (closed): Parse structural Verilog into bit-resolved netlists
+- **PR #41**: fix: build the Yosys witness miter with miter -equiv
+- **PR #35**: feat: add SAT solver and DRAT checker oracles to the LEC harness
+- **Issue #40** (closed): Yosys oracle cannot produce a counterexample with Yosys 0.71: `equiv_miter -trigger` aborts
+- **Issue #34** (closed): Check the SAT solver and its DRAT proofs against external programs
+- **PR #38**: refactor: share phase diagnostics between the Yosys and ABC oracles
+- **Issue #36** (closed): Share Yosys and ABC phase diagnostics in the oracle runner
+- **PR #30**: Bump Repo Skills 0.29.27 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #32**: feat: add Tseitin AIG encoding and RUP-checked DRAT proofs
+- **Issue #2** (closed): Implement structural And-Inverter Graph (AIG) with hashing/sweeping and clean-room CDCL SAT solver with DRAT proofs
+- **Issue #6** (closed): Add Tseitin AIG encoder, DRAT proof emission and independent RUP checker
+
 ### 2026-12-20
 
+- **PR #29**: refactor: share executable discovery between the oracles
+- **Issue #27** (closed): Share executable discovery between the ABC and Yosys oracles
 - **PR #26**: feat: add an optional ABC cec oracle to the LEC harness
 - **Issue #1** (closed): Add an optional ABC cec oracle to the differential LEC harness
 - **PR #15**: feat: add differential LEC benchmark harness with Yosys oracle

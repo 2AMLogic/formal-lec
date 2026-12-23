@@ -1,0 +1,1618 @@
+//! Combinational equivalence checking of two mapped netlists.
+//!
+//! [`check`] compares a reference netlist (`gold`) with a netlist under test
+//! (`gate`). Each side is a structural Verilog [`Design`] and the Liberty
+//! [`Library`] that gives its cells their functions, so the two sides may be
+//! mapped to different libraries. The comparison is the miter of Brand,
+//! *Verification of Large Synthesized Designs* (ICCAD 1993): both sides are
+//! lowered into one [`Aig`] over shared inputs, every pair of corresponding
+//! bits is joined by an XOR, and the two sides agree exactly when no input
+//! assignment sets any of those XORs. The XORs are the disjuncts of the
+//! miter. They are encoded into one formula ([`crate::tseitin`]) and each is
+//! queried on its own under a unit assumption, the incremental interface of
+//! Eén and Sörensson, *An Extensible SAT-solver* (SAT 2003), so that one
+//! solver and its learned clauses serve every query. A disjunct proved
+//! unsatisfiable is added as a unit clause for the queries that follow.
+//! If structural hashing gives both sides the same literals at every
+//! endpoint, the checker returns immediately. Otherwise the default checker
+//! sweeps the graph before building the miter.
+//!
+//! # Key points
+//!
+//! The two sides are matched at three kinds of key point, always by name:
+//!
+//! * **Primary inputs** are the `input` ports. A matched input is one shared
+//!   variable per bit.
+//! * **Primary outputs** are the `output` ports. Each is one endpoint.
+//! * **State elements** are the `ff` and `latch` groups of the cell
+//!   instances. A state element is named after its instance, or
+//!   `instance.symbol` with its first state symbol when the cell holds
+//!   several groups. The state is cut: its value is one shared variable, a
+//!   pseudo-input, read through the first state symbol and complemented
+//!   through the second. The expressions that decide the next value are
+//!   pseudo-outputs, one endpoint each: `next_state` and `clocked_on` of a
+//!   flip-flop, `data_in` and `enable` of a latch, and `clear` and `preset`
+//!   of either.
+//!
+//! Ports match when their names and widths agree, and their bits correspond
+//! from the most significant end, whatever the declared index ranges. State
+//! elements match when their names agree and both are flip-flops or both
+//! latches. An unmatched or mismatched key point on either side is a
+//! [`Diagnostic`], and no verdict is given.
+//!
+//! # What a verdict covers
+//!
+//! [`Report::Equivalent`] says: for every assignment to the primary inputs
+//! and to the state elements, the two sides drive every primary output alike
+//! and present every matched state element with the same data, the same
+//! clock or enable, and the same clear and preset. It is a one-step
+//! statement about the combinational logic between key points. It does not
+//! unroll time, so two sides that differ only in states no input sequence
+//! reaches are reported as different.
+//!
+//! The following choices are the checker's own:
+//!
+//! * **The compared module.** [`Netlist::top`] names it. Without a name, it
+//!   is the one module of the design that no other module instantiates. A
+//!   design with none or several such modules is a diagnostic.
+//! * **Hierarchy.** Instances resolve against the Liberty library only. An
+//!   instance of another module of the design is not flattened: it is an
+//!   [`DiagnosticKind::UnresolvedCell`] diagnostic that says so. The design
+//!   is asked first, so a library cell that shares the name of a module of
+//!   the design never stands in for that module.
+//! * **Clock, enable, clear and preset.** They are compared, as endpoints of
+//!   their own. A control that one side lacks is the constant 0 there, so a
+//!   flip-flop without `clear` matches one whose `clear` is tied off. A
+//!   flip-flop needs `next_state` and `clocked_on`, and a latch needs both
+//!   or neither of `data_in` and `enable`.
+//! * **Not covered.** The value of a state element whose clear and preset
+//!   are both active is not compared: the second state symbol is always the
+//!   complement of the first. Timing is not modelled. A flip-flop with a
+//!   slave clock (`clocked_on_also`) gives a [`DiagnosticKind::UnsupportedCell`]
+//!   diagnostic. A pin that can have high impedance (`three_state`) or an
+//!   unknown value (`x_function`) gives the same diagnostic when a compared
+//!   cone reads it, as does a cell output without a `function`.
+//!
+//! # Sweeping
+//!
+//! The two sides of an endpoint may be equal for a reason that shows lower
+//! down: a carry or a decoded select that both compute, each from its own
+//! gates. The sweeping pass ([`sweep`]) finds such nodes before the
+//! miter is built. Simulation proposes internal nodes that may compute one
+//! function, as they are or complemented, and the solver is asked about
+//! each proposal in node order. A proposal that it proves is merged, and a
+//! proposal that it refutes merges nothing. Two cones that differ in
+//! structure and agree in function then end in one node, their XOR folds to
+//! the constant 0, and that bit needs no query of its own.
+//!
+//! Only proved merges change the graph, so sweeping changes no verdict. The
+//! key points keep their names: each literal held for an input, a state
+//! element or an endpoint is exchanged for its image in the swept graph,
+//! and no input or state variable is ever merged into another node. A
+//! witness is read from the swept graph under those names, and it replays
+//! on the netlists as they were given.
+//!
+//! Two further choices are the checker's own:
+//!
+//! * **The unswept path is public.** [`check`] enables sweeping by default.
+//!   [`check_with`] takes [`Options`], whose `sweep` is the seed of the
+//!   simulation, or `None` to query the graph as it was lowered. The tests
+//!   of this crate compare the two paths through this interface. The swept
+//!   graph does not depend on the seed, so neither does the report. Without
+//!   the pass, the verdict, the counts and the endpoints that differ are
+//!   the same, and the values of a witness may be others: another formula
+//!   may give the solver another model.
+//! * **A merge shows on the pass, not in the report.** A [`Report`] says
+//!   nothing about sweeping, and its JSON is unchanged.
+//!   [`sweep::Stats`] counts what one pass merged and refuted, and
+//!   [`sweep::Swept::image`] says where a node went.
+//!
+//! # Reports
+//!
+//! A [`Report`] serializes to deterministic JSON with [`Report::to_json`].
+//! The `verdict` tag and its values `equivalent`, `non_equivalent` and
+//! `unknown` are those of the differential harness of this repository, and
+//! every value is a sized binary constant such as `8'b00010110`, most
+//! significant bit first. A [`Witness`] carries a value for every primary
+//! input and every state element, which is what replaying it on either side
+//! takes, together with the two values of its endpoint. Witnesses and
+//! diagnostics are cut at the [`Limits`], and a report that was cut says so
+//! next to the full count.
+//!
+//! ```
+//! use formal_lec::frontend::liberty::Library;
+//! use formal_lec::frontend::verilog::Design;
+//! use formal_lec::lec::{check, Limits, Netlist, Report};
+//!
+//! let library = Library::parse(
+//!     r#"library ( demo ) {
+//!         cell ( NAND2 ) {
+//!             pin ( A ) { direction : input; }
+//!             pin ( B ) { direction : input; }
+//!             pin ( Y ) { direction : output; function : "!(A & B)"; }
+//!         }
+//!     }"#,
+//! )
+//! .unwrap();
+//! let gold = Design::parse("module m (input a, input b, output y); assign y = a & b; endmodule")
+//!     .unwrap();
+//! let gate = Design::parse(
+//!     "module m (input a, input b, output y);
+//!         wire n;
+//!         NAND2 u0 (.A(a), .B(b), .Y(n));
+//!         NAND2 u1 (.A(n), .B(n), .Y(y));
+//!     endmodule",
+//! )
+//! .unwrap();
+//! let side = |design| Netlist { design, library: &library, top: None };
+//! let report = check(&side(&gold), &side(&gate), &Limits::default());
+//! assert_eq!(report, Report::Equivalent { endpoints: 1 });
+//! assert_eq!(report.to_json(), r#"{"verdict":"equivalent","endpoints":1}"#);
+//! ```
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::aig::{Aig, Lit};
+use crate::frontend::liberty::{self, Cell, Expr, Library, Reference, Sequential};
+use crate::frontend::verilog::{
+    Bit, BitExpr, Connection, Design, Gate, Module, Net, PinConnection, Signal,
+};
+use crate::sat::{Cnf, SolveResult, Solver};
+use crate::tseitin::Encoder;
+
+pub mod sweep;
+
+/// One side of a comparison: a design, the library of its cells, and the
+/// module to compare.
+#[derive(Clone, Copy, Debug)]
+pub struct Netlist<'a> {
+    pub design: &'a Design,
+    /// The library that every cell instance of the compared module resolves
+    /// against.
+    pub library: &'a Library,
+    /// The module to compare. `None` takes the one module that no other
+    /// module of the design instantiates.
+    pub top: Option<&'a str>,
+}
+
+/// How many entries of each bounded list a [`Report`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most witnesses a report lists.
+    pub witnesses: usize,
+    /// The most diagnostics a report lists.
+    pub diagnostics: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            witnesses: 8,
+            diagnostics: 32,
+        }
+    }
+}
+
+/// How [`check_with`] runs a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The bounds of the report.
+    pub limits: Limits,
+    /// The seed of the simulation that proposes merges to the sweeping pass
+    /// ([`sweep::sweep`]). `None` leaves the pass out, and the endpoints are
+    /// queried on the graph as it was lowered.
+    pub sweep: Option<u64>,
+}
+
+impl Default for Options {
+    /// The options of [`check`]: the default [`Limits`], and sweeping under
+    /// seed 0.
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            sweep: Some(0),
+        }
+    }
+}
+
+/// Which of the two netlists a diagnostic is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Gold,
+    Gate,
+}
+
+/// What an endpoint compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    /// A primary output port.
+    Output,
+    /// The `next_state` of a flip-flop.
+    NextState,
+    /// The `clocked_on` of a flip-flop.
+    ClockedOn,
+    /// The `data_in` of a latch.
+    DataIn,
+    /// The `enable` of a latch.
+    Enable,
+    /// The `clear` of a flip-flop or a latch.
+    Clear,
+    /// The `preset` of a flip-flop or a latch.
+    Preset,
+}
+
+/// A compared function: a primary output, or one expression of a state
+/// element.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub kind: EndpointKind,
+    /// The port name of an output, and the state element name otherwise.
+    pub name: String,
+}
+
+/// An assignment under which the two sides give one endpoint different
+/// values. Every value is a sized binary constant, most significant bit
+/// first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Witness {
+    pub endpoint: Endpoint,
+    /// A value for every primary input, by port name.
+    pub inputs: BTreeMap<String, String>,
+    /// A value for every state element, by state element name.
+    pub state: BTreeMap<String, String>,
+    /// The value of the endpoint in the reference netlist.
+    pub gold: String,
+    /// The value of the endpoint in the netlist under test.
+    pub gate: String,
+}
+
+/// Why two netlists could not be compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticKind {
+    /// The module to compare is missing, or the design does not single one
+    /// out. `name` is the requested or the candidate module.
+    TopModule,
+    /// An input port that the other side lacks.
+    UnmatchedInput,
+    /// An output port that the other side lacks.
+    UnmatchedOutput,
+    /// A port whose two sides differ in width.
+    PortWidth,
+    /// A state element that the other side lacks.
+    UnmatchedState,
+    /// A state element that is a flip-flop on one side and a latch on the
+    /// other.
+    StateKind,
+    /// An instance whose cell the library does not hold, or whose type is a
+    /// module of the design. `name` is the instance.
+    UnresolvedCell,
+    /// An instance that the library model cannot give a function. `name` is
+    /// the instance.
+    UnsupportedCell,
+    /// A net bit with more than one driver.
+    MultipleDrivers,
+    /// A net bit that a compared cone reads and nothing drives.
+    UndrivenNet,
+    /// A net bit on a cycle that no state element cuts.
+    CombinationalLoop,
+}
+
+/// One reason, with the name it is about.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub kind: DiagnosticKind,
+    /// The side the name belongs to, or `None` when both sides hold it.
+    pub side: Option<Side>,
+    /// The module, port, state element, instance or net bit.
+    pub name: String,
+    pub detail: String,
+}
+
+impl Diagnostic {
+    fn new(
+        kind: DiagnosticKind,
+        side: Option<Side>,
+        name: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            side,
+            name: name.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// The outcome of [`check`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum Report {
+    /// Every endpoint was proved equal.
+    Equivalent {
+        /// The number of endpoints compared.
+        endpoints: usize,
+    },
+    /// At least one endpoint differs.
+    NonEquivalent {
+        /// The number of endpoints compared.
+        endpoints: usize,
+        /// The number of endpoints that differ.
+        differing: usize,
+        /// Whether `witnesses` leaves out some differing endpoints.
+        truncated: bool,
+        /// One witness for each of the first differing endpoints, outputs
+        /// in port order before state elements in name order.
+        witnesses: Vec<Witness>,
+    },
+    /// The netlists could not be compared.
+    Unknown {
+        /// The number of diagnostics found.
+        total: usize,
+        /// Whether `diagnostics` leaves out some of them.
+        truncated: bool,
+        /// The first diagnostics in sorted order.
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+impl Report {
+    /// The report as compact JSON. Fields keep their declared order and maps
+    /// are sorted by name, so equal reports give equal text.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a report always serializes")
+    }
+}
+
+/// Compares `gold` with `gate` at every matched key point using
+/// [`check_with`] under `limits` and otherwise the default [`Options`].
+pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, limits: &Limits) -> Report {
+    let options = Options {
+        limits: *limits,
+        ..Options::default()
+    };
+    check_with(gold, gate, &options)
+}
+
+/// Compares `gold` with `gate` at every matched key point.
+pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> Report {
+    let limits = &options.limits;
+    let mut diagnostics = Vec::new();
+    match Product::build(gold, gate, &mut diagnostics) {
+        Some(product) if product.probes.iter().all(|probe| probe.gold == probe.gate) => {
+            Report::Equivalent {
+                endpoints: product.probes.len(),
+            }
+        }
+        Some(mut product) => {
+            if let Some(seed) = options.sweep {
+                product.sweep(seed);
+            }
+            product.decide(limits)
+        }
+        None => {
+            diagnostics.sort();
+            diagnostics.dedup();
+            let total = diagnostics.len();
+            diagnostics.truncate(limits.diagnostics);
+            Report::Unknown {
+                total,
+                truncated: total > diagnostics.len(),
+                diagnostics,
+            }
+        }
+    }
+}
+
+/// The two sides of one endpoint in the shared graph, most significant bit
+/// first.
+struct Probe {
+    endpoint: Endpoint,
+    gold: Vec<Lit>,
+    gate: Vec<Lit>,
+}
+
+/// Both sides in one graph: the shared variables by name, most significant
+/// bit first, and the endpoints to compare over them.
+struct Product<'a> {
+    aig: Aig,
+    inputs: Vec<(&'a str, Vec<Lit>)>,
+    states: Vec<(String, Lit)>,
+    probes: Vec<Probe>,
+}
+
+/// The input and state values of one satisfying assignment.
+struct Assignment {
+    inputs: BTreeMap<String, String>,
+    state: BTreeMap<String, String>,
+}
+
+/// A difference found at one endpoint.
+struct Difference {
+    assignment: Rc<Assignment>,
+    gold: String,
+    gate: String,
+}
+
+impl<'a> Product<'a> {
+    /// Matches the key points of the two sides and lowers every endpoint.
+    /// `None` leaves at least one diagnostic.
+    fn build(
+        gold: &Netlist<'a>,
+        gate: &Netlist<'a>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Self> {
+        // Read both sides before giving up, so that one report names the
+        // problems of either.
+        let gold = Lowering::new(gold, Side::Gold, diagnostics);
+        let gate = Lowering::new(gate, Side::Gate, diagnostics);
+        let (mut gold, mut gate) = (gold?, gate?);
+        let (gold_module, gate_module) = (gold.module, gate.module);
+
+        let inputs = match_ports(
+            DiagnosticKind::UnmatchedInput,
+            gold_module.inputs(),
+            gate_module.inputs(),
+            diagnostics,
+        );
+        let outputs = match_ports(
+            DiagnosticKind::UnmatchedOutput,
+            gold_module.outputs(),
+            gate_module.outputs(),
+            diagnostics,
+        );
+        let states = match_states(&gold, &gate, diagnostics);
+        if !diagnostics.is_empty() {
+            return None;
+        }
+
+        // One variable per matched input bit and per matched state element.
+        let mut aig = Aig::new();
+        let mut input_words: Vec<(&'a str, Vec<Lit>)> = Vec::new();
+        for (gold_net, gate_net) in &inputs {
+            let mut word = Vec::new();
+            for (gold_bit, gate_bit) in gold_net.bits().zip(gate_net.bits()) {
+                let lit = aig.new_input();
+                gold.values[gold_bit.index() as usize] = Some(lit);
+                gate.values[gate_bit.index() as usize] = Some(lit);
+                word.push(lit);
+            }
+            input_words.push((gold_net.name(), word));
+        }
+        let mut state_words = Vec::new();
+        for &(gold_state, gate_state) in &states {
+            let lit = aig.new_input();
+            gold.state_lits[gold_state] = lit;
+            gate.state_lits[gate_state] = lit;
+            state_words.push((gold.states[gold_state].name.clone(), lit));
+        }
+
+        let mut probes = Vec::new();
+        for (gold_net, gate_net) in &outputs {
+            probes.push(Probe {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Output,
+                    name: gold_net.name().to_owned(),
+                },
+                gold: gold.lower_net(&mut aig, diagnostics, gold_net),
+                gate: gate.lower_net(&mut aig, diagnostics, gate_net),
+            });
+        }
+        for &(gold_state, gate_state) in &states {
+            let gold_controls = gold.controls(&mut aig, diagnostics, gold_state);
+            let gate_controls = gate.controls(&mut aig, diagnostics, gate_state);
+            for ((kind, gold_lit), (_, gate_lit)) in gold_controls.into_iter().zip(gate_controls) {
+                // A control that neither side has is no endpoint. One that a
+                // single side has is compared with the constant 0.
+                if gold_lit.is_some() || gate_lit.is_some() {
+                    probes.push(Probe {
+                        endpoint: Endpoint {
+                            kind,
+                            name: gold.states[gold_state].name.clone(),
+                        },
+                        gold: vec![gold_lit.unwrap_or(Lit::ZERO)],
+                        gate: vec![gate_lit.unwrap_or(Lit::ZERO)],
+                    });
+                }
+            }
+        }
+        diagnostics.is_empty().then_some(Self {
+            aig,
+            inputs: input_words,
+            states: state_words,
+            probes,
+        })
+    }
+
+    /// Replaces the graph by its sweep under `seed`, and the literals of
+    /// every key point by their images. Each name stays with its literals.
+    fn sweep(&mut self, seed: u64) {
+        #[cfg(test)]
+        tests::SWEEP_CALLS.set(tests::SWEEP_CALLS.get() + 1);
+        let swept = sweep::sweep(&self.aig, seed);
+        let probes = self.probes.iter_mut();
+        let words = probes.flat_map(|probe| [&mut probe.gold, &mut probe.gate]);
+        let words = words.chain(self.inputs.iter_mut().map(|(_, word)| word));
+        let states = self.states.iter_mut().map(|(_, lit)| lit);
+        for lit in words.flatten().chain(states) {
+            *lit = swept.image(*lit);
+        }
+        self.aig = swept.aig;
+    }
+
+    /// Queries the miter and reports what it finds.
+    fn decide(self, limits: &Limits) -> Report {
+        let Self {
+            mut aig,
+            inputs: input_words,
+            states: state_words,
+            probes,
+        } = self;
+
+        // The miter: one XOR per pair of corresponding bits, taken from the
+        // least significant end of each endpoint. A pair that structural
+        // hashing or sweeping already merged folds to the constant 0 and
+        // needs no query.
+        let mut cnf = Cnf::new();
+        let mut encoder = Encoder::new();
+        let mut miter = Vec::new();
+        for probe in &probes {
+            let mut disjuncts = Vec::new();
+            for (&gold_lit, &gate_lit) in probe.gold.iter().zip(&probe.gate).rev() {
+                let differs = xor(&mut aig, gold_lit, gate_lit);
+                if differs != Lit::ZERO {
+                    disjuncts.push(encoder.encode(&aig, differs, &mut cnf));
+                }
+            }
+            miter.push(disjuncts);
+        }
+
+        let mut solver = Solver::from(&cnf);
+        let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
+        for (index, disjuncts) in miter.iter().enumerate() {
+            for &disjunct in disjuncts {
+                if differences[index].is_some() {
+                    break;
+                }
+                let SolveResult::Sat(model) = solver.solve_with_assumptions(&[disjunct]) else {
+                    // The formula only defines gates, so it implies the negation
+                    // of a disjunct it cannot satisfy.
+                    solver.add_clause(&[!disjunct]);
+                    continue;
+                };
+                // An input outside every encoded cone is free: take 0.
+                let values = aig.evaluate(|input| {
+                    encoder
+                        .lit(input)
+                        .is_some_and(|variable| model.value(variable))
+                });
+                let assignment = Rc::new(Assignment {
+                    inputs: input_words
+                        .iter()
+                        .map(|(name, word)| ((*name).to_owned(), constant(word, &values)))
+                        .collect(),
+                    state: state_words
+                        .iter()
+                        .map(|(name, lit)| (name.clone(), constant(&[*lit], &values)))
+                        .collect(),
+                });
+                // One assignment may separate several endpoints: it is a witness
+                // for each of them, and none of those needs a query of its own.
+                for (probe, difference) in probes.iter().zip(&mut differences) {
+                    let gold = constant(&probe.gold, &values);
+                    let gate = constant(&probe.gate, &values);
+                    if difference.is_none() && gold != gate {
+                        *difference = Some(Difference {
+                            assignment: Rc::clone(&assignment),
+                            gold,
+                            gate,
+                        });
+                    }
+                }
+                assert!(
+                    differences[index].is_some(),
+                    "a model of a miter disjunct separates its endpoint"
+                );
+            }
+        }
+
+        let endpoints = probes.len();
+        let differing = differences.iter().flatten().count();
+        if differing == 0 {
+            return Report::Equivalent { endpoints };
+        }
+        let witnesses: Vec<Witness> = probes
+            .into_iter()
+            .zip(differences)
+            .filter_map(|(probe, difference)| {
+                let difference = difference?;
+                Some(Witness {
+                    endpoint: probe.endpoint,
+                    inputs: difference.assignment.inputs.clone(),
+                    state: difference.assignment.state.clone(),
+                    gold: difference.gold,
+                    gate: difference.gate,
+                })
+            })
+            .take(limits.witnesses)
+            .collect();
+        Report::NonEquivalent {
+            endpoints,
+            differing,
+            truncated: differing > witnesses.len(),
+            witnesses,
+        }
+    }
+}
+
+fn xor(aig: &mut Aig, lhs: Lit, rhs: Lit) -> Lit {
+    let (only_lhs, only_rhs) = (aig.and(lhs, !rhs), aig.and(!lhs, rhs));
+    !aig.and(!only_lhs, !only_rhs)
+}
+
+fn literal(value: bool) -> Lit {
+    if value {
+        Lit::ONE
+    } else {
+        Lit::ZERO
+    }
+}
+
+/// The sized binary constant that `word` holds under `values`.
+fn constant(word: &[Lit], values: &[bool]) -> String {
+    let digits: String = word
+        .iter()
+        .map(|lit| if lit.eval(values) { '1' } else { '0' })
+        .collect();
+    format!("{}'b{digits}", word.len())
+}
+
+/// The pin's Boolean function, if it can be read in a two-valued cone.
+fn pin_function<'a>(
+    pin: &'a liberty::Pin,
+    name: &str,
+    cell: &str,
+) -> Result<Option<&'a Expr>, String> {
+    if pin.three_state().is_some() {
+        Err(format!(
+            "pin `{name}` of cell `{cell}` has a `three_state` condition, and high impedance is not modelled"
+        ))
+    } else if pin.x_function().is_some() {
+        Err(format!(
+            "pin `{name}` of cell `{cell}` has an `x_function` condition, and an unknown value is not modelled"
+        ))
+    } else {
+        Ok(pin.function())
+    }
+}
+
+/// The module `netlist` asks to compare.
+fn top_module<'a>(
+    netlist: &Netlist<'a>,
+    side: Side,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<&'a Module> {
+    let mut report = |name: &str, detail: String| {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::TopModule,
+            Some(side),
+            name,
+            detail,
+        ));
+    };
+    let modules = netlist.design.modules();
+    if let Some(name) = netlist.top {
+        let module = netlist.design.module(name);
+        if module.is_none() {
+            report(name, "the design has no module of this name".to_owned());
+        }
+        return module;
+    }
+    let instantiated = |module: &Module| {
+        modules.iter().any(|other| {
+            other.connections().iter().any(|connection| {
+                matches!(connection, Connection::Instance { cell, .. } if cell == module.name())
+            })
+        })
+    };
+    let roots: Vec<&Module> = modules
+        .iter()
+        .filter(|module| !instantiated(module))
+        .collect();
+    match roots[..] {
+        [module] => Some(module),
+        [] => {
+            report(
+                "",
+                "the design has no module that no other module instantiates".to_owned(),
+            );
+            None
+        }
+        _ => {
+            for module in &roots {
+                report(
+                    module.name(),
+                    format!(
+                        "one of {} modules that no other module instantiates; name the module to compare",
+                        roots.len()
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Pairs the ports of one direction by name, and reports those that have no
+/// partner of the same width.
+fn match_ports<'a>(
+    unmatched: DiagnosticKind,
+    gold: impl Iterator<Item = &'a Net>,
+    gate: impl Iterator<Item = &'a Net>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(&'a Net, &'a Net)> {
+    let mut gate: BTreeMap<&str, &Net> = gate.map(|net| (net.name(), net)).collect();
+    let mut pairs = Vec::new();
+    for gold_net in gold {
+        let Some(gate_net) = gate.remove(gold_net.name()) else {
+            diagnostics.push(Diagnostic::new(
+                unmatched,
+                Some(Side::Gold),
+                gold_net.name(),
+                "the gate netlist has no such port",
+            ));
+            continue;
+        };
+        if gold_net.width() == gate_net.width() {
+            pairs.push((gold_net, gate_net));
+        } else {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::PortWidth,
+                None,
+                gold_net.name(),
+                format!(
+                    "gold is {} bits wide and gate is {}",
+                    gold_net.width(),
+                    gate_net.width()
+                ),
+            ));
+        }
+    }
+    for name in gate.into_keys() {
+        diagnostics.push(Diagnostic::new(
+            unmatched,
+            Some(Side::Gate),
+            name,
+            "the gold netlist has no such port",
+        ));
+    }
+    pairs
+}
+
+/// Pairs the state elements by name, in name order, as indices into the
+/// states of either side.
+fn match_states(
+    gold: &Lowering<'_>,
+    gate: &Lowering<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(usize, usize)> {
+    let gold_names = gold.state_names(diagnostics);
+    let mut gate_names = gate.state_names(diagnostics);
+    let mut pairs = Vec::new();
+    for (name, gold_state) in gold_names {
+        let Some(gate_state) = gate_names.remove(name) else {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnmatchedState,
+                Some(Side::Gold),
+                name,
+                "the gate netlist has no such state element",
+            ));
+            continue;
+        };
+        let kind = |lowering: &Lowering<'_>, state: usize| match lowering.states[state].model {
+            Sequential::FlipFlop { .. } => "a flip-flop",
+            Sequential::Latch { .. } => "a latch",
+        };
+        let (gold_kind, gate_kind) = (kind(gold, gold_state), kind(gate, gate_state));
+        if gold_kind == gate_kind {
+            pairs.push((gold_state, gate_state));
+        } else {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::StateKind,
+                None,
+                name,
+                format!("gold is {gold_kind} and gate is {gate_kind}"),
+            ));
+        }
+    }
+    for name in gate_names.into_keys() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::UnmatchedState,
+            Some(Side::Gate),
+            name,
+            "the gold netlist has no such state element",
+        ));
+    }
+    pairs
+}
+
+/// A cell instance bound to its library model.
+struct Instance<'a> {
+    name: &'a str,
+    cell_name: &'a str,
+    cell: &'a Cell,
+    /// The bit tied to each connected pin.
+    pins: BTreeMap<&'a str, Signal>,
+    /// The state element of the cell's first sequential group. Those of the
+    /// further groups follow it.
+    first_state: usize,
+}
+
+/// One `ff` or `latch` group of one instance.
+struct StateElement<'a> {
+    name: String,
+    instance: usize,
+    model: &'a Sequential,
+}
+
+/// What drives one bit of a module.
+#[derive(Clone, Copy)]
+enum Driver<'a> {
+    /// An input port.
+    Port,
+    /// The gate at this position of the module's connections.
+    Gate(usize),
+    /// One bit of the continuous assignment at this position.
+    Assign(usize, usize),
+    /// A pin of the instance at this position of [`Lowering::instances`].
+    Pin(usize, &'a str),
+}
+
+/// One walk over what drives a bit or what an expression reads. A walk that
+/// collects `reads` lists the bits the function depends on and builds
+/// nothing. A walk without it builds the function from the bits already
+/// lowered, and is the one that reports.
+struct Pass<'p> {
+    aig: &'p mut Aig,
+    reads: Option<Vec<Bit>>,
+    diagnostics: &'p mut Vec<Diagnostic>,
+}
+
+impl Pass<'_> {
+    fn and(&mut self, lhs: Lit, rhs: Lit) -> Lit {
+        if self.reads.is_some() {
+            Lit::ZERO
+        } else {
+            self.aig.and(lhs, rhs)
+        }
+    }
+
+    fn or(&mut self, lhs: Lit, rhs: Lit) -> Lit {
+        !self.and(!lhs, !rhs)
+    }
+
+    fn xor(&mut self, lhs: Lit, rhs: Lit) -> Lit {
+        let (only_lhs, only_rhs) = (self.and(lhs, !rhs), self.and(!lhs, rhs));
+        self.or(only_lhs, only_rhs)
+    }
+
+    fn report(&mut self, diagnostic: Diagnostic) {
+        if self.reads.is_none() {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+}
+
+/// One side on its way into the shared graph.
+struct Lowering<'a> {
+    side: Side,
+    module: &'a Module,
+    instances: Vec<Instance<'a>>,
+    states: Vec<StateElement<'a>>,
+    /// The shared variable of each state element, once matched.
+    state_lits: Vec<Lit>,
+    /// Indexed by [`Bit::index`], as are `values` and `visiting`.
+    drivers: Vec<Option<Driver<'a>>>,
+    /// The function of each bit lowered so far.
+    values: Vec<Option<Lit>>,
+    /// The bits whose function is being lowered: a bit that reads one of
+    /// them closes a loop.
+    visiting: Vec<bool>,
+}
+
+impl<'a> Lowering<'a> {
+    /// Binds every instance of the compared module to its cell and records
+    /// what drives each bit.
+    fn new(netlist: &Netlist<'a>, side: Side, diagnostics: &mut Vec<Diagnostic>) -> Option<Self> {
+        let module = top_module(netlist, side, diagnostics)?;
+        let bits = module.bit_count() as usize;
+        let mut lowering = Self {
+            side,
+            module,
+            instances: Vec::new(),
+            states: Vec::new(),
+            state_lits: Vec::new(),
+            drivers: vec![None; bits],
+            values: vec![None; bits],
+            visiting: vec![false; bits],
+        };
+        for net in module.inputs() {
+            for bit in net.bits() {
+                lowering.drivers[bit.index() as usize] = Some(Driver::Port);
+            }
+        }
+        for (index, connection) in module.connections().iter().enumerate() {
+            match connection {
+                Connection::Gate { outputs, .. } => {
+                    for &bit in outputs {
+                        lowering.drive(bit, Driver::Gate(index), diagnostics);
+                    }
+                }
+                Connection::Assign { assignments } => {
+                    for (position, assignment) in assignments.iter().enumerate() {
+                        let driver = Driver::Assign(index, position);
+                        lowering.drive(assignment.target, driver, diagnostics);
+                    }
+                }
+                Connection::Instance { name, cell, pins } => {
+                    lowering.bind(netlist, name, cell, pins, diagnostics);
+                }
+            }
+        }
+        lowering.state_lits = vec![Lit::ZERO; lowering.states.len()];
+        Some(lowering)
+    }
+
+    fn drive(&mut self, bit: Bit, driver: Driver<'a>, diagnostics: &mut Vec<Diagnostic>) {
+        let slot = &mut self.drivers[bit.index() as usize];
+        if slot.is_some() {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::MultipleDrivers,
+                Some(self.side),
+                self.bit_name(bit),
+                "more than one gate, assignment, cell output or input port drives this bit",
+            ));
+        } else {
+            *slot = Some(driver);
+        }
+    }
+
+    fn bind(
+        &mut self,
+        netlist: &Netlist<'a>,
+        name: &'a str,
+        cell_name: &'a str,
+        connections: &'a [PinConnection],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        // The design is asked before the library. A module of the design is
+        // what its instance means, whatever a library cell of the same name
+        // computes, and binding the cell would compare the wrong function.
+        let cell = match (
+            netlist.design.module(cell_name),
+            netlist.library.cell(cell_name),
+        ) {
+            (None, Some(cell)) => cell,
+            (module, cell) => {
+                let library = netlist.library.name();
+                let detail = match (module, cell) {
+                    (Some(_), Some(_)) => format!(
+                        "`{cell_name}` is a module of the design, and hierarchy is not flattened: \
+                         the cell of that name in library `{library}` does not stand in for it"
+                    ),
+                    (Some(_), None) => format!(
+                        "`{cell_name}` is a module of the design, and hierarchy is not flattened"
+                    ),
+                    (None, _) => format!("`{cell_name}` is not a cell of library `{library}`"),
+                };
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::UnresolvedCell,
+                    Some(self.side),
+                    name,
+                    detail,
+                ));
+                return;
+            }
+        };
+        let side = self.side;
+        let mut unsupported = |detail: String| {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnsupportedCell,
+                Some(side),
+                name,
+                detail,
+            ));
+        };
+        if cell.sequential().iter().any(|group| {
+            matches!(
+                group,
+                Sequential::FlipFlop {
+                    clocked_on_also: Some(_),
+                    ..
+                }
+            )
+        }) {
+            unsupported(format!(
+                "cell `{cell_name}` uses `clocked_on_also`, and slave clocks are not modelled"
+            ));
+        }
+        let instance = self.instances.len();
+        let mut pins = BTreeMap::new();
+        let mut driven = Vec::new();
+        for connection in connections {
+            let pin_name = connection.pin.as_str();
+            let Some(pin) = cell.pin(pin_name) else {
+                unsupported(format!("cell `{cell_name}` has no pin `{pin_name}`"));
+                continue;
+            };
+            let [signal] = connection.bits[..] else {
+                unsupported(format!(
+                    "pin `{pin_name}` of cell `{cell_name}` is one bit and is connected to {}",
+                    connection.bits.len()
+                ));
+                continue;
+            };
+            pins.insert(pin_name, signal);
+            // Every pin but a plain input drives the net it is tied to.
+            if pin.function().is_some() || pin.direction() != Some(liberty::Direction::Input) {
+                match signal {
+                    Signal::Net(bit) => driven.push((bit, pin_name)),
+                    Signal::Const(_) => unsupported(format!(
+                        "pin `{pin_name}` of cell `{cell_name}` drives a constant"
+                    )),
+                }
+            }
+        }
+        for (bit, pin_name) in driven {
+            self.drive(bit, Driver::Pin(instance, pin_name), diagnostics);
+        }
+        let first_state = self.states.len();
+        let groups = cell.sequential();
+        for model in groups {
+            let state = match groups.len() {
+                1 => name.to_owned(),
+                _ => format!("{name}.{}", model.symbols()[0]),
+            };
+            self.states.push(StateElement {
+                name: state,
+                instance,
+                model,
+            });
+        }
+        self.instances.push(Instance {
+            name,
+            cell_name,
+            cell,
+            pins,
+            first_state,
+        });
+    }
+
+    /// The state elements by name. A name that two of them share is
+    /// reported, and the first keeps it.
+    fn state_names(&self, diagnostics: &mut Vec<Diagnostic>) -> BTreeMap<&str, usize> {
+        let mut names = BTreeMap::new();
+        for (index, state) in self.states.iter().enumerate() {
+            if names.contains_key(state.name.as_str()) {
+                diagnostics.push(self.unsupported(
+                    state.instance,
+                    format!("the state element name `{}` is already taken", state.name),
+                ));
+            } else {
+                names.insert(state.name.as_str(), index);
+            }
+        }
+        names
+    }
+
+    fn bit_name(&self, bit: Bit) -> String {
+        match self.module.location(bit) {
+            Some((net, Some(index))) => format!("{}[{index}]", net.name()),
+            Some((net, None)) => net.name().to_owned(),
+            None => format!("bit {}", bit.index()),
+        }
+    }
+
+    fn unsupported(&self, instance: usize, detail: String) -> Diagnostic {
+        Diagnostic::new(
+            DiagnosticKind::UnsupportedCell,
+            Some(self.side),
+            self.instances[instance].name,
+            detail,
+        )
+    }
+
+    /// The function of every bit of `net`, most significant first.
+    fn lower_net(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        net: &Net,
+    ) -> Vec<Lit> {
+        net.bits()
+            .map(|bit| self.lower_bit(aig, diagnostics, bit))
+            .collect()
+    }
+
+    /// The function of `root` over the shared inputs. The cone is walked
+    /// with an explicit stack, each bit lowered after the bits it reads, so
+    /// a deep netlist costs no call depth.
+    fn lower_bit(&mut self, aig: &mut Aig, diagnostics: &mut Vec<Diagnostic>, root: Bit) -> Lit {
+        let mut stack = vec![root];
+        while let Some(&bit) = stack.last() {
+            let index = bit.index() as usize;
+            if self.values[index].is_some() {
+                stack.pop();
+                continue;
+            }
+            if !self.visiting[index] {
+                self.visiting[index] = true;
+                let mut pass = Pass {
+                    aig,
+                    reads: Some(Vec::new()),
+                    diagnostics,
+                };
+                self.driven(&mut pass, bit);
+                let mut waits = false;
+                for read in pass.reads.unwrap_or_default() {
+                    let read_index = read.index() as usize;
+                    if self.values[read_index].is_some() {
+                        continue;
+                    }
+                    if self.visiting[read_index] {
+                        // The bit stands in as 0, and the diagnostic
+                        // withholds the verdict that would depend on it.
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticKind::CombinationalLoop,
+                            Some(self.side),
+                            self.bit_name(read),
+                            "the bit depends on itself through no state element",
+                        ));
+                    } else {
+                        stack.push(read);
+                        waits = true;
+                    }
+                }
+                if waits {
+                    continue;
+                }
+            }
+            let mut pass = Pass {
+                aig,
+                reads: None,
+                diagnostics,
+            };
+            let lit = self.driven(&mut pass, bit);
+            self.values[index] = Some(lit);
+            self.visiting[index] = false;
+            stack.pop();
+        }
+        self.values[root.index() as usize].expect("the walk ends with its root lowered")
+    }
+
+    /// The function of one expression of a cell instance.
+    fn lower_expr(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        instance: usize,
+        expr: &Expr,
+    ) -> Lit {
+        let mut pass = Pass {
+            aig,
+            reads: Some(Vec::new()),
+            diagnostics,
+        };
+        self.cell_expr(&mut pass, instance, expr, 0);
+        for read in pass.reads.unwrap_or_default() {
+            self.lower_bit(aig, diagnostics, read);
+        }
+        let mut pass = Pass {
+            aig,
+            reads: None,
+            diagnostics,
+        };
+        self.cell_expr(&mut pass, instance, expr, 0)
+    }
+
+    /// The four expressions that decide the next value of a state element,
+    /// each `None` when the cell does not give it.
+    fn controls(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        state: usize,
+    ) -> [(EndpointKind, Option<Lit>); 4] {
+        let instance = self.states[state].instance;
+        let model: &'a Sequential = self.states[state].model;
+        let cell_name = self.instances[instance].cell_name;
+        let (kinds, exprs, complete) = match model {
+            Sequential::FlipFlop {
+                next_state,
+                clocked_on,
+                clear,
+                preset,
+                ..
+            } => (
+                [
+                    EndpointKind::NextState,
+                    EndpointKind::ClockedOn,
+                    EndpointKind::Clear,
+                    EndpointKind::Preset,
+                ],
+                [next_state, clocked_on, clear, preset],
+                next_state.is_some() && clocked_on.is_some(),
+            ),
+            Sequential::Latch {
+                data_in,
+                enable,
+                clear,
+                preset,
+                ..
+            } => (
+                [
+                    EndpointKind::DataIn,
+                    EndpointKind::Enable,
+                    EndpointKind::Clear,
+                    EndpointKind::Preset,
+                ],
+                [data_in, enable, clear, preset],
+                data_in.is_some() == enable.is_some(),
+            ),
+        };
+        if !complete {
+            let detail = match model {
+                Sequential::FlipFlop { .. } => {
+                    format!(
+                        "the flip-flop of cell `{cell_name}` lacks `next_state` or `clocked_on`"
+                    )
+                }
+                Sequential::Latch { .. } => {
+                    format!("the latch of cell `{cell_name}` has one of `data_in` and `enable` without the other")
+                }
+            };
+            diagnostics.push(self.unsupported(instance, detail));
+        }
+        std::array::from_fn(|index| {
+            let lit = exprs[index]
+                .as_ref()
+                .map(|expr| self.lower_expr(aig, diagnostics, instance, expr));
+            (kinds[index], lit)
+        })
+    }
+
+    fn signal(&self, pass: &mut Pass<'_>, signal: Signal) -> Lit {
+        let bit = match signal {
+            Signal::Const(value) => return literal(value),
+            Signal::Net(bit) => bit,
+        };
+        match &mut pass.reads {
+            Some(reads) => {
+                reads.push(bit);
+                Lit::ZERO
+            }
+            // A bit on a loop was never lowered. It reads as 0, under the
+            // diagnostic that reported the loop.
+            None => self.values[bit.index() as usize].unwrap_or(Lit::ZERO),
+        }
+    }
+
+    /// The function that the driver of `bit` gives it.
+    fn driven(&self, pass: &mut Pass<'_>, bit: Bit) -> Lit {
+        let connections = self.module.connections();
+        match self.drivers[bit.index() as usize] {
+            // An input port holds its variable from the start.
+            Some(Driver::Port) => self.values[bit.index() as usize].unwrap_or(Lit::ZERO),
+            Some(Driver::Gate(index)) => {
+                let Connection::Gate { gate, inputs, .. } = &connections[index] else {
+                    unreachable!("a gate driver points at a gate");
+                };
+                self.gate(pass, *gate, inputs)
+            }
+            Some(Driver::Assign(index, position)) => {
+                let Connection::Assign { assignments } = &connections[index] else {
+                    unreachable!("an assignment driver points at an assignment");
+                };
+                self.bit_expr(pass, &assignments[position].source)
+            }
+            Some(Driver::Pin(instance, pin_name)) => {
+                let Instance {
+                    cell, cell_name, ..
+                } = self.instances[instance];
+                let pin = cell.pin(pin_name).expect("a bound pin belongs to its cell");
+                let detail = match pin_function(pin, pin_name, cell_name) {
+                    Err(detail) => detail,
+                    Ok(Some(function)) => return self.cell_expr(pass, instance, function, 0),
+                    Ok(None) => format!("pin `{pin_name}` of cell `{cell_name}` has no function"),
+                };
+                pass.report(self.unsupported(instance, detail));
+                Lit::ZERO
+            }
+            None => {
+                pass.report(Diagnostic::new(
+                    DiagnosticKind::UndrivenNet,
+                    Some(self.side),
+                    self.bit_name(bit),
+                    "a compared cone reads this bit and nothing drives it",
+                ));
+                Lit::ZERO
+            }
+        }
+    }
+
+    fn gate(&self, pass: &mut Pass<'_>, gate: Gate, inputs: &[Signal]) -> Lit {
+        let mut lits = inputs.iter().map(|&input| self.signal(pass, input));
+        let mut folded = lits.next().unwrap_or(Lit::ZERO);
+        // A `not` or a `buf` reads its one input: the loop does not run.
+        for lit in lits.collect::<Vec<_>>() {
+            folded = match gate {
+                Gate::And | Gate::Nand => pass.and(folded, lit),
+                Gate::Or | Gate::Nor => pass.or(folded, lit),
+                Gate::Xor | Gate::Xnor => pass.xor(folded, lit),
+                Gate::Buf | Gate::Not => folded,
+            };
+        }
+        match gate {
+            Gate::Nand | Gate::Nor | Gate::Xnor | Gate::Not => !folded,
+            Gate::And | Gate::Or | Gate::Xor | Gate::Buf => folded,
+        }
+    }
+
+    fn bit_expr(&self, pass: &mut Pass<'_>, expr: &BitExpr) -> Lit {
+        match expr {
+            BitExpr::Const(value) => literal(*value),
+            BitExpr::Net(bit) => self.signal(pass, Signal::Net(*bit)),
+            BitExpr::Not(operand) => !self.bit_expr(pass, operand),
+            BitExpr::And(lhs, rhs) => {
+                let (lhs, rhs) = (self.bit_expr(pass, lhs), self.bit_expr(pass, rhs));
+                pass.and(lhs, rhs)
+            }
+            BitExpr::Or(lhs, rhs) => {
+                let (lhs, rhs) = (self.bit_expr(pass, lhs), self.bit_expr(pass, rhs));
+                pass.or(lhs, rhs)
+            }
+            BitExpr::Xor(lhs, rhs) => {
+                let (lhs, rhs) = (self.bit_expr(pass, lhs), self.bit_expr(pass, rhs));
+                pass.xor(lhs, rhs)
+            }
+        }
+    }
+
+    /// A Liberty expression of the cell of `instance`. `depth` counts the
+    /// pin functions entered on the way, to stop at a pin that reads itself.
+    fn cell_expr(&self, pass: &mut Pass<'_>, instance: usize, expr: &Expr, depth: usize) -> Lit {
+        match expr {
+            Expr::Const(value) => literal(*value),
+            Expr::Ref(name) => self.reference(pass, instance, name, depth),
+            Expr::Not(operand) => !self.cell_expr(pass, instance, operand, depth),
+            Expr::And(lhs, rhs) => {
+                let lhs = self.cell_expr(pass, instance, lhs, depth);
+                let rhs = self.cell_expr(pass, instance, rhs, depth);
+                pass.and(lhs, rhs)
+            }
+            Expr::Or(lhs, rhs) => {
+                let lhs = self.cell_expr(pass, instance, lhs, depth);
+                let rhs = self.cell_expr(pass, instance, rhs, depth);
+                pass.or(lhs, rhs)
+            }
+            Expr::Xor(lhs, rhs) => {
+                let lhs = self.cell_expr(pass, instance, lhs, depth);
+                let rhs = self.cell_expr(pass, instance, rhs, depth);
+                pass.xor(lhs, rhs)
+            }
+        }
+    }
+
+    /// What a name in an expression of the cell of `instance` stands for: a
+    /// state variable, the function of another pin, or the bit tied to an
+    /// input pin.
+    fn reference(&self, pass: &mut Pass<'_>, instance: usize, name: &str, depth: usize) -> Lit {
+        let Instance {
+            cell,
+            cell_name,
+            ref pins,
+            first_state,
+            ..
+        } = self.instances[instance];
+        let detail = match cell.resolve(name) {
+            Some(Reference::State(model)) => {
+                let group = cell
+                    .sequential()
+                    .iter()
+                    .position(|group| std::ptr::eq(group, model))
+                    .expect("a state symbol resolves to a group of its cell");
+                let state = self.state_lits[first_state + group];
+                return if model.symbols()[0] == name {
+                    state
+                } else {
+                    !state
+                };
+            }
+            Some(Reference::Pin(pin)) => match pin_function(pin, name, cell_name) {
+                Err(detail) => detail,
+                Ok(Some(_)) if depth >= cell.pins().count() => {
+                    format!("the function of pin `{name}` of cell `{cell_name}` reads itself")
+                }
+                Ok(Some(function)) => return self.cell_expr(pass, instance, function, depth + 1),
+                Ok(None) if pin.direction() != Some(liberty::Direction::Input) => {
+                    format!("pin `{name}` of cell `{cell_name}` has no function")
+                }
+                Ok(None) => match pins.get(name) {
+                    Some(&signal) => return self.signal(pass, signal),
+                    None => format!("input pin `{name}` of cell `{cell_name}` is not connected"),
+                },
+            },
+            None => format!("cell `{cell_name}` has no pin or state `{name}`"),
+        };
+        pass.report(self.unsupported(instance, detail));
+        Lit::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aig::Node;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static SWEEP_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+    const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+    const ADDER8_GOLD: &str = include_str!("../fixtures/lec/adder8_gold.v");
+    const ADDER8_GATE: &str = include_str!("../fixtures/lec/adder8_gate.v");
+    const ADDER8_BUG: &str = include_str!("../fixtures/lec/adder8_bug.v");
+
+    /// The product of two netlists that match at every key point.
+    fn product<'a>(
+        gold: &'a Design,
+        gold_cells: &'a Library,
+        gate: &'a Design,
+        gate_cells: &'a Library,
+    ) -> Product<'a> {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let (gold, gate) = (side(gold, gold_cells), side(gate, gate_cells));
+        let mut diagnostics = Vec::new();
+        let product = Product::build(&gold, &gate, &mut diagnostics);
+        product.unwrap_or_else(|| panic!("{diagnostics:?}"))
+    }
+
+    /// The endpoints whose two sides are not one word of literals.
+    fn apart<'p>(product: &'p Product<'_>) -> Vec<&'p str> {
+        let apart = |probe: &&Probe| probe.gold != probe.gate;
+        let name = |probe: &'p Probe| probe.endpoint.name.as_str();
+        product.probes.iter().filter(apart).map(name).collect()
+    }
+
+    #[test]
+    fn checker_skips_sweeping_only_when_every_endpoint_word_matches() {
+        let source = "module m (input a, input b, output both, output [1:0] y);
+            and (both, a, b);
+            assign y[1] = a;
+            assign y[0] = b;
+        endmodule";
+        let library = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(source).unwrap();
+        let identical = Design::parse(source).unwrap();
+        let changed = Design::parse(&source.replace("y[0] = b;", "y[0] = both;")).unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &library,
+            top: None,
+        };
+        SWEEP_CALLS.set(0);
+        let report = check(&side(&gold), &side(&identical), &Limits::default());
+        assert_eq!(report, Report::Equivalent { endpoints: 2 });
+        assert_eq!(SWEEP_CALLS.get(), 0);
+
+        // Only the low bit of the second endpoint differs.
+        let report = check(&side(&gold), &side(&changed), &Limits::default());
+        assert!(matches!(
+            report,
+            Report::NonEquivalent {
+                endpoints: 2,
+                differing: 1,
+                ..
+            }
+        ));
+        assert_eq!(SWEEP_CALLS.get(), 1);
+    }
+
+    #[test]
+    fn sweeping_merges_the_sides_of_the_endpoints_that_agree_and_keeps_every_name() {
+        let gold_cells = Library::parse(GOLD_CELLS).unwrap();
+        let gate_cells = Library::parse(GATE_CELLS).unwrap();
+        let gold = Design::parse(ADDER8_GOLD).unwrap();
+        for (gate, differing) in [(ADDER8_GATE, &[][..]), (ADDER8_BUG, &["sum", "cout"][..])] {
+            let gate = Design::parse(gate).unwrap();
+            let mut product = product(&gold, &gold_cells, &gate, &gate_cells);
+            // The sides build their sums from different cells, and
+            // structural hashing alone merges neither endpoint.
+            assert_eq!(apart(&product), ["sum", "cout"]);
+            let stats = sweep::sweep(&product.aig, 0).stats;
+            assert!(stats.merged > 0, "{stats:?}");
+
+            let lowered = product.aig.nodes().len();
+            product.sweep(0);
+            assert_eq!(apart(&product), differing);
+            assert!(product.aig.nodes().len() < lowered);
+            // Every key point is where it was, under its name: the
+            // endpoints in their order, and each input bit an input of the
+            // swept graph in the order of its allocation.
+            let endpoints: Vec<(&str, usize)> = product
+                .probes
+                .iter()
+                .map(|probe| (probe.endpoint.name.as_str(), probe.gold.len()))
+                .collect();
+            assert_eq!(endpoints, [("sum", 8), ("cout", 1)]);
+            let widths: Vec<(&str, usize)> = product
+                .inputs
+                .iter()
+                .map(|(name, word)| (*name, word.len()))
+                .collect();
+            assert_eq!(widths, [("a", 8), ("b", 8), ("cin", 1)]);
+            let bits = product.inputs.iter().flat_map(|(_, word)| word);
+            for (position, bit) in bits.enumerate() {
+                assert_eq!(product.aig.nodes()[bit.node_id()], Node::Input);
+                assert_eq!(
+                    (bit.node_id(), bit.is_complemented()),
+                    (position + 1, false)
+                );
+            }
+            assert!(product.states.is_empty());
+        }
+    }
+
+    #[test]
+    fn sweeping_refutes_a_candidate_that_simulation_proposes_for_an_endpoint() {
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(
+            "module m (input [6:0] a, output y);
+                and (y, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+            endmodule",
+        )
+        .unwrap();
+        let gate = Design::parse("module m (input [6:0] a, output y); assign y = 1'b0; endmodule")
+            .unwrap();
+        let mut product = product(&gold, &cells, &gate, &cells);
+        let [Probe { gold, gate, .. }] = &product.probes[..] else {
+            panic!("the pair has one endpoint");
+        };
+        let (conjunction, zero) = (gold[0], gate[0]);
+        assert_eq!(zero, Lit::ZERO);
+
+        // The 64 samples of seed 1 miss the one assignment that sets the
+        // conjunction of the seven inputs, so that simulation proposes the
+        // gold side of the endpoint for a merge into the gate side. They
+        // also fail to separate two gates further down the chain.
+        let classes = product.aig.simulation_classes(1);
+        assert!(classes.contains(&vec![Lit::ZERO, conjunction]));
+        assert_eq!(classes.iter().map(Vec::len).sum::<usize>(), 4);
+        let stats = sweep::sweep(&product.aig, 1).stats;
+        assert_eq!((stats.merged, stats.refuted), (0, 2));
+
+        // The solver refutes both proposals, and the two sides stay apart.
+        product.sweep(1);
+        assert_eq!(apart(&product), ["y"]);
+        let [Probe { gold, gate, .. }] = &product.probes[..] else {
+            panic!("the pair has one endpoint");
+        };
+        assert_eq!(gate[0], Lit::ZERO);
+        assert!(matches!(
+            product.aig.nodes()[gold[0].node_id()],
+            Node::And(..)
+        ));
+    }
+}
