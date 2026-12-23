@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #57**: feat: sweep the miter with SAT-proved merges before endpoint queries
+- **PR #56**: docs: list the checker in the manifest and SAT sweeping as planned
+- **Issue #12** (closed): Add SAT-proved AIG sweeping to the combinational checker
+- **Issue #54** (closed): Document the available combinational checker in package metadata and SAT sweeping in crate docs
 - **PR #47**: feat: check mapped netlists with a SAT miter and JSON witnesses
 - **PR #53**: docs: list implemented building blocks in crate README and Rustdoc
 - **Issue #51** (closed): lec: clocked_on_also and x_function are skipped, and the checker still says equivalent
