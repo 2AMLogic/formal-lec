@@ -105,18 +105,9 @@ fn pigeonhole(pigeons: usize, holes: usize) -> Cnf {
     cnf
 }
 
-fn or(aig: &mut Aig, a: AigLit, b: AigLit) -> AigLit {
-    !aig.and(!a, !b)
-}
-
-fn xor(aig: &mut Aig, a: AigLit, b: AigLit) -> AigLit {
-    let (only_a, only_b) = (aig.and(a, !b), aig.and(!a, b));
-    or(aig, only_a, only_b)
-}
-
 // The other parity sum, (a | b) & !(a & b).
 fn other_xor(aig: &mut Aig, a: AigLit, b: AigLit) -> AigLit {
-    let (any, both) = (or(aig, a, b), aig.and(a, b));
+    let (any, both) = (aig.or(a, b), aig.and(a, b));
     aig.and(any, !both)
 }
 
@@ -130,10 +121,10 @@ fn ripple_adder(aig: &mut Aig, a: &[AigLit], b: &[AigLit]) -> Vec<AigLit> {
     let mut carry = AigLit::ZERO;
     let mut sum = Vec::new();
     for (&x, &y) in a.iter().zip(b) {
-        let half = xor(aig, x, y);
-        sum.push(xor(aig, half, carry));
+        let half = aig.xor(x, y);
+        sum.push(aig.xor(half, carry));
         let (generated, propagated) = (aig.and(x, y), aig.and(half, carry));
-        carry = or(aig, generated, propagated);
+        carry = aig.or(generated, propagated);
     }
     sum.push(carry);
     sum
@@ -148,10 +139,10 @@ fn majority_adder(aig: &mut Aig, a: &[AigLit], b: &[AigLit], fault: Option<usize
         let inner = other_xor(aig, y, carry);
         sum.push(other_xor(aig, x, inner));
         let (xy, xc, yc) = (aig.and(x, y), aig.and(x, carry), aig.and(y, carry));
-        let two = or(aig, xy, xc);
+        let two = aig.or(xy, xc);
         carry = match fault {
             Some(at) if at == bit => two,
-            _ => or(aig, two, yc),
+            _ => aig.or(two, yc),
         };
     }
     sum.push(carry);
@@ -163,8 +154,8 @@ fn miter(aig: &mut Aig, lhs: &[AigLit], rhs: &[AigLit]) -> AigLit {
     assert_eq!(lhs.len(), rhs.len());
     let mut differs = AigLit::ZERO;
     for (&l, &r) in lhs.iter().zip(rhs) {
-        let pair = xor(aig, l, r);
-        differs = or(aig, differs, pair);
+        let pair = aig.xor(l, r);
+        differs = aig.or(differs, pair);
     }
     differs
 }

@@ -337,8 +337,8 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
     let mut miter_root = AigLit::ZERO;
     for (gold_word, gate_word) in &basis_pairs {
         for (&g_lit, &r_lit) in gold_word.iter().zip(gate_word).rev() {
-            let diff = aig_xor(&mut basis_aig, g_lit, r_lit);
-            miter_root = aig_or(&mut basis_aig, miter_root, diff);
+            let diff = basis_aig.xor(g_lit, r_lit);
+            miter_root = basis_aig.or(miter_root, diff);
         }
     }
     let aig_and_with_miter = count_ands(&basis_aig);
@@ -517,15 +517,6 @@ fn count_ands(aig: &Aig) -> usize {
         .iter()
         .filter(|node| matches!(node, AigNode::And(..)))
         .count()
-}
-
-fn aig_or(aig: &mut Aig, lhs: AigLit, rhs: AigLit) -> AigLit {
-    !aig.and(!lhs, !rhs)
-}
-
-fn aig_xor(aig: &mut Aig, lhs: AigLit, rhs: AigLit) -> AigLit {
-    let (only_lhs, only_rhs) = (aig.and(lhs, !rhs), aig.and(!lhs, rhs));
-    aig_or(aig, only_lhs, only_rhs)
 }
 
 fn format_proof_step(step: &ProofStep) -> String {
