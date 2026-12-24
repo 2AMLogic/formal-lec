@@ -18,7 +18,6 @@
 //!   black-box subprocesses, and scripts the bounded sequence comparison
 //!   with which Yosys checks the library's sequential checker;
 //! - [`verdict`] is the JSON verdict schema both sides emit;
-//! - [`report`] is the per-fixture summary of a full run;
 //! - [`mapped`] holds the mapped netlist pairs of the checker's fixtures,
 //!   [`evaluate`] evaluates them from the parsed netlist and library, and
 //!   [`mutant`] seeds faults into them;
@@ -38,7 +37,6 @@ pub mod logic;
 pub mod mapped;
 pub mod mutant;
 pub mod oracle;
-pub mod report;
 pub mod verdict;
 pub mod verilog;
 
