@@ -48,7 +48,8 @@
 //! clock or enable, and the same clear and preset. It is a one-step
 //! statement about the combinational logic between key points. It does not
 //! unroll time, so two sides that differ only in states no input sequence
-//! reaches are reported as different.
+//! reaches are reported as different. [`crate::seq`] does unroll time, from
+//! a reset, for netlists clocked by one clock.
 //!
 //! The following choices are the checker's own:
 //!
@@ -301,6 +302,27 @@ pub enum DiagnosticKind {
     UndrivenNet,
     /// A net bit on a cycle that no state element cuts.
     CombinationalLoop,
+    /// A `latch` group of a cell instance. `name` is the state element.
+    /// Only [`crate::seq`] reports it.
+    Latch,
+    /// A flip-flop whose clock is not a primary input, or not a clock pin
+    /// alone: gated, inverted by a cell, divided or tied to a constant.
+    /// `name` is the state element. Only [`crate::seq`] reports it.
+    GatedClock,
+    /// Flip-flops clocked by different ports or on different edges. `name` is
+    /// a flip-flop whose clock differs from the first. Only [`crate::seq`]
+    /// reports it.
+    MultipleClocks,
+    /// A clock port that the function of an output or of a state element
+    /// also reads as data. `name` is that output or state element. Only
+    /// [`crate::seq`] reports it.
+    ClockAsData,
+    /// The reset input is not a one-bit input port of both netlists. `name`
+    /// is the port. Only [`crate::seq`] reports it.
+    ResetPort,
+    /// A flip-flop whose clear and preset can be active together. `name` is
+    /// the state element. Only [`crate::seq`] reports it.
+    ClearAndPreset,
 }
 
 /// One reason, with the name it is about.
@@ -315,7 +337,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(
+    pub(crate) fn new(
         kind: DiagnosticKind,
         side: Option<Side>,
         name: impl Into<String>,
@@ -806,7 +828,7 @@ fn top_module<'a>(
 
 /// Pairs the ports of one direction by name, and reports those that have no
 /// partner of the same width.
-fn match_ports<'a>(
+pub(crate) fn match_ports<'a>(
     unmatched: DiagnosticKind,
     gold: impl Iterator<Item = &'a Net>,
     gate: impl Iterator<Item = &'a Net>,
@@ -898,22 +920,22 @@ fn match_states(
 }
 
 /// A cell instance bound to its library model.
-struct Instance<'a> {
-    name: &'a str,
-    cell_name: &'a str,
+pub(crate) struct Instance<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) cell_name: &'a str,
     cell: &'a Cell,
     /// The bit tied to each connected pin.
-    pins: BTreeMap<&'a str, Signal>,
+    pub(crate) pins: BTreeMap<&'a str, Signal>,
     /// The state element of the cell's first sequential group. Those of the
     /// further groups follow it.
     first_state: usize,
 }
 
 /// One `ff` or `latch` group of one instance.
-struct StateElement<'a> {
-    name: String,
-    instance: usize,
-    model: &'a Sequential,
+pub(crate) struct StateElement<'a> {
+    pub(crate) name: String,
+    pub(crate) instance: usize,
+    pub(crate) model: &'a Sequential,
 }
 
 /// What drives one bit of a module.
@@ -965,13 +987,16 @@ impl Pass<'_> {
 }
 
 /// One side on its way into the shared graph.
-struct Lowering<'a> {
+pub(crate) struct Lowering<'a> {
+    pub(crate) module: &'a Module,
+    /// The cell instances of the compared module, each bound to its cell.
+    pub(crate) instances: Vec<Instance<'a>>,
+    /// The `ff` and `latch` groups of those instances, in instance order.
+    pub(crate) states: Vec<StateElement<'a>>,
+    /// The literal of each state element, as [`Lowering::controls`] and every
+    /// pin function read it.
+    pub(crate) state_lits: Vec<Lit>,
     side: Side,
-    module: &'a Module,
-    instances: Vec<Instance<'a>>,
-    states: Vec<StateElement<'a>>,
-    /// The shared variable of each state element, once matched.
-    state_lits: Vec<Lit>,
     /// Indexed by [`Bit::index`], as are `values` and `visiting`.
     drivers: Vec<Option<Driver<'a>>>,
     /// The function of each bit lowered so far.
@@ -984,7 +1009,11 @@ struct Lowering<'a> {
 impl<'a> Lowering<'a> {
     /// Binds every instance of the compared module to its cell and records
     /// what drives each bit.
-    fn new(netlist: &Netlist<'a>, side: Side, diagnostics: &mut Vec<Diagnostic>) -> Option<Self> {
+    pub(crate) fn new(
+        netlist: &Netlist<'a>,
+        side: Side,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Self> {
         let module = top_module(netlist, side, diagnostics)?;
         let bits = module.bit_count() as usize;
         let mut lowering = Self {
@@ -1183,8 +1212,24 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// The side the lowering belongs to, for its diagnostics.
+    pub(crate) fn side(&self) -> Side {
+        self.side
+    }
+
+    /// Forgets every function lowered so far and gives each input port bit
+    /// the literal `input` returns for it.
+    pub(crate) fn restart(&mut self, mut input: impl FnMut(Bit) -> Lit) {
+        self.values.iter_mut().for_each(|value| *value = None);
+        for net in self.module.inputs() {
+            for bit in net.bits() {
+                self.values[bit.index() as usize] = Some(input(bit));
+            }
+        }
+    }
+
     /// The function of every bit of `net`, most significant first.
-    fn lower_net(
+    pub(crate) fn lower_net(
         &mut self,
         aig: &mut Aig,
         diagnostics: &mut Vec<Diagnostic>,
@@ -1276,9 +1321,25 @@ impl<'a> Lowering<'a> {
         self.cell_expr(&mut pass, instance, expr, 0)
     }
 
+    /// The `clear` and `preset` of the state element `state`, each `None`
+    /// when the cell does not give it.
+    pub(crate) fn asynchronous(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        state: usize,
+    ) -> [Option<Lit>; 2] {
+        let instance = self.states[state].instance;
+        [
+            self.states[state].model.clear(),
+            self.states[state].model.preset(),
+        ]
+        .map(|expr| expr.map(|expr| self.lower_expr(aig, diagnostics, instance, expr)))
+    }
+
     /// The four expressions that decide the next value of a state element,
     /// each `None` when the cell does not give it.
-    fn controls(
+    pub(crate) fn controls(
         &mut self,
         aig: &mut Aig,
         diagnostics: &mut Vec<Diagnostic>,

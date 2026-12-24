@@ -1,6 +1,6 @@
 [package]
 name = "formal-lec"
-description = "Rust combinational equivalence checker for mapped netlists, with structural Verilog and Liberty readers, AIGs, Tseitin CNF encoding, CDCL SAT solving, and RUP proof checking."
+description = "Rust combinational and bounded sequential equivalence checker for mapped netlists, with structural Verilog and Liberty readers, AIGs, Tseitin CNF encoding, CDCL SAT solving, and RUP proof checking."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
