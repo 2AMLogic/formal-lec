@@ -7,7 +7,9 @@ structurally hashed AIG, incremental CDCL SAT solver, Tseitin AIG-to-SAT
 encoder, RUP-checked DRAT proofs, Liberty cell-function parser, structural
 Verilog parser, combinational miter checker with replayable JSON witnesses,
 SAT sweeping of the miter, and differential harness with optional Yosys,
-ABC, SAT solver, and DRAT checker oracles are in place.
+ABC, SAT solver, and DRAT checker oracles are in place. A browser (WebAssembly)
+workbench for combinational checks is in [`formal-lec-wasm/`](formal-lec-wasm/)
+and [`site/`](site/).
 
 See [ROADMAP.md](ROADMAP.md) for direction, [WORK_PLAN.md](WORK_PLAN.md) for
 the backlog snapshot and
