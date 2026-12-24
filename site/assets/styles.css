@@ -28,7 +28,6 @@ html,
 body {
   margin: 0;
   padding: 0;
-  height: 100%;
   background-color: var(--night-950);
   color: var(--fog-200);
   font-family: var(--sans);
@@ -1017,16 +1016,156 @@ code {
 
 @media (max-width: 1100px) {
   .bench-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  html,
+  body,
+  .bench-shell,
+  .bench-grid,
+  .panel,
+  .stage-panel,
+  .inspector-panel,
+  .tab-pane {
+    height: auto !important;
+    max-height: none !important;
+    overflow-y: visible !important;
   }
 
-  .tab-pane {
-    max-height: none;
+  .bench-shell,
+  .bench-grid,
+  .panel,
+  .tab-pane,
+  .subpanel,
+  .cert-meta-box,
+  .table-wrap {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .panel,
+  .inspector-panel {
+    overflow: visible !important;
+  }
+
+  .bench-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .svg-container {
+    min-height: 240px;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  #miter-svg {
+    min-height: 230px;
+    max-height: 360px;
+    height: auto;
+  }
+
+  .drat-pre {
+    max-height: 240px;
+    max-width: 100%;
+    overflow: auto;
+  }
+
+  .table-wrap {
+    max-height: 320px;
+    max-width: 100%;
+    overflow: auto;
+  }
+
+  .code-editor {
+    min-height: 220px;
+    max-height: 340px;
+  }
+
+  .liberty-editor {
+    min-height: 280px;
+    max-height: 380px;
+  }
+}
+
+@media (max-width: 820px) {
+  .topbar {
+    height: auto !important;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 10px;
+  }
+
+  .brand-cluster {
+    flex-shrink: 0;
+  }
+
+  .topbar-right {
+    margin-left: auto;
+    gap: 8px;
+  }
+
+  .toolbar-sep {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .instrument-tag {
+    display: none !important;
   }
 }
 
 @media (max-width: 640px) {
-  .instrument-tag {
-    display: none;
+  .preset-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .preset-pill {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .verdict-left {
+    flex-wrap: wrap;
+  }
+
+  .verdict-headline {
+    white-space: normal;
+  }
+
+  .tele-item {
+    white-space: normal;
+  }
+
+  .tab-bar {
+    flex-wrap: wrap;
+  }
+
+  .tab-btn {
+    flex: 1 1 auto;
+    border-bottom: 1px solid var(--night-700);
+    padding: 7px 8px;
+    font-size: 10.5px;
+  }
+
+  .node-inspector {
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  code {
+    word-break: break-word;
+  }
+
+  .footer {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 4px 10px;
   }
 }
