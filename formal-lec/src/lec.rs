@@ -1146,7 +1146,7 @@ struct Formula<'a> {
     probes: Vec<Probe>,
 }
 
-fn literal(value: bool) -> Lit {
+pub(crate) fn literal(value: bool) -> Lit {
     if value {
         Lit::ONE
     } else {
@@ -1155,7 +1155,7 @@ fn literal(value: bool) -> Lit {
 }
 
 /// The sized binary constant that `word` holds under `values`.
-fn constant(word: &[Lit], values: &[bool]) -> String {
+pub(crate) fn constant(word: &[Lit], values: &[bool]) -> String {
     let digits: String = word
         .iter()
         .map(|lit| if lit.eval(values) { '1' } else { '0' })
