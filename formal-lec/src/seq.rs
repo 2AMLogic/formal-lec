@@ -606,7 +606,7 @@ impl<'a> Product<'a> {
         let held = |port: usize| {
             reset
                 .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
-                .map(|(_, polarity, _)| literal(polarity == Polarity::ActiveHigh))
+                .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh))
         };
         let frame_inputs: Vec<Vec<Lit>> = inputs
             .iter()
@@ -743,7 +743,7 @@ impl<'a> Product<'a> {
                 .lit(input)
                 .is_some_and(|variable| model.value(variable))
         });
-        let word = |lits: &[Lit]| constant(lits, &values);
+        let word = |lits: &[Lit]| lec::constant(lits, &values);
         let initial = |side: usize| {
             self.systems[side]
                 .registers
@@ -1236,26 +1236,9 @@ fn reads(aig: &Aig, lit: Lit, target: Lit) -> bool {
         .any(|node| node.node_id() == target.node_id())
 }
 
-fn literal(value: bool) -> Lit {
-    if value {
-        Lit::ONE
-    } else {
-        Lit::ZERO
-    }
-}
-
 /// The value a register shows, or takes at the edge, when its controls are
 /// `clear` and `preset` and it holds or is given `value`.
 fn mux(aig: &mut Aig, clear: Option<Lit>, preset: Option<Lit>, value: Lit) -> Lit {
     let value = clear.map_or(value, |clear| aig.and(value, !clear));
     preset.map_or(value, |preset| aig.or(value, preset))
-}
-
-/// The sized binary constant that `word` holds under `values`.
-fn constant(word: &[Lit], values: &[bool]) -> String {
-    let digits: String = word
-        .iter()
-        .map(|lit| if lit.eval(values) { '1' } else { '0' })
-        .collect();
-    format!("{}'b{digits}", word.len())
 }
