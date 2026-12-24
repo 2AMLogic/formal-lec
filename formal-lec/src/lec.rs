@@ -412,10 +412,65 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
 
 /// The two sides of one endpoint in the shared graph, most significant bit
 /// first.
-struct Probe {
-    endpoint: Endpoint,
-    gold: Vec<Lit>,
-    gate: Vec<Lit>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    pub endpoint: Endpoint,
+    pub gold: Vec<Lit>,
+    pub gate: Vec<Lit>,
+}
+
+/// Both netlists lowered into one structurally hashed [`Aig`] over shared
+/// primary inputs and state key points.
+#[derive(Debug)]
+pub struct Miter<'a> {
+    aig: Aig,
+    inputs: Vec<(&'a str, Vec<Lit>)>,
+    states: Vec<(String, Lit)>,
+    probes: Vec<Probe>,
+}
+
+impl<'a> Miter<'a> {
+    /// Matches the key points of `gold` and `gate` and lowers every compared
+    /// cone into one structurally hashed [`Aig`]. Returns sorted, deduplicated
+    /// diagnostics when the two sides cannot be compared.
+    pub fn build(gold: &Netlist<'a>, gate: &Netlist<'a>) -> Result<Self, Vec<Diagnostic>> {
+        let mut diagnostics = Vec::new();
+        match Product::build(gold, gate, &mut diagnostics) {
+            Some(product) => Ok(Self {
+                aig: product.aig,
+                inputs: product.inputs,
+                states: product.states,
+                probes: product.probes,
+            }),
+            None => {
+                diagnostics.sort();
+                diagnostics.dedup();
+                Err(diagnostics)
+            }
+        }
+    }
+
+    /// The lowered, structurally hashed graph shared by both sides.
+    pub fn aig(&self) -> &Aig {
+        &self.aig
+    }
+
+    /// Matched primary input ports and their shared input literals, most
+    /// significant bit first.
+    pub fn inputs(&self) -> &[(&'a str, Vec<Lit>)] {
+        &self.inputs
+    }
+
+    /// Matched sequential state key points and their shared pseudo-input
+    /// literals.
+    pub fn states(&self) -> &[(String, Lit)] {
+        &self.states
+    }
+
+    /// Every compared primary output and state-element control endpoint.
+    pub fn probes(&self) -> &[Probe] {
+        &self.probes
+    }
 }
 
 /// Both sides in one graph: the shared variables by name, most significant

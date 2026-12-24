@@ -2,6 +2,10 @@
 target/
 *.rs.bk
 
+# WebAssembly / static site build outputs
+*.wasm
+site/dist/
+
 # Python (oracle harnesses, benches)
 .venv/
 __pycache__/

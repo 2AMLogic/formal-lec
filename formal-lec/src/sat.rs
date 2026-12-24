@@ -329,6 +329,17 @@ pub enum SolveResult {
     Unsat,
 }
 
+/// Cumulative search counts recorded on one [`Solver`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    /// Clauses falsified during watched-literal unit propagation.
+    pub conflicts: u64,
+    /// Heuristic branch decisions made outside unit assumptions.
+    pub decisions: u64,
+    /// Assigned trail literals inspected during propagation.
+    pub propagations: u64,
+}
+
 #[derive(Default)]
 struct Variable {
     value: Option<bool>,
@@ -364,6 +375,7 @@ pub struct Solver {
     inconsistent: bool,
     unassigned: BTreeSet<Priority>,
     bump: f64,
+    stats: Stats,
 }
 
 impl Default for Solver {
@@ -395,7 +407,13 @@ impl Solver {
             inconsistent: false,
             unassigned: BTreeSet::new(),
             bump: 1.0,
+            stats: Stats::default(),
         }
+    }
+
+    /// Cumulative search statistics recorded on this solver so far.
+    pub fn stats(&self) -> Stats {
+        self.stats
     }
 
     /// Allocate a fresh variable and return its positive literal.
@@ -485,6 +503,7 @@ impl Solver {
         while self.head < self.trail.len() {
             let falsified = !self.trail[self.head];
             self.head += 1;
+            self.stats.propagations += 1;
             let key = falsified.watch();
             let mut pos = 0;
             while pos < self.watches[key].len() {
@@ -510,6 +529,7 @@ impl Solver {
                     continue;
                 }
                 if self.value(other) == Some(false) {
+                    self.stats.conflicts += 1;
                     return Some(id);
                 }
                 self.enqueue(other, Some(id));
@@ -661,6 +681,7 @@ impl Solver {
                     self.enqueue(lit, None);
                 }
             } else if let Some(&(_, Reverse(index))) = self.unassigned.last() {
+                self.stats.decisions += 1;
                 let lit = Lit::positive(index);
                 let decision = if self.vars[index].phase { lit } else { !lit };
                 self.limits.push(self.trail.len());

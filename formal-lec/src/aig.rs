@@ -79,7 +79,7 @@ pub enum Node {
 }
 
 /// An append-only graph. Use literals from the same graph for all operations.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Aig {
     nodes: Vec<Node>,
     fanouts: Vec<Vec<Lit>>,
