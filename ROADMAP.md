@@ -13,7 +13,7 @@ that replays, and every module is tested on cases with known exact answers and
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
-Status as of 2026-12-24, `main` @ `0549607`. This file orders the work. It is
+Status as of 2026-12-24, `main` @ `b24e357`. This file orders the work. It is
 not the evidence: what has landed is in the code, its tests and
 [`WORK_LOG.md`](WORK_LOG.md); the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md). [`WORK_PLAN.md`](WORK_PLAN.md) is a
@@ -41,10 +41,9 @@ Plan step 1, licence gate and differential harness: landed.
   #8, #1, #27). Optional SAT solver and DRAT checker oracles test the crate's
   solver and its proofs.
 - Not there: the oracle tests that need external tools skip when the tools are
-  absent, and the CI workflow has no step that installs any of them. No harness
-  oracle runs against `formal_lec::lec`. [`docs/specs/`](docs/specs/README.md)
-  holds no specification and `docs/sources.md` does not exist; nothing has used
-  the spec route yet.
+  absent, and the CI workflow has no step that installs any of them.
+  [`docs/specs/`](docs/specs/README.md) holds no specification and
+  `docs/sources.md` does not exist; nothing has used the spec route yet.
 
 Plan step 2, AIG and SAT core: landed (tracker #2, closed).
 
@@ -66,8 +65,17 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   a SAT miter, and replayable JSON witnesses (#11).
 - [`formal-lec/src/lec/sweep.rs`](formal-lec/src/lec/sweep.rs): SAT sweeping,
   which merges only solver-proved nodes and changes no verdict (#12).
+- The harness checks the checker against the oracles
+  ([`formal-lec-harness/src/lec.rs`](formal-lec-harness/src/lec.rs)): on the
+  seven mapped pairs of `formal-lec/fixtures/lec/` and on seeded single-cell
+  faults in each, Yosys proves or refutes what the checker says, `eval`
+  replays each witness on both sides, and ABC `cec` compares the
+  combinational pairs (#59;
+  [`formal-lec-harness/fixtures/README.md`](formal-lec-harness/fixtures/README.md)).
 - Not there: `formal_lec::lec` does not emit or RUP-check a proof for its
-  `Equivalent` verdicts.
+  `Equivalent` verdicts. The oracle check covers combinational next-state
+  equality from any state; a sequential difference that `eval` confirms and
+  `equiv_induct` proves away is a documented class, not a comparison.
 
 Plan step 4, sequential LEC: the bounded half has landed (#61).
 

@@ -10,15 +10,25 @@
 //!
 //! The SAT solver and DRAT checker oracles apply the same rule to the crate's
 //! own solver: an external SAT solver checks its verdicts on seeded formulas,
-//! and an external DRAT checker checks the proofs it emits. The sequence
-//! oracle applies it to the bounded sequential checker: Yosys proves or
-//! refutes the same bounded claim on the same pair of netlists.
+//! and an external DRAT checker checks the proofs it emits.
+//!
+//! [`YosysOracle::check_mapped`] and [`AbcOracle::check_mapped`] compare
+//! mapped netlists with their Liberty libraries, as the checker reads them,
+//! and take the replay of a witness as a parameter ([`mapped`]).
+//!
+//! The sequence oracle applies it to the bounded sequential checker: Yosys
+//! proves or refutes the same bounded claim on the same pair of netlists.
 
 mod abc;
+mod mapped;
 mod sat;
 mod yosys;
 
 pub use abc::{AbcLimits, AbcOracle, AbcOutcome, AbcReport};
+pub use mapped::{
+    mapped_convert_script, parse_abc_version, parse_eval, EvalQuery, EvalReplay, MappedAbcReport,
+    MappedOutcome, MappedTarget, MappedYosysReport, ProofMethod, Replay,
+};
 pub use sat::{
     Case, DratLimits, DratOracle, DratOutcome, DratReport, Reference, SatLimits, SatOracle,
     SatOutcome, SatReport, SatVerdict,
@@ -92,6 +102,12 @@ pub enum Phase {
     Cec,
     Solve,
     CheckProof,
+    /// The checker's witness replayed on the reference side with `eval`.
+    ReplayGold,
+    /// The checker's witness replayed on the gate side with `eval`.
+    ReplayGate,
+    /// A tool asked for its version.
+    Version,
 }
 
 impl Phase {
@@ -104,6 +120,9 @@ impl Phase {
             Phase::Cec => "cec",
             Phase::Solve => "solve",
             Phase::CheckProof => "proof check",
+            Phase::ReplayGold => "reference replay",
+            Phase::ReplayGate => "gate replay",
+            Phase::Version => "version",
         }
     }
 
@@ -117,6 +136,9 @@ impl Phase {
             Phase::Cec => "cec",
             Phase::Solve => "solve",
             Phase::CheckProof => "check",
+            Phase::ReplayGold => "replay_gold",
+            Phase::ReplayGate => "replay_gate",
+            Phase::Version => "version",
         }
     }
 }

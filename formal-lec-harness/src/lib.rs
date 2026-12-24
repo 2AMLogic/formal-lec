@@ -18,7 +18,12 @@
 //!   black-box subprocesses, and scripts the bounded sequence comparison
 //!   with which Yosys checks the library's sequential checker;
 //! - [`verdict`] is the JSON verdict schema both sides emit;
-//! - [`report`] is the per-fixture summary of a full run.
+//! - [`report`] is the per-fixture summary of a full run;
+//! - [`mapped`] holds the mapped netlist pairs of the checker's fixtures,
+//!   [`evaluate`] evaluates them from the parsed netlist and library, and
+//!   [`mutant`] seeds faults into them;
+//! - [`lec`] is the differential check of `formal_lec::lec` against Yosys
+//!   and ABC on those pairs and faults.
 //!
 //! Lists in the JSON surfaces are bounded: a counterexample names the
 //! differing outputs only, and an oracle report keeps at most the last 8 KiB
@@ -27,7 +32,11 @@
 pub mod check;
 pub mod corpus;
 pub mod design;
+pub mod evaluate;
+pub mod lec;
 pub mod logic;
+pub mod mapped;
+pub mod mutant;
 pub mod oracle;
 pub mod report;
 pub mod verdict;
