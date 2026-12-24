@@ -25,7 +25,7 @@ use super::{
     yosys, Agreement, Diagnostics, Discovery, Phase, ProcessRun, RunDir,
 };
 use crate::check::{self, CheckError};
-use crate::design::{Expectation, Pair, Port};
+use crate::design::{Expectation, Pair};
 use crate::logic::{Bit, Signal, SignalMap};
 use crate::verdict::{Bound, Counterexample};
 
@@ -47,8 +47,8 @@ impl Default for AbcLimits {
 /// The ABC `cec` comparison of two designs, with Yosys as the converter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbcOracle {
-    program: PathBuf,
-    converter: PathBuf,
+    pub(super) program: PathBuf,
+    pub(super) converter: PathBuf,
     limits: AbcLimits,
 }
 
@@ -288,7 +288,7 @@ impl AbcOracle {
     }
 
     /// Run `program` with `arguments` for `phase` and record its diagnostics.
-    fn invoke(
+    pub(super) fn invoke(
         &self,
         program: &Path,
         arguments: &[&str],
@@ -312,7 +312,7 @@ impl AbcOracle {
     }
 
     /// The outcome of a `phase` process that timed out or did not exit cleanly.
-    fn unfinished(
+    pub(super) fn unfinished(
         &self,
         run: &ProcessRun,
         phase: Phase,
@@ -367,7 +367,7 @@ impl Side {
 }
 
 /// Whether Yosys wrote a network to `path`: a non-empty file.
-fn is_network(path: &Path) -> bool {
+pub(super) fn is_network(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
@@ -540,46 +540,22 @@ fn parse_input_pattern(line: &str) -> Option<InputPattern> {
 /// reported mismatch counts only when the evaluator finds a differing output.
 fn confirm_witness(
     pair: &Pair,
-    mut pattern: InputPattern,
+    pattern: InputPattern,
     diagnostics: Vec<Diagnostics>,
 ) -> AbcOutcome {
     let failed = |reason: String| AbcOutcome::Failed {
         reason,
         diagnostics: diagnostics.clone(),
     };
-    let mut witness = SignalMap::new();
-    for port in pair.gold.input_ports() {
-        let mut bits = Vec::with_capacity(port.width);
-        for index in 0..port.width {
-            let indexed = bit_name(port, index);
-            let assignment = if port.width == 1 {
-                pattern
-                    .remove_entry(port.name)
-                    .or_else(|| pattern.remove_entry(&indexed))
-            } else {
-                pattern.remove_entry(&indexed)
-            };
-            let Some((name, digit)) = assignment else {
-                let name = if port.width == 1 { port.name } else { &indexed };
-                return failed(format!("the input pattern names no value for `{name}`"));
-            };
-            bits.push(match digit {
-                '0' => Bit::Zero,
-                '1' => Bit::One,
-                _ => {
-                    return failed(format!(
-                        "the input pattern gives `{name}` = `{digit}`, not a concrete bit"
-                    ))
-                }
-            });
-        }
-        witness.insert(port.name.to_string(), Signal::new(bits));
-    }
-    if let Some((name, _)) = pattern.first_key_value() {
-        return failed(format!(
-            "the input pattern contains an extra assignment for `{name}`"
-        ));
-    }
+    let ports: Vec<(&str, usize)> = pair
+        .gold
+        .input_ports()
+        .map(|port| (port.name, port.width))
+        .collect();
+    let witness = match pattern_witness(&ports, pattern) {
+        Ok(witness) => witness,
+        Err(reason) => return failed(reason),
+    };
     match check::replay(pair, &witness) {
         Ok(counterexample) => AbcOutcome::Mismatch {
             counterexample,
@@ -595,9 +571,47 @@ fn confirm_witness(
     }
 }
 
-/// The name of bit `index` of `port` in the BLIF network.
-fn bit_name(port: &Port, index: usize) -> String {
-    format!("{}[{index}]", port.name)
+/// The assignment of the primary inputs that an `Input pattern:` line
+/// names: one concrete bit per input bit, and nothing else. The error is
+/// the first pattern entry that is missing, extra or not a bit.
+pub(super) fn pattern_witness(
+    ports: &[(&str, usize)],
+    mut pattern: InputPattern,
+) -> Result<SignalMap, String> {
+    let mut witness = SignalMap::new();
+    for &(port, width) in ports {
+        let mut bits = Vec::with_capacity(width);
+        for index in 0..width {
+            let indexed = format!("{port}[{index}]");
+            let assignment = if width == 1 {
+                pattern
+                    .remove_entry(port)
+                    .or_else(|| pattern.remove_entry(&indexed))
+            } else {
+                pattern.remove_entry(&indexed)
+            };
+            let Some((name, digit)) = assignment else {
+                let name = if width == 1 { port } else { &indexed };
+                return Err(format!("the input pattern names no value for `{name}`"));
+            };
+            bits.push(match digit {
+                '0' => Bit::Zero,
+                '1' => Bit::One,
+                _ => {
+                    return Err(format!(
+                        "the input pattern gives `{name}` = `{digit}`, not a concrete bit"
+                    ))
+                }
+            });
+        }
+        witness.insert(port.to_string(), Signal::new(bits));
+    }
+    if let Some((name, _)) = pattern.first_key_value() {
+        return Err(format!(
+            "the input pattern contains an extra assignment for `{name}`"
+        ));
+    }
+    Ok(witness)
 }
 
 #[cfg(test)]
