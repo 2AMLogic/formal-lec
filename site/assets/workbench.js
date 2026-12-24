@@ -912,10 +912,27 @@ function renderMiterSvg(graph) {
 
   els.graphFocusLabel.textContent = graph.focus_label;
 
-  const width = 920;
+  const widthBase = 1060;
   const maxLayer = Math.max(2, graph.max_layer);
+  const maxAndLayer = Math.max(1, maxLayer - 2);
+
+  // Scale horizontal canvas width smoothly for deep multi-stage AIG cones (e.g. 12-14 levels on 6b adder)
+  // so adjacent 46px AIG columns always keep >=24px inter-column breathing room for wires & inverter bubbles.
+  const xInput = 64;
+  const xFirstAnd = 192;
+  const minAndPitch = 70;
+  const andSpan = Math.max(widthBase - 192 - 108 - 176, Math.max(0, maxAndLayer - 1) * minAndPitch);
+  const xLastAnd = xFirstAnd + andSpan;
+  const xXor = xLastAnd + 108;
+  const xSink = xXor + 118;
+  const width = xSink + 58;
+
+  // Separate cut_cone truncation badge from primary INPUTS column so it never looks like an extra input port.
+  const cutNode = graph.nodes.find((n) => n.kind === "cut_cone") || null;
+  const regularNodes = graph.nodes.filter((n) => n.kind !== "cut_cone");
+
   const byLayer = new Map();
-  for (const node of graph.nodes) {
+  for (const node of regularNodes) {
     if (!byLayer.has(node.layer)) byLayer.set(node.layer, []);
     byLayer.get(node.layer).push(node);
   }
@@ -931,12 +948,14 @@ function renderMiterSvg(graph) {
   }
 
   let maxInputOrXorCount = 1;
-  const maxLaneCounts = { gold: 1, shared: 1, revised: 1 };
+  const maxLaneCounts = { gold: 0, shared: 0, revised: 0 };
+  const totalLaneCounts = { gold: 0, shared: 0, revised: 0 };
   for (const [layer, list] of byLayer.entries()) {
     const isInternalAndLayer = layer > 0 && layer < maxLayer - 1;
     if (isInternalAndLayer) {
       for (const lane of ["gold", "shared", "revised"]) {
         const c = list.filter((n) => n.lane === lane).length;
+        totalLaneCounts[lane] += c;
         if (c > maxLaneCounts[lane]) maxLaneCounts[lane] = c;
       }
     } else if (list.length > maxInputOrXorCount) {
@@ -944,34 +963,76 @@ function renderMiterSvg(graph) {
     }
   }
 
-  const nodePitch = 28;
-  const bandLabelAllowance = 34;
-  const goldBandH = Math.max(60, maxLaneCounts.gold * nodePitch + bandLabelAllowance);
-  const sharedBandH = Math.max(60, maxLaneCounts.shared * nodePitch + bandLabelAllowance);
-  const revisedBandH = Math.max(60, maxLaneCounts.revised * nodePitch + bandLabelAllowance);
-  const bandsTotalH = goldBandH + sharedBandH + revisedBandH + 20;
-  const outerColH = maxInputOrXorCount * 32;
+  const hasSharedNodes = totalLaneCounts.shared > 0;
+  const nodePitch = 30;
+  // Reserve a dedicated 38px top header band inside each populated zone and 20px bottom clearance.
+  const zoneTopClear = 38;
+  const zoneBottomClear = 20;
 
-  const padX = 68;
-  const padTop = 40;
-  const padBottom = 28;
-  const usableH = Math.max(300, bandsTotalH, outerColH);
-  const height = padTop + usableH + padBottom;
-  const usableW = width - padX * 2;
+  function calcBandMinH(maxCount) {
+    if (maxCount <= 0) return 34;
+    return Math.max(70, zoneTopClear + Math.max(0, maxCount - 1) * nodePitch + zoneBottomClear);
+  }
 
-  const scale = usableH / bandsTotalH;
-  const ySplit1 = padTop + goldBandH * scale;
-  const ySplit2 = ySplit1 + (sharedBandH + 10) * scale;
+  const goldMinH = calcBandMinH(maxLaneCounts.gold);
+  const sharedMinH = hasSharedNodes ? calcBandMinH(maxLaneCounts.shared) : 0;
+  const disjointDividerH = hasSharedNodes ? 0 : 22;
+  const revisedMinH = calcBandMinH(maxLaneCounts.revised);
+
+  const conesMinH = goldMinH + sharedMinH + disjointDividerH + revisedMinH;
+  const outerColH = Math.max(1, maxInputOrXorCount - 1) * 34 + 54;
+
+  const padTop = 36;
+  const cutFooterH = cutNode ? 36 : 0;
+  const padBottom = 24;
+  const usableH = Math.max(320, conesMinH, outerColH);
+  const extraH = Math.max(0, usableH - conesMinH);
+  const height = padTop + usableH + cutFooterH + padBottom;
+
+  // Distribute any surplus height proportionally into populated bands while preserving exact header clearance.
+  const goldWeight = totalLaneCounts.gold > 0 ? Math.max(1, maxLaneCounts.gold) : 0;
+  const sharedWeight = hasSharedNodes ? Math.max(1, maxLaneCounts.shared) : 0;
+  const revisedWeight = totalLaneCounts.revised > 0 ? Math.max(1, maxLaneCounts.revised) : 0;
+  const activeWeightSum = Math.max(1, goldWeight + sharedWeight + revisedWeight);
+
+  const goldBandH = goldMinH + extraH * (goldWeight / activeWeightSum);
+  const sharedBandH = hasSharedNodes
+    ? sharedMinH + extraH * (sharedWeight / activeWeightSum)
+    : 0;
+  const revisedBandH = revisedMinH + extraH * (revisedWeight / activeWeightSum);
+
+  const goldTop = padTop;
+  const ySplit1 = goldTop + goldBandH;
+  const ySplit2 = hasSharedNodes ? ySplit1 + sharedBandH : ySplit1 + disjointDividerH;
+  const revisedBottom = padTop + usableH;
+
   const bandRanges = {
-    gold: [padTop + 18, ySplit1 - 14],
-    shared: [ySplit1 + 30, ySplit2 - 14],
-    revised: [ySplit2 + 30, padTop + usableH - 12]
+    gold: [goldTop + zoneTopClear, ySplit1 - zoneBottomClear],
+    shared: [ySplit1 + zoneTopClear, ySplit2 - zoneBottomClear],
+    revised: [ySplit2 + zoneTopClear, revisedBottom - zoneBottomClear]
   };
 
+  function layerToX(layer) {
+    if (layer <= 0) return xInput;
+    if (layer >= maxLayer) return xSink;
+    if (layer === maxLayer - 1) return xXor;
+    if (maxAndLayer <= 1) return (xFirstAnd + xLastAnd) * 0.5;
+    return xFirstAnd + ((layer - 1) / (maxAndLayer - 1)) * (xLastAnd - xFirstAnd);
+  }
+
+  function nodeBoxDims(node) {
+    if (node.kind === "input" || node.kind === "state" || node.kind === "const0") return { w: 58, h: 23 };
+    if (node.kind === "cut_cone") return { w: 132, h: 22 };
+    if (node.kind === "miter_xor") return { w: 68, h: 26 };
+    if (node.kind === "miter_root") return { w: 76, h: 34 };
+    return { w: 46, h: 23 };
+  }
+
   const positions = new Map();
+  const inputTrunkX = new Map();
 
   for (const [layer, list] of byLayer.entries()) {
-    const x = padX + (layer / maxLayer) * usableW;
+    const x = layerToX(layer);
     const isInternalAndLayer = layer > 0 && layer < maxLayer - 1;
 
     if (isInternalAndLayer) {
@@ -982,6 +1043,7 @@ function renderMiterSvg(graph) {
       };
       for (const lane of ["gold", "shared", "revised"]) {
         const items = bands[lane];
+        if (!items.length) continue;
         const [y0, y1] = bandRanges[lane];
         items.forEach((node, idx) => {
           const y = items.length === 1
@@ -991,13 +1053,27 @@ function renderMiterSvg(graph) {
         });
       }
     } else {
+      const topY = padTop + 26;
+      const botY = padTop + usableH - 18;
       list.forEach((node, idx) => {
         const y = list.length === 1
-          ? padTop + usableH / 2
-          : (padTop + 14) + (idx / (list.length - 1)) * (usableH - 28);
+          ? (topY + botY) / 2
+          : topY + (idx / (list.length - 1)) * Math.max(0, botY - topY);
         positions.set(node.id, { x, y, node });
+        if (layer === 0) {
+          // Stagger input fanout trunks cleanly inside x = 104..144, >=17px clear of Col-1 inverter bubbles (x=161).
+          const slot = list.length <= 1 ? 0.5 : (idx % 8) / Math.min(7, Math.max(1, list.length - 1));
+          inputTrunkX.set(node.id, 104 + slot * 38);
+        }
       });
     }
+  }
+
+  if (cutNode) {
+    // Place +N AIG omitted-cone badge in the bottom-right footer of the AIG cone area.
+    const cutX = xLastAnd - 20;
+    const cutY = padTop + usableH + 20;
+    positions.set(cutNode.id, { x: cutX, y: cutY, node: cutNode });
   }
 
   const parts = [];
@@ -1010,30 +1086,48 @@ function renderMiterSvg(graph) {
     parts.push(`<line x1="0" y1="${gy}" x2="${width}" y2="${gy}" stroke="${PALETTE.night900}" stroke-width="1"/>`);
   }
 
-  const bandX0 = padX + (0.55 / maxLayer) * usableW;
-  const bandX1 = padX + ((maxLayer - 1.45) / maxLayer) * usableW;
-  if (bandX1 > bandX0 + 70) {
+  const bandX0 = xFirstAnd - 32;
+  const bandX1 = xLastAnd + 32;
+
+  // Top zone divider & dedicated zone headers (guaranteed >=10.5px above top AIG boxes).
+  const goldHeaderText = totalLaneCounts.gold > 0 ? "GOLDEN AIG CONE" : "GOLDEN AIG CONE: 0 UNIQUE NODES (100% HASHED)";
+  const revHeaderText = totalLaneCounts.revised > 0 ? "REVISED AIG CONE" : "REVISED AIG CONE: 0 UNIQUE NODES (100% HASHED)";
+  parts.push(`<line x1="${bandX0}" y1="${goldTop.toFixed(1)}" x2="${bandX1}" y2="${goldTop.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
+  parts.push(`<text x="${bandX0 + 6}" y="${(goldTop + 18).toFixed(1)}" fill="${PALETTE.orangeDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">${goldHeaderText}</text>`);
+
+  if (hasSharedNodes) {
     parts.push(`<line x1="${bandX0}" y1="${ySplit1.toFixed(1)}" x2="${bandX1}" y2="${ySplit1.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit1 + 16).toFixed(1)}" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">SHARED HASHED AIG</text>`);
     parts.push(`<line x1="${bandX0}" y1="${ySplit2.toFixed(1)}" x2="${bandX1}" y2="${ySplit2.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${padTop - 4}" fill="${PALETTE.orangeDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">GOLDEN AIG CONE</text>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit1 + 13).toFixed(1)}" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">SHARED HASHED AIG</text>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit2 + 13).toFixed(1)}" fill="${PALETTE.cyanDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">REVISED AIG CONE</text>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit2 + 18).toFixed(1)}" fill="${PALETTE.cyanDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">${revHeaderText}</text>`);
+  } else {
+    const midSplitY = (ySplit1 + ySplit2) * 0.5;
+    parts.push(`<line x1="${bandX0}" y1="${midSplitY.toFixed(1)}" x2="${bandX1}" y2="${midSplitY.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
+    const pillText = "SHARED HASHED AIG: 0 NODES (DISJOINT CONES)";
+    const pillW = 296;
+    const pillX = Math.round((bandX0 + bandX1) * 0.5 - pillW * 0.5);
+    parts.push(`<rect x="${pillX}" y="${(midSplitY - 9).toFixed(1)}" width="${pillW}" height="18" fill="${PALETTE.night900}" stroke="${PALETTE.night700}" stroke-width="1"/>`);
+    parts.push(`<text x="${(pillX + pillW * 0.5).toFixed(1)}" y="${(midSplitY + 3.5).toFixed(1)}" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="9.5" text-anchor="middle" letter-spacing="0.8">${pillText}</text>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit2 + 18).toFixed(1)}" fill="${PALETTE.cyanDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">${revHeaderText}</text>`);
   }
-  parts.push(`<text x="${padX}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">INPUTS</text>`);
-  const xorX = padX + ((maxLayer - 1) / maxLayer) * usableW;
-  parts.push(`<text x="${xorX}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">MITER XOR</text>`);
-  parts.push(`<text x="${padX + usableW}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">SINK</text>`);
+
+  parts.push(`<text x="${xInput}" y="21" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">INPUTS</text>`);
+  parts.push(`<text x="${xXor}" y="21" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">MITER XOR</text>`);
+  parts.push(`<text x="${xSink}" y="21" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">SINK</text>`);
 
   for (const edge of graph.edges) {
     const src = positions.get(edge.from);
     const dst = positions.get(edge.to);
     if (!src || !dst) continue;
 
-    const x1 = src.x + 24;
+    const srcDims = nodeBoxDims(src.node);
+    const dstDims = nodeBoxDims(dst.node);
+    const x1 = src.x + srcDims.w * 0.5;
     const y1 = src.y;
-    const x2 = dst.x - 26;
+    const dstLeft = dst.x - dstDims.w * 0.5;
+    const bubbleCx = dstLeft - 3.8;
+    const x2 = edge.inverted ? dstLeft - 7.2 : dstLeft;
     const y2 = dst.y;
-    const midX = (x1 + x2) / 2;
 
     let stroke = PALETTE.night700;
     let strokeW = 1.25;
@@ -1055,13 +1149,58 @@ function renderMiterSvg(graph) {
     }
 
     const dash = edge.inverted ? ` stroke-dasharray="4 2"` : "";
+    let dPath;
+
+    if (src.node.kind === "cut_cone" && dst.node.kind === "miter_xor") {
+      // Route omitted-cone probe wires cleanly up the dedicated right-hand cone-output gutter.
+      const busX = edge.role === "gold_probe" ? xXor - 56 : xXor - 48;
+      const r = 6;
+      const dirY = y2 <= y1 ? -1 : 1;
+      if (Math.abs(y2 - y1) < 14) {
+        dPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      } else {
+        dPath = [
+          `M ${x1.toFixed(1)} ${y1.toFixed(1)}`,
+          `L ${(busX - r).toFixed(1)} ${y1.toFixed(1)}`,
+          `Q ${busX.toFixed(1)} ${y1.toFixed(1)} ${busX.toFixed(1)} ${(y1 + dirY * r).toFixed(1)}`,
+          `L ${busX.toFixed(1)} ${(y2 - dirY * r).toFixed(1)}`,
+          `Q ${busX.toFixed(1)} ${y2.toFixed(1)} ${(busX + r).toFixed(1)} ${y2.toFixed(1)}`,
+          `L ${x2.toFixed(1)} ${y2.toFixed(1)}`
+        ].join(" ");
+      }
+    } else if (src.node.layer === 0 && dst.node.layer === 1) {
+      // Route Input -> Column-1 wires via staggered orthogonal trunks in the left gutter clear of inverter bubbles.
+      const trunkX = inputTrunkX.get(src.node.id) ?? 124;
+      const r = 6;
+      if (Math.abs(y2 - y1) < 13) {
+        dPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${trunkX.toFixed(1)} ${y1.toFixed(1)}, ${trunkX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      } else {
+        const dirY = y2 > y1 ? 1 : -1;
+        dPath = [
+          `M ${x1.toFixed(1)} ${y1.toFixed(1)}`,
+          `L ${(trunkX - r).toFixed(1)} ${y1.toFixed(1)}`,
+          `Q ${trunkX.toFixed(1)} ${y1.toFixed(1)} ${trunkX.toFixed(1)} ${(y1 + dirY * r).toFixed(1)}`,
+          `L ${trunkX.toFixed(1)} ${(y2 - dirY * r).toFixed(1)}`,
+          `Q ${trunkX.toFixed(1)} ${y2.toFixed(1)} ${(trunkX + r).toFixed(1)} ${y2.toFixed(1)}`,
+          `L ${x2.toFixed(1)} ${y2.toFixed(1)}`
+        ].join(" ");
+      }
+    } else if (src.node.layer === 0 && dst.node.layer > 1) {
+      const trunkX = inputTrunkX.get(src.node.id) ?? 124;
+      const c2X = trunkX + (x2 - trunkX) * 0.55;
+      dPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${trunkX.toFixed(1)} ${y1.toFixed(1)}, ${c2X.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    } else {
+      const midX = (x1 + x2) / 2;
+      dPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${midX.toFixed(1)} ${y1.toFixed(1)}, ${midX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+
     parts.push(
-      `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${midX.toFixed(1)} ${y1.toFixed(1)}, ${midX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}"${dash}/>`
+      `<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${strokeW}"${dash}/>`
     );
 
     if (edge.inverted) {
       parts.push(
-        `<circle cx="${(x2 - 3.5).toFixed(1)}" cy="${y2.toFixed(1)}" r="3.2" fill="${PALETTE.night950}" stroke="${PALETTE.orange}" stroke-width="1.4"/>`
+        `<circle cx="${bubbleCx.toFixed(1)}" cy="${y2.toFixed(1)}" r="3.2" fill="${PALETTE.night950}" stroke="${PALETTE.orange}" stroke-width="1.4"/>`
       );
     }
   }
@@ -1070,35 +1209,30 @@ function renderMiterSvg(graph) {
     let fill = PALETTE.night900;
     let stroke = PALETTE.fog400;
     let textFill = PALETTE.fog200;
-    let boxW = 52;
-    let boxH = 23;
+    const dims = nodeBoxDims(node);
+    const boxW = dims.w;
+    const boxH = dims.h;
 
     if (node.kind === "input" || node.kind === "state" || node.kind === "const0") {
       fill = PALETTE.night900;
       stroke = PALETTE.fog200;
-      boxW = 56;
     } else if (node.kind === "cut_cone") {
       fill = PALETTE.night800;
       stroke = PALETTE.fog400;
-      boxW = 60;
+      textFill = PALETTE.fog200;
     } else if (node.kind === "and_gold") {
       fill = PALETTE.night900;
       stroke = PALETTE.orange;
       textFill = PALETTE.orange;
-      boxW = 46;
     } else if (node.kind === "and_shared") {
       fill = PALETTE.night800;
       stroke = PALETTE.fog400;
       textFill = PALETTE.fog200;
-      boxW = 46;
     } else if (node.kind === "and_revised") {
       fill = PALETTE.night900;
       stroke = PALETTE.cyan;
       textFill = PALETTE.cyan;
-      boxW = 46;
     } else if (node.kind === "miter_xor") {
-      boxW = 66;
-      boxH = 26;
       fill = PALETTE.night950;
       if (node.differs) {
         stroke = PALETTE.red;
@@ -1108,8 +1242,6 @@ function renderMiterSvg(graph) {
         textFill = PALETTE.cyan;
       }
     } else if (node.kind === "miter_root") {
-      boxW = 76;
-      boxH = 34;
       fill = PALETTE.night900;
       if (node.differs) {
         stroke = PALETTE.red;
@@ -1139,6 +1271,10 @@ function renderMiterSvg(graph) {
       );
       parts.push(
         `<text x="${x.toFixed(1)}" y="${(y + 9).toFixed(1)}" fill="${PALETTE.fog200}" font-family="var(--mono)" font-size="8.5" text-anchor="middle">${escapeHtml(node.sublabel)}</text>`
+      );
+    } else if (node.kind === "cut_cone") {
+      parts.push(
+        `<text x="${x.toFixed(1)}" y="${(y + 3.5).toFixed(1)}" fill="${textFill}" font-family="var(--mono)" font-size="9.5" font-weight="700" text-anchor="middle">${escapeHtml(node.label)} OMITTED</text>`
       );
     } else {
       const labelText = node.value !== null && node.value !== undefined && node.kind === "input"
