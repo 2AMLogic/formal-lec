@@ -41,10 +41,6 @@ pub struct SolveRequest {
     pub revised_verilog: String,
     #[serde(default)]
     pub liberty: String,
-    #[serde(default)]
-    pub revised_liberty: Option<String>,
-    #[serde(default)]
-    pub top_module: Option<String>,
     #[serde(default = "default_true")]
     pub verify_rup: bool,
     #[serde(default = "default_true")]
@@ -224,29 +220,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             return SolveResponse::parse_error("liberty", Some(err.line), err.to_string());
         }
     };
-    let gate_lib_owned = match req
-        .revised_liberty
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-    {
-        Some(source) => match Library::parse(source) {
-            Ok(lib) => Some(lib),
-            Err(err) => {
-                return SolveResponse::parse_error(
-                    "revised_liberty",
-                    Some(err.line),
-                    err.to_string(),
-                );
-            }
-        },
-        None => None,
-    };
-    let gate_lib = gate_lib_owned.as_ref().unwrap_or(&gold_lib);
-    let mut cell_names: BTreeSet<&str> = gold_lib.cells().map(|(name, _)| name).collect();
-    for (name, _) in gate_lib.cells() {
-        cell_names.insert(name);
-    }
-    let liberty_cells = cell_names.len();
+    let liberty_cells = gold_lib.cells().count();
 
     let gold_design = match Design::parse(&req.golden_verilog) {
         Ok(design) => design,
@@ -264,12 +238,12 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
     let gold_netlist = Netlist {
         design: &gold_design,
         library: &gold_lib,
-        top: req.top_module.as_deref(),
+        top: None,
     };
     let gate_netlist = Netlist {
         design: &revised_design,
-        library: gate_lib,
-        top: req.top_module.as_deref(),
+        library: &gold_lib,
+        top: None,
     };
 
     let miter = match Miter::build(&gold_netlist, &gate_netlist) {
@@ -279,7 +253,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         }
     };
 
-    let gold_module = resolve_top_module(&gold_design, req.top_module.as_deref());
+    let gold_module = gold_design.modules().first();
 
     let gold_and = Miter::build(&gold_netlist, &gold_netlist)
         .map(|m| count_ands(m.aig()))
@@ -536,17 +510,6 @@ impl SolveResponse {
             miter_graph: None,
         }
     }
-}
-
-fn resolve_top_module<'a>(design: &'a Design, top: Option<&str>) -> Option<&'a Module> {
-    if let Some(name) = top {
-        return design.module(name);
-    }
-    let modules = design.modules();
-    if modules.len() == 1 {
-        return modules.first();
-    }
-    modules.first()
 }
 
 fn count_ands(aig: &Aig) -> usize {
@@ -1368,8 +1331,6 @@ endmodule
             golden_verilog: gold.to_owned(),
             revised_verilog: cla.to_owned(),
             liberty: DEMO_LIBERTY.to_owned(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         };
@@ -1447,8 +1408,6 @@ endmodule
             golden_verilog: gold.to_owned(),
             revised_verilog: buggy.to_owned(),
             liberty: DEMO_LIBERTY.to_owned(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1529,8 +1488,6 @@ endmodule
             golden_verilog: gold.to_owned(),
             revised_verilog: revised.to_owned(),
             liberty: DEMO_LIBERTY.to_owned(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1547,8 +1504,6 @@ endmodule
             revised_verilog: "module broken (input a, output y); assign y = a; endmodule"
                 .to_owned(),
             liberty: String::new(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1561,8 +1516,6 @@ endmodule
             revised_verilog: "module m (input [2:0] a, output y); assign y = a[0]; endmodule"
                 .to_owned(),
             liberty: String::new(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1649,8 +1602,6 @@ endmodule
             golden_verilog: gold6.to_owned(),
             revised_verilog: buggy6.to_owned(),
             liberty: lib_with_nor3.clone(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1677,8 +1628,6 @@ endmodule
             golden_verilog: gold6.to_owned(),
             revised_verilog: fixed6,
             liberty: lib_with_nor3.clone(),
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
@@ -1692,8 +1641,6 @@ endmodule
             golden_verilog: barrel_gold.to_owned(),
             revised_verilog: barrel_gate.to_owned(),
             liberty: lib_with_nor3,
-            revised_liberty: None,
-            top_module: None,
             verify_rup: true,
             sweep: true,
         });
