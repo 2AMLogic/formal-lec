@@ -13,7 +13,7 @@ that replays, and every module is tested on cases with known exact answers and
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
-Status as of 2026-12-24, `main` @ `1c97e58`. This file orders the work. It is
+Status as of 2026-12-24, `main` @ `0549607`. This file orders the work. It is
 not the evidence: what has landed is in the code, its tests and
 [`WORK_LOG.md`](WORK_LOG.md); the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md). [`WORK_PLAN.md`](WORK_PLAN.md) is a
