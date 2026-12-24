@@ -218,6 +218,17 @@ Each external program then answers for the same formula:
   A satisfiable formula has no refutation, so the checker is not run on it:
   the report is `skipped` and its agreement undetermined.
 
+The certificates of the checker go through the same oracle. For every mapped
+pair of `formal-lec/fixtures/lec/` that `formal_lec::lec::certify` proves
+equivalent, the test hands the checker the formula and the proof of the
+certificate as two files and requires `s VERIFIED` with exit status 0: five
+pairs, and the reference adder against itself, whose certificate rests on
+structural hashing alone and whose formula holds only the constant and the
+clause that says a compared bit differs. A pair that differs gives no
+certificate and is not run. Where the crate's own checker refuses the
+certificate's proof with every lemma dropped, the external checker must
+refuse it too.
+
 Each report goes into its own `SatReport` or `DratReport`:
 
 - `satisfiable`: `s SATISFIABLE`, exit status 10 and a complete, valid model;

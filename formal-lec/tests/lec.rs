@@ -13,9 +13,11 @@ use formal_lec::frontend::verilog::{
     BitExpr, Connection, Design, Gate, Module, PinConnection, Signal,
 };
 use formal_lec::lec::{
-    check, check_with, Diagnostic, DiagnosticKind, Endpoint, EndpointKind, Limits, Netlist,
-    Options, Report, Side, Witness,
+    certify, check, check_with, Basis, Certificate, Diagnostic, DiagnosticKind, Endpoint,
+    EndpointKind, Limits, Netlist, Options, Report, Side, Witness,
 };
+use formal_lec::rup::{self, Rejection};
+use formal_lec::sat::{Cnf, Proof, ProofStep};
 
 const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
 const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -96,6 +98,30 @@ impl Case {
             &side(&self.gold, &self.gold_cells),
             &side(&self.gate, &self.gate_cells),
             &options,
+        )
+    }
+
+    /// The certificate of the pair under the default options, or the report
+    /// that says there is none.
+    fn certify(&self) -> Result<Certificate, Report> {
+        self.certify_sweeping(Options::default().sweep)
+    }
+
+    /// The certificate of the pair under `sweep`, as [`Case::check_sweeping`]
+    /// takes it.
+    fn certify_sweeping(&self, sweep: Option<u64>) -> Result<Certificate, Report> {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        certify(
+            &side(&self.gold, &self.gold_cells),
+            &side(&self.gate, &self.gate_cells),
+            &Options {
+                sweep,
+                ..Options::default()
+            },
         )
     }
 
@@ -1611,4 +1637,510 @@ fn names_each_state_element_of_a_cell_that_holds_several() {
     assert_eq!(state, [("p.IQ0", "1'b1"), ("p.IQ1", "1'b0")]);
     assert_ne!(witness.inputs["a"], witness.inputs["b"]);
     assert_ne!(witness.gold, witness.gate);
+}
+
+/// The equivalent pairs of the fixtures, each with its `gate` side in the
+/// given library: the endpoints compared, and what the certificate rests on.
+/// The reference side is in cells of the gold library.
+const EQUIVALENT: [(&str, &str, &str, usize, Basis); 5] = [
+    (ADDER8_GOLD, ADDER8_GATE, GATE_CELLS, 2, Basis::Solver),
+    (ADDER16_GOLD, ADDER16_GATE, GATE_CELLS, 2, Basis::Solver),
+    (ROTATOR_GOLD, ROTATOR_GATE, GOLD_CELLS, 2, Basis::Solver),
+    (
+        SELECT4_GOLD,
+        SELECT4_GATE,
+        GATE_CELLS,
+        3,
+        Basis::StructuralHashing,
+    ),
+    (COUNTER_GOLD, COUNTER_GATE, GATE_CELLS, 14, Basis::Solver),
+];
+
+/// The endpoints in the order the checker compares them, each with the
+/// number of bits it compares: the outputs in port order, then, for each
+/// state element in name order, every control that either side has.
+fn compared(case: &Case) -> Vec<(Endpoint, usize)> {
+    let (gold, gate) = (&case.gold.modules()[0], &case.gate.modules()[0]);
+    let mut compared: Vec<(Endpoint, usize)> = gold
+        .outputs()
+        .map(|net| {
+            (
+                Endpoint {
+                    kind: EndpointKind::Output,
+                    name: net.name().to_owned(),
+                },
+                net.width(),
+            )
+        })
+        .collect();
+    let (gold_states, gate_states) = (
+        state_elements(gold, &case.gold_cells),
+        state_elements(gate, &case.gate_cells),
+    );
+    for name in state_names(gold, &case.gold_cells) {
+        let (gold_element, gate_element) =
+            (gold_states[name.as_str()].2, gate_states[name.as_str()].2);
+        let kinds = match gold_element {
+            Sequential::FlipFlop { .. } => [
+                EndpointKind::NextState,
+                EndpointKind::ClockedOn,
+                EndpointKind::Clear,
+                EndpointKind::Preset,
+            ],
+            Sequential::Latch { .. } => [
+                EndpointKind::DataIn,
+                EndpointKind::Enable,
+                EndpointKind::Clear,
+                EndpointKind::Preset,
+            ],
+        };
+        for kind in kinds {
+            if control(gold_element, kind).is_some() || control(gate_element, kind).is_some() {
+                compared.push((
+                    Endpoint {
+                        kind,
+                        name: name.clone(),
+                    },
+                    1,
+                ));
+            }
+        }
+    }
+    compared
+}
+
+/// The JSON map of a certificate.
+fn certificate_map(certificate: &Certificate) -> serde_json::Value {
+    serde_json::from_str(&certificate.to_json()).expect("the map is JSON")
+}
+
+/// The literals of the miter, the last clause of the formula, as the map
+/// lists them: each compared bit that has two sides, once.
+fn miter_literals(certificate: &Certificate) -> Vec<formal_lec::sat::Lit> {
+    let mut literals = Vec::new();
+    for endpoint in certificate_map(certificate)["compared"].as_array().unwrap() {
+        for bit in endpoint["differs"].as_array().unwrap() {
+            literals.push(dimacs(bit["literal"].as_i64().unwrap() as i32));
+        }
+    }
+    literals.sort_unstable_by_key(|lit| lit.to_dimacs());
+    literals.dedup_by_key(|lit| lit.to_dimacs());
+    literals
+}
+
+fn dimacs(signed: i32) -> formal_lec::sat::Lit {
+    formal_lec::sat::Lit::from_dimacs(signed).unwrap()
+}
+
+/// Whether `values`, as [`propagate`] returns it, makes `lit` true.
+fn holds(values: &[Option<bool>], lit: formal_lec::sat::Lit) -> bool {
+    let signed = lit.to_dimacs();
+    values[signed.unsigned_abs() as usize] == Some(signed > 0)
+}
+
+/// The value of every variable of a formula of `variables` variables under
+/// `assigned`, by unit propagation over `clauses` alone: the one extension
+/// of a Tseitin formula. `Err` when a clause is falsified.
+fn propagate(
+    clauses: &[Vec<formal_lec::sat::Lit>],
+    variables: usize,
+    assigned: &BTreeMap<usize, bool>,
+) -> Result<Vec<Option<bool>>, &'static str> {
+    let mut values: Vec<Option<bool>> = vec![None; variables + 1];
+    for (&variable, &value) in assigned {
+        values[variable] = Some(value);
+    }
+    loop {
+        let mut changed = false;
+        for clause in clauses {
+            if clause.iter().any(|&lit| holds(&values, lit)) {
+                continue;
+            }
+            let open: Vec<_> = clause
+                .iter()
+                .copied()
+                .filter(|lit| values[lit.to_dimacs().unsigned_abs() as usize].is_none())
+                .collect();
+            match open[..] {
+                [] => return Err("a clause is falsified"),
+                [lit] => {
+                    let signed = lit.to_dimacs();
+                    values[signed.unsigned_abs() as usize] = Some(signed > 0);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return Ok(values);
+        }
+    }
+}
+
+#[test]
+fn every_equivalent_fixture_pair_gives_a_certificate_that_the_checker_accepts() {
+    for (gold, gate, gate_cells, endpoints, basis) in EQUIVALENT {
+        let case = Case::new(gold, GOLD_CELLS, gate, gate_cells);
+        let certificate = case
+            .certify()
+            .unwrap_or_else(|report| panic!("no certificate: {report:?}"));
+        let (cnf, proof) = (certificate.cnf(), certificate.proof());
+        assert_eq!(
+            (certificate.basis(), certificate.endpoints()),
+            (basis, endpoints)
+        );
+        assert_eq!(rup::check(cnf, proof), Ok(()));
+
+        // The formula and the refutation read back as what the certificate
+        // holds.
+        assert_eq!(&Cnf::parse_dimacs(&certificate.dimacs()).unwrap(), cnf);
+        assert_eq!(&Proof::parse_drat(&certificate.drat()).unwrap(), proof);
+        // The refutation ends with the empty clause, and has one.
+        let empties: Vec<usize> = proof
+            .steps()
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| matches!(step, ProofStep::Add(lemma) if lemma.is_empty()))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(empties, [proof.steps().len() - 1]);
+
+        match basis {
+            Basis::Solver => {
+                // The last clause of the formula is the miter: at least one
+                // compared bit differs.
+                let miter = cnf.clauses().last().unwrap();
+                assert!(!miter.is_empty());
+                let mut sorted = miter.clone();
+                sorted.sort_unstable_by_key(|lit| lit.to_dimacs());
+                sorted.dedup_by_key(|lit| lit.to_dimacs());
+                assert_eq!(sorted, miter_literals(&certificate));
+            }
+            Basis::StructuralHashing => {
+                // The constant is false, and some compared bit differs: that
+                // same constant.
+                assert_eq!(certificate.dimacs(), "p cnf 1 2\n-1 0\n1 0\n");
+                assert_eq!(certificate.drat(), "-1 0\n0\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_certificate_names_its_variables_after_the_ports_and_state_elements() {
+    for (gold, gate, gate_cells, endpoints, basis) in EQUIVALENT {
+        let case = Case::new(gold, GOLD_CELLS, gate, gate_cells);
+        let certificate = case.certify().unwrap();
+        let map = certificate_map(&certificate);
+        let cnf = certificate.cnf();
+        assert_eq!(map["verdict"], "equivalent");
+        assert_eq!(map["basis"], serde_json::to_value(basis).unwrap());
+        assert_eq!(map["endpoints"], endpoints);
+        assert_eq!(map["variables"], cnf.num_vars());
+        assert_eq!(map["clauses"], cnf.clauses().len());
+        assert_eq!(map["steps"], certificate.proof().steps().len());
+
+        // Every input port, in port order, with one entry per bit, most
+        // significant first.
+        let module = &case.gold.modules()[0];
+        let ports = map["inputs"].as_array().unwrap();
+        assert_eq!(ports.len(), module.inputs().count());
+        let mut input_variables = Vec::new();
+        for (entry, port) in ports.iter().zip(module.inputs()) {
+            assert_eq!(entry["name"], port.name());
+            let variables = entry["variables"].as_array().unwrap();
+            assert_eq!(variables.len(), port.width());
+            for variable in variables {
+                match variable.as_u64() {
+                    Some(variable) => {
+                        assert!(
+                            (1..=cnf.num_vars() as u64).contains(&variable),
+                            "{variable}"
+                        );
+                        input_variables.push(variable as usize);
+                    }
+                    None => assert!(variable.is_null(), "{variable}"),
+                }
+            }
+        }
+        // No two bits of an input share a variable.
+        let distinct: BTreeSet<usize> = input_variables.iter().copied().collect();
+        assert_eq!(distinct.len(), input_variables.len());
+
+        // Every state element, by name.
+        let states = map["states"].as_array().unwrap();
+        let names: Vec<&str> = states
+            .iter()
+            .map(|state| state["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, state_names(module, &case.gold_cells));
+
+        // Every endpoint, in the order compared, with the bits it compares
+        // and a literal for each bit that has two sides.
+        let endpoints = map["compared"].as_array().unwrap();
+        let expected = compared(&case);
+        assert_eq!(endpoints.len(), expected.len());
+        let mut differs_literals = Vec::new();
+        for (entry, (endpoint, bits)) in endpoints.iter().zip(&expected) {
+            assert_eq!(
+                (entry["kind"].clone(), entry["name"].clone()),
+                (
+                    serde_json::to_value(endpoint.kind).unwrap(),
+                    serde_json::json!(endpoint.name)
+                )
+            );
+            assert_eq!(entry["bits"], *bits);
+            let differs = entry["differs"].as_array().unwrap();
+            let positions: Vec<u64> = differs
+                .iter()
+                .map(|bit| bit["bit"].as_u64().unwrap())
+                .collect();
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(positions.iter().all(|&bit| bit < *bits as u64));
+            for bit in differs {
+                let literal = bit["literal"].as_i64().unwrap();
+                assert_ne!(literal, 0);
+                assert!(literal.unsigned_abs() <= cnf.num_vars() as u64);
+                differs_literals.push(dimacs(literal as i32));
+            }
+        }
+        differs_literals.sort_unstable_by_key(|lit| lit.to_dimacs());
+        differs_literals.dedup_by_key(|lit| lit.to_dimacs());
+        assert_eq!(differs_literals, miter_literals(&certificate));
+        if basis == Basis::StructuralHashing {
+            // Structural hashing gave every bit one literal: the formula
+            // holds no variable of a port, a state or a compared bit.
+            assert!(input_variables.is_empty());
+            assert!(states.iter().all(|state| state["variable"].is_null()));
+            assert!(endpoints
+                .iter()
+                .all(|entry| entry["differs"].as_array().unwrap().is_empty()));
+            continue;
+        }
+
+        // The variables the map names are the free variables of the formula:
+        // under sampled values for them, unit propagation over the defining
+        // clauses alone fixes every other variable, and no compared bit
+        // differs, so the clause of them all is false.
+        let definitions = &cnf.clauses()[..cnf.clauses().len() - 1];
+        let mut seed = 0xc277_u64;
+        let mut draw = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 40 & 1 == 1
+        };
+        for _ in 0..16 {
+            let mut assigned: BTreeMap<usize, bool> = BTreeMap::new();
+            for variable in &input_variables {
+                assigned.insert(*variable, draw());
+            }
+            for state in states {
+                if let Some(variable) = state["variable"].as_u64() {
+                    assigned.insert(variable as usize, draw());
+                }
+            }
+            let values = propagate(definitions, cnf.num_vars(), &assigned)
+                .expect("the defining clauses extend the named variables");
+            assert!(values[1..].iter().all(Option::is_some));
+            for entry in endpoints {
+                for bit in entry["differs"].as_array().unwrap() {
+                    let literal = dimacs(bit["literal"].as_i64().unwrap() as i32);
+                    assert!(!holds(&values, literal), "{literal:?} differs");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dropped_lemma_and_a_changed_literal_are_each_rejected() {
+    let case = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS);
+    let certificate = case.certify().unwrap();
+    let (cnf, proof) = (certificate.cnf(), certificate.proof());
+    let steps = proof.steps();
+
+    // Dropping a lemma that a later one needs: the checker refuses the proof
+    // without it.
+    let dropped = (0..steps.len() - 1).find_map(|drop| {
+        let mut without = Proof::new();
+        for (index, step) in steps.iter().enumerate() {
+            if index != drop {
+                match step {
+                    ProofStep::Add(lemma) => without.add(lemma),
+                    ProofStep::Delete(clause) => without.delete(clause),
+                }
+            }
+        }
+        rup::check(cnf, &without)
+            .err()
+            .map(|rejection| (drop, rejection))
+    });
+    let (drop, rejection) = dropped.expect("some lemma of the proof is needed");
+    assert!(
+        matches!(rejection, Rejection::NotImplied { step } if step > drop)
+            || matches!(rejection, Rejection::NoRefutation),
+        "dropping step {drop}: {rejection:?}"
+    );
+
+    // Changing one literal: the lemma that a compared bit does not differ
+    // becomes the claim that it does.
+    let map = certificate_map(&certificate);
+    let literal = map["compared"][0]["differs"][0]["literal"]
+        .as_i64()
+        .unwrap() as i32;
+    let (negated, asserted) = (dimacs(-literal), dimacs(literal));
+    let step = steps
+        .iter()
+        .position(|step| matches!(step, ProofStep::Add(lemma) if lemma == &vec![negated]))
+        .expect("the lemma that the bit does not differ");
+    let mut changed = Proof::new();
+    for (index, other) in steps.iter().enumerate() {
+        match (index == step, other) {
+            (true, _) => changed.add(&[asserted]),
+            (false, ProofStep::Add(lemma)) => changed.add(lemma),
+            (false, ProofStep::Delete(clause)) => changed.delete(clause),
+        }
+    }
+    assert_eq!(
+        rup::check(cnf, &changed),
+        Err(Rejection::NotImplied { step })
+    );
+}
+
+#[test]
+fn a_pair_that_structural_hashing_makes_equal_gets_a_certificate_that_says_so() {
+    let sources = [
+        ADDER8_GOLD,
+        "module m (input a, input b, output y); assign y = a & b; endmodule",
+    ];
+    for source in sources {
+        let case = Case::gold_cells(source, source);
+        let certificate = case.certify().unwrap();
+        assert_eq!(certificate.basis(), Basis::StructuralHashing);
+        assert_eq!(
+            certificate.endpoints(),
+            match case.check() {
+                Report::Equivalent { endpoints } => endpoints,
+                _ => panic!("the pair is equivalent"),
+            }
+        );
+        assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+        assert_eq!(certificate.dimacs(), "p cnf 1 2\n-1 0\n1 0\n");
+        assert_eq!(certificate.drat(), "-1 0\n0\n");
+        // The map names no variable: the formula holds only the constant.
+        let map = certificate_map(&certificate);
+        assert!(map["inputs"].as_array().unwrap().iter().all(|port| {
+            port["variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|variable| variable.is_null())
+        }));
+        assert!(map["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|state| state["variable"].is_null()));
+        assert!(map["compared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|endpoint| { endpoint["differs"].as_array().unwrap().is_empty() }));
+    }
+}
+
+#[test]
+fn a_pair_that_differs_gets_no_certificate_and_the_report_of_the_checker() {
+    // Each faulty netlist against its reference.
+    let pairs = [(ADDER8_GOLD, ADDER8_BUG), (COUNTER_GOLD, COUNTER_BUG)];
+    let mut cases: Vec<Case> = pairs
+        .iter()
+        .map(|&(gold, gate)| Case::new(gold, GOLD_CELLS, gate, GATE_CELLS))
+        .collect();
+    // With the selector NAND read as a NOR, `select4` differs at every output.
+    let swapped = GATE_CELLS.replace(r#"function : "(A1 A2)'""#, r#"function : "(A1 + A2)'""#);
+    cases.push(Case::new(SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, &swapped));
+    // Each NAND of the mapped adder in turn becomes a NOR.
+    for at in ADDER8_GATE.match_indices("nd2 ") {
+        let mut faulty = ADDER8_GATE.to_owned();
+        faulty.replace_range(at.0..at.0 + 3, "nr2");
+        cases.push(Case::new(ADDER8_GOLD, GOLD_CELLS, &faulty, GATE_CELLS));
+    }
+    assert!(cases.len() > 10);
+
+    for case in &cases {
+        let report = case.check();
+        let Report::NonEquivalent { witnesses, .. } = &report else {
+            panic!("the netlists differ");
+        };
+        let Err(returned) = case.certify() else {
+            panic!("a difference has a certificate");
+        };
+        // The same report as the checker gives, down to the values of the witnesses.
+        assert_eq!(returned.to_json(), report.to_json());
+        let Report::NonEquivalent {
+            witnesses: again, ..
+        } = &returned
+        else {
+            unreachable!("the report is that of a difference");
+        };
+        assert_eq!(again, witnesses);
+        witnesses.iter().for_each(|witness| case.replay(witness));
+    }
+}
+
+#[test]
+fn a_pair_that_cannot_be_compared_gets_no_certificate_and_the_report_of_the_checker() {
+    let gold = "module m (input a, output y); assign y = a; endmodule";
+    let gate = "module m (input a, input b, output y); assign y = a; endmodule";
+    let case = Case::gold_cells(gold, gate);
+    let Err(returned) = case.certify() else {
+        panic!("an unmatched port has a certificate");
+    };
+    assert_eq!(returned.to_json(), case.check().to_json());
+    assert!(matches!(returned, Report::Unknown { .. }));
+}
+
+#[test]
+fn equal_netlists_give_byte_identical_certificate_files() {
+    // Two parses of the same netlists, and the certificate written to files
+    // as a checker reads it.
+    let written = |case: &Case, directory: &std::path::Path| {
+        let certificate = case.certify().unwrap();
+        std::fs::create_dir_all(directory).unwrap();
+        let files = [
+            ("miter.cnf", certificate.dimacs()),
+            ("proof.drat", certificate.drat()),
+            ("certificate.json", certificate.to_json()),
+        ];
+        for (name, text) in &files {
+            std::fs::write(directory.join(name), text).unwrap();
+        }
+        files
+            .iter()
+            .map(|(name, _)| std::fs::read(directory.join(name)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let root = std::env::temp_dir().join(format!("formal-lec-certificate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (gold, gate, gate_cells, _, _) in EQUIVALENT {
+        let (first, second) = (root.join("first"), root.join("second"));
+        let a = written(&Case::new(gold, GOLD_CELLS, gate, gate_cells), &first);
+        let b = written(&Case::new(gold, GOLD_CELLS, gate, gate_cells), &second);
+        assert_eq!(a, b, "{gate}");
+        assert!(a.iter().all(|bytes| !bytes.is_empty()));
+
+        // The certificate does not depend on the sweep.
+        let case = Case::new(gold, GOLD_CELLS, gate, gate_cells);
+        let certificate = case.certify().unwrap();
+        for sweep in [None, Some(0), Some(1), Some(7)] {
+            assert_eq!(
+                case.certify_sweeping(sweep),
+                Ok(certificate.clone()),
+                "under {sweep:?}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

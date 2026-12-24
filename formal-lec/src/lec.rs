@@ -108,6 +108,56 @@
 //!   [`sweep::Stats`] counts what one pass merged and refuted, and
 //!   [`sweep::Swept::image`] says where a node went.
 //!
+//! # Certificates
+//!
+//! An `Equivalent` report is the solver's word. [`certify`] returns one with
+//! a [`Certificate`] that someone else can check, or no such verdict at all.
+//! A certificate holds one formula and one refutation of it:
+//!
+//! * **The formula** is the miter of the two netlists as they were lowered,
+//!   before any sweeping. Its clauses define every gate under the compared
+//!   bits, and its last clause says that at least one compared bit differs:
+//!   one literal per bit whose two sides are not one literal.
+//! * **The refutation** is in DRAT. Each of those literals is queried under
+//!   an assumption, the clauses the solver learns are kept, and the query
+//!   failing gives the lemma that the literal is false, which follows from
+//!   them by unit propagation. The empty clause then follows from the lemmas
+//!   and the last clause of the formula.
+//! * **The map**, as JSON, names the variables: every input port bit and
+//!   state element that the formula holds, and every literal of the last
+//!   clause, by endpoint and bit.
+//!
+//! Every certificate is checked with [`rup::check`] before it is returned. One
+//! that fails is an error, not an `Equivalent` report: [`certify`] gives a
+//! [`Report::Unknown`] with a [`DiagnosticKind::CertificateRejected`]
+//! diagnostic instead.
+//!
+//! The certificate is built without sweeping, so it rests on no merge, proved
+//! or not. The sweep proves its merges with a second solver over a second
+//! encoding, and the graph it builds folds further nodes by structural
+//! hashing; carrying either into one refutation would need a proof of the
+//! sweep in the variables of the miter. The miter before the sweep needs no
+//! such proof, and costs one more solve.
+//!
+//! [`certify`] still takes the report of a pair that differs, and of a pair
+//! it cannot compare, from the checker as it is, sweeping included, so a
+//! `NonEquivalent` report is the one [`check_with`] gives, down to the values
+//! of its witnesses. Only when that checker says `Equivalent` is the
+//! certificate built on the graph before the sweep. The two agree unless the
+//! checker is wrong; if they do not, the certificate's miter decides, and the
+//! difference it finds is reported with its witness.
+//!
+//! When structural hashing alone gives both sides one literal at every
+//! compared bit, the certificate says so ([`Basis::StructuralHashing`]) and
+//! there is no solver proof. Its formula holds two clauses: that the constant
+//! is false, and that some compared bit differs, which is that same constant.
+//!
+//! A certificate covers the miter of the lowered graph and nothing before
+//! it. The Verilog and Liberty parsers and the lowering of the netlists into
+//! the graph are outside it: the certificate says that the two graphs it was
+//! given compute one function at every compared bit, not that they are the
+//! netlists they came from.
+//!
 //! # Reports
 //!
 //! A [`Report`] serializes to deterministic JSON with [`Report::to_json`].
@@ -150,8 +200,44 @@
 //! assert_eq!(report, Report::Equivalent { endpoints: 1 });
 //! assert_eq!(report.to_json(), r#"{"verdict":"equivalent","endpoints":1}"#);
 //! ```
+//!
+//! [`certify`] returns that verdict with a certificate. The two conjunctions
+//! below differ in structure, so the certificate rests on the solver:
+//!
+//! ```
+//! use formal_lec::lec::{certify, Basis, Options};
+//! # use formal_lec::frontend::liberty::Library;
+//! # use formal_lec::frontend::verilog::Design;
+//! # use formal_lec::lec::Netlist;
+//! # use formal_lec::rup;
+//! # let library = Library::parse("library ( empty ) { }").unwrap();
+//! let gold = Design::parse(
+//!     "module m (input a, input b, input c, output y); assign y = (a & b) | (a & c); endmodule",
+//! )
+//! .unwrap();
+//! let gate = Design::parse(
+//!     "module m (input a, input b, input c, output y); assign y = a & (b | c); endmodule",
+//! )
+//! .unwrap();
+//! # let side = |design| Netlist { design, library: &library, top: None };
+//! let certificate = certify(&side(&gold), &side(&gate), &Options::default()).unwrap();
+//! assert_eq!(certificate.basis(), Basis::Solver);
+//! assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+//! // The formula defines eight gates, then says that `y` differs.
+//! assert_eq!(certificate.dimacs().lines().next(), Some("p cnf 11 25"));
+//! assert_eq!(certificate.dimacs().lines().last(), Some("-11 0"));
+//! assert_eq!(
+//!     certificate.to_json(),
+//!     r#"{"verdict":"equivalent","basis":"solver","endpoints":1,"variables":11,"clauses":25,"steps":6,"inputs":[{"name":"a","variables":[1]},{"name":"b","variables":[2]},{"name":"c","variables":[3]}],"states":[],"compared":[{"kind":"output","name":"y","bits":1,"differs":[{"bit":0,"literal":-11}]}]}"#
+//! );
+//! // A netlist against itself is settled by structural hashing alone.
+//! let same = certify(&side(&gold), &side(&gold), &Options::default()).unwrap();
+//! assert_eq!(same.basis(), Basis::StructuralHashing);
+//! assert_eq!(same.dimacs(), "p cnf 1 2\n-1 0\n1 0\n");
+//! assert_eq!(same.drat(), "-1 0\n0\n");
+//! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -161,7 +247,8 @@ use crate::frontend::liberty::{self, Cell, Expr, Library, Reference, Sequential}
 use crate::frontend::verilog::{
     Bit, BitExpr, Connection, Design, Gate, Module, Net, PinConnection, Signal,
 };
-use crate::sat::{Cnf, SolveResult, Solver};
+use crate::rup;
+use crate::sat::{self, Cnf, Proof, ProofStep, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
 pub mod sweep;
@@ -204,7 +291,8 @@ pub struct Options {
     pub limits: Limits,
     /// The seed of the simulation that proposes merges to the sweeping pass
     /// ([`sweep::sweep`]). `None` leaves the pass out, and the endpoints are
-    /// queried on the graph as it was lowered.
+    /// queried on the graph as it was lowered. [`certify`] takes its verdict
+    /// under this seed as well, but builds its certificate without the pass.
     pub sweep: Option<u64>,
 }
 
@@ -323,6 +411,10 @@ pub enum DiagnosticKind {
     /// A flip-flop whose clear and preset can be active together. `name` is
     /// the state element. Only [`crate::seq`] reports it.
     ClearAndPreset,
+    /// The refutation that was to certify an `Equivalent` verdict does not
+    /// follow by unit propagation. `name` is empty and `detail` says at
+    /// which step it fails. Only [`certify`] reports it.
+    CertificateRejected,
 }
 
 /// One reason, with the name it is about.
@@ -416,20 +508,304 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
             if let Some(seed) = options.sweep {
                 product.sweep(seed);
             }
-            product.decide(limits)
+            product.decide(limits, None).0
         }
-        None => {
-            diagnostics.sort();
-            diagnostics.dedup();
-            let total = diagnostics.len();
-            diagnostics.truncate(limits.diagnostics);
-            Report::Unknown {
-                total,
-                truncated: total > diagnostics.len(),
-                diagnostics,
-            }
+        None => no_verdict(diagnostics, limits),
+    }
+}
+
+/// Compares `gold` with `gate` as [`check_with`] does under `options`, and
+/// returns the [`Certificate`] of an `Equivalent` verdict.
+///
+/// A pair that differs, or that cannot be compared, gives `Err` with the
+/// report [`check_with`] gives, unchanged. Otherwise the miter of the graph
+/// as it was lowered, before sweeping, is solved once more with every lemma
+/// kept, and the certificate is assembled from that solve. It is checked
+/// with [`rup::check`] before it is returned, and one that fails is `Err`
+/// with a [`Report::Unknown`] report whose one diagnostic is a
+/// [`DiagnosticKind::CertificateRejected`]: an error, not a verdict.
+pub fn certify(
+    gold: &Netlist<'_>,
+    gate: &Netlist<'_>,
+    options: &Options,
+) -> Result<Certificate, Report> {
+    let report = check_with(gold, gate, options);
+    if !matches!(report, Report::Equivalent { .. }) {
+        return Err(report);
+    }
+    // The product gave a verdict above, so it builds again without one of
+    // its own to report.
+    let mut diagnostics = Vec::new();
+    let product = Product::build(gold, gate, &mut diagnostics)
+        .expect("a product that gave a verdict builds again");
+    let mut proof = Proof::new();
+    let (report, miter) = product.decide(&options.limits, Some(&mut proof));
+    let Report::Equivalent { endpoints } = report else {
+        return Err(report);
+    };
+    checked(
+        Certificate::solved(miter, proof, endpoints),
+        &options.limits,
+    )
+}
+
+/// `certificate` once [`rup::check`] accepts it, and otherwise the report
+/// that says the checker rejected it.
+fn checked(certificate: Certificate, limits: &Limits) -> Result<Certificate, Report> {
+    match rup::check(&certificate.cnf, &certificate.proof) {
+        Ok(()) => Ok(certificate),
+        Err(rejection) => Err(no_verdict(
+            vec![Diagnostic::new(
+                DiagnosticKind::CertificateRejected,
+                None,
+                "",
+                format!("the proof checker rejected the certificate: {rejection}"),
+            )],
+            limits,
+        )),
+    }
+}
+
+/// The report of a comparison that could not be made: its diagnostics,
+/// sorted, without repeats and cut at the limit.
+fn no_verdict(mut diagnostics: Vec<Diagnostic>, limits: &Limits) -> Report {
+    diagnostics.sort();
+    diagnostics.dedup();
+    let total = diagnostics.len();
+    diagnostics.truncate(limits.diagnostics);
+    Report::Unknown {
+        total,
+        truncated: total > diagnostics.len(),
+        diagnostics,
+    }
+}
+
+/// What a [`Certificate`] rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// Structural hashing gave both sides one literal at every compared
+    /// bit. The formula holds the constant and the clause that says some bit
+    /// differs, and the proof has no lemma of the solver.
+    StructuralHashing,
+    /// The solver refuted the miter. Every lemma of the proof follows by unit
+    /// propagation from the formula and the lemmas before it.
+    Solver,
+}
+
+/// The proof of an `Equivalent` verdict: a formula with no model, and a
+/// refutation of it that [`rup::check`] accepted before the certificate was
+/// returned.
+///
+/// The formula is the miter of the two netlists as they were lowered, before
+/// any sweeping. Its clauses define every gate under the compared bits, and
+/// its last clause says that at least one compared bit differs. The
+/// refutation is in DRAT. [`Certificate::to_json`] maps the variables to the
+/// ports and state elements they stand for. Equal netlists give equal text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Certificate {
+    basis: Basis,
+    endpoints: usize,
+    cnf: Cnf,
+    proof: Proof,
+    map: Map,
+}
+
+impl Certificate {
+    /// What the certificate rests on.
+    pub fn basis(&self) -> Basis {
+        self.basis
+    }
+
+    /// The number of endpoints compared.
+    pub fn endpoints(&self) -> usize {
+        self.endpoints
+    }
+
+    /// The formula, whose last clause is the miter.
+    pub fn cnf(&self) -> &Cnf {
+        &self.cnf
+    }
+
+    /// The refutation. Its last lemma is empty, and no lemma follows it.
+    pub fn proof(&self) -> &Proof {
+        &self.proof
+    }
+
+    /// The formula in DIMACS.
+    pub fn dimacs(&self) -> String {
+        text(|out| self.cnf.write_dimacs(out))
+    }
+
+    /// The refutation in text DRAT.
+    pub fn drat(&self) -> String {
+        text(|out| self.proof.write_drat(out))
+    }
+
+    /// The certificate as compact JSON: its verdict, its basis, the sizes of
+    /// the formula and the proof, and the map of its variables. `inputs`
+    /// lists the input ports in port order, each with the variable of its
+    /// bits, most significant first, or `null` for a bit the formula does not
+    /// hold. `states` lists the state elements by name with their variable.
+    /// `compared` lists the endpoints in the order they were compared, each
+    /// with the literal of the last clause that says its bit differs, by bit
+    /// from the least significant end; a bit whose two sides are one literal
+    /// has none.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&self.map).expect("a certificate always serializes")
+    }
+
+    /// The certificate of a miter that [`Product::decide`] found
+    /// unsatisfiable, with the proof it recorded.
+    fn solved(miter: Formula<'_>, proof: Proof, endpoints: usize) -> Self {
+        let disjuncts: Vec<sat::Lit> = miter
+            .differs
+            .iter()
+            .flatten()
+            .map(|&(_, disjunct)| disjunct)
+            .collect();
+        let (basis, cnf, proof) = if disjuncts.is_empty() {
+            // No compared bit has two sides. The miter is the constant 0,
+            // and the clause that says some bit differs is that constant.
+            let mut cnf = Cnf::new();
+            let mut encoder = Encoder::new();
+            let zero = encoder.encode(&miter.aig, Lit::ZERO, &mut cnf);
+            cnf.add_clause(&[zero]);
+            let mut proof = Proof::new();
+            proof.add(&[!zero]);
+            proof.add(&[]);
+            (Basis::StructuralHashing, cnf, proof)
+        } else {
+            let mut cnf = miter.cnf;
+            // One clause for the miter, each disjunct once.
+            let mut clause = disjuncts.clone();
+            let mut seen = HashSet::new();
+            clause.retain(|lit| seen.insert(*lit));
+            cnf.add_clause(&clause);
+            (Basis::Solver, cnf, refutation(&proof))
+        };
+        let variable = |aig_lit: Lit| {
+            miter
+                .encoder
+                .lit(aig_lit)
+                .map(|lit| lit.to_dimacs() as usize)
+        };
+        let map = Map {
+            verdict: "equivalent",
+            basis,
+            endpoints,
+            variables: cnf.num_vars(),
+            clauses: cnf.clauses().len(),
+            steps: proof.steps().len(),
+            inputs: miter
+                .inputs
+                .iter()
+                .map(|(name, word)| Port {
+                    name: (*name).to_owned(),
+                    variables: word.iter().map(|&lit| variable(lit)).collect(),
+                })
+                .collect(),
+            states: miter
+                .states
+                .iter()
+                .map(|(name, lit)| Element {
+                    name: name.clone(),
+                    variable: variable(*lit),
+                })
+                .collect(),
+            compared: miter
+                .probes
+                .iter()
+                .zip(&miter.differs)
+                .map(|(probe, differs)| Compared {
+                    kind: probe.endpoint.kind,
+                    name: probe.endpoint.name.clone(),
+                    bits: probe.gold.len(),
+                    differs: differs
+                        .iter()
+                        .map(|&(bit, lit)| DifferingBit {
+                            bit,
+                            literal: lit.to_dimacs(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        Self {
+            basis,
+            endpoints,
+            cnf,
+            proof,
+            map,
         }
     }
+}
+
+/// `proof` up to and including its first empty lemma. Nothing after that
+/// lemma is read, and a solver that contradicts itself at level zero emits
+/// the empty clause again for every later query.
+fn refutation(proof: &Proof) -> Proof {
+    let mut refutation = Proof::new();
+    for step in proof.steps() {
+        match step {
+            ProofStep::Add(lemma) => {
+                refutation.add(lemma);
+                if lemma.is_empty() {
+                    break;
+                }
+            }
+            ProofStep::Delete(clause) => refutation.delete(clause),
+        }
+    }
+    refutation
+}
+
+fn text(write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
+    let mut bytes = Vec::new();
+    write(&mut bytes).expect("writing into a Vec cannot fail");
+    String::from_utf8(bytes).expect("DIMACS and DRAT are ASCII")
+}
+
+// The JSON map of a certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Map {
+    verdict: &'static str,
+    basis: Basis,
+    endpoints: usize,
+    variables: usize,
+    clauses: usize,
+    steps: usize,
+    inputs: Vec<Port>,
+    states: Vec<Element>,
+    compared: Vec<Compared>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Port {
+    name: String,
+    // Most significant bit first, as the port declares its bits.
+    variables: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Element {
+    name: String,
+    variable: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Compared {
+    kind: EndpointKind,
+    name: String,
+    bits: usize,
+    differs: Vec<DifferingBit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct DifferingBit {
+    bit: usize,
+    // Signed DIMACS: the literal of the last clause for this bit.
+    literal: i32,
 }
 
 /// The two sides of one endpoint in the shared graph, most significant bit
@@ -623,8 +999,12 @@ impl<'a> Product<'a> {
         self.aig = swept.aig;
     }
 
-    /// Queries the miter and reports what it finds.
-    fn decide(self, limits: &Limits) -> Report {
+    /// Queries the miter and reports what it finds. With `proof`, every
+    /// clause the solver learns is added to it as it is learned, each failed
+    /// query adds the lemma that its disjunct is false, and a miter with no
+    /// model ends with the empty clause. The miter is returned with the
+    /// report, as the formula it was decided on.
+    fn decide(self, limits: &Limits, mut proof: Option<&mut Proof>) -> (Report, Formula<'a>) {
         let Self {
             mut aig,
             inputs: input_words,
@@ -638,28 +1018,36 @@ impl<'a> Product<'a> {
         // needs no query.
         let mut cnf = Cnf::new();
         let mut encoder = Encoder::new();
-        let mut miter = Vec::new();
+        let mut differs = Vec::with_capacity(probes.len());
         for probe in &probes {
             let mut disjuncts = Vec::new();
-            for (&gold_lit, &gate_lit) in probe.gold.iter().zip(&probe.gate).rev() {
-                let differs = xor(&mut aig, gold_lit, gate_lit);
-                if differs != Lit::ZERO {
-                    disjuncts.push(encoder.encode(&aig, differs, &mut cnf));
+            let bits = probe.gold.iter().zip(&probe.gate).rev().enumerate();
+            for (bit, (&gold_lit, &gate_lit)) in bits {
+                let difference = xor(&mut aig, gold_lit, gate_lit);
+                if difference != Lit::ZERO {
+                    disjuncts.push((bit, encoder.encode(&aig, difference, &mut cnf)));
                 }
             }
-            miter.push(disjuncts);
+            differs.push(disjuncts);
         }
 
+        let mut record = |lemma: &[sat::Lit]| {
+            if let Some(proof) = proof.as_deref_mut() {
+                proof.add(lemma);
+            }
+        };
         let mut solver = Solver::from(&cnf);
         let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
-        for (index, disjuncts) in miter.iter().enumerate() {
-            for &disjunct in disjuncts {
+        for (index, disjuncts) in differs.iter().enumerate() {
+            for &(_, disjunct) in disjuncts {
                 if differences[index].is_some() {
                     break;
                 }
-                let SolveResult::Sat(model) = solver.solve_with_assumptions(&[disjunct]) else {
+                let SolveResult::Sat(model) = solver.solve_with_sink(&[disjunct], &mut record)
+                else {
                     // The formula only defines gates, so it implies the negation
                     // of a disjunct it cannot satisfy.
+                    record(&[!disjunct]);
                     solver.add_clause(&[!disjunct]);
                     continue;
                 };
@@ -701,31 +1089,61 @@ impl<'a> Product<'a> {
 
         let endpoints = probes.len();
         let differing = differences.iter().flatten().count();
-        if differing == 0 {
-            return Report::Equivalent { endpoints };
-        }
-        let witnesses: Vec<Witness> = probes
-            .into_iter()
-            .zip(differences)
-            .filter_map(|(probe, difference)| {
-                let difference = difference?;
-                Some(Witness {
-                    endpoint: probe.endpoint,
-                    inputs: difference.assignment.inputs.clone(),
-                    state: difference.assignment.state.clone(),
-                    gold: difference.gold,
-                    gate: difference.gate,
+        let report = if differing == 0 {
+            // Every disjunct is false, so the clause of them all is.
+            record(&[]);
+            Report::Equivalent { endpoints }
+        } else {
+            let witnesses: Vec<Witness> = probes
+                .iter()
+                .zip(differences)
+                .filter_map(|(probe, difference)| {
+                    let difference = difference?;
+                    Some(Witness {
+                        endpoint: probe.endpoint.clone(),
+                        inputs: difference.assignment.inputs.clone(),
+                        state: difference.assignment.state.clone(),
+                        gold: difference.gold,
+                        gate: difference.gate,
+                    })
                 })
-            })
-            .take(limits.witnesses)
-            .collect();
-        Report::NonEquivalent {
-            endpoints,
-            differing,
-            truncated: differing > witnesses.len(),
-            witnesses,
-        }
+                .take(limits.witnesses)
+                .collect();
+            Report::NonEquivalent {
+                endpoints,
+                differing,
+                truncated: differing > witnesses.len(),
+                witnesses,
+            }
+        };
+        (
+            report,
+            Formula {
+                aig,
+                cnf,
+                encoder,
+                differs,
+                inputs: input_words,
+                states: state_words,
+                probes,
+            },
+        )
     }
+}
+
+/// The miter of a product as one formula: the graph it was built from, the
+/// clauses that define its gates, and the literal of every compared bit that
+/// has two sides, least significant bit first within each endpoint.
+#[derive(Debug)]
+struct Formula<'a> {
+    aig: Aig,
+    cnf: Cnf,
+    encoder: Encoder,
+    // Per endpoint, the bit and the literal that is true when it differs.
+    differs: Vec<Vec<(usize, sat::Lit)>>,
+    inputs: Vec<(&'a str, Vec<Lit>)>,
+    states: Vec<(String, Lit)>,
+    probes: Vec<Probe>,
 }
 
 fn xor(aig: &mut Aig, lhs: Lit, rhs: Lit) -> Lit {
@@ -1730,5 +2148,116 @@ mod tests {
             product.aig.nodes()[gold[0].node_id()],
             Node::And(..)
         ));
+    }
+
+    #[test]
+    fn a_merge_forced_on_the_sweep_hides_a_difference_from_the_checker_and_not_from_a_certificate()
+    {
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold =
+            Design::parse("module m (input a, input b, output y); assign y = a & b; endmodule")
+                .unwrap();
+        let gate =
+            Design::parse("module m (input a, input b, output y); assign y = a | b; endmodule")
+                .unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &cells,
+            top: None,
+        };
+        let (limits, options) = (Limits::default(), Options::default());
+        let differs =
+            |report: &Report| matches!(report, Report::NonEquivalent { differing: 1, .. });
+
+        // The outputs differ, and the checker and the certifying call both
+        // say so.
+        assert!(differs(&check(&side(&gold), &side(&gate), &limits)));
+        assert!(differs(
+            &certify(&side(&gold), &side(&gate), &options).unwrap_err()
+        ));
+
+        // One wrong merge. The gate side is the complement of an AND, the
+        // gold side an AND: the first is merged, complemented, into the
+        // second, so that both sides of the output become one literal.
+        let product = product(&gold, &cells, &gate, &cells);
+        let [Probe {
+            gold: gold_side,
+            gate: gate_side,
+            ..
+        }] = &product.probes[..]
+        else {
+            panic!("the pair has one endpoint");
+        };
+        sweep::force_merge(!gate_side[0], !gold_side[0]);
+
+        // The sweep folds the output's XOR to the constant 0, and the word of
+        // the checker is now that the pair is equivalent.
+        assert_eq!(
+            check(&side(&gold), &side(&gate), &limits),
+            Report::Equivalent { endpoints: 1 }
+        );
+        // The certificate is built on the graph before the sweep. It finds
+        // the difference, so the call gives no certificate and no verdict of
+        // that kind.
+        let outcome = certify(&side(&gold), &side(&gate), &options);
+        sweep::release_merges();
+        let Err(report) = outcome else {
+            panic!("a forced merge gave a certificate for a difference");
+        };
+        assert!(differs(&report), "{report:?}");
+    }
+
+    #[test]
+    fn a_certificate_the_checker_rejects_is_an_error_and_not_a_verdict() {
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(
+            "module m (input a, input b, input c, output y); assign y = (a & b) | (a & c); endmodule",
+        )
+        .unwrap();
+        let gate = Design::parse(
+            "module m (input a, input b, input c, output y); assign y = a & (b | c); endmodule",
+        )
+        .unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &cells,
+            top: None,
+        };
+        let limits = Limits::default();
+        let certificate = certify(&side(&gold), &side(&gate), &Options::default()).unwrap();
+        assert_eq!(rup::check(&certificate.cnf, &certificate.proof), Ok(()));
+
+        // The refutation with every lemma dropped claims its contradiction
+        // without deriving it.
+        let mut broken = certificate.clone();
+        broken.proof = Proof::new();
+        broken.proof.add(&[]);
+        let report = checked(broken.clone(), &limits).unwrap_err();
+        assert_eq!(
+            report,
+            Report::Unknown {
+                total: 1,
+                truncated: false,
+                diagnostics: vec![Diagnostic {
+                    kind: DiagnosticKind::CertificateRejected,
+                    side: None,
+                    name: String::new(),
+                    detail: "the proof checker rejected the certificate: proof step 0: lemma lacks the RUP property"
+                        .to_owned(),
+                }],
+            }
+        );
+        // The report cuts that diagnostic at the limit like any other.
+        let Report::Unknown { truncated, .. } = checked(
+            broken,
+            &Limits {
+                diagnostics: 0,
+                ..limits
+            },
+        )
+        .unwrap_err() else {
+            panic!("a rejected certificate gives no verdict");
+        };
+        assert!(truncated);
     }
 }
