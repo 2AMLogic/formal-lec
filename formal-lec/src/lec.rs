@@ -305,8 +305,8 @@ pub enum DiagnosticKind {
     /// A `latch` group of a cell instance. `name` is the state element.
     /// Only [`crate::seq`] reports it.
     Latch,
-    /// A flip-flop whose clock is not a primary input, or not a clock pin
-    /// alone: gated, inverted by a cell, divided or tied to a constant.
+    /// A flip-flop whose clock is not a primary input, directly or through
+    /// inverters: gated, divided or tied to a constant.
     /// `name` is the state element. Only [`crate::seq`] reports it.
     GatedClock,
     /// Flip-flops clocked by different ports or on different edges. `name` is

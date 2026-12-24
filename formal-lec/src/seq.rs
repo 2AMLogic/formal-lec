@@ -90,7 +90,7 @@
 //! depth. [`Report::NonEquivalent`] carries a witness that replays on both
 //! netlists: the inputs of every cycle from the first, the free initial value
 //! of each register that has one on either side, and the first cycle and, in
-//! port order, the first output that can differ in it. The witness lists at
+//! the reference netlist's port order, the first output that can differ in it. The witness lists at
 //! most [`Limits::cycles`] cycles, from the first, and says when it was cut.
 //! [`Report::Unknown`] carries diagnostics, in the shape of [`crate::lec`],
 //! and no verdict.
@@ -215,7 +215,8 @@ pub enum Report {
     NonEquivalent {
         /// The first cycle in which an output differs.
         cycle: usize,
-        /// The first output, in port order, that differs in that cycle.
+        /// The first output, in the reference netlist's port order, that
+        /// differs in that cycle.
         output: String,
         /// The value of that output in the reference netlist.
         gold: String,
@@ -297,7 +298,9 @@ struct Register {
     /// Its state element, as an index into the state elements of the side.
     state: usize,
     /// Its name: the instance, or `instance.symbol` when the cell holds
-    /// several groups.
+    /// several groups. No two share one: the reader rejects a repeated
+    /// instance name and an escaped identifier, so no instance is named
+    /// with a `.`.
     name: String,
     /// Its value in cycle 0.
     initial: Initial,
@@ -335,7 +338,7 @@ struct System<'a> {
 struct Cycle {
     /// The flip-flop expressions of each register, in register order.
     controls: Vec<Controls>,
-    /// The output ports in port order.
+    /// The output ports asked for, in the order they were asked for.
     outputs: Vec<Vec<Lit>>,
     /// The value each register takes at the active edge.
     next: Vec<Lit>,
@@ -345,7 +348,8 @@ struct Cycle {
 struct Frame {
     /// The input ports, in port order, and their bits.
     inputs: Vec<Vec<Lit>>,
-    /// Per side: the outputs in port order, and the next value of each
+    /// Per side: the outputs in the order of the matched pairs, so that one
+    /// index names the same port on both sides, and the next value of each
     /// register.
     outputs: Vec<Vec<Vec<Lit>>>,
     next: Vec<Vec<Lit>>,
@@ -592,7 +596,7 @@ impl<'a> Product<'a> {
         let Product {
             aig,
             inputs,
-            outputs: _,
+            outputs,
             reset,
             systems,
             initial,
@@ -649,8 +653,10 @@ impl<'a> Product<'a> {
                     .collect(),
             };
             system.lowering.state_lits.clone_from(&raw);
-            let Cycle { outputs, next, .. } = system.lower_cycle(aig, diagnostics);
-            frame.outputs[side] = outputs;
+            let matched: Vec<&Net> = nets(outputs, side).collect();
+            let cycle = system.lower_cycle(aig, diagnostics, &matched);
+            let next = cycle.next;
+            frame.outputs[side] = cycle.outputs;
             frame.next[side] = next;
         }
         frames.push(frame);
@@ -673,6 +679,7 @@ impl<'a> Product<'a> {
                     .iter()
                     .zip(&frame.outputs[1])
                     .map(|(gold, gate)| {
+                        debug_assert_eq!(gold.len(), gate.len(), "matched ports are as wide");
                         gold.iter()
                             .zip(gate)
                             .fold(Lit::ZERO, |any, (&gold, &gate)| {
@@ -687,7 +694,7 @@ impl<'a> Product<'a> {
                 let any = formula.push(aig, any);
                 match formula.solve(&[any]) {
                     SolveResult::Sat(model) => {
-                        // The first output, in port order, that can differ in
+                        // The first output, in the gold netlist's port order, that can differ in
                         // the first cycle in which any does. A single output
                         // is the one that did.
                         let found = (differs.len() == 1).then_some((0, model)).or_else(|| {
@@ -788,7 +795,22 @@ impl<'a> System<'a> {
     /// Lowers one cycle. The lowering must have been restarted on the inputs
     /// of the cycle, with the value each register holds at its start as its
     /// state literal, as [`Lowering::restart`] and `state_lits` give them.
-    fn lower_cycle(&mut self, aig: &mut Aig, diagnostics: &mut Vec<Diagnostic>) -> Cycle {
+    /// `outputs` names the output ports of this side to lower, and their
+    /// order.
+    fn lower_cycle(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        outputs: &[&Net],
+    ) -> Cycle {
+        // `raw`, `controls` and `next` are indexed by register, `state_lits`
+        // by state element. The two agree: only a latch is no register, and
+        // it fails the analysis.
+        debug_assert!(self
+            .registers
+            .iter()
+            .enumerate()
+            .all(|(index, register)| register.state == index));
         let raw: Vec<Lit> = self.lowering.state_lits.clone();
         // A control that reads another register reads the value it shows in
         // this cycle, controls applied: so each controlled register is
@@ -815,10 +837,8 @@ impl<'a> System<'a> {
             };
         }
         self.order = order;
-        let outputs = self
-            .lowering
-            .module
-            .outputs()
+        let outputs = outputs
+            .iter()
             .map(|net| self.lowering.lower_net(aig, diagnostics, net))
             .collect();
         let next = raw
@@ -986,7 +1006,8 @@ impl<'a> System<'a> {
         // what the reset sets and which functions read the clock port.
         system.lowering.state_lits.clone_from(&state_ph);
         system.port_placeholders = placeholders(&mut system.lowering, aig);
-        let cycle = system.lower_cycle(aig, diagnostics);
+        let ports: Vec<&Net> = system.lowering.module.outputs().collect();
+        let cycle = system.lower_cycle(aig, diagnostics, &ports);
         let mut scratch = Formula::default();
         let asserted = reset.map(|(net, polarity)| {
             let bit = net.bits().next().expect("a reset port is one bit");
@@ -1026,10 +1047,8 @@ impl<'a> System<'a> {
                 }
             }
         }
-        system.roots = system
-            .lowering
-            .module
-            .outputs()
+        system.roots = ports
+            .iter()
             .map(|net| net.name().to_owned())
             .zip(cycle.outputs.iter().cloned())
             .chain(

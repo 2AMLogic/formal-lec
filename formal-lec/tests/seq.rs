@@ -187,6 +187,19 @@ impl Case {
         self.check("rst_n", false, 1, depth)
     }
 
+    /// The report without a reset.
+    fn without_reset(&self, depth: usize) -> Report {
+        let (gold, gate) = self.netlists();
+        check(
+            &gold,
+            &gate,
+            &Options {
+                depth,
+                ..Options::default()
+            },
+        )
+    }
+
     /// The combinational report.
     fn combinational(&self) -> CombinationalReport {
         let (gold, gate) = self.netlists();
@@ -1173,4 +1186,63 @@ fn gives_the_same_report_every_time() {
         assert_eq!(unknown.unknown("rst_n", false, 1), diagnostics);
     }
     assert!(once.starts_with(r#"{"verdict":"non_equivalent","cycle":3,"output":"count","gold":"4'b0010","gate":"4'b0110","initial_gold":{},"initial_gate":{},"cycles":["#));
+}
+
+#[test]
+fn compares_outputs_by_name_whatever_order_the_ports_are_declared_in() {
+    let gold = "module m (input a, input b, output x, output [1:0] w);
+        assign x = a;
+        assign w[1] = a;
+        assign w[0] = b;
+    endmodule";
+    let same = "module m (input b, input a, output [1:0] w, output x);
+        assign x = a;
+        assign w[1] = a;
+        assign w[0] = b;
+    endmodule";
+    let case = Case::gold_cells(gold, same);
+    assert_eq!(
+        case.without_reset(2),
+        Report::BoundedEquivalent { depth: 2 }
+    );
+
+    // Only `x` differs, and it is declared last on the gate side.
+    let other = "module m (input b, input a, output [1:0] w, output x);
+        assign x = b;
+        assign w[1] = a;
+        assign w[0] = b;
+    endmodule";
+    let case = Case::gold_cells(gold, other);
+    let report = case.without_reset(2);
+    let Report::NonEquivalent {
+        cycle: 0,
+        ref output,
+        ref gold,
+        ref gate,
+        ref cycles,
+        ..
+    } = report
+    else {
+        panic!("{report:?} is not a witness");
+    };
+    assert_eq!(output, "x", "{report:?}");
+    assert_eq!(*gold, cycles[0]["a"], "{report:?}");
+    assert_eq!(*gate, cycles[0]["b"], "{report:?}");
+    assert_ne!(gold, gate);
+
+    // The outputs are exchanged behind the same names in the opposite order.
+    let gold = "module m (input a, input b, output x, output y);
+        assign x = a;
+        assign y = b;
+    endmodule";
+    let exchanged = "module m (input a, input b, output y, output x);
+        assign y = a;
+        assign x = b;
+    endmodule";
+    let case = Case::gold_cells(gold, exchanged);
+    let report = case.without_reset(2);
+    assert!(
+        matches!(&report, Report::NonEquivalent { cycle: 0, output, .. } if output == "x"),
+        "{report:?}"
+    );
 }
