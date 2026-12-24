@@ -92,6 +92,82 @@ Run the ABC corpus check with both executables installed:
 `ABC_BIN` and `YOSYS_BIN` select executables that are not on `PATH`. Without
 the tools the live check prints `skipping: ...` and passes.
 
+## The checker against Yosys, ABC and seeded faults
+
+`tests/lec.rs` turns the oracles on the checker itself, `formal_lec::lec`.
+Its corpus is the seven mapped pairs of `formal-lec/fixtures/lec/`, each a
+netlist pair with its Liberty libraries, plus seeded faults in the netlist
+under test of every pair. The library code is in `src/lec.rs` (the check
+and its report), `src/mapped.rs` (the pairs), `src/mutant.rs` (the faults),
+`src/evaluate.rs` (an evaluator that reads the parsed netlist and library
+directly, with no graph and no solver) and `src/oracle/mapped.rs` (the
+Yosys and ABC entry points for mapped netlists).
+
+For every pair the check runs the checker, then Yosys on the same input:
+
+- **Proof.** `read_liberty`, `read_verilog`, `hierarchy -top`, `flatten`
+  for each side; then `equiv_make`, `async2sync`, `equiv_simple`,
+  `equiv_induct -seq 4` and `equiv_status`. Every `$equiv` cell proven is an
+  explicit proof.
+- **Witness.** For a combinational pair the proof leaves unproven:
+  `miter -equiv -flatten` and `sat -set-def-inputs -prove trigger 0`. A
+  model counts only after the evaluator finds differing outputs under it;
+  no model is a proof of the whole miter. This is how `rotator` is proved,
+  whose `r1` and `r2` nets share names across the sides. A sequential pair
+  is not searched: the miter holds the state of each side apart, so a model
+  may rest on two states that differ, which the checker never compares.
+- **Replay.** When the checker reports a difference, its first witness is
+  replayed by the evaluator, then read by `eval` on each side with the
+  primary inputs and the state pins set and the wires of the endpoint
+  shown (`techmap` first, so that continuous assignments evaluate). Both
+  sides must read the values the checker reports. For a sequential pair
+  that Yosys leaves unproven, this reading is what makes the oracle's
+  verdict decisive: `counter_bug` is refuted this way.
+- **`cec`.** Combinational pairs are also converted with `read_liberty`
+  and `synth -noabc` to BLIF and compared by ABC `cec`. An `Input pattern:`
+  line of a mapped pair may leave out the bits that do not feed the failing
+  output; those are set to 0 and the evaluator decides whether the
+  assignment is a witness.
+
+Each comparison is classed `agree`, `disagree`, `scope_difference`,
+`oracle_inconclusive`, `checker_unknown` or `tool_failure`. A *scope
+difference* is a difference the checker reports from any state, which
+`eval` confirms under the same assignment, in a pair that `equiv_induct`
+proves equivalent: the checker compares each expression of a state element
+on its own, where a clear that masks a next state, or a state no history
+reaches, does not contradict the induction. It is documented, not a
+defect. A mutant that ties two drivers or closes a loop is `checker_unknown`
+and runs no oracle.
+
+**Faults.** For seed `s` and pair `p`, `mutate(p.gate, cells, s)` changes
+one instance of the netlist under test: it replaces the cell by another
+cell of the same library with the same pins (`cell_type`), or exchanges the
+nets on two input pins of the instance (`connection_swap`). The same seed
+always gives the same mutant. A swap on a commutative cell is equivalent to
+the original, and those mutants are counted.
+
+The report is deterministic JSON: each entry names the fixture, the seed
+and the mutation of a mutant, the checker's report, the Yosys outcome with
+its version, the `eval` reading, the ABC outcome, the class and its reason;
+`mutants` counts every class. The check passes when every pair agrees and
+no mutant disagrees or fails a tool, and fails when the oracle is
+inconclusive on every mutant. A stub checker that reports the wrong verdict
+for one pair fails the check, and the failure names the pair.
+
+Run the live checks with the tools installed:
+
+    cargo test -p formal-lec-harness --test lec -- --nocapture
+
+Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
+and `yosys-abc` UC Berkeley ABC 1.01 (compiled Nov 23 2026 06:52:42), on
+the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset): the seven
+pairs agree (four by `equiv_*`, `rotator` by `sat`, `counter_bug` by the
+`eval` replay), and 112 mutants, 16 per pair, all agree with 30 equivalent
+to their original; that test takes about 19 seconds and the whole file 21.
+The ABC comparison of the five combinational pairs agrees with the checker
+on each. Without the tools the live tests print `skipping: ...` and pass;
+the stand-in `yosys` of the test file covers every outcome and class.
+
 ## SAT solver and DRAT checker oracles
 
 `tests/sat_oracle.rs` turns the same differential check on the checker's own
