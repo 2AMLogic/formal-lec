@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T10:02:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T15:00:50Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,19 +18,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#62**: Prove sequential equivalence by k-induction
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof
+- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(held)*
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#62**: Prove sequential equivalence by k-induction
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,9 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#59**: Check formal_lec::lec against Yosys and ABC on mapped netlists and seeded faults
-- **#60**: Return a checked DRAT certificate with every Equivalent verdict
-- **#61**: Unroll two designs from reset and search for a sequential difference
+_None._
 
 ## PRs Awaiting Review
 
@@ -62,14 +60,13 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#59**: Check formal_lec::lec against Yosys and ABC on mapped netlists and seeded faults *(curated)*
-- **#60**: Return a checked DRAT certificate with every Equivalent verdict *(curated)*
-- **#61**: Unroll two designs from reset and search for a sequential difference *(curated)*
-- **#62**: Prove sequential equivalence by k-induction *(curated)* *(held)*
+- **#62**: Prove sequential equivalence by k-induction *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(hermit)*
+- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(hermit)* *(held)*
+- **#67**: Remove the unused AIG fanout index and Aig::fanouts *(hermit)* *(held)*
+- **#73**: Define OR and XOR once on Aig instead of copying them per module *(hermit)*
 
 ## Epics
 
@@ -80,14 +77,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 0 |
+| Very important | 1 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 4 |
-| Architect / Hermit proposals | 1 |
+| Curated | 1 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

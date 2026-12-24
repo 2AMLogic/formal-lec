@@ -10,6 +10,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #72**: Remove the unused revised_liberty and top_module options from the workbench request
+- **PR #71**: Remove the unused per-fixture report module from the harness
+- **PR #69**: Return a checked DRAT certificate with an Equivalent verdict
+- **PR #65**: feat: unroll two netlists from reset for a sequential difference
+- **PR #66**: Check formal_lec::lec against Yosys and ABC on mapped netlists and seeded faults
+- **Issue #68** (closed): Remove the unused revised_liberty and top_module options from the workbench request
+- **Issue #70** (closed): Remove the unused per-fixture report module from the harness
+- **Issue #60** (closed): Return a checked DRAT certificate with every Equivalent verdict
+- **Issue #61** (closed): Unroll two designs from reset and search for a sequential difference
+- **Issue #59** (closed): Check formal_lec::lec against Yosys and ABC on mapped netlists and seeded faults
+
 ### 2026-12-23
 
 - **PR #31**: docs: write the roadmap
