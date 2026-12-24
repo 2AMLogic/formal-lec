@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #31**: docs: write the roadmap
+- **Issue #3** (closed): Add combinational LEC miter builder for structural Verilog and Liberty cell Boolean functions with JSON counterexamples
+
 ### 2026-12-22
 
 - **PR #57**: feat: sweep the miter with SAT-proved merges before endpoint queries
