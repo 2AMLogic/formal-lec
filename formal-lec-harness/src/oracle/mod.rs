@@ -15,6 +15,9 @@
 //! [`YosysOracle::check_mapped`] and [`AbcOracle::check_mapped`] compare
 //! mapped netlists with their Liberty libraries, as the checker reads them,
 //! and take the replay of a witness as a parameter ([`mapped`]).
+//!
+//! The sequence oracle applies it to the bounded sequential checker: Yosys
+//! proves or refutes the same bounded claim on the same pair of netlists.
 
 mod abc;
 mod mapped;
@@ -30,6 +33,7 @@ pub use sat::{
     Case, DratLimits, DratOracle, DratOutcome, DratReport, Reference, SatLimits, SatOracle,
     SatOutcome, SatReport, SatVerdict,
 };
+pub use yosys::{parse_sequence_outcome, parse_version, sequence_script, SequenceOutcome};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

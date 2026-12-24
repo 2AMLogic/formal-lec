@@ -13,7 +13,7 @@ that replays, and every module is tested on cases with known exact answers and
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
-Status as of 2026-12-24, `main` @ `1c97e58`. This file orders the work. It is
+Status as of 2026-12-24, `main` @ `b24e357`. This file orders the work. It is
 not the evidence: what has landed is in the code, its tests and
 [`WORK_LOG.md`](WORK_LOG.md); the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md). [`WORK_PLAN.md`](WORK_PLAN.md) is a
@@ -77,26 +77,81 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   equality from any state; a sequential difference that `eval` confirms and
   `equiv_induct` proves away is a documented class, not a comparison.
 
-Plan steps 4 and 5, sequential LEC and the SVA checker: not started, and no
-issue exists for either.
+Plan step 4, sequential LEC: the bounded half has landed (#61).
+
+- [`formal-lec/src/seq.rs`](formal-lec/src/seq.rs): each netlist lowered to a
+  transition system, with inputs and outputs matched by name and registers
+  not matched at all; bounded model checking from reset on one incremental
+  solver; verdicts `BoundedEquivalent { depth }`, `NonEquivalent` with a
+  witness that replays, and `Unknown` with diagnostics.
+- The scope of the slice is the section below. Unbounded proof by
+  `k`-induction is the open issue #62; latches, clock gating, retiming and
+  more than one clock are outside it.
+
+Plan step 5, the SVA checker: not started, and no issue exists for it.
+
+## Sequential LEC scope
+
+Step 4 is "Latch/flip-flop state-correspondence unrolling, reset
+initialization, and invariant induction across retimed or clock-gated
+pipelines", by `k`-induction and bounded model checking. It is built in two
+halves.
+
+**Bounded model checking from reset** (#61, landed as `formal_lec::seq`).
+
+- **What is compared.** The primary outputs of the two netlists in every
+  cycle from the first, up to a depth the caller gives. Inputs and outputs
+  are matched by name and width; registers are not matched, so two designs
+  with different registers can be compared.
+- **Cycles.** Cycles are numbered from 0. Cycle numbers and the depth count
+  the cycles in which the reset is held, and a difference is reported at the
+  first cycle in which an output differs.
+- **Reset.** The caller names a one-bit reset input, its active level and
+  the number of cycles it is held. A register whose `clear` or `preset` the
+  reset makes active starts at the value that control gives it. Every other
+  register starts free, separately on the two sides, so a design with such
+  a register that reaches an output differs from a copy of itself.
+- **Flip-flops.** An asynchronous `clear` or `preset` acts on the value a
+  register shows in the cycle in which it is active, for everything that
+  reads it, as `async2sync` models it in Yosys. A register whose `clear` and
+  `preset` can be active together is a diagnostic, since its value is then
+  undefined.
+- **Supported designs.** One clock port, one active edge, no latches, and a
+  clock port that nothing reads as data. A latch, a gated clock, two clocks
+  or edges, a clock read as data, and a reset port that is missing or wider
+  than one bit are each a diagnostic; none is guessed at.
+- **Verdicts.** `BoundedEquivalent { depth }` is not `Equivalent`, and its
+  JSON says so. `NonEquivalent` carries the inputs of every cycle, the free
+  initial values and the first cycle and output that differ, cut at a stated
+  limit.
+- **Oracle.** `formal-lec-harness/tests/sequence_oracle.rs` compares the
+  verdicts with Yosys (`miter -equiv`, `async2sync`, `sat -seq`) on every
+  fixture pair at every depth, and skips when Yosys is absent.
+
+**Unbounded proof by `k`-induction** (#62, open). It is to prove the
+equivalence that the bounded half can only search for, and to extend the
+scope to retimed and clock-gated pipelines. Latches and more than one clock
+are outside both halves until an issue says otherwise.
 
 ## Now
 
-No issue for a plan step is open.
+#62, unbounded proof by `k`-induction, is the next issue of a plan step. It
+is blocked by #61 until that merges.
 
 ## Next
 
-Plan steps 4 and 5, described below. Neither can be built until it has an issue
-and a scope; see open question 1.
+Plan steps 4 and 5, described below. Step 4 continues with #62; step 5
+cannot be built until it has an issue and a scope; see open question 1.
 
 ## Later
 
-In the order [`README.md` §The plan](README.md#the-plan) gives them. Neither
-has an issue or a written scope beyond the README sentence quoted here.
+In the order [`README.md` §The plan](README.md#the-plan) gives them.
 
-- **Sequential LEC (step 4).** "Latch/flip-flop state-correspondence unrolling,
-  reset initialization, and invariant induction across retimed or clock-gated
-  pipelines", by `k`-induction and bounded model checking.
+- **Sequential LEC (step 4), after #62.** "Latch/flip-flop state-correspondence
+  unrolling, reset initialization, and invariant induction across retimed or
+  clock-gated pipelines", by `k`-induction and bounded model checking. The
+  scope of what has landed and of #62 is written above; latches, retiming and
+  clock gating have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5).** Concurrent
   `assert property` / `assume property` sequence compilation (`|->`, `|=>`,
   `##N`, `$past`, `$rose`, `$fell`), producing VCD counterexample traces
@@ -104,8 +159,9 @@ has an issue or a written scope beyond the README sentence quoted here.
 
 ## Blocked and waiting
 
-- **Steps 4 and 5** wait on a scope being written; see the open questions.
-  Step 3, which precedes them in the README's ordering, has landed.
+- **Step 5** waits on a scope being written; see the open questions. The
+  scope of step 4 is written above, and #62 waits on #61. Step 3, which
+  precedes both in the README's ordering, has landed.
 
 ## Not planned
 
@@ -129,14 +185,17 @@ Only what the repository already rules out.
   with `iapyx`, `chronos`, `wavequery` and `klayout-tools`
   ([`CLAUDE.md`](CLAUDE.md)).
 - **Within the current slices:** Liberty timing, power and other non-functional
-  groups are skipped rather than modelled (#10), and the structural Verilog
-  reader rejects behavioural constructs (#9).
+  groups are skipped rather than modelled (#10), the structural Verilog
+  reader rejects behavioural constructs (#9), and the sequential checker
+  stops at the scope above rather than guessing at a latch, a gated clock or
+  a second clock (#61).
 
 ## Open direction questions
 
-1. Sequential LEC and the SVA checker (plan steps 4 and 5) have no issue and
-   no scope beyond one README sentence each. Should they be decomposed into
-   issues now, and in what order?
+1. The SVA checker (plan step 5) has no issue and no scope beyond one README
+   sentence. Sequential LEC (step 4) has been decomposed into #61, the
+   bounded half, and #62, the unbounded half; should the SVA checker be
+   decomposed the same way, and before or after #62?
 2. The README says the engine covers RTL as well as gate-level netlists, while
    the Verilog front end is structural (#9 rejects behavioural constructs). Is
    behavioural RTL ingestion in scope for this repository, and if so at which

@@ -5,9 +5,13 @@
 //! `miter -equiv -flatten` joins them into one module whose `trigger` output
 //! goes high when an output differs, and `sat` searches it for a concrete
 //! input assignment. The miter names every input of the designs `in_<name>`;
-//! [`miter_inputs`] takes that prefix off again. The readers accept only the
-//! summary lines those passes print; anything else is left unparsed, so an
-//! unrecognized log can never be mistaken for a proof.
+//! [`miter_inputs`] takes that prefix off again. [`sequence_script`] makes
+//! the same miter over two designs read with their Liberty libraries, with an
+//! assertion on the trigger that `sat -seq` proves cycle by cycle from a
+//! reset: a black-box second opinion on the bounded sequential checker of
+//! the library. The readers accept only the summary lines those passes
+//! print; anything else is left unparsed, so an unrecognized log can never
+//! be mistaken for a proof.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -249,6 +253,88 @@ pub fn miter_inputs(model: &BTreeMap<String, String>) -> Result<BTreeMap<&str, &
                 .ok_or(signal.as_str())
         })
         .collect()
+}
+
+/// What the `sat` pass concluded about a sequence of cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceOutcome {
+    /// No input sequence makes an output of the two designs differ within
+    /// the sequence.
+    NoDifference,
+    /// Some input sequence does.
+    Difference,
+}
+
+/// The script that compares the outputs of two designs over a sequence of
+/// `steps` cycles by bounded model checking, as a black-box second opinion
+/// on a bounded check of this crate.
+///
+/// Each design is read with its own library, `gold.lib` with `gold.v` and
+/// `gate.lib` with `gate.v`, and both are flattened and passed through
+/// `async2sync`, so that an asynchronous clear or preset acts on the value
+/// a register shows in the cycle in which it is active. `miter -equiv
+/// -flatten -make_assert` then asserts that the outputs of the two agree,
+/// and `sat -seq` proves the assertion in every one of the `steps` cycles.
+/// The designs are renamed `gold` and `gate`, so they may share a name.
+///
+/// `reset` names a one-bit input of the designs, the level that asserts it
+/// and for how many cycles from the first it is held. Like the bounded
+/// check, the script leaves every register without a value to start from
+/// free, on each design separately, so a pair that needs a reset differs
+/// in the first cycle without one.
+pub fn sequence_script(
+    gold: &str,
+    gate: &str,
+    steps: usize,
+    reset: Option<(&str, bool, usize)>,
+) -> Result<String, ScriptError> {
+    plain_identifier(gold)?;
+    plain_identifier(gate)?;
+    let mut script = format!(
+        "read_liberty gold.lib\n\
+         read_verilog gold.v\n\
+         hierarchy -top {gold}\n\
+         flatten\n\
+         async2sync\n\
+         design -stash gold_side\n\
+         read_liberty gate.lib\n\
+         read_verilog gate.v\n\
+         hierarchy -top {gate}\n\
+         flatten\n\
+         async2sync\n\
+         design -stash gate_side\n\
+         design -copy-from gold_side -as gold {gold}\n\
+         design -copy-from gate_side -as gate {gate}\n\
+         miter -equiv -flatten -make_assert gold gate m\n\
+         sat -seq {steps}"
+    );
+    if let Some((input, active_high, cycles)) = reset {
+        plain_identifier(input)?;
+        for step in 1..=cycles {
+            script.push_str(&format!(
+                " -set-at {step} {MITER_INPUT_PREFIX}{input} {}",
+                u8::from(active_high)
+            ));
+        }
+    }
+    script.push_str(" -prove-asserts m\n");
+    Ok(script)
+}
+
+/// Read the last `sat` result in `log`. Only the two summary lines the pass
+/// prints for a proof are recognized, so an aborted or unrecognized log is
+/// never mistaken for an answer.
+pub fn parse_sequence_outcome(log: &str) -> Option<SequenceOutcome> {
+    let tail = &log[log.rfind("Executing SAT pass")?..];
+    let line = tail
+        .lines()
+        .rev()
+        .find(|line| line.contains("SAT proof finished - "))?;
+    match line.split("SAT proof finished - ").nth(1)?.trim() {
+        "no model found: SUCCESS!" => Some(SequenceOutcome::NoDifference),
+        "model found: FAIL!" => Some(SequenceOutcome::Difference),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -531,5 +617,56 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
             );
         }
         assert!(prove_script("$_u1", "$_u2", 1).is_ok());
+    }
+
+    const PROVED: &str = "12. Executing SAT pass (solving SAT problems in the circuit).\nSolving problem with 585 variables and 1505 clauses..\nSAT proof finished - no model found: SUCCESS!\n";
+    const REFUTED: &str = "12. Executing SAT pass (solving SAT problems in the circuit).\nSolving problem with 901 variables and 2335 clauses..\nSAT proof finished - model found: FAIL!\n\n  Signal Name             Dec       Hex           Bin\n";
+
+    #[test]
+    fn the_sequence_script_reads_each_side_with_its_library_and_proves_every_cycle() {
+        let script = sequence_script("counter", "counter", 21, Some(("rst_n", false, 1))).unwrap();
+        assert_eq!(
+            script,
+            "read_liberty gold.lib\nread_verilog gold.v\nhierarchy -top counter\nflatten\n\
+             async2sync\ndesign -stash gold_side\nread_liberty gate.lib\nread_verilog gate.v\n\
+             hierarchy -top counter\nflatten\nasync2sync\ndesign -stash gate_side\n\
+             design -copy-from gold_side -as gold counter\n\
+             design -copy-from gate_side -as gate counter\n\
+             miter -equiv -flatten -make_assert gold gate m\n\
+             sat -seq 21 -set-at 1 in_rst_n 0 -prove-asserts m\n"
+        );
+        let script = sequence_script("a", "b", 1, Some(("rst", true, 2))).unwrap();
+        assert!(
+            script.ends_with("sat -seq 1 -set-at 1 in_rst 1 -set-at 2 in_rst 1 -prove-asserts m\n")
+        );
+        let script = sequence_script("a", "b", 4, None).unwrap();
+        assert!(script.ends_with("sat -seq 4 -prove-asserts m\n"));
+        assert!(sequence_script("a", "not a name", 4, None).is_err());
+        assert!(sequence_script("a", "b", 4, Some(("in rst", true, 1))).is_err());
+    }
+
+    #[test]
+    fn the_sequence_outcome_is_read_from_the_last_sat_proof_line() {
+        assert_eq!(
+            parse_sequence_outcome(PROVED),
+            Some(SequenceOutcome::NoDifference)
+        );
+        assert_eq!(
+            parse_sequence_outcome(REFUTED),
+            Some(SequenceOutcome::Difference)
+        );
+        assert_eq!(
+            parse_sequence_outcome(&format!("{REFUTED}{PROVED}")),
+            Some(SequenceOutcome::NoDifference)
+        );
+        assert_eq!(
+            parse_sequence_outcome("SAT proof finished - no model found: SUCCESS!\n"),
+            None
+        );
+        assert_eq!(
+            parse_sequence_outcome(&PROVED.replace("no model found: SUCCESS!", "timeout")),
+            None
+        );
+        assert_eq!(parse_sequence_outcome("WARNING: no sat pass ran\n"), None);
     }
 }

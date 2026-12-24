@@ -45,6 +45,25 @@ show nothing else but the miter's `trigger` output. The assignment is then
 replayed through the Rust models before it counts. Without Yosys those tests
 skip.
 
+### Sequence oracle
+
+With Yosys installed, `tests/sequence_oracle.rs` also checks the bounded
+sequential checker (`formal_lec::seq`) of the library against Yosys. For
+every pair of the library's fixtures, each side is read with its own Liberty
+library, flattened and passed through `async2sync`; `miter -equiv -flatten
+-make_assert` then asserts that the outputs of the two agree, and `sat -seq`
+proves the assertion cycle by cycle from one cycle of reset. The checker's
+depth `d` is the oracle's `d + 1` cycles: the oracle finds no difference
+over `d + 1` cycles exactly when the checker reports `bounded_equivalent`
+at depth `d`, and finds one over `N + 1` cycles but not over `N` exactly
+when the checker reports a difference at cycle `N`. A pair that needs its
+reset must differ in the first cycle for both without the reset. Run it with:
+
+    cargo test -p formal-lec-harness --test sequence_oracle -- --nocapture
+
+The version line Yosys printed is shown with `--nocapture`. Without Yosys
+the live checks print `skipping: ...` and pass.
+
 Each `OracleReport` carries the version line Yosys printed in `version`, cut
 to 200 bytes. The line is read from the first 8 KiB of a process's stdout,
 where Yosys prints it under its banner, and failing that from the last 1 MiB.

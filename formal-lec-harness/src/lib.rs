@@ -15,7 +15,8 @@
 //! - [`check`] classifies a pair, replays witnesses and checks the vectors;
 //! - [`oracle`] runs Yosys, ABC on networks Yosys converts, and a SAT solver
 //!   and a DRAT checker on the crate's own CNF formulas and proofs, as
-//!   black-box subprocesses;
+//!   black-box subprocesses, and scripts the bounded sequence comparison
+//!   with which Yosys checks the library's sequential checker;
 //! - [`verdict`] is the JSON verdict schema both sides emit;
 //! - [`report`] is the per-fixture summary of a full run;
 //! - [`mapped`] holds the mapped netlist pairs of the checker's fixtures,
