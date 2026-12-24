@@ -89,18 +89,9 @@ mod tests {
     use crate::rup;
     use crate::sat::{Model, Proof, SolveResult, Solver};
 
-    fn or(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        !aig.and(!a, !b)
-    }
-
-    fn xor(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        let (only_a, only_b) = (aig.and(a, !b), aig.and(!a, b));
-        or(aig, only_a, only_b)
-    }
-
     // The same function from other gates: (a | b) & !(a & b).
     fn xor_alt(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        let (any, both) = (or(aig, a, b), aig.and(a, b));
+        let (any, both) = (aig.or(a, b), aig.and(a, b));
         aig.and(any, !both)
     }
 
@@ -109,8 +100,8 @@ mod tests {
         assert_eq!(lhs.len(), rhs.len());
         let mut differs = Lit::ZERO;
         for (&l, &r) in lhs.iter().zip(rhs) {
-            let pair = xor(aig, l, r);
-            differs = or(aig, differs, pair);
+            let pair = aig.xor(l, r);
+            differs = aig.or(differs, pair);
         }
         differs
     }
@@ -120,10 +111,10 @@ mod tests {
         let mut carry = Lit::ZERO;
         let mut sum = Vec::new();
         for (&x, &y) in a.iter().zip(b) {
-            let half = xor(aig, x, y);
-            sum.push(xor(aig, half, carry));
+            let half = aig.xor(x, y);
+            sum.push(aig.xor(half, carry));
             let (generated, propagated) = (aig.and(x, y), aig.and(half, carry));
-            carry = or(aig, generated, propagated);
+            carry = aig.or(generated, propagated);
         }
         sum.push(carry);
         sum
@@ -138,11 +129,11 @@ mod tests {
             let inner = xor_alt(aig, y, carry);
             sum.push(xor_alt(aig, x, inner));
             let (xy, xc, yc) = (aig.and(x, y), aig.and(x, carry), aig.and(y, carry));
-            let two = or(aig, xy, xc);
+            let two = aig.or(xy, xc);
             carry = if fault == Some(bit) {
                 two
             } else {
-                or(aig, two, yc)
+                aig.or(two, yc)
             };
         }
         sum.push(carry);
@@ -316,7 +307,7 @@ mod tests {
         assert_eq!(satisfy(&aig, differs), None);
         // Each output on its own, and the miter's complement.
         for (&l, &r) in ripple.iter().zip(&majority) {
-            let pair = xor(&mut aig, l, r);
+            let pair = aig.xor(l, r);
             assert_eq!(satisfy(&aig, pair), None);
         }
         assert!(satisfy(&aig, !differs).is_some());
@@ -326,7 +317,7 @@ mod tests {
         let bits = word(&mut aig, 8);
         let chain = bits[1..]
             .iter()
-            .fold(bits[0], |acc, &bit| xor(&mut aig, acc, bit));
+            .fold(bits[0], |acc, &bit| aig.xor(acc, bit));
         let mut layer = bits;
         while layer.len() > 1 {
             let pairs = layer.chunks(2);
@@ -339,10 +330,10 @@ mod tests {
         // Absorption and distribution: a & (a | b) and (a & b) | (a & c).
         let mut aig = Aig::new();
         let [a, b, c] = [(); 3].map(|_| aig.new_input());
-        let either = or(&mut aig, a, b);
+        let either = aig.or(a, b);
         let absorbed = aig.and(a, either);
-        let (ab, ac, b_or_c) = (aig.and(a, b), aig.and(a, c), or(&mut aig, b, c));
-        let lhs = [absorbed, or(&mut aig, ab, ac)];
+        let (ab, ac, b_or_c) = (aig.and(a, b), aig.and(a, c), aig.or(b, c));
+        let lhs = [absorbed, aig.or(ab, ac)];
         let rhs = [a, aig.and(a, b_or_c)];
         let differs = miter(&mut aig, &lhs, &rhs);
         assert_eq!(satisfy(&aig, differs), None);
@@ -368,7 +359,7 @@ mod tests {
             // Output by output: a model shows that pair differing, and a
             // refuted pair agrees on the counterexample found above.
             for (&l, &r) in good.iter().zip(&bad) {
-                let pair = xor(&mut aig, l, r);
+                let pair = aig.xor(l, r);
                 match satisfy(&aig, pair) {
                     Some(values) => assert_ne!(l.eval(&values), r.eval(&values)),
                     None => assert_eq!(l.eval(&values), r.eval(&values)),

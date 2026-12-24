@@ -143,6 +143,17 @@ impl Aig {
         lit
     }
 
+    /// Disjunction of two literals, by De Morgan's law.
+    pub fn or(&mut self, lhs: Lit, rhs: Lit) -> Lit {
+        !self.and(!lhs, !rhs)
+    }
+
+    /// Exclusive disjunction: true when exactly one of the two literals is.
+    pub fn xor(&mut self, lhs: Lit, rhs: Lit) -> Lit {
+        let (only_lhs, only_rhs) = (self.and(lhs, !rhs), self.and(!lhs, rhs));
+        self.or(only_lhs, only_rhs)
+    }
+
     /// Direct users of either polarity of `lit`, as positive literals in node order.
     pub fn fanouts(&self, lit: Lit) -> &[Lit] {
         &self.fanouts[lit.node_id()]
@@ -352,6 +363,47 @@ mod tests {
             assert_eq!(gate.eval(&values), !x && y);
             assert_eq!((!root).eval(&values), !x);
         }
+    }
+
+    #[test]
+    fn or_and_xor_follow_their_truth_tables_and_share_nodes_in_either_order() {
+        let mut aig = Aig::new();
+        let a = aig.new_input();
+        let b = aig.new_input();
+        let (either, different) = (aig.or(a, b), aig.xor(a, b));
+        for bits in 0..4 {
+            let (x, y) = (bits & 1 != 0, bits & 2 != 0);
+            let values = aig.evaluate(|input| if input == a { x } else { y });
+            assert_eq!(
+                (either.eval(&values), different.eval(&values)),
+                (x || y, x != y)
+            );
+        }
+        let (only_a, only_b) = (aig.and(a, !b), aig.and(!a, b));
+        assert_eq!((aig.or(b, a), aig.xor(b, a)), (either, different));
+        assert_eq!(
+            aig.nodes(),
+            [
+                Node::Const0,
+                Node::Input,
+                Node::Input,
+                Node::And(!a, !b),
+                Node::And(a, !b),
+                Node::And(!a, b),
+                Node::And(!only_a, !only_b),
+            ]
+        );
+    }
+
+    #[test]
+    fn or_and_xor_fold_trivial_inputs_without_allocating_nodes() {
+        let mut aig = Aig::new();
+        let a = aig.new_input();
+        let (either, different) = (aig.or(a, !a), aig.xor(a, a));
+        assert_eq!((either, different), (Lit::ONE, Lit::ZERO));
+        assert_eq!((aig.or(a, Lit::ZERO), aig.xor(a, Lit::ZERO)), (a, a));
+        assert_eq!((aig.xor(a, !a), aig.xor(!a, a)), (Lit::ONE, Lit::ONE));
+        assert_eq!(aig.nodes(), &[Node::Const0, Node::Input]);
     }
 
     #[test]

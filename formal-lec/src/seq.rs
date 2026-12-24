@@ -683,14 +683,14 @@ impl<'a> Product<'a> {
                         gold.iter()
                             .zip(gate)
                             .fold(Lit::ZERO, |any, (&gold, &gate)| {
-                                let bit = xor(aig, gold, gate);
-                                or(aig, any, bit)
+                                let bit = aig.xor(gold, gate);
+                                aig.or(any, bit)
                             })
                     })
                     .collect();
                 let any = differs
                     .iter()
-                    .fold(Lit::ZERO, |any, differs| or(aig, any, *differs));
+                    .fold(Lit::ZERO, |any, differs| aig.or(any, *differs));
                 let any = formula.push(aig, any);
                 match formula.solve(&[any]) {
                     SolveResult::Sat(model) => {
@@ -1244,20 +1244,11 @@ fn literal(value: bool) -> Lit {
     }
 }
 
-fn or(aig: &mut Aig, lhs: Lit, rhs: Lit) -> Lit {
-    !aig.and(!lhs, !rhs)
-}
-
-fn xor(aig: &mut Aig, lhs: Lit, rhs: Lit) -> Lit {
-    let (only_lhs, only_rhs) = (aig.and(lhs, !rhs), aig.and(!lhs, rhs));
-    or(aig, only_lhs, only_rhs)
-}
-
 /// The value a register shows, or takes at the edge, when its controls are
 /// `clear` and `preset` and it holds or is given `value`.
 fn mux(aig: &mut Aig, clear: Option<Lit>, preset: Option<Lit>, value: Lit) -> Lit {
     let value = clear.map_or(value, |clear| aig.and(value, !clear));
-    preset.map_or(value, |preset| or(aig, value, preset))
+    preset.map_or(value, |preset| aig.or(value, preset))
 }
 
 /// The sized binary constant that `word` holds under `values`.

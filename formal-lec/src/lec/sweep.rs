@@ -338,18 +338,9 @@ impl<'a> Prover<'a> {
 mod tests {
     use super::*;
 
-    fn or(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        !aig.and(!a, !b)
-    }
-
-    fn xor(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        let (only_a, only_b) = (aig.and(a, !b), aig.and(!a, b));
-        or(aig, only_a, only_b)
-    }
-
     // The same function from other gates: (a | b) & !(a & b).
     fn xor_alt(aig: &mut Aig, a: Lit, b: Lit) -> Lit {
-        let (any, both) = (or(aig, a, b), aig.and(a, b));
+        let (any, both) = (aig.or(a, b), aig.and(a, b));
         aig.and(any, !both)
     }
 
@@ -362,10 +353,10 @@ mod tests {
         let mut carry = Lit::ZERO;
         let mut sum = Vec::new();
         for (&x, &y) in a.iter().zip(b) {
-            let half = xor(aig, x, y);
-            sum.push(xor(aig, half, carry));
+            let half = aig.xor(x, y);
+            sum.push(aig.xor(half, carry));
             let (generated, propagated) = (aig.and(x, y), aig.and(half, carry));
-            carry = or(aig, generated, propagated);
+            carry = aig.or(generated, propagated);
         }
         sum.push(carry);
         sum
@@ -380,11 +371,11 @@ mod tests {
             let inner = xor_alt(aig, y, carry);
             sum.push(xor_alt(aig, x, inner));
             let (xy, xc, yc) = (aig.and(x, y), aig.and(x, carry), aig.and(y, carry));
-            let two = or(aig, xy, xc);
+            let two = aig.or(xy, xc);
             carry = if fault == Some(bit) {
                 two
             } else {
-                or(aig, two, yc)
+                aig.or(two, yc)
             };
         }
         sum.push(carry);
@@ -460,7 +451,7 @@ mod tests {
         let (left, right) = (aig.and(ab, c), aig.and(a, bc));
         assert_ne!(left, right);
         // Parity from two sets of gates.
-        let (parity, parity_alt) = (xor(&mut aig, a, c), xor_alt(&mut aig, a, c));
+        let (parity, parity_alt) = (aig.xor(a, c), xor_alt(&mut aig, a, c));
         assert_ne!(parity, parity_alt);
 
         for seed in [0, 1, 42, u64::MAX] {
@@ -493,13 +484,13 @@ mod tests {
         // least two of the three complements.
         let majority = {
             let (ab, ac, bc) = (aig.and(a, b), aig.and(a, c), aig.and(b, c));
-            let two = or(&mut aig, ab, ac);
-            or(&mut aig, two, bc)
+            let two = aig.or(ab, ac);
+            aig.or(two, bc)
         };
         let minority = {
             let (ab, ac, bc) = (aig.and(!a, !b), aig.and(!a, !c), aig.and(!b, !c));
-            let two = or(&mut aig, ab, ac);
-            or(&mut aig, two, bc)
+            let two = aig.or(ab, ac);
+            aig.or(two, bc)
         };
         assert_ne!(majority.node_id(), minority.node_id());
         // !(a & b) & !(a & !b) is the complement of an input, and

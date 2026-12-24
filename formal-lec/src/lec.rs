@@ -1023,7 +1023,7 @@ impl<'a> Product<'a> {
             let mut disjuncts = Vec::new();
             let bits = probe.gold.iter().zip(&probe.gate).rev().enumerate();
             for (bit, (&gold_lit, &gate_lit)) in bits {
-                let difference = xor(&mut aig, gold_lit, gate_lit);
+                let difference = aig.xor(gold_lit, gate_lit);
                 if difference != Lit::ZERO {
                     disjuncts.push((bit, encoder.encode(&aig, difference, &mut cnf)));
                 }
@@ -1144,11 +1144,6 @@ struct Formula<'a> {
     inputs: Vec<(&'a str, Vec<Lit>)>,
     states: Vec<(String, Lit)>,
     probes: Vec<Probe>,
-}
-
-fn xor(aig: &mut Aig, lhs: Lit, rhs: Lit) -> Lit {
-    let (only_lhs, only_rhs) = (aig.and(lhs, !rhs), aig.and(!lhs, rhs));
-    !aig.and(!only_lhs, !only_rhs)
 }
 
 fn literal(value: bool) -> Lit {
