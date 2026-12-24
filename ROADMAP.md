@@ -65,6 +65,14 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   a SAT miter, and replayable JSON witnesses (#11).
 - [`formal-lec/src/lec/sweep.rs`](formal-lec/src/lec/sweep.rs): SAT sweeping,
   which merges only solver-proved nodes and changes no verdict (#12).
+- [`formal_lec::lec::certify`](formal-lec/src/lec.rs): a certificate with an
+  `Equivalent` verdict, and no such verdict without one (#60). It holds the
+  miter of the two netlists before sweeping as DIMACS, a DRAT refutation of
+  it that [`formal_lec::rup`](formal-lec/src/rup.rs) checks before the
+  certificate is returned, and a JSON map from the variables to the ports
+  and state elements. It is built without sweeping, so it rests on no merge.
+  The harness hands the certificate of every mapped pair to the
+  `DRAT_CHECKER_BIN` oracle.
 - The harness checks the checker against the oracles
   ([`formal-lec-harness/src/lec.rs`](formal-lec-harness/src/lec.rs)): on the
   seven mapped pairs of `formal-lec/fixtures/lec/` and on seeded single-cell
@@ -72,9 +80,11 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   replays each witness on both sides, and ABC `cec` compares the
   combinational pairs (#59;
   [`formal-lec-harness/fixtures/README.md`](formal-lec-harness/fixtures/README.md)).
-- Not there: `formal_lec::lec` does not emit or RUP-check a proof for its
-  `Equivalent` verdicts. The oracle check covers combinational next-state
-  equality from any state; a sequential difference that `eval` confirms and
+- Not there: `check` still reports the solver's word alone, and a
+  `NonEquivalent` verdict rests on a witness that replays rather than on a
+  checked proof. A certificate covers the lowered graph, not the parsers and
+  the lowering. The oracle check covers combinational next-state equality
+  from any state; a sequential difference that `eval` confirms and
   `equiv_induct` proves away is a documented class, not a comparison.
 
 Plan step 4, sequential LEC: the bounded half has landed (#61).

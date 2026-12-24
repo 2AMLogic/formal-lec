@@ -2,9 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use formal_lec::aig::{Aig, Lit as AigLit};
+use formal_lec::lec::{self, Basis, Certificate, Netlist, Options, Report};
 use formal_lec::rup::{self, Rejection};
 use formal_lec::sat::{Cnf, Lit, Proof, ProofStep};
 use formal_lec::tseitin::Encoder;
+use formal_lec_harness::mapped::{fixtures, Parsed, Side2};
 use formal_lec_harness::oracle::{
     Agreement, Case, Diagnostics, Discovery, DratLimits, DratOracle, DratOutcome, DratReport,
     Phase, Reference, SatLimits, SatOracle, SatOutcome, SatReport, SatVerdict,
@@ -1432,6 +1434,123 @@ fn with_a_checker_configured_every_proof_is_verified_and_a_corrupted_one_is_reje
     assert!(
         verified > 0 && rejected > 0,
         "{verified} verified, {rejected} rejected"
+    );
+}
+
+/// The certificate that `formal_lec::lec::certify` gives for the pair
+/// `gold` against `gate`, both of the fixtures' sides.
+fn certificate(parsed: &Parsed, gold: Side2, gate: Side2) -> Result<Certificate, Report> {
+    let netlist = |side: Side2| {
+        let (design, library) = match side {
+            Side2::Gold => (&parsed.gold.0, &parsed.gold.1),
+            Side2::Gate => (&parsed.gate.0, &parsed.gate.1),
+        };
+        Netlist {
+            design,
+            library,
+            top: Some(design.modules()[0].name()),
+        }
+    };
+    lec::certify(&netlist(gold), &netlist(gate), &Options::default())
+}
+
+/// A certificate as the oracle takes a case: its formula is the reference,
+/// which has no model, and its proof is the proof under check.
+fn reference(name: &str, certificate: &Certificate) -> Reference {
+    Reference {
+        case: Case::new(name, None, certificate.cnf().clone()),
+        verdict: SatVerdict::Unsat,
+        proof: certificate.proof().clone(),
+    }
+}
+
+#[test]
+fn with_a_checker_configured_every_certificate_of_the_mapped_pairs_is_verified() {
+    let Some(checker) = live_checker() else {
+        return;
+    };
+    let mut verified = 0;
+    let mut unproven = Vec::new();
+    for pair in fixtures() {
+        let parsed = pair
+            .parse()
+            .unwrap_or_else(|error| panic!("{}: {error}", pair.name));
+        let Ok(certificate) = certificate(&parsed, Side2::Gold, Side2::Gate) else {
+            // A pair that differs gives no certificate.
+            assert!(matches!(
+                certificate(&parsed, Side2::Gold, Side2::Gate),
+                Err(Report::NonEquivalent { .. })
+            ));
+            unproven.push(pair.name.clone());
+            continue;
+        };
+        assert_eq!(
+            rup::check(certificate.cnf(), certificate.proof()),
+            Ok(()),
+            "{}",
+            pair.name
+        );
+        let reference = reference(&format!("certificate_{}", pair.name), &certificate);
+        let report = checker.check(&reference, &reference.proof);
+        eprintln!(
+            "{}\n{}",
+            report.case,
+            serde_json::to_string_pretty(&report).expect("serialize")
+        );
+        assert!(
+            matches!(report.outcome, DratOutcome::Verified { .. }),
+            "{}: {:?}",
+            report.case,
+            report.outcome
+        );
+        assert_eq!(report.agreement, Agreement::Agrees, "{}", report.case);
+        verified += 1;
+
+        // The refutation with every lemma dropped claims its contradiction
+        // without deriving it. Where the crate's checker refuses it, so must
+        // the external one.
+        let mut corrupted = Proof::new();
+        corrupted.add(&[]);
+        if rup::check(&reference.case.cnf, &corrupted).is_err() {
+            let report = checker.check(&reference, &corrupted);
+            eprintln!(
+                "{}\n{}",
+                report.case,
+                serde_json::to_string_pretty(&report).expect("serialize")
+            );
+            assert!(
+                matches!(report.outcome, DratOutcome::Rejected { .. }),
+                "{}: {:?}",
+                report.case,
+                report.outcome
+            );
+            assert_eq!(report.agreement, Agreement::Contradicts, "{}", report.case);
+        }
+    }
+    // The five equivalent pairs, and the faulty two that give no certificate.
+    let unproven: Vec<&str> = unproven.iter().map(String::as_str).collect();
+    assert_eq!(verified, 5);
+    assert_eq!(unproven, ["adder8_bug", "counter_bug"]);
+
+    // A netlist against itself is settled by structural hashing alone: the
+    // formula holds the constant and the clause that some bit differs.
+    let pairs = fixtures();
+    let parsed = pairs[0].parse().expect("the first fixture parses");
+    let certificate =
+        certificate(&parsed, Side2::Gold, Side2::Gold).expect("a netlist equals itself");
+    assert_eq!(certificate.basis(), Basis::StructuralHashing);
+    let reference = reference("certificate_adder8_against_itself", &certificate);
+    let report = checker.check(&reference, &reference.proof);
+    eprintln!(
+        "{}\n{}",
+        report.case,
+        serde_json::to_string_pretty(&report).expect("serialize")
+    );
+    assert!(
+        matches!(report.outcome, DratOutcome::Verified { .. }),
+        "{}: {:?}",
+        report.case,
+        report.outcome
     );
 }
 

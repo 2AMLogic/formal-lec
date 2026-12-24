@@ -7,11 +7,13 @@
 //! [`lec::check`] compares mapped netlists using their Liberty cell models.
 //! When structural hashing leaves endpoints unresolved, a SAT sweeping pass
 //! ([`lec::sweep`]) merges internal nodes that the solver proves equal
-//! before the checker queries the endpoints. [`seq::check`] unrolls two
-//! netlists from reset and searches, cycle by cycle, for an input sequence
-//! on which an output differs: a bounded check, not a proof. Unbounded
-//! sequential equivalence checking and bounded SystemVerilog Assertion (SVA)
-//! property checking are planned.
+//! before the checker queries the endpoints. [`lec::certify`] returns an
+//! `Equivalent` verdict only with a certificate: the miter before sweeping,
+//! and a DRAT refutation of it that [`rup`] checks before it is returned.
+//! [`seq::check`] unrolls two netlists from reset and searches, cycle by
+//! cycle, for an input sequence on which an output differs: a bounded check,
+//! not a proof. Unbounded sequential equivalence checking and bounded
+//! SystemVerilog Assertion (SVA) property checking are planned.
 
 pub mod aig;
 pub mod frontend;

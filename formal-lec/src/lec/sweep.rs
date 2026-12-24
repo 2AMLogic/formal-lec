@@ -71,6 +71,43 @@ use crate::aig::{Aig, Lit, Node};
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
+#[cfg(test)]
+use std::cell::Cell;
+
+// The merge that a test forces on the next sweeps: a node and the literal it
+// is merged into, whatever the solver would say.
+#[cfg(test)]
+thread_local! {
+    static FORCED_MERGE: Cell<Option<(Lit, Lit)>> = const { Cell::new(None) };
+}
+
+/// Makes every sweep of this thread merge `node` into `leader` without
+/// asking the solver, until [`release_merges`].
+#[cfg(test)]
+pub(super) fn force_merge(node: Lit, leader: Lit) {
+    FORCED_MERGE.with(|cell| cell.set(Some((node, leader))));
+}
+
+/// Ends the merges that [`force_merge`] set.
+#[cfg(test)]
+pub(super) fn release_merges() {
+    FORCED_MERGE.with(|cell| cell.set(None));
+}
+
+/// The leader a test merges node `id` into.
+#[cfg(test)]
+fn forced_merge(id: usize) -> Option<Lit> {
+    FORCED_MERGE
+        .with(|cell| cell.get())
+        .filter(|(node, _)| node.node_id() == id)
+        .map(|(_, leader)| leader)
+}
+
+#[cfg(not(test))]
+fn forced_merge(_: usize) -> Option<Lit> {
+    None
+}
+
 /// What one [`sweep`] settled, counted in candidates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -126,15 +163,18 @@ pub fn sweep(aig: &Aig, seed: u64) -> Swept {
             Node::And(lhs, rhs) => {
                 // A refuted comparison moves the node to another class, and
                 // so to another leader or to none.
-                let proved = loop {
-                    let Some((node, leader)) = classes.candidate(id) else {
-                        break None;
-                    };
-                    let Some(values) = prover.separate(node, leader) else {
-                        break Some(leader);
-                    };
-                    stats.refuted += 1;
-                    classes.refine(&values);
+                let proved = match forced_merge(id) {
+                    Some(leader) => Some(leader),
+                    None => loop {
+                        let Some((node, leader)) = classes.candidate(id) else {
+                            break None;
+                        };
+                        let Some(values) = prover.separate(node, leader) else {
+                            break Some(leader);
+                        };
+                        stats.refuted += 1;
+                        classes.refine(&values);
+                    },
                 };
                 match proved {
                     Some(leader) => {
