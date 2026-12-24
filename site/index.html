@@ -9,273 +9,186 @@
   <meta property="og:description" content="Prove RTL and standard-cell Verilog netlists equivalent in your browser with RUP-checked DRAT UNSAT certificates and concrete counterexample witnesses.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://formal-lec.2amlogic.com/">
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp">
   <link rel="stylesheet" href="./assets/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand-lockup">
-        <a href="https://2amlogic.com" class="wordmark">2AM LOGIC</a>
-        <span class="slash">/</span>
-        <span class="artifact-title">formal-lec</span>
-        <span class="license-tag">MIT · PURE RUST</span>
-      </div>
-      <div class="topbar-meta">
-        <span id="engine-status" class="status-pill status-booting">BOOTING WASM...</span>
-        <span id="wall-time-pill" class="meta-readout">-- ms</span>
-        <a href="https://github.com/2AMLogic/formal-lec" class="repo-link" target="_blank" rel="noopener">github.com/2AMLogic/formal-lec</a>
-      </div>
+    <div class="brand-cluster">
+      <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+        <span class="owl-stack" aria-hidden="true">
+          <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer">
+          <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off">
+        </span>
+      </a>
+      <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+      <span class="brand-sep">//</span>
+      <span class="instrument-id">formal-lec</span>
+      <span class="instrument-tag">COMBINATIONAL LEC</span>
+    </div>
+    <div class="topbar-right">
+      <span id="engine-status" class="status-pill status-booting">WASM · BOOTING</span>
+      <a class="gh-link" href="https://github.com/2AMLogic/formal-lec" target="_blank" rel="noreferrer">GitHub ↗</a>
     </div>
   </header>
 
-  <main class="shell">
-    <section class="hero-panel">
-      <div class="hero-grid">
-        <div>
-          <p class="eyebrow">FORMAL HARDWARE VERIFICATION INSTRUMENT · WASM32-WASIP1</p>
-          <h1 class="hero-heading">Combinational equivalence proofs in pure Rust, running in your browser.</h1>
-          <p class="hero-copy">
-            <code>formal-lec</code> compiles two structural Verilog netlists and their Si2 Liberty cell definitions into a shared, structurally hashed And-Inverter Graph (AIG), merges functionally equal internal cones with simulation-guided FRAIG SAT sweeping, encodes the Brand equivalence miter via Tseitin CNF, and solves it with a watched-literal first-UIP CDCL SAT engine. Every <code>EQUIVALENT</code> verdict is audited in-browser by an independent Reverse Unit Propagation (RUP) DRAT proof checker; every <code>NON-EQUIVALENT</code> verdict produces a concrete input vector that separates Golden from Revised.
-          </p>
-        </div>
-        <div class="scope-box">
-          <div class="scope-header">IMPLEMENTED ENGINE SCOPE</div>
-          <ul class="scope-list">
-            <li><span class="dot dot-cyan"></span><span>IEEE 1364 structural Verilog + Si2 Liberty <code>function</code> parsers</span></li>
-            <li><span class="dot dot-cyan"></span><span>Structurally hashed AIGs with zero-cost complemented edges</span></li>
-            <li><span class="dot dot-cyan"></span><span>FRAIG SAT sweeping + incremental first-UIP CDCL SAT</span></li>
-            <li><span class="dot dot-cyan"></span><span>Independent RUP DRAT refutation checker + bit-exact witnesses</span></li>
-            <li><span class="dot dot-orange"></span><span>Sequential <code>ff</code>/<code>latch</code> cells cut at key points (multi-cycle <code>k</code>-induction &amp; bounded SVA next on roadmap)</span></li>
-          </ul>
-        </div>
+  <main class="bench-shell">
+    <section class="toolbar" aria-label="Benchmark presets and miter controls">
+      <div id="preset-tabs" class="preset-strip" role="tablist" aria-label="Equivalence benchmark presets"></div>
+      <span class="toolbar-sep" aria-hidden="true"></span>
+      <div class="action-group">
+        <button id="prove-btn" type="button" class="btn btn-primary" title="Shortcut: Cmd/Ctrl + Enter">Prove Equivalence</button>
+        <button id="eco-btn" type="button" class="btn btn-danger">Inject ECO bug</button>
+        <button id="reset-btn" type="button" class="btn btn-ghost" hidden>Restore</button>
+      </div>
+      <span class="toolbar-sep" aria-hidden="true"></span>
+      <div class="toggle-group">
+        <label class="toggle-label" title="Verify learned CDCL clauses via independent Reverse Unit Propagation">
+          <input id="toggle-rup" type="checkbox" checked>
+          <span>RUP</span>
+        </label>
+        <label class="toggle-label" title="Simulation-guided FRAIG SAT sweeping before miter CNF encoding">
+          <input id="toggle-sweep" type="checkbox" checked>
+          <span>FRAIG</span>
+        </label>
+      </div>
+      <div class="toolbar-spacer"></div>
+      <button id="copy-json-btn" type="button" class="btn btn-ghost">Copy JSON</button>
+    </section>
+
+    <section id="verdict-banner" class="verdict-bar verdict-pending" aria-live="polite">
+      <div class="verdict-left">
+        <span id="verdict-stamp" class="verdict-stamp">PENDING</span>
+        <span id="verdict-headline" class="verdict-headline">INITIALIZING WASM SOLVER</span>
+      </div>
+      <div class="telemetry-strip" aria-label="Solver pipeline telemetry">
+        <span class="tele-item"><span class="tele-key">PORTS</span> <span id="stat-ports" class="tele-val">--</span></span>
+        <span class="tele-dot">·</span>
+        <span class="tele-item"><span class="tele-key">AIG NODES</span> <span id="stat-aig" class="tele-val">--</span></span>
+        <span class="tele-dot">·</span>
+        <span class="tele-item"><span class="tele-key">FRAIG</span> <span id="stat-sweep" class="tele-val">--</span></span>
+        <span class="tele-dot">·</span>
+        <span class="tele-item"><span class="tele-key">CDCL SEARCH</span> <span id="stat-cdcl" class="tele-val">--</span></span>
+        <span class="tele-dot">·</span>
+        <span class="tele-item"><span class="tele-key">RUP STEPS</span> <span id="stat-rup" class="tele-val">--</span></span>
+        <span class="tele-dot">·</span>
+        <span class="tele-item"><span id="stat-wall" class="tele-val">-- ms</span></span>
       </div>
     </section>
 
-    <section class="panel">
-      <div class="panel-header">
-        <div class="panel-title-group">
-          <span class="panel-index">01</span>
-          <h2 class="panel-title">BENCHMARK PRESETS &amp; MITER CONTROLS</h2>
-        </div>
-        <span class="shortcut-hint">SHORTCUT: CMD/CTRL + ENTER TO PROVE</span>
-      </div>
-
-      <div id="preset-tabs" class="preset-grid" role="tablist" aria-label="Equivalence benchmark presets"></div>
-
-      <div class="control-bar">
-        <div class="action-group">
-          <button id="prove-btn" type="button" class="btn btn-primary">Prove Equivalence (WASM)</button>
-          <button id="eco-btn" type="button" class="btn btn-danger">Inject subtle ECO bug</button>
-          <button id="reset-btn" type="button" class="btn btn-ghost" hidden>Restore preset netlist</button>
-        </div>
-        <div class="toggle-group">
-          <label class="toggle-label">
-            <input id="toggle-rup" type="checkbox" checked>
-            <span>Verify RUP DRAT certificate</span>
-          </label>
-          <label class="toggle-label">
-            <input id="toggle-sweep" type="checkbox" checked>
-            <span>FRAIG SAT sweeping</span>
-          </label>
-        </div>
-      </div>
-
-      <div id="eco-banner" class="eco-banner" hidden></div>
-
-      <div class="editor-grid">
-        <div class="editor-card editor-gold">
-          <div class="editor-header">
-            <span class="editor-badge badge-gold">GOLDEN VERILOG (REFERENCE)</span>
-            <span id="gold-meta" class="editor-meta">0 lines</span>
-          </div>
-          <textarea id="golden-editor" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Golden reference Verilog netlist"></textarea>
-        </div>
-
-        <div class="editor-card editor-revised">
-          <div class="editor-header">
-            <span class="editor-badge badge-revised">REVISED VERILOG (UNDER TEST)</span>
-            <span id="revised-meta" class="editor-meta">0 lines</span>
-          </div>
-          <textarea id="revised-editor" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Revised implementation Verilog netlist"></textarea>
-        </div>
-      </div>
-
-      <details id="liberty-drawer" class="liberty-drawer">
-        <summary class="liberty-summary">
-          <span class="liberty-title">LIBERTY STANDARD-CELL LIBRARY (<code>.lib</code>)</span>
-          <span id="liberty-summary-meta" class="liberty-cells-list">12 CMOS cells · click to inspect or edit Boolean pin functions</span>
-        </summary>
-        <div class="liberty-body">
-          <textarea id="liberty-editor" class="code-editor liberty-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Si2 Liberty standard cell library"></textarea>
-        </div>
-      </details>
-    </section>
-
-    <section id="verdict-banner" class="verdict-banner verdict-pending" aria-live="polite">
-      <div class="verdict-main">
-        <span id="verdict-kicker" class="verdict-kicker">FORMAL MITER VERDICT</span>
-        <div id="verdict-headline" class="verdict-headline">INITIALIZING WASM SOLVER...</div>
-        <p id="verdict-detail" class="verdict-detail">Loading wasm32-wasip1 module and compiling standard-cell miter.</p>
-      </div>
-      <div id="verdict-stamp" class="verdict-stamp">PENDING</div>
-    </section>
-
-    <section class="stats-grid" aria-label="Solver pipeline statistics">
-      <div class="stat-cell">
-        <span class="stat-label">PRIMARY INPUTS</span>
-        <span id="stat-inputs" class="stat-value">--</span>
-        <span id="stat-inputs-sub" class="stat-sub">shared key points</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">COMPARED OUTPUTS</span>
-        <span id="stat-outputs" class="stat-value">--</span>
-        <span id="stat-outputs-sub" class="stat-sub">miter endpoints</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">AIG AND NODES</span>
-        <span id="stat-aig" class="stat-value">--</span>
-        <span id="stat-aig-sub" class="stat-sub">raw -&gt; hashed -&gt; swept</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">FRAIG SAT SWEEP</span>
-        <span id="stat-sweep" class="stat-value">--</span>
-        <span id="stat-sweep-sub" class="stat-sub">internal node merges</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">TSEITIN MITER CNF</span>
-        <span id="stat-cnf" class="stat-value">--</span>
-        <span id="stat-cnf-sub" class="stat-sub">variables &amp; clauses</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">CDCL SAT SEARCH</span>
-        <span id="stat-cdcl" class="stat-value">--</span>
-        <span id="stat-cdcl-sub" class="stat-sub">conflicts · decisions · props</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">RUP DRAT CERTIFICATE</span>
-        <span id="stat-rup" class="stat-value">--</span>
-        <span id="stat-rup-sub" class="stat-sub">independent proof check</span>
-      </div>
-      <div class="stat-cell">
-        <span class="stat-label">WASM SOLVE TIME</span>
-        <span id="stat-wall" class="stat-value">--</span>
-        <span id="stat-wall-sub" class="stat-sub">in-browser execution</span>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-header">
-        <div class="panel-title-group">
-          <span class="panel-index">02</span>
-          <h2 class="panel-title">MITER &amp; AIG CONE SCHEMATIC</h2>
-        </div>
-        <span id="graph-focus-label" class="panel-subtitle">Awaiting miter lowering</span>
-      </div>
-
-      <div class="legend-bar">
-        <span class="legend-item"><i class="swatch swatch-input"></i>Primary input</span>
-        <span class="legend-item"><i class="swatch swatch-gold"></i>Golden AIG AND</span>
-        <span class="legend-item"><i class="swatch swatch-shared"></i>Shared hashed AIG AND</span>
-        <span class="legend-item"><i class="swatch swatch-revised"></i>Revised AIG AND</span>
-        <span class="legend-item"><i class="swatch swatch-miter"></i>Miter XOR / Sink</span>
-        <span class="legend-item"><i class="swatch-inv">o</i>Complemented AIG edge (0-cost inverter)</span>
-      </div>
-
-      <div id="miter-svg-wrap" class="svg-container">
-        <svg id="miter-svg" viewBox="0 0 1080 420" role="img" aria-label="Structurally hashed AIG and combinational equivalence miter diagram"></svg>
-      </div>
-
-      <div id="node-inspector" class="node-inspector">
-        Click or hover any AIG node or Miter comparator in the schematic to inspect its literal ID, cone membership, fanin polarities, and witness evaluation.
-      </div>
-    </section>
-
-    <div class="inspector-grid">
-      <section class="panel">
+    <div class="bench-grid">
+      <section class="panel stage-panel" aria-label="Miter and AIG cone schematic">
         <div class="panel-header">
           <div class="panel-title-group">
-            <span class="panel-index">03</span>
-            <h2 class="panel-title">PER-OUTPUT EQUIVALENCE STATUS</h2>
+            <h2 class="panel-title">MITER &amp; AIG CONE SCHEMATIC</h2>
+            <span id="graph-focus-label" class="panel-subtitle">Awaiting miter lowering</span>
           </div>
-          <span id="outputs-summary-label" class="panel-subtitle">--</span>
+          <div class="legend-bar">
+            <span class="legend-item"><i class="swatch swatch-input"></i>Input</span>
+            <span class="legend-item"><i class="swatch swatch-gold"></i>Gold</span>
+            <span class="legend-item"><i class="swatch swatch-shared"></i>Shared</span>
+            <span class="legend-item"><i class="swatch swatch-revised"></i>Revised</span>
+            <span class="legend-item"><i class="swatch swatch-miter"></i>XOR / Sink</span>
+            <span class="legend-item"><i class="swatch-inv">o</i>Inv</span>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table class="data-table" id="outputs-table">
-            <thead>
-              <tr>
-                <th>ENDPOINT</th>
-                <th>WIDTH</th>
-                <th>RESOLUTION</th>
-                <th>STATUS</th>
-              </tr>
-            </thead>
-            <tbody id="outputs-tbody">
-              <tr><td colspan="4" class="empty-cell">Waiting for first proof run...</td></tr>
-            </tbody>
-          </table>
+
+        <div id="miter-svg-wrap" class="svg-container">
+          <svg id="miter-svg" viewBox="0 0 900 440" role="img" aria-label="Structurally hashed AIG and combinational equivalence miter diagram"></svg>
+        </div>
+
+        <div id="node-inspector" class="node-inspector">
+          Click or hover any AIG node or Miter comparator to inspect its literal ID, cone membership, fanin polarities, and witness evaluation.
         </div>
       </section>
 
-      <section class="panel">
-        <div class="panel-header">
-          <div class="panel-title-group">
-            <span class="panel-index">04</span>
-            <h2 id="certificate-panel-title" class="panel-title">PROOF CERTIFICATE / COUNTEREXAMPLE WITNESS</h2>
-          </div>
-          <span id="certificate-panel-sub" class="panel-subtitle">--</span>
+      <section class="panel inspector-panel" aria-label="Proof certificate, Verilog netlists, and Liberty models">
+        <div class="tab-bar" role="tablist" aria-label="Inspector views">
+          <button type="button" role="tab" id="tab-btn-proof" class="tab-btn is-active" aria-selected="true" data-tab="proof">
+            Proof / Counterexample &amp; Endpoints
+          </button>
+          <button type="button" role="tab" id="tab-btn-verilog" class="tab-btn" aria-selected="false" data-tab="verilog">
+            Golden vs Revised Verilog
+          </button>
+          <button type="button" role="tab" id="tab-btn-liberty" class="tab-btn" aria-selected="false" data-tab="liberty">
+            Liberty (.lib)
+          </button>
         </div>
-        <div id="witness-or-proof-body" class="certificate-body">
-          <p class="empty-cell">Run solver to inspect RUP DRAT refutation steps or counterexample input assignments.</p>
+
+        <div id="tab-pane-proof" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-proof">
+          <div id="eco-banner" class="eco-banner" hidden></div>
+          <p id="verdict-detail" class="verdict-detail">Loading wasm32-wasip1 module and compiling standard-cell miter.</p>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <span id="certificate-panel-title" class="subpanel-title">PROOF CERTIFICATE / COUNTEREXAMPLE WITNESS</span>
+              <span id="certificate-panel-sub" class="panel-subtitle">--</span>
+            </div>
+            <div id="witness-or-proof-body" class="certificate-body">
+              <p class="empty-cell">Run solver to inspect RUP DRAT refutation steps or counterexample input assignments.</p>
+            </div>
+          </div>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <span class="subpanel-title">PER-OUTPUT EQUIVALENCE STATUS</span>
+              <span id="outputs-summary-label" class="panel-subtitle">--</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="outputs-table">
+                <thead>
+                  <tr>
+                    <th>ENDPOINT</th>
+                    <th>WIDTH</th>
+                    <th>RESOLUTION</th>
+                    <th>STATUS</th>
+                  </tr>
+                </thead>
+                <tbody id="outputs-tbody">
+                  <tr><td colspan="4" class="empty-cell">Waiting for first proof run...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-pane-verilog" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-verilog" hidden>
+          <div class="editor-stack">
+            <div class="editor-card editor-gold">
+              <div class="editor-header">
+                <span class="editor-badge badge-gold">GOLDEN VERILOG (REFERENCE)</span>
+                <span id="gold-meta" class="editor-meta">0 lines · Cmd/Ctrl+Enter to prove</span>
+              </div>
+              <textarea id="golden-editor" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Golden reference Verilog netlist"></textarea>
+            </div>
+
+            <div class="editor-card editor-revised">
+              <div class="editor-header">
+                <span class="editor-badge badge-revised">REVISED VERILOG (UNDER TEST)</span>
+                <span id="revised-meta" class="editor-meta">0 lines</span>
+              </div>
+              <textarea id="revised-editor" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Revised implementation Verilog netlist"></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-pane-liberty" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-liberty" hidden>
+          <div class="editor-card editor-liberty">
+            <div class="editor-header">
+              <span class="editor-badge">SI2 LIBERTY STANDARD CELLS (.LIB)</span>
+              <span id="liberty-summary-meta" class="editor-meta">13 CMOS cells</span>
+            </div>
+            <textarea id="liberty-editor" class="code-editor liberty-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Si2 Liberty standard cell library"></textarea>
+          </div>
         </div>
       </section>
     </div>
-
-    <section class="panel">
-      <div class="panel-header">
-        <div class="panel-title-group">
-          <span class="panel-index">05</span>
-          <h2 class="panel-title">DETERMINISTIC JSON WITNESS ENVELOPE</h2>
-        </div>
-        <div class="action-group">
-          <button id="copy-report-btn" type="button" class="btn btn-ghost btn-sm">Copy Engine Report JSON</button>
-          <button id="copy-envelope-btn" type="button" class="btn btn-ghost btn-sm">Copy Full Envelope JSON</button>
-        </div>
-      </div>
-
-      <div class="json-block-group">
-        <div class="json-subhead">CANONICAL <code>formal_lec::lec::Report::to_json()</code></div>
-        <pre id="engine-report-json" class="json-pre json-compact">{}</pre>
-      </div>
-
-      <details class="json-drawer">
-        <summary class="liberty-summary">
-          <span class="liberty-title">FULL <code>formal-lec-wasm</code> RESPONSE ENVELOPE (BOUNDED SCHEMA)</span>
-          <span id="json-byte-size" class="liberty-cells-list">0 bytes</span>
-        </summary>
-        <pre id="full-envelope-json" class="json-pre">{}</pre>
-      </details>
-    </section>
   </main>
 
   <footer class="footer">
-    <div class="footer-inner">
-      <div class="footer-pipeline">
-        <span class="footer-stage">IEEE 1364 Verilog + Si2 Liberty</span>
-        <span class="footer-arrow">-&gt;</span>
-        <span class="footer-stage">Structurally Hashed AIG</span>
-        <span class="footer-arrow">-&gt;</span>
-        <span class="footer-stage">FRAIG SAT Sweep</span>
-        <span class="footer-arrow">-&gt;</span>
-        <span class="footer-stage">Tseitin CNF</span>
-        <span class="footer-arrow">-&gt;</span>
-        <span class="footer-stage">First-UIP CDCL</span>
-        <span class="footer-arrow">-&gt;</span>
-        <span class="footer-stage">RUP DRAT / Witness</span>
-      </div>
-      <div class="footer-meta">
-        <span>MIT Licensed · Clean-room Rust formal equivalence core by <a href="https://2amlogic.com">2AM Logic</a></span>
-        <span><a href="https://github.com/2AMLogic/formal-lec">Source &amp; Differential Oracles</a></span>
-      </div>
+    <div class="footer-left"><span class="mono">formal-lec</span> · MIT · 2AM Logic</div>
+    <div class="footer-right">
+      <a href="https://github.com/2AMLogic/formal-lec">GitHub</a> · <a href="https://2amlogic.com">2amlogic.com</a>
     </div>
   </footer>
 

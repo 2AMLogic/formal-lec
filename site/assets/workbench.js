@@ -1,6 +1,20 @@
 /* Interactive combinational equivalence workbench controller for formal-lec.2amlogic.com */
 "use strict";
 
+const PALETTE = {
+  night950: "#0b0e13",
+  night900: "#10141b",
+  night800: "#161b24",
+  night700: "#232a36",
+  fog400: "#8d97a5",
+  fog200: "#c6cdd6",
+  orange: "#ffa028",
+  orangeDim: "#cc7d1a",
+  cyan: "#3ee0e8",
+  cyanDim: "#2aa8b0",
+  red: "#ff4d4d"
+};
+
 const STDCELLS_LIBERTY = `/* Si2 Liberty standard-cell Boolean models for formal-lec */
 library ( cmos_stdcells ) {
   cell ( INV ) {
@@ -90,11 +104,10 @@ const PRESETS = [
   {
     id: "adder4-cla",
     num: "01",
-    tag: "EQUIVALENT · RUP DRAT",
+    shortName: "4b Adder CLA",
     tagKind: "equiv",
     name: "4-bit Ripple vs Carry-Lookahead",
     desc: "Serial carry chain proved equal to expanded parallel lookahead cells.",
-    openLiberty: false,
     golden: `// Reference: 4-bit ripple-carry adder
 module adder4 (
     input  wire [3:0] a,
@@ -151,11 +164,10 @@ endmodule`,
   {
     id: "liberty-aoi-demorgan",
     num: "02",
-    tag: "EQUIVALENT · .LIB CELLS",
+    shortName: "Liberty AOI/OAI",
     tagKind: "equiv",
     name: "Liberty AOI/OAI & De Morgan",
     desc: "RTL equations vs CMOS AOI22, OAI21, XNOR2, and NAND/NOR duals.",
-    openLiberty: true,
     golden: `// Reference: 4-bit datapath mux, enable mask, and equality detector
 module alu_slice (
     input  wire [3:0] a,
@@ -220,11 +232,10 @@ endmodule`,
   {
     id: "carry-polarity-eco",
     num: "03",
-    tag: "NON-EQUIVALENT · WITNESS",
+    shortName: "Polarity ECO",
     tagKind: "bug",
     name: "Carry-Chain Polarity ECO Bug",
     desc: "Active-low carry term wired uncomplemented on bit 3; pinpoints exact vector.",
-    openLiberty: false,
     startsBuggy: true,
     golden: `// Reference: 6-bit carry-chain adder with lower-half zero detector
 module adder6_eco (
@@ -306,11 +317,10 @@ endmodule`,
   {
     id: "barrel-shifter8",
     num: "04",
-    tag: "EQUIVALENT · SAT SWEPT",
+    shortName: "8b Barrel",
     tagKind: "equiv",
     name: "8-bit Barrel Shifter Refactor",
     desc: "1->2->4 assign mux tree vs 4->2->1 MUX2 network & input-side zero tree.",
-    openLiberty: false,
     golden: `// Reference: 8-bit left barrel rotator (stages 1 -> 2 -> 4, output zero detect)
 module barrel8 (
     input  wire [7:0] d,
@@ -426,6 +436,7 @@ const state = {
   pending: new Map(),
   wasmBytes: 0,
   activePresetIndex: 0,
+  activeTab: "proof",
   ecoMutated: false,
   lastResponse: null,
   lastRawJson: "{}"
@@ -435,48 +446,37 @@ const els = {};
 
 function bindElements() {
   els.engineStatus = document.getElementById("engine-status");
-  els.wallTimePill = document.getElementById("wall-time-pill");
   els.presetTabs = document.getElementById("preset-tabs");
   els.proveBtn = document.getElementById("prove-btn");
   els.ecoBtn = document.getElementById("eco-btn");
   els.resetBtn = document.getElementById("reset-btn");
   els.toggleRup = document.getElementById("toggle-rup");
   els.toggleSweep = document.getElementById("toggle-sweep");
-  els.ecoBanner = document.getElementById("eco-banner");
-  els.goldenEditor = document.getElementById("golden-editor");
-  els.revisedEditor = document.getElementById("revised-editor");
-  els.libertyEditor = document.getElementById("liberty-editor");
-  els.libertyDrawer = document.getElementById("liberty-drawer");
-  els.libertySummaryMeta = document.getElementById("liberty-summary-meta");
-  els.goldMeta = document.getElementById("gold-meta");
-  els.revisedMeta = document.getElementById("revised-meta");
+  els.copyJsonBtn = document.getElementById("copy-json-btn");
 
   els.verdictBanner = document.getElementById("verdict-banner");
-  els.verdictKicker = document.getElementById("verdict-kicker");
+  els.verdictStamp = document.getElementById("verdict-stamp");
   els.verdictHeadline = document.getElementById("verdict-headline");
   els.verdictDetail = document.getElementById("verdict-detail");
-  els.verdictStamp = document.getElementById("verdict-stamp");
+  els.ecoBanner = document.getElementById("eco-banner");
 
-  els.statInputs = document.getElementById("stat-inputs");
-  els.statInputsSub = document.getElementById("stat-inputs-sub");
-  els.statOutputs = document.getElementById("stat-outputs");
-  els.statOutputsSub = document.getElementById("stat-outputs-sub");
+  els.statPorts = document.getElementById("stat-ports");
   els.statAig = document.getElementById("stat-aig");
-  els.statAigSub = document.getElementById("stat-aig-sub");
   els.statSweep = document.getElementById("stat-sweep");
-  els.statSweepSub = document.getElementById("stat-sweep-sub");
-  els.statCnf = document.getElementById("stat-cnf");
-  els.statCnfSub = document.getElementById("stat-cnf-sub");
   els.statCdcl = document.getElementById("stat-cdcl");
-  els.statCdclSub = document.getElementById("stat-cdcl-sub");
   els.statRup = document.getElementById("stat-rup");
-  els.statRupSub = document.getElementById("stat-rup-sub");
   els.statWall = document.getElementById("stat-wall");
-  els.statWallSub = document.getElementById("stat-wall-sub");
 
   els.graphFocusLabel = document.getElementById("graph-focus-label");
   els.miterSvg = document.getElementById("miter-svg");
   els.nodeInspector = document.getElementById("node-inspector");
+
+  els.tabBtns = Array.from(document.querySelectorAll(".tab-btn[data-tab]"));
+  els.tabPanes = {
+    proof: document.getElementById("tab-pane-proof"),
+    verilog: document.getElementById("tab-pane-verilog"),
+    liberty: document.getElementById("tab-pane-liberty")
+  };
 
   els.outputsSummaryLabel = document.getElementById("outputs-summary-label");
   els.outputsTbody = document.getElementById("outputs-tbody");
@@ -484,11 +484,12 @@ function bindElements() {
   els.certSub = document.getElementById("certificate-panel-sub");
   els.witnessOrProofBody = document.getElementById("witness-or-proof-body");
 
-  els.engineReportJson = document.getElementById("engine-report-json");
-  els.fullEnvelopeJson = document.getElementById("full-envelope-json");
-  els.jsonByteSize = document.getElementById("json-byte-size");
-  els.copyReportBtn = document.getElementById("copy-report-btn");
-  els.copyEnvelopeBtn = document.getElementById("copy-envelope-btn");
+  els.goldenEditor = document.getElementById("golden-editor");
+  els.revisedEditor = document.getElementById("revised-editor");
+  els.libertyEditor = document.getElementById("liberty-editor");
+  els.libertySummaryMeta = document.getElementById("liberty-summary-meta");
+  els.goldMeta = document.getElementById("gold-meta");
+  els.revisedMeta = document.getElementById("revised-meta");
 }
 
 function escapeHtml(str) {
@@ -502,6 +503,19 @@ function escapeHtml(str) {
 function formatKb(bytes) {
   if (!bytes) return "WASM";
   return `${Math.round(bytes / 1024)} KB`;
+}
+
+function switchTab(tabId) {
+  if (!els.tabPanes[tabId]) return;
+  state.activeTab = tabId;
+  for (const btn of els.tabBtns) {
+    const active = btn.getAttribute("data-tab") === tabId;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  for (const [key, pane] of Object.entries(els.tabPanes)) {
+    pane.hidden = key !== tabId;
+  }
 }
 
 function callWorker(type, payload) {
@@ -528,7 +542,7 @@ function initWorker() {
     }
   };
   state.worker.onerror = (err) => {
-    setEngineStatus("WORKER ERROR", "status-error");
+    setEngineStatus("WASM · ERROR", "status-error");
     console.error("WASM worker error:", err);
   };
   return callWorker("init", { wasmUrl });
@@ -544,29 +558,27 @@ function updateEditorCounts() {
   const revLines = els.revisedEditor.value.split("\n").length;
   const cellMatches = els.libertyEditor.value.match(/\bcell\s*\(/g);
   const cellCount = cellMatches ? cellMatches.length : 0;
-  els.goldMeta.textContent = `${goldLines} lines`;
+  els.goldMeta.textContent = `${goldLines} lines · Cmd/Ctrl+Enter to prove`;
   els.revisedMeta.textContent = `${revLines} lines`;
-  els.libertySummaryMeta.textContent = `${cellCount} CMOS cells · click to inspect or edit Boolean pin functions`;
+  els.libertySummaryMeta.textContent = `${cellCount} CMOS cells · Boolean pin function models`;
 }
 
 function renderPresetTabs() {
   els.presetTabs.innerHTML = PRESETS.map((preset, idx) => {
     const active = idx === state.activePresetIndex ? "is-active" : "";
-    const tagCls = preset.tagKind === "bug" ? "tag-bug" : "tag-equiv";
+    const dotCls = preset.tagKind === "bug" ? "preset-dot-bug" : "preset-dot-equiv";
+    const tooltip = `${preset.name}: ${preset.desc}`;
     return `
       <button type="button" role="tab" aria-selected="${idx === state.activePresetIndex}"
-              class="preset-card ${active}" data-preset-index="${idx}">
-        <div class="preset-top">
-          <span class="preset-num">${escapeHtml(preset.num)}</span>
-          <span class="preset-tag ${tagCls}">${escapeHtml(preset.tag)}</span>
-        </div>
-        <div class="preset-name">${escapeHtml(preset.name)}</div>
-        <div class="preset-desc">${escapeHtml(preset.desc)}</div>
+              class="preset-pill ${active}" data-preset-index="${idx}" title="${escapeHtml(tooltip)}">
+        <span class="preset-dot ${dotCls}" aria-hidden="true"></span>
+        <span class="preset-num">${escapeHtml(preset.num)}</span>
+        <span>${escapeHtml(preset.shortName)}</span>
       </button>
     `;
   }).join("");
 
-  els.presetTabs.querySelectorAll(".preset-card").forEach((btn) => {
+  els.presetTabs.querySelectorAll(".preset-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.getAttribute("data-preset-index"));
       loadPreset(idx, true);
@@ -578,16 +590,16 @@ function updateEcoButtonChrome() {
   const preset = PRESETS[state.activePresetIndex];
   if (preset.startsBuggy) {
     if (!state.ecoMutated) {
-      els.ecoBtn.textContent = "Repair subtle ECO bug";
+      els.ecoBtn.textContent = "Repair ECO bug";
       els.ecoBtn.className = "btn btn-repair";
       els.resetBtn.hidden = true;
     } else {
-      els.ecoBtn.textContent = "Re-inject subtle ECO bug";
+      els.ecoBtn.textContent = "Re-inject ECO bug";
       els.ecoBtn.className = "btn btn-danger";
       els.resetBtn.hidden = false;
     }
   } else {
-    els.ecoBtn.textContent = "Inject subtle ECO bug";
+    els.ecoBtn.textContent = "Inject ECO bug";
     els.ecoBtn.className = "btn btn-danger";
     els.resetBtn.hidden = !state.ecoMutated;
   }
@@ -600,13 +612,13 @@ function loadPreset(index, autoSolve) {
   els.goldenEditor.value = preset.golden;
   els.revisedEditor.value = preset.revised;
   els.libertyEditor.value = preset.liberty;
-  els.libertyDrawer.open = Boolean(preset.openLiberty);
   els.ecoBanner.hidden = true;
   els.ecoBanner.textContent = "";
   els.ecoBanner.className = "eco-banner";
   renderPresetTabs();
   updateEcoButtonChrome();
   updateEditorCounts();
+  switchTab("proof");
   if (autoSolve) {
     runProof();
   }
@@ -634,7 +646,6 @@ function injectOrToggleEcoBug() {
     els.ecoBanner.className = "eco-banner";
     els.ecoBanner.hidden = false;
   } else {
-    // Generic fallback mutation for custom user-edited Verilog netlists
     let mutated = null;
     let note = "";
     if (current.includes(" ^ ")) {
@@ -661,11 +672,12 @@ function injectOrToggleEcoBug() {
 
   updateEcoButtonChrome();
   updateEditorCounts();
+  switchTab("proof");
   runProof();
 }
 
 async function runProof() {
-  setEngineStatus("SOLVING MITER...", "status-solving");
+  setEngineStatus("WASM · SOLVING", "status-solving");
   const request = {
     golden_verilog: els.goldenEditor.value,
     revised_verilog: els.revisedEditor.value,
@@ -678,34 +690,39 @@ async function runProof() {
     const { response, rawJson, wallMs } = await callWorker("solve", { request });
     state.lastResponse = response;
     state.lastRawJson = rawJson;
-    setEngineStatus(`READY · ${formatKb(state.wasmBytes)} WASM`, "status-ready");
-    els.wallTimePill.textContent = `${wallMs.toFixed(2)} ms`;
-    renderResponse(response, rawJson, wallMs);
+    setEngineStatus(`WASM · READY (${formatKb(state.wasmBytes)})`, "status-ready");
+    renderResponse(response, wallMs);
   } catch (err) {
-    setEngineStatus("SOLVE ERROR", "status-error");
-    els.verdictBanner.className = "verdict-banner verdict-error";
+    setEngineStatus("WASM · ERROR", "status-error");
+    els.verdictBanner.className = "verdict-bar verdict-error";
+    els.verdictStamp.textContent = "ERROR";
     els.verdictHeadline.textContent = "WASM ENGINE EXCEPTION";
     els.verdictDetail.textContent = err.message || String(err);
-    els.verdictStamp.textContent = "ERROR";
   }
 }
 
-function renderResponse(resp, rawJson, wallMs) {
+function renderResponse(resp, wallMs) {
   const s = resp.stats;
   els.statWall.textContent = `${wallMs.toFixed(2)} ms`;
-  els.statWallSub.textContent = "wasm32-wasip1 worker";
 
   if (resp.status === "PARSE_ERROR" || resp.status === "INCOMPARABLE") {
-    els.verdictBanner.className = "verdict-banner verdict-error";
+    els.verdictBanner.className = "verdict-bar verdict-error";
     const err = resp.error || {};
-    const loc = err.line ? ` (line ${err.line})` : "";
-    els.verdictKicker.textContent = `DIAGNOSTIC · ${(err.stage || "ELABORATION").toUpperCase()}${loc}`;
-    els.verdictHeadline.textContent = resp.status === "PARSE_ERROR" ? "SYNTAX / MODEL PARSE ERROR" : "NETLIST KEY-POINT MISMATCH";
-    els.verdictDetail.textContent = err.message || "Unable to build equivalence miter.";
+    const loc = err.line ? ` (L${err.line})` : "";
     els.verdictStamp.textContent = resp.status;
+    els.verdictHeadline.textContent = resp.status === "PARSE_ERROR"
+      ? `SYNTAX / MODEL PARSE ERROR${loc}`
+      : "NETLIST KEY-POINT MISMATCH";
+    els.verdictDetail.textContent = err.message || "Unable to build equivalence miter.";
+    els.statPorts.textContent = "--";
+    els.statAig.textContent = "--";
+    els.statSweep.textContent = "--";
+    els.statCdcl.textContent = "--";
+    els.statRup.className = "tele-val";
+    els.statRup.textContent = "--";
     renderErrorInspector(err);
-    renderJsonBlocks(resp, rawJson);
     renderEmptySchematic(err.message || "Fix parse or port mismatch to render AIG miter.");
+    switchTab("proof");
     return;
   }
 
@@ -713,65 +730,42 @@ function renderResponse(resp, rawJson, wallMs) {
     ? `${(2 ** s.primary_input_bits).toLocaleString()} input vectors`
     : `2^${s.primary_input_bits} input vectors`;
 
+  const eqEndpoints = resp.outputs.filter((o) => o.equivalent).length;
+
   if (resp.status === "EQUIVALENT") {
-    els.verdictBanner.className = "verdict-banner verdict-equivalent";
-    els.verdictKicker.textContent = "FORMAL MITER VERDICT · UNSATISFIABLE MITER";
-    const rupSuffix = s.rup_verdict === "VERIFIED"
-      ? " · RUP DRAT PROOF VERIFIED"
-      : (s.rup_verdict === "SKIPPED" ? " · RUP CHECK SKIPPED" : "");
-    els.verdictHeadline.textContent = `EQUIVALENT${rupSuffix}`;
-    els.verdictDetail.textContent =
-      `All ${s.compared_endpoints} compared endpoints (${s.compared_output_bits} output bits) proved mathematically identical across ${spaceText} in ${wallMs.toFixed(2)} ms.`;
+    els.verdictBanner.className = "verdict-bar verdict-equivalent";
     els.verdictStamp.textContent = s.rup_verdict === "VERIFIED" ? "RUP VERIFIED" : "EQUIVALENT";
+    els.verdictHeadline.textContent = `EQUIVALENT (${eqEndpoints}/${s.compared_endpoints} ENDPOINTS)`;
+    els.verdictDetail.textContent =
+      `All ${s.compared_endpoints} compared endpoints (${s.compared_output_bits} output bits) proved identical across ${spaceText} in ${wallMs.toFixed(2)} ms (${s.cnf_variables}v / ${s.cnf_clauses}c Tseitin CNF).`;
   } else {
     const diffCount = resp.outputs.filter((o) => !o.equivalent).length;
-    els.verdictBanner.className = "verdict-banner verdict-non-equivalent";
-    els.verdictKicker.textContent = "FORMAL MITER VERDICT · SATISFIABLE DIFFERENCE CONE";
-    els.verdictHeadline.textContent = "NON-EQUIVALENT · COUNTEREXAMPLE WITNESS FOUND";
+    els.verdictBanner.className = "verdict-bar verdict-non-equivalent";
+    els.verdictStamp.textContent = "NON-EQUIVALENT";
+    els.verdictHeadline.textContent = `COUNTEREXAMPLE (${diffCount}/${s.compared_endpoints} DIVERGE)`;
     els.verdictDetail.textContent =
       `${diffCount} of ${s.compared_endpoints} compared endpoints diverge. Concrete ${s.primary_input_bits}-bit input vector verified by AIG simulation in ${wallMs.toFixed(2)} ms.`;
-    els.verdictStamp.textContent = "COUNTEREXAMPLE";
   }
 
-  els.statInputs.textContent = `${s.primary_input_ports} ports · ${s.primary_input_bits}b`;
-  els.statInputsSub.textContent = s.state_key_points > 0
-    ? `+ ${s.state_key_points} state cut(s) · ${spaceText}`
-    : spaceText;
-
-  const eqEndpoints = resp.outputs.filter((o) => o.equivalent).length;
-  els.statOutputs.textContent = `${s.compared_endpoints} ports · ${s.compared_output_bits}b`;
-  els.statOutputsSub.textContent = `${eqEndpoints}/${s.compared_endpoints} endpoints equivalent`;
-
-  els.statAig.textContent = `${s.aig_and_before_hashing} -> ${s.aig_and_after_hashing} -> ${s.aig_and_after_sweeping}`;
-  els.statAigSub.textContent = `raw -> hashed -> swept (${s.aig_and_with_miter} w/ miter)`;
-
+  els.statPorts.textContent = `${s.primary_input_ports}in (${s.primary_input_bits}b) / ${s.compared_endpoints}out (${s.compared_output_bits}b)`;
+  els.statAig.textContent = `${s.aig_and_before_hashing}->${s.aig_and_after_hashing}->${s.aig_and_after_sweeping}`;
   els.statSweep.textContent = `${s.sweep_merged_nodes} merged`;
-  els.statSweepSub.textContent = `${s.sweep_refuted_candidates} refuted · ${s.swept_identical_bits}/${s.compared_output_bits}b folded`;
+  els.statCdcl.textContent = `${s.cdcl_conflicts}c / ${s.cdcl_decisions}d / ${s.cdcl_propagations.toLocaleString()}p`;
 
-  els.statCnf.textContent = `${s.cnf_variables}v · ${s.cnf_clauses}c`;
-  els.statCnfSub.textContent = `${s.liberty_cells} Liberty cells in scope`;
-
-  els.statCdcl.textContent = `${s.cdcl_conflicts}c · ${s.cdcl_decisions}d`;
-  els.statCdclSub.textContent = `${s.cdcl_propagations.toLocaleString()} unit propagations`;
-
-  els.statRup.className = "stat-value";
+  els.statRup.className = "tele-val";
   if (s.rup_verdict === "VERIFIED") {
-    els.statRup.textContent = `${s.rup_proof_clauses} steps · VERIFIED`;
+    els.statRup.textContent = `${s.rup_proof_clauses} steps · OK`;
     els.statRup.classList.add("is-cyan");
-    els.statRupSub.textContent = "formal_lec::rup::check OK";
   } else if (resp.status === "NON_EQUIVALENT") {
     els.statRup.textContent = "SAT WITNESS";
     els.statRup.classList.add("is-red");
-    els.statRupSub.textContent = "miter root = 1 replayed";
   } else {
     els.statRup.textContent = s.rup_verdict;
-    els.statRupSub.textContent = "certificate check disabled";
   }
 
   renderOutputsTable(resp);
   renderCertificateOrWitness(resp);
   renderMiterSvg(resp.miter_graph);
-  renderJsonBlocks(resp, rawJson);
 }
 
 function renderOutputsTable(resp) {
@@ -789,7 +783,7 @@ function renderOutputsTable(resp) {
       <tr>
         <td>
           <strong>${escapeHtml(out.range_label)}</strong>
-          <div class="stat-sub">${escapeHtml(out.kind)}</div>
+          <span class="stat-sub">(${escapeHtml(out.kind)})</span>
         </td>
         <td>${out.width}b</td>
         <td>${escapeHtml(out.resolution)}${diffInfo}</td>
@@ -814,12 +808,12 @@ function renderCertificateOrWitness(resp) {
     const cert = resp.rup_certificate;
     if (!cert) {
       els.certSub.textContent = "RUP verification skipped";
-      els.witnessOrProofBody.innerHTML = `<p class="empty-cell">Enable "Verify RUP DRAT certificate" above to check every learned CDCL clause via independent Reverse Unit Propagation.</p>`;
+      els.witnessOrProofBody.innerHTML = `<p class="empty-cell">Enable RUP in the toolbar to check every learned CDCL clause via independent Reverse Unit Propagation.</p>`;
       return;
     }
     els.certSub.textContent = `${cert.dimacs_header} · ${cert.total_steps} DRAT steps`;
     const truncNote = cert.truncated
-      ? `<div class="stat-sub">Showing bounded preview (${cert.drat_preview.length} of ${cert.total_steps} steps, ending with empty-clause refutation 0).</div>`
+      ? `<div class="stat-sub">Bounded preview (${cert.drat_preview.length} of ${cert.total_steps} steps, ending with empty clause 0).</div>`
       : `<div class="stat-sub">Complete DRAT refutation trace (${cert.total_steps} steps, ending with empty clause 0).</div>`;
     els.witnessOrProofBody.innerHTML = `
       <div class="cert-meta-box">
@@ -827,7 +821,7 @@ function renderCertificateOrWitness(resp) {
           <span>CHECKER: <code>formal_lec::rup::check(&amp;cnf, &amp;proof)</code></span>
           <span class="badge-status badge-eq">${escapeHtml(cert.verdict)}</span>
         </div>
-        <div>BASIS: <code>${escapeHtml(cert.proof_basis)}</code> · HEADER: <code>${escapeHtml(cert.dimacs_header)}</code> · LEARNED LEMMAS: <strong>${cert.learned_lemmas}</strong></div>
+        <div>BASIS: <code>${escapeHtml(cert.proof_basis)}</code> · LEARNED LEMMAS: <strong>${cert.learned_lemmas}</strong></div>
         ${truncNote}
       </div>
       <pre class="drat-pre">${escapeHtml(cert.drat_preview.join("\n"))}</pre>
@@ -835,7 +829,6 @@ function renderCertificateOrWitness(resp) {
     return;
   }
 
-  // NON_EQUIVALENT witness inspector
   els.certTitle.textContent = "CONCRETE COUNTEREXAMPLE WITNESS";
   const failing = resp.outputs.filter((o) => !o.equivalent && o.counterexample);
   const first = failing[0];
@@ -845,7 +838,7 @@ function renderCertificateOrWitness(resp) {
     return;
   }
   const cex = first.counterexample;
-  els.certSub.textContent = `Primary stimulus separating ${failing.map((f) => f.name).join(", ")}`;
+  els.certSub.textContent = `Stimulus separating ${failing.map((f) => f.name).join(", ")}`;
 
   const inputRows = cex.inputs.map((sig) => `
     <tr>
@@ -902,20 +895,12 @@ function renderErrorInspector(err) {
   els.witnessOrProofBody.innerHTML = `<pre class="drat-pre">${escapeHtml(diags)}</pre>`;
 }
 
-function renderJsonBlocks(resp, rawJson) {
-  els.engineReportJson.textContent = resp.engine_report
-    ? JSON.stringify(resp.engine_report)
-    : JSON.stringify({ verdict: resp.verdict, error: resp.error });
-  els.fullEnvelopeJson.textContent = JSON.stringify(resp, null, 2);
-  els.jsonByteSize.textContent = `${rawJson.length.toLocaleString()} bytes`;
-}
-
 function renderEmptySchematic(message) {
   els.graphFocusLabel.textContent = "No miter graph";
-  els.miterSvg.setAttribute("viewBox", "0 0 1080 220");
+  els.miterSvg.setAttribute("viewBox", "0 0 900 220");
   els.miterSvg.innerHTML = `
-    <rect x="0" y="0" width="1080" height="220" fill="#0b0e13"/>
-    <text x="540" y="114" fill="#ffa028" font-family="monospace" font-size="13" text-anchor="middle">${escapeHtml(message)}</text>
+    <rect x="0" y="0" width="900" height="220" fill="${PALETTE.night950}"/>
+    <text x="450" y="114" fill="${PALETTE.orange}" font-family="var(--mono)" font-size="13" text-anchor="middle">${escapeHtml(message)}</text>
   `;
 }
 
@@ -927,7 +912,7 @@ function renderMiterSvg(graph) {
 
   els.graphFocusLabel.textContent = graph.focus_label;
 
-  const width = 1120;
+  const width = 920;
   const maxLayer = Math.max(2, graph.max_layer);
   const byLayer = new Map();
   for (const node of graph.nodes) {
@@ -959,28 +944,28 @@ function renderMiterSvg(graph) {
     }
   }
 
-  const nodePitch = 30;
-  const bandLabelAllowance = 36;
-  const goldBandH = Math.max(64, maxLaneCounts.gold * nodePitch + bandLabelAllowance);
-  const sharedBandH = Math.max(64, maxLaneCounts.shared * nodePitch + bandLabelAllowance);
-  const revisedBandH = Math.max(64, maxLaneCounts.revised * nodePitch + bandLabelAllowance);
-  const bandsTotalH = goldBandH + sharedBandH + revisedBandH + 24;
-  const outerColH = maxInputOrXorCount * 34;
+  const nodePitch = 28;
+  const bandLabelAllowance = 34;
+  const goldBandH = Math.max(60, maxLaneCounts.gold * nodePitch + bandLabelAllowance);
+  const sharedBandH = Math.max(60, maxLaneCounts.shared * nodePitch + bandLabelAllowance);
+  const revisedBandH = Math.max(60, maxLaneCounts.revised * nodePitch + bandLabelAllowance);
+  const bandsTotalH = goldBandH + sharedBandH + revisedBandH + 20;
+  const outerColH = maxInputOrXorCount * 32;
 
-  const padX = 76;
-  const padTop = 44;
-  const padBottom = 32;
-  const usableH = Math.max(320, bandsTotalH, outerColH);
+  const padX = 68;
+  const padTop = 40;
+  const padBottom = 28;
+  const usableH = Math.max(300, bandsTotalH, outerColH);
   const height = padTop + usableH + padBottom;
   const usableW = width - padX * 2;
 
   const scale = usableH / bandsTotalH;
   const ySplit1 = padTop + goldBandH * scale;
-  const ySplit2 = ySplit1 + (sharedBandH + 12) * scale;
+  const ySplit2 = ySplit1 + (sharedBandH + 10) * scale;
   const bandRanges = {
-    gold: [padTop + 20, ySplit1 - 16],
-    shared: [ySplit1 + 32, ySplit2 - 16],
-    revised: [ySplit2 + 32, padTop + usableH - 12]
+    gold: [padTop + 18, ySplit1 - 14],
+    shared: [ySplit1 + 30, ySplit2 - 14],
+    revised: [ySplit2 + 30, padTop + usableH - 12]
   };
 
   const positions = new Map();
@@ -1015,60 +1000,57 @@ function renderMiterSvg(graph) {
     }
   }
 
-  // Background grid + lane guides
   const parts = [];
-  parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0e13"/>`);
+  parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${PALETTE.night950}"/>`);
 
   for (let gx = 40; gx < width; gx += 40) {
-    parts.push(`<line x1="${gx}" y1="0" x2="${gx}" y2="${height}" stroke="#121821" stroke-width="1"/>`);
+    parts.push(`<line x1="${gx}" y1="0" x2="${gx}" y2="${height}" stroke="${PALETTE.night900}" stroke-width="1"/>`);
   }
   for (let gy = 40; gy < height; gy += 40) {
-    parts.push(`<line x1="0" y1="${gy}" x2="${width}" y2="${gy}" stroke="#121821" stroke-width="1"/>`);
+    parts.push(`<line x1="0" y1="${gy}" x2="${width}" y2="${gy}" stroke="${PALETTE.night900}" stroke-width="1"/>`);
   }
 
-  // Band dividers and labels
   const bandX0 = padX + (0.55 / maxLayer) * usableW;
   const bandX1 = padX + ((maxLayer - 1.45) / maxLayer) * usableW;
-  if (bandX1 > bandX0 + 80) {
-    parts.push(`<line x1="${bandX0}" y1="${ySplit1.toFixed(1)}" x2="${bandX1}" y2="${ySplit1.toFixed(1)}" stroke="#1d2430" stroke-dasharray="4 4" stroke-width="1"/>`);
-    parts.push(`<line x1="${bandX0}" y1="${ySplit2.toFixed(1)}" x2="${bandX1}" y2="${ySplit2.toFixed(1)}" stroke="#1d2430" stroke-dasharray="4 4" stroke-width="1"/>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${padTop - 4}" fill="#cc7d1a" font-family="monospace" font-size="10" letter-spacing="1.2">GOLDEN AIG CONE</text>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit1 + 13).toFixed(1)}" fill="#8d97a5" font-family="monospace" font-size="10" letter-spacing="1.2">SHARED HASHED AIG</text>`);
-    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit2 + 13).toFixed(1)}" fill="#2aa8b0" font-family="monospace" font-size="10" letter-spacing="1.2">REVISED AIG CONE</text>`);
+  if (bandX1 > bandX0 + 70) {
+    parts.push(`<line x1="${bandX0}" y1="${ySplit1.toFixed(1)}" x2="${bandX1}" y2="${ySplit1.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
+    parts.push(`<line x1="${bandX0}" y1="${ySplit2.toFixed(1)}" x2="${bandX1}" y2="${ySplit2.toFixed(1)}" stroke="${PALETTE.night700}" stroke-dasharray="4 4" stroke-width="1"/>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${padTop - 4}" fill="${PALETTE.orangeDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">GOLDEN AIG CONE</text>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit1 + 13).toFixed(1)}" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">SHARED HASHED AIG</text>`);
+    parts.push(`<text x="${bandX0 + 6}" y="${(ySplit2 + 13).toFixed(1)}" fill="${PALETTE.cyanDim}" font-family="var(--mono)" font-size="10" letter-spacing="1.2">REVISED AIG CONE</text>`);
   }
-  parts.push(`<text x="${padX}" y="22" fill="#8d97a5" font-family="monospace" font-size="10" text-anchor="middle" letter-spacing="1">INPUTS</text>`);
+  parts.push(`<text x="${padX}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">INPUTS</text>`);
   const xorX = padX + ((maxLayer - 1) / maxLayer) * usableW;
-  parts.push(`<text x="${xorX}" y="22" fill="#8d97a5" font-family="monospace" font-size="10" text-anchor="middle" letter-spacing="1">MITER XOR</text>`);
-  parts.push(`<text x="${padX + usableW}" y="22" fill="#8d97a5" font-family="monospace" font-size="10" text-anchor="middle" letter-spacing="1">PROOF SINK</text>`);
+  parts.push(`<text x="${xorX}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">MITER XOR</text>`);
+  parts.push(`<text x="${padX + usableW}" y="20" fill="${PALETTE.fog400}" font-family="var(--mono)" font-size="10" text-anchor="middle" letter-spacing="1">SINK</text>`);
 
-  // Draw edges
   for (const edge of graph.edges) {
     const src = positions.get(edge.from);
     const dst = positions.get(edge.to);
     if (!src || !dst) continue;
 
-    const x1 = src.x + 26;
+    const x1 = src.x + 24;
     const y1 = src.y;
-    const x2 = dst.x - 28;
+    const x2 = dst.x - 26;
     const y2 = dst.y;
     const midX = (x1 + x2) / 2;
 
-    let stroke = "#2a3342";
+    let stroke = PALETTE.night700;
     let strokeW = 1.25;
     if (edge.sensitized && dst.node.differs) {
-      stroke = "#ff4d4d";
+      stroke = PALETTE.red;
       strokeW = 2.1;
     } else if (edge.sensitized) {
-      stroke = "#9c3b3b";
-      strokeW = 1.5;
+      stroke = PALETTE.red;
+      strokeW = 1.45;
     } else if (edge.role === "gold_probe") {
-      stroke = "#cc7d1a";
+      stroke = PALETTE.orangeDim;
       strokeW = 1.45;
     } else if (edge.role === "revised_probe") {
-      stroke = "#2aa8b0";
+      stroke = PALETTE.cyanDim;
       strokeW = 1.45;
     } else if (edge.role === "miter_disjunct") {
-      stroke = "#3ee0e8";
+      stroke = PALETTE.cyan;
       strokeW = 1.45;
     }
 
@@ -1079,65 +1061,62 @@ function renderMiterSvg(graph) {
 
     if (edge.inverted) {
       parts.push(
-        `<circle cx="${(x2 - 3.5).toFixed(1)}" cy="${y2.toFixed(1)}" r="3.2" fill="#0b0e13" stroke="#ffa028" stroke-width="1.4"/>`
+        `<circle cx="${(x2 - 3.5).toFixed(1)}" cy="${y2.toFixed(1)}" r="3.2" fill="${PALETTE.night950}" stroke="${PALETTE.orange}" stroke-width="1.4"/>`
       );
     }
   }
 
-  // Draw nodes
   for (const { x, y, node } of positions.values()) {
-    let fill = "#10141b";
-    let stroke = "#8d97a5";
-    let textFill = "#c6cdd6";
-    let boxW = 54;
-    let boxH = 24;
+    let fill = PALETTE.night900;
+    let stroke = PALETTE.fog400;
+    let textFill = PALETTE.fog200;
+    let boxW = 52;
+    let boxH = 23;
 
     if (node.kind === "input" || node.kind === "state" || node.kind === "const0") {
-      fill = "#10141b";
-      stroke = "#c6cdd6";
-      boxW = 58;
+      fill = PALETTE.night900;
+      stroke = PALETTE.fog200;
+      boxW = 56;
     } else if (node.kind === "cut_cone") {
-      fill = "#161b24";
-      stroke = "#8d97a5";
-      boxW = 62;
+      fill = PALETTE.night800;
+      stroke = PALETTE.fog400;
+      boxW = 60;
     } else if (node.kind === "and_gold") {
-      fill = "#22170c";
-      stroke = "#ffa028";
-      textFill = "#ffa028";
-      boxW = 48;
+      fill = PALETTE.night900;
+      stroke = PALETTE.orange;
+      textFill = PALETTE.orange;
+      boxW = 46;
     } else if (node.kind === "and_shared") {
-      fill = "#161e29";
-      stroke = "#c6cdd6";
-      textFill = "#eef2f7";
-      boxW = 48;
+      fill = PALETTE.night800;
+      stroke = PALETTE.fog400;
+      textFill = PALETTE.fog200;
+      boxW = 46;
     } else if (node.kind === "and_revised") {
-      fill = "#0d2026";
-      stroke = "#3ee0e8";
-      textFill = "#3ee0e8";
-      boxW = 48;
+      fill = PALETTE.night900;
+      stroke = PALETTE.cyan;
+      textFill = PALETTE.cyan;
+      boxW = 46;
     } else if (node.kind === "miter_xor") {
-      boxW = 68;
-      boxH = 27;
+      boxW = 66;
+      boxH = 26;
+      fill = PALETTE.night950;
       if (node.differs) {
-        fill = "#2b1015";
-        stroke = "#ff4d4d";
-        textFill = "#ff4d4d";
+        stroke = PALETTE.red;
+        textFill = PALETTE.red;
       } else {
-        fill = "#0e2027";
-        stroke = "#3ee0e8";
-        textFill = "#3ee0e8";
+        stroke = PALETTE.cyan;
+        textFill = PALETTE.cyan;
       }
     } else if (node.kind === "miter_root") {
-      boxW = 78;
-      boxH = 36;
+      boxW = 76;
+      boxH = 34;
+      fill = PALETTE.night900;
       if (node.differs) {
-        fill = "#321016";
-        stroke = "#ff4d4d";
-        textFill = "#ff4d4d";
+        stroke = PALETTE.red;
+        textFill = PALETTE.red;
       } else {
-        fill = "#0d252c";
-        stroke = "#3ee0e8";
-        textFill = "#3ee0e8";
+        stroke = PALETTE.cyan;
+        textFill = PALETTE.cyan;
       }
     }
 
@@ -1151,22 +1130,22 @@ function renderMiterSvg(graph) {
 
     parts.push(`<g class="svg-node-group" data-inspect="${escapeHtml(inspectorText)}">`);
     parts.push(
-      `<rect x="${rx}" y="${ry}" width="${boxW}" height="${boxH}" fill="${fill}" stroke="${stroke}" stroke-width="${node.differs ? 2 : 1.3}"/>`
+      `<rect x="${rx}" y="${ry}" width="${boxW}" height="${boxH}" fill="${fill}" stroke="${stroke}" stroke-width="${node.differs ? 1.8 : 1}"/>`
     );
 
     if (node.sublabel && (node.kind === "miter_xor" || node.kind === "miter_root")) {
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${(y - 2).toFixed(1)}" fill="${textFill}" font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">${escapeHtml(node.label)}</text>`
+        `<text x="${x.toFixed(1)}" y="${(y - 2).toFixed(1)}" fill="${textFill}" font-family="var(--mono)" font-size="10.5" font-weight="700" text-anchor="middle">${escapeHtml(node.label)}</text>`
       );
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${(y + 9).toFixed(1)}" fill="#c6cdd6" font-family="monospace" font-size="8.5" text-anchor="middle">${escapeHtml(node.sublabel)}</text>`
+        `<text x="${x.toFixed(1)}" y="${(y + 9).toFixed(1)}" fill="${PALETTE.fog200}" font-family="var(--mono)" font-size="8.5" text-anchor="middle">${escapeHtml(node.sublabel)}</text>`
       );
     } else {
       const labelText = node.value !== null && node.value !== undefined && node.kind === "input"
         ? `${node.label}=${node.value ? 1 : 0}`
         : node.label;
       parts.push(
-        `<text x="${x.toFixed(1)}" y="${(y + 3.5).toFixed(1)}" fill="${textFill}" font-family="monospace" font-size="10.5" font-weight="700" text-anchor="middle">${escapeHtml(labelText)}</text>`
+        `<text x="${x.toFixed(1)}" y="${(y + 3.5).toFixed(1)}" fill="${textFill}" font-family="var(--mono)" font-size="10.5" font-weight="700" text-anchor="middle">${escapeHtml(labelText)}</text>`
       );
     }
     parts.push(`</g>`);
@@ -1187,7 +1166,7 @@ function renderMiterSvg(graph) {
 async function copyText(button, text, label) {
   try {
     await navigator.clipboard.writeText(text);
-    button.textContent = "COPIED TO CLIPBOARD";
+    button.textContent = "COPIED JSON";
     setTimeout(() => {
       button.textContent = label;
     }, 1400);
@@ -1198,6 +1177,13 @@ async function copyText(button, text, label) {
 
 async function boot() {
   bindElements();
+
+  for (const btn of els.tabBtns) {
+    btn.addEventListener("click", () => {
+      switchTab(btn.getAttribute("data-tab"));
+    });
+  }
+
   const params = new URLSearchParams(window.location.search);
   const presetParam = params.get("preset");
   let initialIndex = 0;
@@ -1228,28 +1214,28 @@ async function boot() {
     });
   }
 
-  els.copyReportBtn.addEventListener("click", () => {
-    copyText(els.copyReportBtn, els.engineReportJson.textContent, "Copy Engine Report JSON");
-  });
-  els.copyEnvelopeBtn.addEventListener("click", () => {
-    copyText(els.copyEnvelopeBtn, els.fullEnvelopeJson.textContent, "Copy Full Envelope JSON");
+  els.copyJsonBtn.addEventListener("click", () => {
+    const payload = state.lastResponse
+      ? JSON.stringify(state.lastResponse, null, 2)
+      : state.lastRawJson;
+    copyText(els.copyJsonBtn, payload, "Copy JSON");
   });
 
   try {
     const ready = await initWorker();
     state.wasmBytes = ready.wasmBytes || 0;
-    setEngineStatus(`READY · ${formatKb(state.wasmBytes)} WASM`, "status-ready");
+    setEngineStatus(`WASM · READY (${formatKb(state.wasmBytes)})`, "status-ready");
     if (params.get("eco") === "1") {
       injectOrToggleEcoBug();
     } else {
       await runProof();
     }
   } catch (err) {
-    setEngineStatus("WASM LOAD FAILED", "status-error");
-    els.verdictBanner.className = "verdict-banner verdict-error";
+    setEngineStatus("WASM · FAILED", "status-error");
+    els.verdictBanner.className = "verdict-bar verdict-error";
+    els.verdictStamp.textContent = "ERROR";
     els.verdictHeadline.textContent = "FAILED TO INITIALIZE WASM WORKER";
     els.verdictDetail.textContent = err.message || String(err);
-    els.verdictStamp.textContent = "ERROR";
   }
 }
 

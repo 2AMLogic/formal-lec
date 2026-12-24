@@ -20,13 +20,14 @@ if [ ! -f "$WASM_BIN" ]; then
 fi
 
 rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR/assets/wasm"
+mkdir -p "$DIST_DIR/assets/wasm" "$DIST_DIR/assets/brand"
 
 cp "$SITE_SRC/index.html" "$DIST_DIR/index.html"
 cp "$SITE_SRC/404.html" "$DIST_DIR/404.html"
 cp "$SITE_SRC/assets/styles.css" "$DIST_DIR/assets/styles.css"
 cp "$SITE_SRC/assets/workbench.js" "$DIST_DIR/assets/workbench.js"
 cp "$SITE_SRC/assets/workbench-worker.js" "$DIST_DIR/assets/workbench-worker.js"
+cp "$SITE_SRC/assets/brand/"*.webp "$DIST_DIR/assets/brand/"
 cp "$WASM_BIN" "$DIST_DIR/assets/wasm/formal_lec_wasm.wasm"
 
 WASM_BYTES="$(wc -c < "$DIST_DIR/assets/wasm/formal_lec_wasm.wasm" | tr -d ' ')"
