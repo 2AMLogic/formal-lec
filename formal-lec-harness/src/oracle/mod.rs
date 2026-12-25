@@ -33,7 +33,10 @@ pub use sat::{
     Case, DratLimits, DratOracle, DratOutcome, DratReport, Reference, SatLimits, SatOracle,
     SatOutcome, SatReport, SatVerdict,
 };
-pub use yosys::{parse_sequence_outcome, parse_version, sequence_script, SequenceOutcome};
+pub use yosys::{
+    induction_script, parse_induction_outcome, parse_sequence_outcome, parse_version,
+    sequence_script, InductionOutcome, SequenceOutcome,
+};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

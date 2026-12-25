@@ -411,9 +411,10 @@ pub enum DiagnosticKind {
     /// A flip-flop whose clear and preset can be active together. `name` is
     /// the state element. Only [`crate::seq`] reports it.
     ClearAndPreset,
-    /// The refutation that was to certify an `Equivalent` verdict does not
-    /// follow by unit propagation. `name` is empty and `detail` says at
-    /// which step it fails. Only [`certify`] reports it.
+    /// A refutation that was to certify an `Equivalent` verdict does not
+    /// follow by unit propagation. `name` is empty and `detail` says which
+    /// proof fails, and at which step. Only [`certify`] and
+    /// [`crate::seq::induction`] report it.
     CertificateRejected,
     /// A condition that names no bit of the module: the net does not exist,
     /// or the bit is outside it or not given for a bus. `name` is the net or
@@ -749,7 +750,7 @@ impl Certificate {
 /// `proof` up to and including its first empty lemma. Nothing after that
 /// lemma is read, and a solver that contradicts itself at level zero emits
 /// the empty clause again for every later query.
-fn refutation(proof: &Proof) -> Proof {
+pub(crate) fn refutation(proof: &Proof) -> Proof {
     let mut refutation = Proof::new();
     for step in proof.steps() {
         match step {
@@ -765,7 +766,7 @@ fn refutation(proof: &Proof) -> Proof {
     refutation
 }
 
-fn text(write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
+pub(crate) fn text(write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
     let mut bytes = Vec::new();
     write(&mut bytes).expect("writing into a Vec cannot fail");
     String::from_utf8(bytes).expect("DIMACS and DRAT are ASCII")

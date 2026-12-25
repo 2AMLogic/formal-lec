@@ -100,6 +100,13 @@
 //! [`safety`] unrolls a single netlist by the same rules and asks whether a
 //! named net can take a forbidden value.
 //!
+//! # Proof
+//!
+//! [`induction`] proves the equivalence that [`check`] can only search for,
+//! by `k`-induction: the base case is the bounded check from reset, and the
+//! step starts from any state. The reset rule, the cycles and the supported
+//! designs are the ones above.
+//!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
@@ -132,6 +139,7 @@
 //! assert!(matches!(check(&side(&gold), &side(&gate), &options), Report::NonEquivalent { cycle: 0, .. }));
 //! ```
 
+pub mod induction;
 pub mod safety;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -264,7 +272,7 @@ impl Report {
 /// Compares `gold` with `gate` over every trace up to the depth of `options`.
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> Report {
     let mut diagnostics = Vec::new();
-    match Product::build(gold, gate, options, &mut diagnostics) {
+    match Product::build(gold, gate, options, Start::FromReset, &mut diagnostics) {
         Some(product) => product.search(options),
         None => {
             let total = bound(&mut diagnostics, options.limits.diagnostics);
@@ -350,6 +358,9 @@ struct System<'a> {
 
 /// One cycle of one side, as [`System::lower_cycle`] lowers it.
 struct Cycle {
+    /// The value each register holds at the start of the cycle, before its
+    /// controls act on what it shows.
+    state: Vec<Lit>,
     /// The flip-flop expressions of each register, in register order.
     controls: Vec<Controls>,
     /// The output ports asked for, in the order they were asked for.
@@ -366,7 +377,20 @@ struct Frame {
     /// index names the same port on both sides, and the next value of each
     /// register.
     outputs: Vec<Vec<Vec<Lit>>>,
+    /// Per side: the value each register holds at the start of the cycle.
+    state: Vec<Vec<Lit>>,
     next: Vec<Vec<Lit>>,
+}
+
+/// Where the first cycle of an unrolling starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// From the initial state: the reset sets some registers and the others
+    /// start free.
+    FromReset,
+    /// From any state: every register of both sides starts free, and the
+    /// reset port is a free input in every cycle.
+    AnyState,
 }
 
 /// Both sides, their shared inputs and the cycles lowered so far.
@@ -378,6 +402,7 @@ struct Product<'a> {
     systems: [System<'a>; 2],
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
+    start: Start,
     frames: Vec<Frame>,
 }
 
@@ -432,12 +457,13 @@ impl Formula {
 
 impl<'a> Product<'a> {
     /// Matches the ports of the two sides, lowers each to a transition
-    /// system and checks that both can be unrolled. `None` leaves at least
-    /// one diagnostic.
+    /// system and checks that both can be unrolled from `start`. `None`
+    /// leaves at least one diagnostic.
     fn build(
         gold: &Netlist<'a>,
         gate: &Netlist<'a>,
         options: &Options<'_>,
+        start: Start,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
@@ -563,6 +589,21 @@ impl<'a> Product<'a> {
             .iter()
             .map(|system| system.free_values(&mut aig))
             .collect();
+        // An unrolling from any state gives every register a free value in
+        // cycle 0, whether or not the reset would set it.
+        let initial = match start {
+            Start::FromReset => initial,
+            Start::AnyState => systems
+                .iter()
+                .map(|system| {
+                    system
+                        .registers
+                        .iter()
+                        .map(|_| Some(aig.new_input()))
+                        .collect()
+                })
+                .collect(),
+        };
         Some(Self {
             aig,
             inputs,
@@ -570,6 +611,7 @@ impl<'a> Product<'a> {
             reset,
             systems,
             initial,
+            start,
             frames: Vec::new(),
         })
     }
@@ -583,17 +625,24 @@ impl<'a> Product<'a> {
             reset,
             systems,
             initial,
+            start,
             frames,
         } = self;
+        // From any state the reset port is no special input.
+        let reset = match start {
+            Start::FromReset => *reset,
+            Start::AnyState => None,
+        };
         let frame_inputs = cycle_inputs(
             aig,
             inputs.iter().map(|(gold, _)| *gold),
-            *reset,
+            reset,
             frames.len(),
         );
         let mut frame = Frame {
             inputs: frame_inputs,
             outputs: vec![Vec::new(); 2],
+            state: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
         };
         for (side, system) in systems.iter_mut().enumerate() {
@@ -601,12 +650,13 @@ impl<'a> Product<'a> {
                 nets(inputs, side).zip(&frame.inputs),
                 frames.last().map(|last| last.next[side].as_slice()),
                 &initial[side],
+                *start,
             );
             let matched: Vec<&Net> = nets(outputs, side).collect();
             let cycle = system.lower_cycle(aig, diagnostics, &matched);
-            let next = cycle.next;
             frame.outputs[side] = cycle.outputs;
-            frame.next[side] = next;
+            frame.state[side] = cycle.state;
+            frame.next[side] = cycle.next;
         }
         frames.push(frame);
     }
@@ -622,42 +672,11 @@ impl<'a> Product<'a> {
                 "a cycle repeats no diagnostic: {diagnostics:?}"
             );
             let found = {
-                let Product { aig, frames, .. } = &mut self;
-                let frame = frames.last().expect("the cycle was lowered");
-                let differs: Vec<Lit> = frame.outputs[0]
-                    .iter()
-                    .zip(&frame.outputs[1])
-                    .map(|(gold, gate)| {
-                        debug_assert_eq!(gold.len(), gate.len(), "matched ports are as wide");
-                        gold.iter()
-                            .zip(gate)
-                            .fold(Lit::ZERO, |any, (&gold, &gate)| {
-                                let bit = aig.xor(gold, gate);
-                                aig.or(any, bit)
-                            })
-                    })
-                    .collect();
-                let any = differs
-                    .iter()
-                    .fold(Lit::ZERO, |any, differs| aig.or(any, *differs));
-                let any = formula.push(aig, any);
+                let (differs, any) = self.difference();
+                let any = formula.push(&self.aig, any);
                 match formula.solve(&[any]) {
                     SolveResult::Sat(model) => {
-                        // The first output, in the gold netlist's port order, that can differ in
-                        // the first cycle in which any does. A single output
-                        // is the one that did.
-                        let found = (differs.len() == 1).then_some((0, model)).or_else(|| {
-                            differs.iter().enumerate().find_map(|(index, differs)| {
-                                let differs = formula.push(aig, *differs);
-                                match formula.solve(&[differs]) {
-                                    SolveResult::Sat(model) => Some((index, model)),
-                                    SolveResult::Unsat => None,
-                                }
-                            })
-                        });
-                        Some(
-                            found.expect("a cycle whose outputs differ has an output that differs"),
-                        )
+                        Some(self.first_differing(&mut formula, &differs, model))
                     }
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
@@ -674,6 +693,61 @@ impl<'a> Product<'a> {
         Report::BoundedEquivalent {
             depth: options.depth,
         }
+    }
+
+    /// For the last cycle lowered: per matched output, the literal that is 1
+    /// when that output differs between the sides, and the literal that is 1
+    /// when any does.
+    fn difference(&mut self) -> (Vec<Lit>, Lit) {
+        let frame = self.frames.last().expect("a cycle was lowered");
+        let differs: Vec<Lit> = frame.outputs[0]
+            .iter()
+            .zip(&frame.outputs[1])
+            .map(|(gold, gate)| {
+                debug_assert_eq!(gold.len(), gate.len(), "matched ports are as wide");
+                gold.iter()
+                    .zip(gate)
+                    .fold(Lit::ZERO, |any, (&gold, &gate)| {
+                        let bit = self.aig.xor(gold, gate);
+                        self.aig.or(any, bit)
+                    })
+            })
+            .collect();
+        let any = differs
+            .iter()
+            .fold(Lit::ZERO, |any, differs| self.aig.or(any, *differs));
+        (differs, any)
+    }
+
+    /// The first output, in the gold netlist's port order, that differs under
+    /// some model of `differs`, with that model. `differs` is what
+    /// [`Product::difference`] returned for the last cycle lowered, whose
+    /// disjunction has the model `model`.
+    fn first_differing(
+        &mut self,
+        formula: &mut Formula,
+        differs: &[Lit],
+        model: sat::Model,
+    ) -> (usize, sat::Model) {
+        // A single output is the one that did.
+        (differs.len() == 1)
+            .then_some((0, model))
+            .or_else(|| {
+                differs.iter().enumerate().find_map(|(index, differs)| {
+                    let differs = formula.push(&self.aig, *differs);
+                    match formula.solve(&[differs]) {
+                        SolveResult::Sat(model) => Some((index, model)),
+                        SolveResult::Unsat => None,
+                    }
+                })
+            })
+            .expect("a cycle whose outputs differ has an output that differs")
+    }
+
+    /// The value each register of `side` holds at the start of cycle `cycle`,
+    /// in register order.
+    fn state(&self, side: usize, cycle: usize) -> &[Lit] {
+        &self.frames[cycle].state[side]
     }
 
     /// The witness of a difference at `output` in cycle `cycle`, read from
@@ -780,16 +854,19 @@ impl<'a> System<'a> {
             .filter_map(|(register, free)| Some((register.name.as_str(), (*free)?)))
     }
 
-    /// Restarts the lowering on one cycle. `inputs` gives the literals of
-    /// the input ports; the clock port's bit, which nothing reads, is left
+    /// Restarts the lowering on one cycle. `inputs` gives the literals of the
+    /// input ports; the clock port's bit, which nothing reads, is left
     /// the idle literal. Each register holds at its start its value in
     /// `previous`, what the cycle before gave it, or, in the first cycle,
-    /// its value in the initial state, with `free` for those that are free.
+    /// its value in the initial state: with `free` for those that are free
+    /// when `start` is [`Start::FromReset`], and with a free value for every
+    /// register when it is [`Start::AnyState`].
     fn begin_cycle<'n>(
         &mut self,
         inputs: impl Iterator<Item = (&'n Net, &'n Vec<Lit>)>,
         previous: Option<&[Lit]>,
         free: &[Option<Lit>],
+        start: Start,
     ) {
         let mut given = vec![None; self.lowering.module.bit_count() as usize];
         for (net, lits) in inputs {
@@ -802,6 +879,10 @@ impl<'a> System<'a> {
             .restart(|bit| given[bit.index() as usize].unwrap_or(idle_clock));
         let raw: Vec<Lit> = match previous {
             Some(next) => next.to_vec(),
+            None if start == Start::AnyState => free
+                .iter()
+                .map(|free| free.expect("an unrolling from any state frees every register"))
+                .collect(),
             None => self
                 .registers
                 .iter()
@@ -916,6 +997,7 @@ impl<'a> System<'a> {
             })
             .collect();
         Cycle {
+            state: raw,
             controls,
             outputs,
             next,

@@ -87,16 +87,19 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   from any state; a sequential difference that `eval` confirms and
   `equiv_induct` proves away is a documented class, not a comparison.
 
-Plan step 4, sequential LEC: the bounded half has landed (#61).
+Plan step 4, sequential LEC: landed (#61, #62).
 
 - [`formal-lec/src/seq.rs`](formal-lec/src/seq.rs): each netlist lowered to a
   transition system, with inputs and outputs matched by name and registers
   not matched at all; bounded model checking from reset on one incremental
   solver; verdicts `BoundedEquivalent { depth }`, `NonEquivalent` with a
   witness that replays, and `Unknown` with diagnostics.
-- The scope of the slice is the section below. Unbounded proof by
-  `k`-induction is the open issue #62; latches, clock gating, retiming and
-  more than one clock are outside it.
+- [`formal-lec/src/seq/induction.rs`](formal-lec/src/seq/induction.rs): the
+  unbounded proof by `k`-induction, `formal_lec::seq::induction`. It returns
+  `Equivalent { k, equalities }` with a certificate, `NonEquivalent` with the
+  witness of the bounded check, or `Unknown { k }` at the limit.
+- The scope of the slice is the section below. Latches, clock gating,
+  retiming and more than one clock are outside it.
 
 Plan step 5, the SVA checker: the property reader and the trace evaluator
 (#81) and the bounded search over one netlist (#82) have landed. No property
@@ -152,10 +155,48 @@ halves.
   verdicts with Yosys (`miter -equiv`, `async2sync`, `sat -seq`) on every
   fixture pair at every depth, and skips when Yosys is absent.
 
-**Unbounded proof by `k`-induction** (#62, open). It is to prove the
-equivalence that the bounded half can only search for, and to extend the
-scope to retimed and clock-gated pipelines. Latches and more than one clock
-are outside both halves until an issue says otherwise.
+**Unbounded proof by `k`-induction** (#62, landed as
+`formal_lec::seq::induction`).
+
+- **The proof.** The base case is the bounded check from reset to depth
+  `k - 1`, or `k + r - 1` when the step is strengthened and the reset is held
+  for `r` cycles. The step starts from any state, reachable or not, and asks
+  whether the outputs can agree in cycles `0` to `k - 1` and differ in
+  cycle `k`. `k` runs from 1 to a limit, 16 by default, and the first `k`
+  at which both hold is reported.
+- **Reset.** The rule of the bounded half: held for its cycles, then a free
+  input, in the base case, in the step and in the simulation below.
+- **Strengthening.** Plain induction fails on a state no trace reaches. The
+  step assumes that its `k + 1` states are all different, the registers of
+  both sides taken together (sound only after the reset hold, hence the
+  longer base case), and a set of register equalities between the
+  two sides. Simulation from reset proposes candidates, over 16 cycles on
+  64 pseudorandom traces; at each `k` only the candidates that hold from
+  reset and that their own step proves under the whole set are kept. A
+  candidate that a reachable trace refutes, or that no step proves, is
+  dropped and counted. With strengthening off, the check is plain induction
+  and reports no equality.
+- **Verdicts.** `Equivalent` names `k` and the proved equalities, cut at a
+  stated limit. `NonEquivalent` carries the witness of the bounded check,
+  which replays. `Unknown` names the limit reached. A failed step is never
+  a difference.
+- **Certificate.** Every `Equivalent` report carries, for the outputs and
+  for each reported equality, a base formula and a step formula, each with
+  a DRAT refutation that `formal_lec::rup` checked before the report was
+  returned. Every step assumes the same things, so each equality the proof
+  assumes is itself proved. A rejected refutation is an error, not a
+  verdict.
+- **Oracle.** `formal-lec-harness/tests/induction_oracle.rs` compares the
+  verdicts with Yosys `sat -tempinduct -seq 1 -maxsteps 40` on every fixture
+  pair, and skips when Yosys is absent. On Yosys 0.67+post the verdicts
+  agree on all eight pairs. One pair has only one tool finish: run as plain
+  induction with the checker's limit of 10, the toggle pair is `Unknown` for
+  the checker and proved by Yosys at induction length 16. Yosys needs two
+  lengths for a pair the checker proves at `k = 1`, since `async2sync`
+  registers the controlled outputs; the two lengths are not comparable.
+- **Not there.** The distinctness constraints of the step grow with the
+  square of `k`, so a limit much above 16 is slow. Retimed and clock-gated
+  pipelines have no fixture yet.
 
 ## SVA checker scope
 
@@ -186,13 +227,13 @@ from inside a Verilog module are not part of #81.
 
 ## Now
 
-#62, unbounded proof by `k`-induction, is the next issue of a plan step. It
-is blocked by #61 until that merges.
+#83, compiling SVA properties onto the bounded search, is the next issue of
+a plan step.
 
 ## Next
 
-Plan steps 4 and 5, described below. Step 4 continues with #62; step 5
-continues with #83.
+Plan steps 4 and 5, described below. Step 4 is landed; step 5 continues
+with #83.
 
 ## Later
 

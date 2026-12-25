@@ -75,7 +75,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{bound, cycle_inputs, Formula, InitialState, Polarity, Reset, System};
+use super::{bound, cycle_inputs, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module, Net};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
@@ -421,6 +421,7 @@ impl<'a> Unrolling<'a> {
             self.inputs.iter().copied().zip(&inputs),
             self.frames.last().map(|last| last.next.as_slice()),
             &self.initial,
+            Start::FromReset,
         );
         let mut diagnostics = Vec::new();
         let cycle = self

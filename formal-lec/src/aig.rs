@@ -183,6 +183,13 @@ impl Aig {
         self.simulate_with(|_| next_word(&mut seed))
     }
 
+    /// The value of every node on 64 pseudorandom input assignments for
+    /// `seed`, one bit each, indexed by [`Lit::node_id`]. A node keeps its
+    /// word when nodes are added to the graph.
+    pub(crate) fn simulation_words(&self, seed: u64) -> Vec<u64> {
+        self.simulate(seed)
+    }
+
     /// The value of every node under one input assignment, indexed by
     /// [`Lit::node_id`]. `input` is asked for each primary input in node
     /// order, by its positive literal. Read the result with [`Lit::eval`].
