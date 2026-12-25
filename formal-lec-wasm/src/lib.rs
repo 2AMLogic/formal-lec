@@ -27,8 +27,6 @@ pub const MAX_GRAPH_AND_NODES: usize = 72;
 pub const MAX_GRAPH_XOR_PROBES: usize = 12;
 /// Upper bound on DRAT proof lines returned in [`RupCertificate`].
 pub const MAX_DRAT_PREVIEW_LINES: usize = 32;
-/// Threshold above which monolithic DRAT proof generation encodes the swept AIG.
-const HASHED_PROOF_AND_LIMIT: usize = 600;
 
 const fn default_true() -> bool {
     true
@@ -310,42 +308,20 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
     };
     let engine_report = check_with(&gold_netlist, &gate_netlist, &options);
 
-    // Build monolithic combinational miter CNF for solver stats and RUP DRAT proof.
-    let use_swept_basis = swept_opt.is_some() && aig_and_after_hashing > HASHED_PROOF_AND_LIMIT;
-    let (mut basis_aig, basis_pairs, proof_basis) = if use_swept_basis {
-        let swept = swept_opt.as_ref().expect("checked is_some");
-        let pairs: Vec<(Vec<AigLit>, Vec<AigLit>)> = miter
-            .probes()
-            .iter()
-            .map(|p| {
-                (
-                    p.gold.iter().map(|&l| swept.image(l)).collect(),
-                    p.gate.iter().map(|&l| swept.image(l)).collect(),
-                )
-            })
-            .collect();
-        (swept.aig.clone(), pairs, "swept_miter_cnf")
-    } else {
-        let pairs: Vec<(Vec<AigLit>, Vec<AigLit>)> = miter
-            .probes()
-            .iter()
-            .map(|p| (p.gold.clone(), p.gate.clone()))
-            .collect();
-        (miter.aig().clone(), pairs, "hashed_miter_cnf")
-    };
-
+    // Sweep merges have no DRAT proof, so encode the original hashed miter.
+    let mut proof_aig = miter.aig().clone();
     let mut miter_root = AigLit::ZERO;
-    for (gold_word, gate_word) in &basis_pairs {
-        for (&g_lit, &r_lit) in gold_word.iter().zip(gate_word).rev() {
-            let diff = basis_aig.xor(g_lit, r_lit);
-            miter_root = basis_aig.or(miter_root, diff);
+    for probe in miter.probes() {
+        for (&g_lit, &r_lit) in probe.gold.iter().zip(&probe.gate).rev() {
+            let diff = proof_aig.xor(g_lit, r_lit);
+            miter_root = proof_aig.or(miter_root, diff);
         }
     }
-    let aig_and_with_miter = count_ands(&basis_aig);
+    let aig_and_with_miter = count_ands(&proof_aig);
 
     let mut cnf = Cnf::new();
     let mut encoder = Encoder::new();
-    let goal = encoder.encode(&basis_aig, miter_root, &mut cnf);
+    let goal = encoder.encode(&proof_aig, miter_root, &mut cnf);
     cnf.add_clause(&[goal]);
 
     let mut solver = Solver::from(&cnf);
@@ -359,7 +335,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             if req.verify_rup {
                 match rup::check(&cnf, &proof) {
                     Ok(()) => {
-                        let cert = build_rup_certificate(&cnf, &proof, proof_basis);
+                        let cert = build_rup_certificate(&cnf, &proof);
                         ("VERIFIED".to_owned(), total_steps, Some(cert))
                     }
                     Err(_) => ("REJECTED".to_owned(), total_steps, None),
@@ -519,7 +495,7 @@ fn count_ands(aig: &Aig) -> usize {
         .count()
 }
 
-fn build_rup_certificate(cnf: &Cnf, proof: &Proof, proof_basis: &str) -> RupCertificate {
+fn build_rup_certificate(cnf: &Cnf, proof: &Proof) -> RupCertificate {
     let steps = proof.steps();
     let total_steps = steps.len();
     let learned_lemmas = steps
@@ -542,7 +518,7 @@ fn build_rup_certificate(cnf: &Cnf, proof: &Proof, proof_basis: &str) -> RupCert
     }
     RupCertificate {
         verdict: "VERIFIED".to_owned(),
-        proof_basis: proof_basis.to_owned(),
+        proof_basis: "hashed_miter_cnf".to_owned(),
         dimacs_header: format!("p cnf {} {}", cnf.num_vars(), cnf.clauses().len()),
         cnf_variables: cnf.num_vars(),
         cnf_clauses: cnf.clauses().len(),
@@ -1326,6 +1302,40 @@ endmodule
         assert!(!graph.edges.is_empty());
     }
 
+    #[test]
+    fn large_adder_proof_covers_the_miter_before_sweeping() {
+        fn adder(carry: &str) -> String {
+            format!(
+                "module adder64(input [63:0] a, input [63:0] b, input cin,
+                                output [63:0] sum, output cout);
+                    wire [64:0] c;
+                    assign c[0] = cin;
+                    assign c[64:1] = {carry};
+                    assign sum = a ^ b ^ c[63:0];
+                    assign cout = c[64];
+                endmodule"
+            )
+        }
+
+        let resp = solve(&SolveRequest {
+            golden_verilog: adder("(a & b) | ((a ^ b) & c[63:0])"),
+            revised_verilog: adder("(a & b) | (a & c[63:0]) | (b & c[63:0])"),
+            liberty: String::new(),
+            verify_rup: true,
+            sweep: true,
+        });
+        assert_eq!(resp.status, "EQUIVALENT");
+        assert!(resp.stats.aig_and_after_hashing > 600);
+        assert_eq!(
+            resp.stats.swept_identical_bits,
+            resp.stats.compared_output_bits
+        );
+        assert_eq!(resp.stats.rup_verdict, "VERIFIED");
+        let cert = resp.rup_certificate.unwrap();
+        assert_eq!(cert.proof_basis, "hashed_miter_cnf");
+        assert!(cert.total_steps > 1);
+    }
+
     fn one_literal_proof(len: usize) -> Proof {
         let mut proof = Proof::new();
         for n in 1..=len {
@@ -1337,7 +1347,7 @@ endmodule
     #[test]
     fn drat_preview_keeps_every_line_of_a_short_proof() {
         let proof = one_literal_proof(MAX_DRAT_PREVIEW_LINES);
-        let cert = build_rup_certificate(&Cnf::new(), &proof, "swept");
+        let cert = build_rup_certificate(&Cnf::new(), &proof);
         assert_eq!(cert.total_steps, MAX_DRAT_PREVIEW_LINES);
         assert!(!cert.truncated);
         let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES)
@@ -1349,7 +1359,7 @@ endmodule
     #[test]
     fn drat_preview_keeps_the_head_and_tail_of_a_long_proof() {
         let len = MAX_DRAT_PREVIEW_LINES + 1;
-        let cert = build_rup_certificate(&Cnf::new(), &one_literal_proof(len), "swept");
+        let cert = build_rup_certificate(&Cnf::new(), &one_literal_proof(len));
         assert_eq!(cert.total_steps, len);
         assert!(cert.truncated);
         let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES - 4)
@@ -1366,7 +1376,7 @@ endmodule
         proof.add(&[a, !a]);
         proof.delete(&[!a]);
         proof.add(&[]);
-        let cert = build_rup_certificate(&Cnf::new(), &proof, "swept");
+        let cert = build_rup_certificate(&Cnf::new(), &proof);
         assert_eq!(cert.drat_preview, ["1 -1 0", "d -1 0", "0"]);
         assert_eq!(cert.total_steps, 3);
         assert!(!cert.truncated);
