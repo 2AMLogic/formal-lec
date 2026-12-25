@@ -32,6 +32,28 @@ vector in `src/corpus/` records the expected output of each design separately:
   logic has lost that information;
 - with `sel = 10` and `d = 0z00`, the tree returns `z` and the decoder `x`.
 
+## Running the live tests
+
+The live tests name their external programs with four variables, and run each
+only as a separate process: `YOSYS_BIN` (Yosys), `ABC_BIN` (ABC),
+`SAT_SOLVER_BIN` and `DRAT_CHECKER_BIN`. Without a program its test prints
+`skipping: ...` and passes. libtest captures the output of a passing test, so
+that line shows only with `--nocapture`: without it a plain `cargo test` log
+does not say what was skipped. With `FORMAL_LEC_REQUIRE_ORACLES` set to a
+non-empty value a missing program fails the test instead, whatever the
+variable: unset, or naming no executable.
+
+The CI `oracle` job sets the variable and runs the live tests with
+`--nocapture`, after `scripts/oracle-tools.sh` installs pinned versions of
+the four programs (Yosys 0.67 with its bundled `yosys-abc`, Kissat 4.0.4 and
+drat-trim at `v05.22.2023`; each download is checked against a SHA-256
+recorded in the script) into a directory outside the repository, and prints
+the version of each. A developer can run the same script:
+
+    scripts/oracle-tools.sh
+    eval "$(scripts/oracle-tools.sh env)"
+    cargo test -p formal-lec-harness -- --nocapture
+
 ## Yosys oracle
 
 With a Yosys executable (`YOSYS_BIN`, or `yosys` on `PATH`), `tests/oracle.rs`
@@ -62,7 +84,8 @@ reset must differ in the first cycle for both without the reset. Run it with:
     cargo test -p formal-lec-harness --test sequence_oracle -- --nocapture
 
 The version line Yosys printed is shown with `--nocapture`. Without Yosys
-the live checks print `skipping: ...` and pass.
+the live checks print `skipping: ...` and pass, unless
+`FORMAL_LEC_REQUIRE_ORACLES` is set.
 
 Each `OracleReport` carries the version line Yosys printed in `version`, cut
 to 200 bytes. The line is read from the first 8 KiB of a process's stdout,
@@ -109,7 +132,8 @@ Run the ABC corpus check with both executables installed:
     cargo test -p formal-lec-harness --test abc_oracle -- --nocapture
 
 `ABC_BIN` and `YOSYS_BIN` select executables that are not on `PATH`. Without
-the tools the live check prints `skipping: ...` and passes.
+the tools the live check prints `skipping: ...` and passes, unless
+`FORMAL_LEC_REQUIRE_ORACLES` is set.
 
 ## The checker against Yosys, ABC and seeded faults
 
@@ -177,15 +201,17 @@ Run the live checks with the tools installed:
 
     cargo test -p formal-lec-harness --test lec -- --nocapture
 
-Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
-and `yosys-abc` UC Berkeley ABC 1.01 (compiled Nov 23 2026 06:52:42), on
+Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159,
+the release that `scripts/oracle-tools.sh` pins for the CI `oracle` job) and
+`yosys-abc` UC Berkeley ABC 1.01 (compiled Nov 23 2026 06:52:42), on
 the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset): the seven
 pairs agree (four by `equiv_*`, `rotator` by `sat`, `counter_bug` by the
 `eval` replay), and 112 mutants, 16 per pair, all agree with 30 equivalent
 to their original; that test takes about 19 seconds and the whole file 21.
 The ABC comparison of the five combinational pairs agrees with the checker
-on each. Without the tools the live tests print `skipping: ...` and pass;
-the stand-in `yosys` of the test file covers every outcome and class.
+on each. Without the tools the live tests print `skipping: ...` and pass,
+unless `FORMAL_LEC_REQUIRE_ORACLES` is set; the stand-in `yosys` of the test
+file covers every outcome and class.
 
 ## SAT solver and DRAT checker oracles
 
@@ -247,8 +273,9 @@ Each report goes into its own `SatReport` or `DratReport`:
 A disagreement fails the test with the case identifier, its seed where it has
 one and the bounded diagnostics of each process, as for the other oracles.
 Nothing is searched for on `PATH`: with a variable unset that tool's test
-prints `skipping: ...` and passes, while a variable that names no executable
-file, or a program that cannot be run, fails it. Without both tools the
+prints `skipping: ...` and passes, unless `FORMAL_LEC_REQUIRE_ORACLES` is
+set, while a variable that names no executable file, or a program that cannot
+be run, fails it. Without both tools the
 stand-in executables in the test file still cover every outcome. Run the
 corpus with both configured:
 

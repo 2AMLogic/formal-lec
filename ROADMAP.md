@@ -40,9 +40,11 @@ Plan step 1, licence gate and differential harness: landed.
   ([`formal-lec-harness/fixtures/README.md`](formal-lec-harness/fixtures/README.md);
   #8, #1, #27). Optional SAT solver and DRAT checker oracles test the crate's
   solver and its proofs.
-- Not there: the oracle tests that need external tools skip when the tools are
-  absent, and the CI workflow has no step that installs any of them.
-  [`docs/specs/`](docs/specs/README.md) holds no specification and
+- The CI `oracle` job installs pinned, checksum-verified Yosys, ABC, Kissat and
+  drat-trim with [`scripts/oracle-tools.sh`](scripts/oracle-tools.sh) and runs
+  the live oracle tests with `FORMAL_LEC_REQUIRE_ORACLES`, so a missing tool
+  fails the job instead of skipping the test (#78).
+- Not there: [`docs/specs/`](docs/specs/README.md) holds no specification and
   `docs/sources.md` does not exist; nothing has used the spec route yet.
 
 Plan step 2, AIG and SAT core: landed (tracker #2, closed).
@@ -136,7 +138,8 @@ halves.
   limit.
 - **Oracle.** `formal-lec-harness/tests/sequence_oracle.rs` compares the
   verdicts with Yosys (`miter -equiv`, `async2sync`, `sat -seq`) on every
-  fixture pair at every depth, and skips when Yosys is absent.
+  fixture pair at every depth, and skips when Yosys is absent, unless the
+  CI `oracle` job requires it.
 
 **Unbounded proof by `k`-induction** (#62, open). It is to prove the
 equivalence that the bounded half can only search for, and to extend the

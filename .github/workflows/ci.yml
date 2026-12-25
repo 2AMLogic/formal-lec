@@ -53,6 +53,37 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo test --workspace
 
+  oracle:
+    name: oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      FORMAL_LEC_REQUIRE_ORACLES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Build prerequisites of Yosys
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bison flex libffi-dev libfl-dev libreadline-dev pkg-config tcl-dev zlib1g-dev
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/formal-lec/oracle-tools
+          key: oracle-tools-${{ runner.arch }}-${{ hashFiles('scripts/oracle-tools.sh') }}
+      - name: Install the oracle tools
+        run: scripts/oracle-tools.sh
+      - name: Oracle tests
+        run: |
+          set -o pipefail
+          eval "$(scripts/oracle-tools.sh env)"
+          cargo test -p formal-lec-harness -- --nocapture 2>&1 | tee oracle-tests.log
+      - name: No live test skipped
+        run: |
+          if grep -n 'skipping:' oracle-tests.log; then
+            echo 'a live test skipped: see the lines above' >&2
+            exit 1
+          fi
+
   licence:
     name: licence
     runs-on: ubuntu-24.04

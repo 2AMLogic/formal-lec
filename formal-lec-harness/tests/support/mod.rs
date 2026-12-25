@@ -4,7 +4,9 @@
 //! Unix-only: a stand-in is a file with its executable permission bits set,
 //! most often a `/bin/sh` script. Each suite declares this module under
 //! `#[cfg(unix)]` and adds the stand-ins of its own tools in an
-//! `impl StubDir` block of its own.
+//! `impl StubDir` block of its own. The policy for a live test whose tool
+//! is missing is in `live.rs`, which the suites include by path on every
+//! platform.
 
 use std::path::{Path, PathBuf};
 

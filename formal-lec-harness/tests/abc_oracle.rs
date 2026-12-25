@@ -11,6 +11,9 @@ use formal_lec_harness::oracle::{
 };
 use formal_lec_harness::verdict::{Bound, Counterexample, Verdict};
 
+#[path = "support/live.rs"]
+mod live;
+
 #[cfg(unix)]
 mod support;
 
@@ -969,6 +972,7 @@ fn with_abc_and_yosys_present_every_fixture_agrees_with_the_independent_evaluato
     let oracle = match AbcOracle::discover() {
         Discovery::Found(oracle) => oracle,
         Discovery::Unavailable { reason } => {
+            live::missing("ABC", &reason);
             eprintln!("skipping: {reason}");
             return;
         }

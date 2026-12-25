@@ -6,7 +6,8 @@
 //! `depth + 1` cycles exactly when the checker reports the pair bounded
 //! equivalent to that depth, and finds one from the cycle the checker names.
 //! A pair that needs its reset must differ at once for both without it.
-//! Without Yosys the test skips, with a message.
+//! Without Yosys the test skips, with a message, unless
+//! `FORMAL_LEC_REQUIRE_ORACLES` makes the missing tool a failure.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,9 @@ use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 use formal_lec_harness::oracle::{
     parse_sequence_outcome, parse_version, sequence_script, Discovery, SequenceOutcome, YosysOracle,
 };
+
+#[path = "support/live.rs"]
+mod live;
 
 const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
 const GATE_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
@@ -214,6 +218,7 @@ fn with_yosys_present_bounded_verdicts_agree_on_every_pair() {
     let program = match YosysOracle::discover() {
         Discovery::Found(oracle) => oracle.program().to_path_buf(),
         Discovery::Unavailable { reason } => {
+            live::missing("Yosys", &reason);
             eprintln!("skipping: {reason}");
             return;
         }
@@ -259,6 +264,7 @@ fn with_yosys_present_a_pair_that_needs_reset_differs_at_once_without_it() {
     let program = match YosysOracle::discover() {
         Discovery::Found(oracle) => oracle.program().to_path_buf(),
         Discovery::Unavailable { reason } => {
+            live::missing("Yosys", &reason);
             eprintln!("skipping: {reason}");
             return;
         }

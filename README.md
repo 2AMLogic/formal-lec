@@ -32,7 +32,7 @@ Synthesis transformations, buffer trees, ECO netlist repairs, and multi-PDK reta
 
 Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against Yosys, ABC, and external SAT solvers run as black-box oracle binaries — sharing zero
-oracle source code.
+oracle source code. The `oracle` job of the CI workflow runs those live checks with pinned, checksum-verified versions of the tools, where a missing tool fails the job rather than skipping a test ([`CONTRIBUTING.md`](CONTRIBUTING.md) §Oracle tools).
 
 ## Licence
 

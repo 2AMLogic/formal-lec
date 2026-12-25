@@ -23,3 +23,20 @@ fixtures are copied or transliterated from another tool.
    excerpts or mirrored identifiers.
 4. **A separate session reviews the spec** before merge.
 5. **Implementing sessions read the spec, never the copyleft repository.**
+
+## Oracle tools
+
+The differential tests run Yosys, ABC, a SAT solver and a DRAT checker as
+external black-box programs: nothing from them is copied into the tree or
+enters the dependency graph. `scripts/oracle-tools.sh` obtains them. It
+downloads the Yosys `v0.67` release tree (which carries ABC), the Kissat
+`4.0.4` binary and the drat-trim source at `v05.22.2023`, checks each download
+against a SHA-256 recorded in the script, builds Yosys and drat-trim, and
+installs the four programs into a directory outside the repository. The CI
+`oracle` job runs that script and then the live tests with
+`FORMAL_LEC_REQUIRE_ORACLES` set, so a missing program fails the job; a local
+run without the tools skips the live tests as before. To run them locally:
+
+    scripts/oracle-tools.sh
+    eval "$(scripts/oracle-tools.sh env)"
+    cargo test -p formal-lec-harness -- --nocapture
