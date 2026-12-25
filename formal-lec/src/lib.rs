@@ -21,6 +21,7 @@ pub mod lec;
 pub mod rup;
 pub mod sat;
 pub mod seq;
+pub mod sva;
 pub mod tseitin;
 
 #[cfg(test)]

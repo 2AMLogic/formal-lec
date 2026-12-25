@@ -1,0 +1,376 @@
+//! The trace evaluator. The rules it follows are in the
+//! [module documentation](super).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use super::{
+    error, BinaryOp, Body, ErrorKind, Expr, ExprKind, Property, Select, Sequence, SvaError,
+};
+
+/// The verdict on the attempt that starts at one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Holds,
+    /// The antecedent did not match.
+    Vacuous,
+    /// A required term was false at `tick`.
+    Fails {
+        tick: usize,
+    },
+    /// The trace ended before the attempt was decided.
+    Pending,
+}
+
+/// The values of named nets over a number of clock ticks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trace {
+    ticks: usize,
+    nets: BTreeMap<String, NetValues>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetValues {
+    range: Option<(u32, u32)>,
+    /// One value per tick, its bits from the left range bound to the right.
+    values: Vec<Vec<bool>>,
+}
+
+/// A net that cannot be added to a trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceError {
+    pub message: String,
+}
+
+impl fmt::Display for TraceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "trace: {}", self.message)
+    }
+}
+
+impl std::error::Error for TraceError {}
+
+impl Trace {
+    /// A trace of `ticks` ticks with no net yet.
+    pub fn new(ticks: usize) -> Self {
+        Trace {
+            ticks,
+            nets: BTreeMap::new(),
+        }
+    }
+
+    /// The number of ticks.
+    pub fn ticks(&self) -> usize {
+        self.ticks
+    }
+
+    /// Adds a scalar net with its value at each tick.
+    pub fn add_bit(&mut self, name: &str, values: &[bool]) -> Result<(), TraceError> {
+        let values = values.iter().map(|&bit| vec![bit]).collect();
+        self.add(name, None, values)
+    }
+
+    /// Adds a bus declared `[range.0:range.1]`, each value from the left
+    /// bound to the right.
+    pub fn add_bus(
+        &mut self,
+        name: &str,
+        range: (u32, u32),
+        values: Vec<Vec<bool>>,
+    ) -> Result<(), TraceError> {
+        self.add(name, Some(range), values)
+    }
+
+    fn add(
+        &mut self,
+        name: &str,
+        range: Option<(u32, u32)>,
+        values: Vec<Vec<bool>>,
+    ) -> Result<(), TraceError> {
+        let fail = |message: String| Err(TraceError { message });
+        let width = range.map_or(1, |(left, right)| u64::from(left.abs_diff(right)) + 1);
+        if values.len() != self.ticks {
+            return fail(format!(
+                "{name} has {} values for {} ticks",
+                values.len(),
+                self.ticks
+            ));
+        }
+        if values.iter().any(|value| value.len() as u64 != width) {
+            return fail(format!("a value of {name} does not have {width} bits"));
+        }
+        if self.nets.contains_key(name) {
+            return fail(format!("{name} is added twice"));
+        }
+        self.nets
+            .insert(name.to_string(), NetValues { range, values });
+        Ok(())
+    }
+}
+
+/// The bits of a value, most significant first; `None` is `x`.
+type Value = Vec<Option<bool>>;
+
+/// An expression over the whole trace.
+struct Column {
+    /// The value at every tick before the first.
+    before: Value,
+    ticks: Vec<Value>,
+}
+
+impl Column {
+    /// The value `back` ticks before `tick`.
+    fn past(&self, tick: usize, back: usize) -> &Value {
+        match tick.checked_sub(back) {
+            Some(earlier) => &self.ticks[earlier],
+            None => &self.before,
+        }
+    }
+
+    fn map(self, f: impl Fn(&Value) -> Value) -> Column {
+        Column {
+            before: f(&self.before),
+            ticks: self.ticks.iter().map(f).collect(),
+        }
+    }
+}
+
+/// Whether a value is true as a condition: any bit 1. `None` when it has no
+/// 1 and some `x`.
+fn truth(value: &[Option<bool>]) -> Option<bool> {
+    if value.contains(&Some(true)) {
+        Some(true)
+    } else if value.contains(&None) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    and(a.map(|a| !a), b.map(|b| !b)).map(|c| !c)
+}
+
+fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    Some(a? ^ b?)
+}
+
+/// `==`: false once a known bit differs, else `x` if any bit is `x`.
+fn equal(a: &[Option<bool>], b: &[Option<bool>]) -> Option<bool> {
+    a.iter()
+        .zip(b)
+        .fold(Some(true), |all, (&a, &b)| and(all, xor(a, b).map(|d| !d)))
+}
+
+fn binary(op: BinaryOp, a: &Value, b: &Value) -> Value {
+    let bitwise = |f: fn(Option<bool>, Option<bool>) -> Option<bool>| {
+        a.iter().zip(b).map(|(&a, &b)| f(a, b)).collect()
+    };
+    match op {
+        BinaryOp::And => bitwise(and),
+        BinaryOp::Or => bitwise(or),
+        BinaryOp::Xor => bitwise(xor),
+        BinaryOp::Equal => vec![equal(a, b)],
+        BinaryOp::NotEqual => vec![equal(a, b).map(|same| !same)],
+        BinaryOp::LogicalAnd => vec![and(truth(a), truth(b))],
+        BinaryOp::LogicalOr => vec![or(truth(a), truth(b))],
+    }
+}
+
+/// The least significant bit of `column` went to `to` at each tick. Nothing
+/// changes before the first tick.
+fn changed(column: &Column, to: bool) -> Column {
+    let lsb = |value: &Value| value.last().copied().flatten();
+    Column {
+        before: vec![Some(false)],
+        ticks: (0..column.ticks.len())
+            .map(|tick| {
+                let now = lsb(&column.ticks[tick]);
+                let was = lsb(column.past(tick, 1));
+                vec![Some(now == Some(to) && was != Some(to))]
+            })
+            .collect(),
+    }
+}
+
+/// Evaluates every node once over the whole trace, so that nested sampled
+/// value functions cost no more than other operators.
+fn column(expr: &Expr, trace: &Trace) -> Result<Column, SvaError> {
+    Ok(match &expr.kind {
+        ExprKind::Net { name, select } => net(expr.line, name, *select, trace)?,
+        ExprKind::Const(bits) => {
+            let value: Value = bits.iter().map(|&bit| Some(bit)).collect();
+            Column {
+                before: value.clone(),
+                ticks: vec![value; trace.ticks],
+            }
+        }
+        ExprKind::LogicalNot(a) => column(a, trace)?.map(|v| vec![truth(v).map(|t| !t)]),
+        ExprKind::BitNot(a) => {
+            column(a, trace)?.map(|v| v.iter().map(|bit| bit.map(|b| !b)).collect())
+        }
+        ExprKind::Binary(op, a, b) => {
+            let (a, b) = (column(a, trace)?, column(b, trace)?);
+            let logical = matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr);
+            if !logical && a.before.len() != b.before.len() {
+                return Err(error(
+                    expr.line,
+                    ErrorKind::WidthMismatch,
+                    format!(
+                        "the operands of {} have {} and {} bits",
+                        op.symbol(),
+                        a.before.len(),
+                        b.before.len()
+                    ),
+                ));
+            }
+            Column {
+                before: binary(*op, &a.before, &b.before),
+                ticks: a
+                    .ticks
+                    .iter()
+                    .zip(&b.ticks)
+                    .map(|(a, b)| binary(*op, a, b))
+                    .collect(),
+            }
+        }
+        ExprKind::Past(a, back) => {
+            let a = column(a, trace)?;
+            let back = back.map_or(1, |back| back as usize);
+            Column {
+                ticks: (0..trace.ticks)
+                    .map(|tick| a.past(tick, back).clone())
+                    .collect(),
+                before: a.before,
+            }
+        }
+        ExprKind::Rose(a) => changed(&column(a, trace)?, true),
+        ExprKind::Fell(a) => changed(&column(a, trace)?, false),
+    })
+}
+
+fn net(line: usize, name: &str, select: Option<Select>, trace: &Trace) -> Result<Column, SvaError> {
+    let net = trace.nets.get(name).ok_or_else(|| {
+        error(
+            line,
+            ErrorKind::UnknownNet,
+            format!("{name} is not a net of the trace"),
+        )
+    })?;
+    let bad = |message: String| error(line, ErrorKind::BadSelect, message);
+    // The positions, counted from the left bound, that are read.
+    let positions = match (select, net.range) {
+        (None, range) => 0..=range.map_or(0, |(l, r)| l.abs_diff(r)),
+        (Some(_), None) => return Err(bad(format!("{name} is a scalar and has no bits"))),
+        (Some(select), Some((left, right))) => {
+            let (high, low) = match select {
+                Select::Bit(index) => (index, index),
+                Select::Part(high, low) => (high, low),
+            };
+            let within = |i: u32| left.min(right) <= i && i <= left.max(right);
+            if !within(high) || !within(low) {
+                return Err(bad(format!(
+                    "a select of {name} is outside [{left}:{right}]"
+                )));
+            }
+            if high != low && (high > low) != (left > right) {
+                return Err(bad(format!(
+                    "a part select of {name} runs against [{left}:{right}]"
+                )));
+            }
+            left.abs_diff(high)..=left.abs_diff(low)
+        }
+    };
+    let take = |value: &[bool]| -> Value {
+        value[*positions.start() as usize..=*positions.end() as usize]
+            .iter()
+            .map(|&bit| Some(bit))
+            .collect()
+    };
+    Ok(Column {
+        before: vec![None; (positions.end() - positions.start()) as usize + 1],
+        ticks: net.values.iter().map(|value| take(value)).collect(),
+    })
+}
+
+/// The delay of each term and whether it is true at each tick.
+type Terms = Vec<(u32, Vec<bool>)>;
+
+fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
+    sequence
+        .terms
+        .iter()
+        .map(|term| {
+            let column = column(&term.expr, trace)?;
+            let holds = column.ticks.iter().map(|v| truth(v) == Some(true));
+            Ok((term.delay, holds.collect()))
+        })
+        .collect()
+}
+
+enum Outcome {
+    /// Matched, ending at this tick.
+    Matched(usize),
+    Failed(usize),
+    /// The trace ended first.
+    Cut,
+}
+
+fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
+    let mut tick = start;
+    for (delay, holds) in terms {
+        tick = tick.saturating_add(*delay as usize);
+        if tick >= ticks {
+            return Outcome::Cut;
+        }
+        if !holds[tick] {
+            return Outcome::Failed(tick);
+        }
+    }
+    Outcome::Matched(tick)
+}
+
+impl Property {
+    /// The verdict on the attempt that starts at each tick of `trace`.
+    ///
+    /// Every name, select and width is checked against the nets of the trace
+    /// first, however short the trace is. The clock need not be one of them.
+    pub fn evaluate(&self, trace: &Trace) -> Result<Vec<Verdict>, SvaError> {
+        let ticks = trace.ticks;
+        let (antecedent, consequent) = match &self.body {
+            Body::Sequence(sequence) => (None, terms(sequence, trace)?),
+            Body::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            } => (
+                Some((terms(antecedent, trace)?, *overlapping)),
+                terms(consequent, trace)?,
+            ),
+        };
+        let verdict = |start| {
+            let start = match &antecedent {
+                None => start,
+                Some((antecedent, overlapping)) => match attempt(antecedent, start, ticks) {
+                    Outcome::Matched(end) => end + usize::from(!overlapping),
+                    Outcome::Failed(_) => return Verdict::Vacuous,
+                    Outcome::Cut => return Verdict::Pending,
+                },
+            };
+            match attempt(&consequent, start, ticks) {
+                Outcome::Matched(_) => Verdict::Holds,
+                Outcome::Failed(tick) => Verdict::Fails { tick },
+                Outcome::Cut => Verdict::Pending,
+            }
+        };
+        Ok((0..ticks).map(verdict).collect())
+    }
+}

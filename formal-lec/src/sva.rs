@@ -1,0 +1,498 @@
+//! A bounded subset of SystemVerilog concurrent assertions: a reader
+//! ([`parse`]) and an evaluator that judges a property on one finite trace
+//! ([`Property::evaluate`]). No solver and no netlist is involved: this is
+//! the meaning that a later compiler of properties into logic is tested
+//! against.
+//!
+//! Written from IEEE Std 1800-2017. The clause numbers below say where each
+//! rule comes from.
+//!
+//! # Accepted source
+//!
+//! A list of items, with `//` and `/* */` comments (16.14.1, 16.14.2):
+//!
+//! ```text
+//! item     = [ label ":" ] ("assert" | "assume") "property"
+//!            "(" "@" "(" ("posedge" | "negedge") clock ")" body ")" ";"
+//! body     = sequence [ ("|->" | "|=>") sequence ]
+//! sequence = [ "##" N ] boolean { "##" N boolean }
+//! ```
+//!
+//! A `boolean` is built from net names, constant bit and part selects
+//! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
+//! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
+//! parentheses, `$past(e)`, `$past(e, n)`, `$rose(e)` and `$fell(e)`. The
+//! binary operators bind in the order written here, `==` and `!=` tightest
+//! (11.3.2). `N` and `n` are unsigned decimal numbers below 2^32, and `n` is
+//! at least 1 (16.9.3).
+//!
+//! Everything else is an [`SvaError`] at its line, and nothing is returned:
+//! delay ranges, repetition, `disable iff`, local variables, named sequences
+//! and properties, `cover` and `restrict`, liveness operators, the other
+//! sequence and property operators, parenthesized sequences, action blocks
+//! and every other system function. Labels must be distinct.
+//!
+//! # Booleans and widths
+//!
+//! - A net of a trace is two-valued. `~`, `&`, `^` and `|` work bit by bit
+//!   (11.4.8); `!`, `&&`, `||`, `==` and `!=` give one bit (11.4.5, 11.4.7).
+//! - A multi-bit value used as a Boolean, by `!`, `&&`, `||` or as a term of
+//!   a sequence, is true when any of its bits is 1 (11.4.7, 16.6, 12.4).
+//! - The two operands of `==`, `!=`, `&`, `^` and `|` must have one width.
+//!   **This is stricter than the standard**, which extends the shorter operand
+//!   (11.6): a difference in width is an error here, so that no context width
+//!   has to be guessed at. No accepted expression has another value than the
+//!   standard gives it.
+//! - A constant with an `x` or `z` digit, one without a size and a signed one
+//!   are errors.
+//!
+//! # Time
+//!
+//! A trace is a sequence of clock ticks numbered from 0, the cycle numbers of
+//! [`crate::seq`]. Entry `t` holds the sampled value (16.5.1) of every net at
+//! tick `t`. The clock and its edge are kept in the syntax tree and do not
+//! change the evaluation: the trace already has one entry per tick.
+//!
+//! - `$past(e, n)` is `e` as it was `n` ticks earlier, and `$past(e)` is
+//!   `$past(e, 1)` (16.9.3).
+//! - `$rose(e)` is true when the least significant bit of `e` is 1 and was not
+//!   1 one tick earlier; `$fell(e)` when it is 0 and was not 0 (16.9.3).
+//!
+//! # Before the first tick
+//!
+//! A tick earlier than tick 0 reads the default sampled value (16.5.1,
+//! 16.9.3): the expression evaluated with every net at its default, which for
+//! a `logic` net is `x`. Traces are two-valued, but the evaluator carries this
+//! `x` through the operators by their four-state tables (11.4.5, 11.4.7,
+//! 11.4.8), and a term that is `x` is false, as in an `if` (16.6, 12.4). So
+//! there is no departure from the standard here, and:
+//!
+//! - at tick 0 neither `$past(a)` nor `!$past(a)` is true;
+//! - `$past(e)` of an `e` that does not depend on a net, such as a constant or
+//!   `a & 1'b0`, has that value at tick 0;
+//! - at tick 0, `$rose(a)` is true exactly when `a` is 1 (`x` to 1 is a rise),
+//!   and `$fell(a)` exactly when `a` is 0 (`x` to 0 is a fall);
+//! - a `$rose` or `$fell` before tick 0 is false: nothing changes there.
+//!
+//! An `x` can arise in no other way. `4'b0` compared with a value holding an
+//! `x` is false as soon as one known bit differs (11.4.5).
+//!
+//! # Sequences and implication
+//!
+//! - `r ##N s`: `s` is read `N` ticks after the tick at which `r` ended, so
+//!   `##0` reads both at one tick (16.7, 16.9.2). A leading `##N b` reads `b`
+//!   `N` ticks after the tick at which the sequence starts.
+//! - Every delay is constant, so a sequence has at most one match, and it
+//!   fails at the tick of its first false term.
+//! - `r |-> s` starts `s` at the tick at which the match of `r` ends;
+//!   `r |=> s` starts it at the next tick (16.12.7). So `a |=> b` and
+//!   `a |-> ##1 b` mean the same.
+//!
+//! # Verdicts
+//!
+//! One attempt starts at every tick (16.14). Its [`Verdict`] is:
+//!
+//! - [`Verdict::Holds`]: the sequence matched, or the antecedent and then the
+//!   consequent did;
+//! - [`Verdict::Vacuous`]: a term of the antecedent is false, so there is no
+//!   match of it and the implication is true (16.12.7, 16.14.8), even if
+//!   later terms would lie past the end of the trace;
+//! - [`Verdict::Fails`]: a term of the sequence, or of the consequent after a
+//!   match of the antecedent, is false at that tick;
+//! - [`Verdict::Pending`]: the trace ended before a term that was needed, with
+//!   no term false before it. This includes an antecedent not yet decided,
+//!   which is therefore not vacuous. A pending attempt is neither a failure
+//!   nor a pass: a sequence used as a property of `assert` or `assume` is
+//!   weak (16.12.2).
+//!
+//! `assert` and `assume` items are judged alike; what an assumption restricts
+//! is for a checker that chooses traces.
+//!
+//! # Limits
+//!
+//! Source of more than [`MAX_TOKENS`] tokens, constants of more than
+//! [`MAX_CONSTANT_BITS`] bits together, and parentheses, unary operators,
+//! calls or an expression tree nested more than [`MAX_DEPTH`] deep are errors
+//! of the kind [`ErrorKind::Limit`].
+//!
+//! ```
+//! use formal_lec::sva::{parse, Trace, Verdict};
+//!
+//! let items = parse("p: assert property (@(posedge clk) req |=> ack);").unwrap();
+//! let mut trace = Trace::new(3);
+//! trace.add_bit("req", &[true, false, true]).unwrap();
+//! trace.add_bit("ack", &[false, true, false]).unwrap();
+//! assert_eq!(
+//!     items[0].property.evaluate(&trace).unwrap(),
+//!     [Verdict::Holds, Verdict::Vacuous, Verdict::Pending],
+//! );
+//! ```
+
+mod eval;
+mod parse;
+
+use std::fmt;
+
+pub use eval::{Trace, TraceError, Verdict};
+pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_TOKENS};
+
+/// Whether an item states a property to check or one to take as given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Directive {
+    Assert,
+    Assume,
+}
+
+/// The clock edge a property names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Posedge,
+    Negedge,
+}
+
+/// One `assert property` or `assume property` statement.
+///
+/// Two items are equal when they say the same thing; their lines are not
+/// compared. Printing an item and reading it again gives an equal one.
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// The one-based line the item starts on.
+    pub line: usize,
+    pub label: Option<String>,
+    pub directive: Directive,
+    pub property: Property,
+}
+
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.label, self.directive, &self.property)
+            == (&other.label, other.directive, &other.property)
+    }
+}
+
+impl Eq for Item {}
+
+/// A clocked property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Property {
+    pub edge: Edge,
+    /// The name of the clock net.
+    pub clock: String,
+    pub body: Body,
+}
+
+/// What a property states of the ticks from the one an attempt starts at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    Sequence(Sequence),
+    Implication {
+        antecedent: Sequence,
+        /// `true` for `|->`, `false` for `|=>`.
+        overlapping: bool,
+        consequent: Sequence,
+    },
+}
+
+/// Boolean terms joined by constant delays. A parsed sequence has a term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sequence {
+    pub terms: Vec<Term>,
+}
+
+/// One term of a sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    /// The `##N` before the term: ticks after the term before it, or after
+    /// the start of the sequence for the first term, where it is 0 when
+    /// nothing is written.
+    pub delay: u32,
+    pub expr: Expr,
+}
+
+/// A Boolean expression. Lines are not compared.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    kind: ExprKind,
+    line: usize,
+    height: usize,
+}
+
+impl Expr {
+    pub fn kind(&self) -> &ExprKind {
+        &self.kind
+    }
+
+    /// The one-based line of the operator or operand at the root.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl Eq for Expr {}
+
+/// The declared indices a select takes from a net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select {
+    Bit(u32),
+    Part(u32, u32),
+}
+
+/// A binary operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Equal,
+    NotEqual,
+    And,
+    Xor,
+    Or,
+    LogicalAnd,
+    LogicalOr,
+}
+
+impl BinaryOp {
+    const ALL: [BinaryOp; 7] = [
+        BinaryOp::Equal,
+        BinaryOp::NotEqual,
+        BinaryOp::And,
+        BinaryOp::Xor,
+        BinaryOp::Or,
+        BinaryOp::LogicalAnd,
+        BinaryOp::LogicalOr,
+    ];
+
+    /// The operator as written.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Equal => "==",
+            BinaryOp::NotEqual => "!=",
+            BinaryOp::And => "&",
+            BinaryOp::Xor => "^",
+            BinaryOp::Or => "|",
+            BinaryOp::LogicalAnd => "&&",
+            BinaryOp::LogicalOr => "||",
+        }
+    }
+
+    /// Higher binds tighter (IEEE 1800-2017, 11.3.2).
+    fn precedence(self) -> u8 {
+        match self {
+            BinaryOp::Equal | BinaryOp::NotEqual => 6,
+            BinaryOp::And => 5,
+            BinaryOp::Xor => 4,
+            BinaryOp::Or => 3,
+            BinaryOp::LogicalAnd => 2,
+            BinaryOp::LogicalOr => 1,
+        }
+    }
+}
+
+/// The root of an expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExprKind {
+    Net {
+        name: String,
+        select: Option<Select>,
+    },
+    /// The bits of a sized constant, from the most significant end.
+    Const(Vec<bool>),
+    /// `!`
+    LogicalNot(Box<Expr>),
+    /// `~`
+    BitNot(Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    /// `$past`, with the number of ticks when one is written.
+    Past(Box<Expr>, Option<u32>),
+    Rose(Box<Expr>),
+    Fell(Box<Expr>),
+}
+
+/// What is wrong with a property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Text that is not SystemVerilog this reader can make sense of.
+    Syntax,
+    /// SystemVerilog outside the accepted subset.
+    Unsupported(Construct),
+    /// A constant that has no size, a sign, an `x` or `z` digit, or a value
+    /// that does not fit.
+    BadConstant,
+    /// A limit of the reader is exceeded.
+    Limit,
+    /// A name that is no net of the trace.
+    UnknownNet,
+    /// A select on a scalar, outside a range or against its direction.
+    BadSelect,
+    /// Operands of different widths.
+    WidthMismatch,
+}
+
+/// A construct that is recognized and not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Construct {
+    DelayRange,
+    Repetition,
+    DisableIff,
+    LocalVariable,
+    /// A named sequence or property, declared or instantiated.
+    NamedSequence,
+    Cover,
+    Liveness,
+    /// Any other operator, function or statement form.
+    Other,
+}
+
+/// An error at one line of the property source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvaError {
+    /// The one-based source line.
+    pub line: usize,
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl fmt::Display for SvaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "property line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for SvaError {}
+
+fn error(line: usize, kind: ErrorKind, message: impl Into<String>) -> SvaError {
+    SvaError {
+        line,
+        kind,
+        message: message.into(),
+    }
+}
+
+impl fmt::Display for Item {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(label) = &self.label {
+            write!(f, "{label}: ")?;
+        }
+        let directive = match self.directive {
+            Directive::Assert => "assert",
+            Directive::Assume => "assume",
+        };
+        write!(f, "{directive} property ({});", self.property)
+    }
+}
+
+impl fmt::Display for Property {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let edge = match self.edge {
+            Edge::Posedge => "posedge",
+            Edge::Negedge => "negedge",
+        };
+        write!(f, "@({edge} {}) ", self.clock)?;
+        match &self.body {
+            Body::Sequence(sequence) => write!(f, "{sequence}"),
+            Body::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            } => {
+                let arrow = if *overlapping { "|->" } else { "|=>" };
+                write!(f, "{antecedent} {arrow} {consequent}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Sequence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (position, term) in self.terms.iter().enumerate() {
+            if position > 0 {
+                write!(f, " ##{} ", term.delay)?;
+            } else if term.delay > 0 {
+                write!(f, "##{} ", term.delay)?;
+            }
+            write!(f, "{}", term.expr)?;
+        }
+        Ok(())
+    }
+}
+
+impl Expr {
+    /// Writes the expression with the parentheses it needs where an operator
+    /// of at least `precedence` is expected, and no others, so that what is
+    /// printed nests no deeper than what was read.
+    fn write(&self, f: &mut fmt::Formatter<'_>, precedence: u8) -> fmt::Result {
+        const UNARY: u8 = 7;
+        match &self.kind {
+            ExprKind::Net { name, select } => match select {
+                None => write!(f, "{name}"),
+                Some(Select::Bit(index)) => write!(f, "{name}[{index}]"),
+                Some(Select::Part(left, right)) => write!(f, "{name}[{left}:{right}]"),
+            },
+            ExprKind::Const(bits) => {
+                // Hexadecimal without leading zeros: never much longer than
+                // any other spelling of a wide constant.
+                let digits: String = bits
+                    .rchunks(4)
+                    .rev()
+                    .map(|chunk| {
+                        let value = chunk.iter().fold(0, |v, &bit| v * 2 + u32::from(bit));
+                        char::from_digit(value, 16).unwrap_or('0')
+                    })
+                    .collect();
+                let digits = digits.trim_start_matches('0');
+                let digits = if digits.is_empty() { "0" } else { digits };
+                write!(f, "{}'h{digits}", bits.len())
+            }
+            ExprKind::LogicalNot(operand) => {
+                write!(f, "!")?;
+                operand.write(f, UNARY)
+            }
+            ExprKind::BitNot(operand) => {
+                write!(f, "~")?;
+                operand.write(f, UNARY)
+            }
+            ExprKind::Binary(op, left, right) => {
+                let own = op.precedence();
+                if own < precedence {
+                    write!(f, "(")?;
+                }
+                left.write(f, own)?;
+                write!(f, " {} ", op.symbol())?;
+                // Operators associate to the left.
+                right.write(f, own + 1)?;
+                if own < precedence {
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            ExprKind::Past(operand, ticks) => {
+                write!(f, "$past(")?;
+                operand.write(f, 0)?;
+                if let Some(ticks) = ticks {
+                    write!(f, ", {ticks}")?;
+                }
+                write!(f, ")")
+            }
+            ExprKind::Rose(operand) => {
+                write!(f, "$rose(")?;
+                operand.write(f, 0)?;
+                write!(f, ")")
+            }
+            ExprKind::Fell(operand) => {
+                write!(f, "$fell(")?;
+                operand.write(f, 0)?;
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, 0)
+    }
+}
