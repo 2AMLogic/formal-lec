@@ -48,7 +48,7 @@ Plan step 1, licence gate and differential harness: landed.
 Plan step 2, AIG and SAT core: landed (tracker #2, closed).
 
 - [`formal-lec/src/aig.rs`](formal-lec/src/aig.rs): structural hashing,
-  constant and identity folding, fanout and cone-of-influence queries, and
+  constant and identity folding, cone-of-influence queries, and
   seeded simulation candidate classes (#4).
 - [`formal-lec/src/sat.rs`](formal-lec/src/sat.rs): incremental CDCL with
   assumptions, DIMACS read and write, and DRAT proof output (#5, #6).

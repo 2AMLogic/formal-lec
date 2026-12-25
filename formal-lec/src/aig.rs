@@ -82,7 +82,6 @@ pub enum Node {
 #[derive(Clone, Debug)]
 pub struct Aig {
     nodes: Vec<Node>,
-    fanouts: Vec<Vec<Lit>>,
     ands: HashMap<(Lit, Lit), Lit>,
 }
 
@@ -90,7 +89,6 @@ impl Default for Aig {
     fn default() -> Self {
         Self {
             nodes: vec![Node::Const0],
-            fanouts: vec![Vec::new()],
             ands: HashMap::new(),
         }
     }
@@ -110,7 +108,6 @@ impl Aig {
     fn push(&mut self, node: Node) -> Lit {
         let lit = Lit::positive(self.nodes.len());
         self.nodes.push(node);
-        self.fanouts.push(Vec::new());
         lit
     }
 
@@ -138,8 +135,6 @@ impl Aig {
 
         let lit = self.push(Node::And(lhs, rhs));
         self.ands.insert((lhs, rhs), lit);
-        self.fanouts[lhs.node_id()].push(lit);
-        self.fanouts[rhs.node_id()].push(lit);
         lit
     }
 
@@ -152,11 +147,6 @@ impl Aig {
     pub fn xor(&mut self, lhs: Lit, rhs: Lit) -> Lit {
         let (only_lhs, only_rhs) = (self.and(lhs, !rhs), self.and(!lhs, rhs));
         self.or(only_lhs, only_rhs)
-    }
-
-    /// Direct users of either polarity of `lit`, as positive literals in node order.
-    pub fn fanouts(&self, lit: Lit) -> &[Lit] {
-        &self.fanouts[lit.node_id()]
     }
 
     /// The root and all transitive fanins, once each, as positive literals
@@ -277,7 +267,6 @@ mod tests {
             assert_eq!(aig.and(Lit::ONE, x), x);
         }
         assert_eq!(aig.nodes(), &[Node::Const0, Node::Input]);
-        assert!(aig.fanouts(a).is_empty());
     }
 
     #[test]
@@ -296,23 +285,18 @@ mod tests {
         assert_eq!(aig.nodes().len(), 6);
         assert_ne!(aig.and(!a, b), ab);
         assert_eq!(aig.nodes().len(), 7);
-        assert_eq!(aig.fanouts(ab), &[root]);
     }
 
     #[test]
-    fn fanouts_and_cones_follow_shared_and_complemented_edges() {
+    fn cones_follow_shared_and_complemented_edges() {
         let mut aig = Aig::new();
         let a = aig.new_input();
         let b = aig.new_input();
         let c = aig.new_input();
         let shared = aig.and(a, b);
-        let unrelated = aig.and(a, c);
         let left = aig.and(!shared, c);
         let right = aig.and(shared, !c);
         let root = aig.and(!left, !right);
-        assert_eq!(aig.fanouts(!a), &[shared, unrelated]);
-        assert_eq!(aig.fanouts(shared), &[left, right]);
-        assert!(aig.fanouts(root).is_empty());
         assert_eq!(
             aig.cone_of_influence(!root),
             [a, b, c, shared, left, right, root]
