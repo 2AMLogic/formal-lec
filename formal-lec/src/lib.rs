@@ -12,8 +12,10 @@
 //! and a DRAT refutation of it that [`rup`] checks before it is returned.
 //! [`seq::check`] unrolls two netlists from reset and searches, cycle by
 //! cycle, for an input sequence on which an output differs: a bounded check,
-//! not a proof. Unbounded sequential equivalence checking and bounded
-//! SystemVerilog Assertion (SVA) property checking are planned.
+//! not a proof. [`sva`] reads a subset of SystemVerilog concurrent
+//! assertions and judges them on a finite trace. Unbounded sequential
+//! equivalence checking and bounded SystemVerilog Assertion (SVA) property
+//! checking against a netlist are planned.
 
 pub mod aig;
 pub mod frontend;
@@ -21,6 +23,7 @@ pub mod lec;
 pub mod rup;
 pub mod sat;
 pub mod seq;
+pub mod sva;
 pub mod tseitin;
 
 #[cfg(test)]

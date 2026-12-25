@@ -697,7 +697,7 @@ fn select_error(net: &Net, left: i32, right: Option<i32>) -> String {
 /// `size` is the size as written. `based` is the rest as [`Lexer::based`]
 /// reads it: the apostrophe, the base letter, and the digits after any white
 /// space. A diagnostic spells the constant without that white space.
-fn constant_bits(size: &str, based: &str) -> Result<Vec<bool>, String> {
+pub(crate) fn constant_bits(size: &str, based: &str) -> Result<Vec<bool>, String> {
     let (base, digits) = based.split_at(2);
     let digits = digits.trim_start_matches(|space: char| space.is_ascii_whitespace());
     let text = format!("{size}{base}{digits}");
