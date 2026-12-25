@@ -9,9 +9,11 @@
 //! the same miter over two designs read with their Liberty libraries, with an
 //! assertion on the trigger that `sat -seq` proves cycle by cycle from a
 //! reset: a black-box second opinion on the bounded sequential checker of
-//! the library. The readers accept only the summary lines those passes
-//! print; anything else is left unparsed, so an unrecognized log can never
-//! be mistaken for a proof.
+//! the library. [`induction_script`] makes that miter for `sat -tempinduct`,
+//! which proves the assertion for all time or gives up at a limit: the
+//! second opinion on the induction checker. The readers accept only the
+//! summary lines those passes print; anything else is left unparsed, so an
+//! unrecognized log can never be mistaken for a proof.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -288,9 +290,20 @@ pub fn sequence_script(
     steps: usize,
     reset: Option<(&str, bool, usize)>,
 ) -> Result<String, ScriptError> {
+    let mut script = library_miter(gold, gate)?;
+    script.push_str(&format!("sat -seq {steps}"));
+    held_reset(&mut script, reset)?;
+    script.push_str(" -prove-asserts m\n");
+    Ok(script)
+}
+
+/// The lines up to the `miter` of the two designs read with their Liberty
+/// libraries and passed through `async2sync`, as [`sequence_script`] and
+/// [`induction_script`] start them.
+fn library_miter(gold: &str, gate: &str) -> Result<String, ScriptError> {
     plain_identifier(gold)?;
     plain_identifier(gate)?;
-    let mut script = format!(
+    Ok(format!(
         "read_liberty gold.lib\n\
          read_verilog gold.v\n\
          hierarchy -top {gold}\n\
@@ -305,9 +318,12 @@ pub fn sequence_script(
          design -stash gate_side\n\
          design -copy-from gold_side -as gold {gold}\n\
          design -copy-from gate_side -as gate {gate}\n\
-         miter -equiv -flatten -make_assert gold gate m\n\
-         sat -seq {steps}"
-    );
+         miter -equiv -flatten -make_assert gold gate m\n"
+    ))
+}
+
+/// Appends the `-set-at` options that hold `reset` for its cycles.
+fn held_reset(script: &mut String, reset: Option<(&str, bool, usize)>) -> Result<(), ScriptError> {
     if let Some((input, active_high, cycles)) = reset {
         plain_identifier(input)?;
         for step in 1..=cycles {
@@ -317,8 +333,59 @@ pub fn sequence_script(
             ));
         }
     }
+    Ok(())
+}
+
+/// The script that proves or refutes the equivalence of two designs for
+/// all time by temporal induction, as a black-box second opinion on the
+/// induction checker of this crate.
+///
+/// The miter is that of [`sequence_script`], and `sat -tempinduct` proves
+/// its assertion by induction from `-seq 1`, the shortest sequence the
+/// asynchronous controls of `async2sync` need, trying lengths up to
+/// `max_steps`. `reset` names the one-bit input held for its cycles, as
+/// there.
+pub fn induction_script(
+    gold: &str,
+    gate: &str,
+    max_steps: usize,
+    reset: Option<(&str, bool, usize)>,
+) -> Result<String, ScriptError> {
+    let mut script = library_miter(gold, gate)?;
+    script.push_str(&format!("sat -tempinduct -seq 1 -maxsteps {max_steps}"));
+    held_reset(&mut script, reset)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
+}
+
+/// Read the last line that says how the `sat -tempinduct` pass ended. Only
+/// its three summary lines are recognized, so an aborted or unrecognized log
+/// is never mistaken for an answer.
+pub fn parse_induction_outcome(log: &str) -> Option<InductionOutcome> {
+    let tail = &log[log.rfind("Executing SAT pass")?..];
+    tail.lines().rev().find_map(|line| {
+        if line.contains("Induction step proven: SUCCESS!") {
+            Some(InductionOutcome::Proved)
+        } else if line.contains("proof finished - model found for base case: FAIL!") {
+            Some(InductionOutcome::BaseCaseFailed)
+        } else if line.contains("Reached maximum number of time steps -> proof failed.") {
+            Some(InductionOutcome::Unfinished)
+        } else {
+            None
+        }
+    })
+}
+
+/// What the `sat -tempinduct` pass concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InductionOutcome {
+    /// The base case and the step both held at some induction length.
+    Proved,
+    /// The base case failed at some length: a run from the reset cycles
+    /// shows a difference.
+    BaseCaseFailed,
+    /// The step failed at every length up to the limit.
+    Unfinished,
 }
 
 /// Read the last `sat` result in `log`. Only the two summary lines the pass
@@ -668,5 +735,84 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
             None
         );
         assert_eq!(parse_sequence_outcome("WARNING: no sat pass ran\n"), None);
+    }
+
+    const INDUCTION_PROVED: &str = "\
+7. Executing SAT pass (solving SAT problems in the circuit).
+** Trying induction with length 1 **
+Base case for induction length 1 proven.
+Induction step failed. Incrementing induction length.
+** Trying induction with length 2 **
+Base case for induction length 2 proven.
+Induction step proven: SUCCESS!
+";
+    const INDUCTION_BASE_FAILED: &str = "\
+7. Executing SAT pass (solving SAT problems in the circuit).
+** Trying induction with length 3 **
+[base case 3] Solving problem with 1313 variables and 3496 clauses..
+SAT temporal induction proof finished - model found for base case: FAIL!
+";
+    const INDUCTION_UNFINISHED: &str = "\
+7. Executing SAT pass (solving SAT problems in the circuit).
+** Trying induction with length 1 **
+Base case for induction length 1 proven.
+Induction step failed. Incrementing induction length.
+Reached maximum number of time steps -> proof failed.
+";
+
+    #[test]
+    fn the_induction_script_makes_the_same_miter_and_proves_it_by_induction() {
+        let script = induction_script("counter", "counter", 40, Some(("rst_n", false, 1))).unwrap();
+        assert_eq!(
+            script,
+            "read_liberty gold.lib\nread_verilog gold.v\nhierarchy -top counter\nflatten\n\
+             async2sync\ndesign -stash gold_side\nread_liberty gate.lib\nread_verilog gate.v\n\
+             hierarchy -top counter\nflatten\nasync2sync\ndesign -stash gate_side\n\
+             design -copy-from gold_side -as gold counter\n\
+             design -copy-from gate_side -as gate counter\n\
+             miter -equiv -flatten -make_assert gold gate m\n\
+             sat -tempinduct -seq 1 -maxsteps 40 -set-at 1 in_rst_n 0 -prove-asserts m\n"
+        );
+        let script = induction_script("a", "b", 8, Some(("rst", true, 2))).unwrap();
+        assert!(script.ends_with(
+            "sat -tempinduct -seq 1 -maxsteps 8 -set-at 1 in_rst 1 -set-at 2 in_rst 1 \
+             -prove-asserts m\n"
+        ));
+        let script = induction_script("a", "b", 4, None).unwrap();
+        assert!(script.ends_with("sat -tempinduct -seq 1 -maxsteps 4 -prove-asserts m\n"));
+        assert!(induction_script("a", "not a name", 4, None).is_err());
+        assert!(induction_script("a", "b", 4, Some(("in rst", true, 1))).is_err());
+    }
+
+    #[test]
+    fn the_induction_outcome_is_read_from_the_last_summary_line() {
+        assert_eq!(
+            parse_induction_outcome(INDUCTION_PROVED),
+            Some(InductionOutcome::Proved)
+        );
+        assert_eq!(
+            parse_induction_outcome(INDUCTION_BASE_FAILED),
+            Some(InductionOutcome::BaseCaseFailed)
+        );
+        assert_eq!(
+            parse_induction_outcome(INDUCTION_UNFINISHED),
+            Some(InductionOutcome::Unfinished)
+        );
+        // A failed step before the proof is no answer, and the answer is
+        // the last line.
+        assert_eq!(
+            parse_induction_outcome(&format!("{INDUCTION_UNFINISHED}{INDUCTION_PROVED}")),
+            Some(InductionOutcome::Proved)
+        );
+        assert_eq!(
+            parse_induction_outcome("Induction step proven: SUCCESS!\n"),
+            None
+        );
+        assert_eq!(
+            parse_induction_outcome(
+                &INDUCTION_PROVED.replace("Induction step proven: SUCCESS!", "timeout")
+            ),
+            None
+        );
     }
 }

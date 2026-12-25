@@ -1,0 +1,608 @@
+//! The induction checker against original netlist pairs.
+//!
+//! Every certificate is checked with `rup::check`, every witness is replayed
+//! on the cycle simulator of `common/simulator.rs`, which shares nothing with
+//! the checker, and every `Equivalent` verdict is sampled on it over whole
+//! traces from reset.
+
+#[path = "common/simulator.rs"]
+mod simulator;
+
+use formal_lec::frontend::liberty::Library;
+use formal_lec::frontend::verilog::Design;
+use formal_lec::lec::Netlist;
+use formal_lec::rup;
+use formal_lec::seq::induction::{check, Equality, Limits, Options, Refutation, Report};
+use formal_lec::seq::{Polarity, Reset};
+use simulator::{sized, Simulator, Values};
+
+const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const ADDER8_GOLD: &str = include_str!("../fixtures/lec/adder8_gold.v");
+const ADDER8_GATE: &str = include_str!("../fixtures/lec/adder8_gate.v");
+const COUNTER_GOLD: &str = include_str!("../fixtures/lec/counter_gold.v");
+const COUNTER_GATE: &str = include_str!("../fixtures/lec/counter_gate.v");
+const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
+const COUNTER_LATE: &str = include_str!("../fixtures/lec/counter_late.v");
+const FSM_BINARY: &str = include_str!("../fixtures/lec/fsm_binary.v");
+const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
+const TOGGLE_GOLD: &str = include_str!("../fixtures/lec/toggle_gold.v");
+const TOGGLE_GATE: &str = include_str!("../fixtures/lec/toggle_gate.v");
+const MARK_GOLD: &str = include_str!("../fixtures/lec/mark_gold.v");
+const MARK_GATE: &str = include_str!("../fixtures/lec/mark_gate.v");
+
+/// A flip-flop the reset sets, beside the cells of the gold library.
+const SET_CELL: &str = r#"  cell ( DFFS ) {
+    ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; preset : "!SN"; }
+    pin ( D ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( SN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+  }
+"#;
+
+/// A reference netlist and a netlist under test, each with its library.
+struct Case {
+    gold: Design,
+    gold_cells: Library,
+    gate: Design,
+    gate_cells: Library,
+}
+
+impl Case {
+    fn new(gold: &str, gold_cells: &str, gate: &str, gate_cells: &str) -> Self {
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
+        }
+    }
+
+    /// Both netlists in cells of the gold library.
+    fn gold_cells(gold: &str, gate: &str) -> Self {
+        Self::new(gold, GOLD_CELLS, gate, GOLD_CELLS)
+    }
+
+    /// Both netlists in the gold library with [`SET_CELL`] added.
+    fn with_set_cell(gold: &str, gate: &str) -> Self {
+        let body = GOLD_CELLS
+            .trim_end()
+            .strip_suffix('}')
+            .expect("a library group");
+        let library =
+            Library::parse(&format!("{body}{SET_CELL}}}")).expect("the merged library parses");
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gold_cells: library.clone(),
+            gate_cells: library,
+        }
+    }
+
+    fn netlists(&self) -> (Netlist<'_>, Netlist<'_>) {
+        (
+            Netlist {
+                design: &self.gold,
+                library: &self.gold_cells,
+                top: None,
+            },
+            Netlist {
+                design: &self.gate,
+                library: &self.gate_cells,
+                top: None,
+            },
+        )
+    }
+
+    /// The induction report for a reset on `input`, active high or low, held
+    /// for `cycles` cycles, with `max_k` and strengthening as given.
+    fn check_with(
+        &self,
+        input: &str,
+        active_high: bool,
+        cycles: usize,
+        max_k: usize,
+        strengthen: bool,
+        limits: Limits,
+    ) -> Report {
+        let (gold, gate) = self.netlists();
+        check(
+            &gold,
+            &gate,
+            &Options {
+                reset: Some(Reset {
+                    input,
+                    polarity: if active_high {
+                        Polarity::ActiveHigh
+                    } else {
+                        Polarity::ActiveLow
+                    },
+                    cycles,
+                }),
+                max_k,
+                strengthen,
+                limits,
+            },
+        )
+    }
+
+    /// The fixtures reset: `rst_n` low for one cycle.
+    fn prove_with(&self, max_k: usize, strengthen: bool) -> Report {
+        self.check_with("rst_n", false, 1, max_k, strengthen, Limits::default())
+    }
+
+    fn prove(&self) -> Report {
+        self.prove_with(16, true)
+    }
+
+    /// The report without a reset.
+    fn without_reset(&self) -> Report {
+        let (gold, gate) = self.netlists();
+        check(&gold, &gate, &Options::default())
+    }
+
+    /// Replays the witness of `report` on both netlists after `reset_cycles`
+    /// cycles of reset: the outputs agree in every cycle before the one the
+    /// witness names, and in that cycle its output has the two values
+    /// reported.
+    fn replay(&self, report: &Report, reset_cycles: usize) {
+        let Report::NonEquivalent(witness) = report else {
+            panic!("{report:?} carries no witness");
+        };
+        assert!(!witness.truncated && witness.cycles.len() == witness.cycle + 1);
+        let reset = Some(("rst_n", false));
+        let mut both = [
+            Simulator::new(&self.gold.modules()[0], &self.gold_cells)
+                .started(&witness.initial_gold, reset),
+            Simulator::new(&self.gate.modules()[0], &self.gate_cells)
+                .started(&witness.initial_gate, reset),
+        ];
+        for (n, inputs) in witness.cycles.iter().enumerate() {
+            if n < reset_cycles {
+                assert_eq!(inputs["rst_n"], "1'b0", "reset is held in cycle {n}");
+            }
+            let values: Vec<Values> = both
+                .iter_mut()
+                .map(|simulator| simulator.step(inputs))
+                .collect();
+            if n == witness.cycle {
+                assert_eq!(values[0][&witness.output], witness.gold);
+                assert_eq!(values[1][&witness.output], witness.gate);
+                assert_ne!(witness.gold, witness.gate);
+            } else {
+                assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
+            }
+        }
+    }
+
+    /// Runs `traces` pseudorandom traces of `depth + 1` cycles on both
+    /// netlists from one cycle of reset, and confirms that every output
+    /// agrees in every cycle.
+    fn agrees_on_traces(&self, depth: usize, traces: usize) {
+        let mut seed = 0x5eed_u64;
+        let mut draw = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 40 & 1 == 1
+        };
+        let ports: Vec<(String, usize)> = self.gold.modules()[0]
+            .inputs()
+            .filter(|net| net.name() != "clk")
+            .map(|net| (net.name().to_owned(), net.width()))
+            .collect();
+        for _ in 0..traces {
+            let reset = Some(("rst_n", false));
+            let mut both = [
+                Simulator::new(&self.gold.modules()[0], &self.gold_cells)
+                    .started(&Values::new(), reset),
+                Simulator::new(&self.gate.modules()[0], &self.gate_cells)
+                    .started(&Values::new(), reset),
+            ];
+            for n in 0..=depth {
+                let inputs: Values = ports
+                    .iter()
+                    .map(|(name, width)| {
+                        let bits: Vec<bool> = (0..*width)
+                            .map(|_| n != 0 || name != "rst_n")
+                            .map(|free| free && draw())
+                            .collect();
+                        (name.clone(), sized(&bits))
+                    })
+                    .collect();
+                let values: Vec<Values> = both
+                    .iter_mut()
+                    .map(|simulator| simulator.step(&inputs))
+                    .collect();
+                assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
+            }
+        }
+    }
+}
+
+/// The `Equivalent` report, with its parts, and every refutation in it
+/// checked by `rup::check`.
+fn proved(report: &Report) -> (usize, Vec<Equality>, usize) {
+    let Report::Equivalent {
+        k,
+        equalities,
+        truncated,
+        dropped,
+        certificate,
+    } = report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert!(!truncated, "{report:?}");
+    assert_eq!(certificate.k(), *k);
+    let mut refutations: Vec<&Refutation> = vec![certificate.base(), certificate.step()];
+    for proved in certificate.equalities() {
+        refutations.push(&proved.base);
+        refutations.push(&proved.step);
+    }
+    for refutation in &refutations {
+        assert_eq!(
+            rup::check(refutation.cnf(), refutation.proof()),
+            Ok(()),
+            "a refutation the checker rejects"
+        );
+        assert_eq!(
+            refutation.proof().steps().last(),
+            Some(&formal_lec::sat::ProofStep::Add(Vec::new())),
+            "a refutation ends with the empty lemma"
+        );
+        let dimacs = refutation.dimacs();
+        let header = dimacs.lines().next().expect("a DIMACS header");
+        let clauses: usize = header
+            .split_whitespace()
+            .nth(3)
+            .expect("a clause count")
+            .parse()
+            .expect("a number");
+        assert_eq!(clauses, dimacs.lines().count() - 1, "one line per clause");
+    }
+    let listed: Vec<Equality> = certificate
+        .equalities()
+        .iter()
+        .map(|proved| proved.equality.clone())
+        .collect();
+    assert_eq!(
+        &listed, equalities,
+        "the report lists the proved equalities"
+    );
+    (*k, equalities.clone(), *dropped)
+}
+
+/// `gold = gate`, or `gold = !gate` when `complemented`.
+fn equality(gold: &str, gate: &str, complemented: bool) -> Equality {
+    Equality {
+        gold: gold.to_owned(),
+        gate: gate.to_owned(),
+        complemented,
+    }
+}
+
+#[test]
+fn proves_the_counter_and_reports_k() {
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    let report = case.prove();
+    let (k, equalities, dropped) = proved(&report);
+    // The base case holds in the reset cycle, and one transition of equal
+    // registers gives the next: k is 1.
+    assert_eq!(k, 1);
+    assert_eq!(
+        equalities,
+        [
+            equality("count_reg_0", "count_reg_0", false),
+            equality("count_reg_1", "count_reg_1", false),
+            equality("count_reg_2", "count_reg_2", false),
+            equality("count_reg_3", "count_reg_3", false),
+        ]
+    );
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"count_reg_0","gate":"count_reg_0","complemented":false},{"gold":"count_reg_1","gate":"count_reg_1","complemented":false},{"gold":"count_reg_2","gate":"count_reg_2","complemented":false},{"gold":"count_reg_3","gate":"count_reg_3","complemented":false}],"truncated":false,"dropped":0}"#
+    );
+    case.agrees_on_traces(24, 16);
+
+    // Plain induction proves it at the same depth, and seeks no equality.
+    let plain = case.prove_with(16, false);
+    assert_eq!(proved(&plain), (1, Vec::new(), 0));
+}
+
+#[test]
+fn finds_and_replays_the_counter_fault() {
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    for strengthen in [true, false] {
+        let report = case.prove_with(16, strengthen);
+        let Report::NonEquivalent(witness) = &report else {
+            panic!("{report:?} is not a witness")
+        };
+        assert_eq!((witness.cycle, witness.output.as_str()), (3, "count"));
+        assert_eq!(
+            (witness.gold.as_str(), witness.gate.as_str()),
+            ("4'b0010", "4'b0110")
+        );
+        assert!(witness.initial_gold.is_empty() && witness.initial_gate.is_empty());
+        assert!(!witness.truncated && witness.cycles.len() == 4);
+        assert_eq!(witness.cycles[0]["rst_n"], "1'b0");
+        assert_eq!(witness.cycles[1]["rst_n"], "1'b1");
+        assert!(!report.to_json().contains("\"clk\""));
+        case.replay(&report, 1);
+        // The witness is the bounded check's.
+        assert!(matches!(
+            witness.report(),
+            formal_lec::seq::Report::NonEquivalent { cycle: 3, .. }
+        ));
+    }
+}
+
+#[test]
+fn proves_a_binary_and_a_one_hot_state_machine() {
+    let case = Case::gold_cells(FSM_BINARY, FSM_ONEHOT);
+    let report = case.prove();
+    let (k, equalities, dropped) = proved(&report);
+    // The one-hot encoding holds an unreachable state whose outputs agree
+    // with the binary ones for one cycle and differ in the next, so one
+    // transition does not do; two do.
+    assert_eq!(k, 2);
+    assert_eq!(
+        equalities,
+        [
+            equality("state_reg_0", "state_reg_0", false),
+            equality("state_reg_1", "state_reg_1", false),
+        ]
+    );
+    assert_eq!(dropped, 0);
+    case.agrees_on_traces(16, 16);
+    let plain = case.prove_with(16, false);
+    assert_eq!(proved(&plain), (2, Vec::new(), 0));
+}
+
+#[test]
+fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
+    // The limit the fixture states: within it, plain induction fails at
+    // every k, since the toggles can agree while the counters run through
+    // fifteen distinct states.
+    let case = Case::with_set_cell(TOGGLE_GOLD, TOGGLE_GATE);
+    let plain = case.prove_with(10, false);
+    assert_eq!(
+        plain,
+        Report::Unknown {
+            k: 10,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+        }
+    );
+    assert_eq!(
+        plain.to_json(),
+        r#"{"verdict":"unknown","k":10,"total":0,"truncated":false,"diagnostics":[]}"#
+    );
+
+    // With strengthening, the complemented toggles are found and proved,
+    // and one transition settles it.
+    let report = case.prove_with(10, true);
+    let (k, equalities, dropped) = proved(&report);
+    assert_eq!(k, 1);
+    assert_eq!(
+        equalities,
+        [
+            equality("toggle_reg", "toggle_reg", true),
+            equality("phase_reg_0", "phase_reg_0", false),
+            equality("phase_reg_1", "phase_reg_1", false),
+            equality("phase_reg_2", "phase_reg_2", false),
+            equality("phase_reg_3", "phase_reg_3", false),
+        ]
+    );
+    assert_eq!(dropped, 0);
+    case.agrees_on_traces(24, 16);
+    // The default limit gives the same two answers.
+    assert_eq!(proved(&case.prove()).0, 1);
+    assert!(matches!(
+        case.prove_with(16, false),
+        Report::Unknown { k: 16, .. }
+    ));
+}
+
+#[test]
+fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
+    // The two flags agree from reset for the first sixteen cycles on every
+    // trace, so simulation proposes them; the step cannot prove them, and
+    // the proof goes through without them.
+    let case = Case::gold_cells(MARK_GOLD, MARK_GATE);
+    let report = case.prove();
+    let (k, equalities, dropped) = proved(&report);
+    assert_eq!(k, 1);
+    assert_eq!(
+        equalities,
+        [
+            equality("count_reg_0", "count_reg_0", false),
+            equality("count_reg_1", "count_reg_1", false),
+            equality("count_reg_2", "count_reg_2", false),
+            equality("count_reg_3", "count_reg_3", false),
+        ]
+    );
+    assert!(dropped >= 1, "{dropped} candidates dropped");
+    assert!(!report.to_json().contains("flag_reg"));
+    let Report::Equivalent { certificate, .. } = &report else {
+        unreachable!()
+    };
+    for proved in certificate.equalities() {
+        assert_ne!(proved.equality.gold, "flag_reg");
+        assert_ne!(proved.equality.gate, "flag_reg");
+    }
+    case.agrees_on_traces(24, 16);
+
+    // The candidate is false: with the flags as outputs, the pair parts at
+    // cycle 17, the first cycle in which a flag can be set from reset, and
+    // the base case finds it once k reaches it.
+    let output = |source: &str| {
+        source
+            .replace(
+                "output wire [3:0] count",
+                "output wire [3:0] count, output wire marked",
+            )
+            .replace("flag, fnext, marked;", "flag, fnext;")
+    };
+    let case = Case::gold_cells(&output(MARK_GOLD), &output(MARK_GATE));
+    assert_eq!(
+        case.check_with("rst_n", false, 1, 17, true, Limits::default()),
+        Report::Unknown {
+            k: 17,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+        }
+    );
+    let report = case.check_with(
+        "rst_n",
+        false,
+        1,
+        18,
+        true,
+        Limits {
+            cycles: usize::MAX,
+            ..Limits::default()
+        },
+    );
+    let Report::NonEquivalent(witness) = &report else {
+        panic!("{report:?} is not a witness")
+    };
+    assert_eq!((witness.cycle, witness.output.as_str()), (17, "marked"));
+    assert_ne!(witness.gold, witness.gate);
+    case.replay(&report, 1);
+}
+
+#[test]
+fn a_difference_beyond_the_base_depth_is_never_proved() {
+    let case = Case::gold_cells(COUNTER_GOLD, COUNTER_LATE);
+    // The fault shows at cycle 5. Up to k = 5 the base case passes and the
+    // step fails: no proof, and no difference reported before its cycle.
+    for strengthen in [true, false] {
+        assert_eq!(
+            case.prove_with(5, strengthen),
+            Report::Unknown {
+                k: 5,
+                total: 0,
+                truncated: false,
+                diagnostics: Vec::new(),
+            }
+        );
+        let report = case.prove_with(6, strengthen);
+        let Report::NonEquivalent(witness) = &report else {
+            panic!("{report:?} is not a witness")
+        };
+        assert_eq!((witness.cycle, witness.output.as_str()), (5, "count"));
+        case.replay(&report, 1);
+    }
+    // The witness is cut at the limit like the bounded check's.
+    let report = case.check_with(
+        "rst_n",
+        false,
+        1,
+        16,
+        true,
+        Limits {
+            cycles: 2,
+            ..Limits::default()
+        },
+    );
+    let Report::NonEquivalent(witness) = &report else {
+        panic!("{report:?} is not a witness")
+    };
+    assert!(witness.truncated && witness.cycles.len() == 2);
+}
+
+#[test]
+fn proves_a_pair_without_registers_and_cuts_the_equality_list() {
+    let case = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS);
+    let (k, equalities, dropped) = proved(&case.without_reset());
+    assert_eq!((k, equalities.as_slice(), dropped), (1, [].as_slice(), 0));
+
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    let report = case.check_with(
+        "rst_n",
+        false,
+        1,
+        16,
+        true,
+        Limits {
+            equalities: 2,
+            ..Limits::default()
+        },
+    );
+    let Report::Equivalent {
+        k,
+        equalities,
+        truncated,
+        dropped,
+        certificate,
+    } = &report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert_eq!(*k, 1);
+    assert_eq!(equalities.len(), 2);
+    assert!(truncated);
+    assert_eq!(*dropped, 0);
+    assert_eq!(
+        certificate.equalities().len(),
+        4,
+        "the certificate keeps them all"
+    );
+    assert!(report.to_json().contains(r#""truncated":true"#));
+}
+
+#[test]
+fn gives_no_verdict_for_a_pair_it_cannot_compare_and_for_no_depth() {
+    let case = Case::gold_cells(COUNTER_GOLD, FSM_ONEHOT);
+    let Report::Unknown {
+        k,
+        total,
+        truncated,
+        diagnostics,
+    } = case.prove()
+    else {
+        panic!("the ports do not match")
+    };
+    assert_eq!((k, truncated), (0, false));
+    assert_eq!(total, diagnostics.len());
+    assert!(!diagnostics.is_empty());
+
+    // A limit of 0 tries no depth.
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    assert_eq!(
+        case.prove_with(0, true),
+        Report::Unknown {
+            k: 0,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn gives_the_same_report_every_time() {
+    let counter = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    let toggle = Case::with_set_cell(TOGGLE_GOLD, TOGGLE_GATE);
+    let different = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let once = (
+        counter.prove().to_json(),
+        toggle.prove().to_json(),
+        different.prove().to_json(),
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            (
+                counter.prove().to_json(),
+                toggle.prove().to_json(),
+                different.prove().to_json()
+            ),
+            once
+        );
+    }
+}

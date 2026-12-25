@@ -12,11 +12,13 @@
 //! and a DRAT refutation of it that [`rup`] checks before it is returned.
 //! [`seq::check`] unrolls two netlists from reset and searches, cycle by
 //! cycle, for an input sequence on which an output differs: a bounded check,
-//! not a proof. [`seq::safety`] unrolls one netlist the same way and asks
-//! whether a named net can take a forbidden value. [`sva`] reads a subset of SystemVerilog concurrent
-//! assertions and judges them on a finite trace. Unbounded sequential
-//! equivalence checking and bounded SystemVerilog Assertion (SVA) property
-//! checking against a netlist are planned.
+//! not a proof. [`seq::induction`] proves the same equivalence for all time
+//! by `k`-induction, with a certificate of checked DRAT refutations.
+//! [`seq::safety`] unrolls one netlist the same way and asks whether a named
+//! net can take a forbidden value. [`sva`] reads a subset of SystemVerilog
+//! concurrent assertions and judges them on a finite trace. Bounded
+//! SystemVerilog Assertion (SVA) property checking against a netlist is
+//! planned.
 
 pub mod aig;
 pub mod frontend;
