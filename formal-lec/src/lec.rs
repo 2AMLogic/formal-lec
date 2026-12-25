@@ -415,13 +415,18 @@ pub enum DiagnosticKind {
     /// follow by unit propagation. `name` is empty and `detail` says at
     /// which step it fails. Only [`certify`] reports it.
     CertificateRejected,
+    /// A condition that names no bit of the module: the net does not exist,
+    /// or the bit is outside it or not given for a bus. `name` is the net or
+    /// net bit asked for. Only [`crate::seq::safety`] reports it.
+    Condition,
 }
 
 /// One reason, with the name it is about.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
-    /// The side the name belongs to, or `None` when both sides hold it.
+    /// The side the name belongs to, or `None` when both sides hold it or
+    /// there is only one netlist, as for [`crate::seq::safety`].
     pub side: Option<Side>,
     /// The module, port, state element, instance or net bit.
     pub name: String,
@@ -1656,7 +1661,12 @@ impl<'a> Lowering<'a> {
     /// The function of `root` over the shared inputs. The cone is walked
     /// with an explicit stack, each bit lowered after the bits it reads, so
     /// a deep netlist costs no call depth.
-    fn lower_bit(&mut self, aig: &mut Aig, diagnostics: &mut Vec<Diagnostic>, root: Bit) -> Lit {
+    pub(crate) fn lower_bit(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        root: Bit,
+    ) -> Lit {
         let mut stack = vec![root];
         while let Some(&bit) = stack.last() {
             let index = bit.index() as usize;

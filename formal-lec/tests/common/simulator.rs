@@ -1,0 +1,433 @@
+//! A cycle simulator that shares nothing with the checker: it reads the
+//! parsed netlist and the library directly, settles each cycle statement by
+//! statement, applies the asynchronous controls to the values the registers
+//! show, and moves the registers at the edge. The value a register starts
+//! from when the reset sets it is found by trying every input and every
+//! initial state.
+
+use std::collections::BTreeMap;
+
+use formal_lec::frontend::liberty::{Cell, Expr, Library, Reference, Sequential};
+use formal_lec::frontend::verilog::{BitExpr, Connection, Gate, Module, PinConnection, Signal};
+
+/// Named values as a report writes them: sized binary constants.
+pub type Values = BTreeMap<String, String>;
+
+pub fn sized(bits: &[bool]) -> String {
+    let digits: String = bits
+        .iter()
+        .map(|&bit| if bit { '1' } else { '0' })
+        .collect();
+    format!("{}'b{digits}", bits.len())
+}
+
+/// The bits of a sized binary constant of exactly `width` bits.
+pub fn digits(value: &str, width: usize) -> Vec<bool> {
+    let (size, digits) = value.split_once("'b").expect("a sized binary constant");
+    assert_eq!(size.parse(), Ok(width), "the size of {value}");
+    assert_eq!(digits.len(), width, "the digits of {value}");
+    digits
+        .chars()
+        .map(|digit| match digit {
+            '0' => false,
+            '1' => true,
+            _ => panic!("{value} holds a digit that is not binary"),
+        })
+        .collect()
+}
+
+/// One `ff` or `latch` group of one instance, as the simulator drives it.
+#[derive(Clone)]
+struct Element<'a> {
+    name: String,
+    instance: usize,
+    /// The position of the group among those of its cell.
+    group: usize,
+    model: &'a Sequential,
+}
+
+/// One netlist as a cycle simulator: its registers and the module it reads.
+#[derive(Clone)]
+pub struct Simulator<'a> {
+    module: &'a Module,
+    instances: Vec<(&'a Cell, &'a [PinConnection])>,
+    /// The first state element of each instance, if it holds any.
+    first: Vec<Option<usize>>,
+    elements: Vec<Element<'a>>,
+    /// What each register holds before the controls of the cycle apply.
+    raw: Vec<bool>,
+}
+
+impl<'a> Simulator<'a> {
+    /// The simulator of `module` in `cells`, every register at 0.
+    pub fn new(module: &'a Module, cells: &'a Library) -> Self {
+        let mut simulator = Self {
+            module,
+            instances: Vec::new(),
+            first: Vec::new(),
+            elements: Vec::new(),
+            raw: Vec::new(),
+        };
+        for connection in module.connections() {
+            let Connection::Instance { name, cell, pins } = connection else {
+                continue;
+            };
+            let cell = cells.cell(cell).expect("a fixture cell is in its library");
+            let groups = cell.sequential();
+            simulator
+                .first
+                .push((!groups.is_empty()).then_some(simulator.elements.len()));
+            for (group, model) in groups.iter().enumerate() {
+                simulator.elements.push(Element {
+                    name: if groups.len() == 1 {
+                        name.clone()
+                    } else {
+                        format!("{name}.{}", model.symbols()[0])
+                    },
+                    instance: simulator.instances.len(),
+                    group,
+                    model,
+                });
+            }
+            simulator.instances.push((cell, pins.as_slice()));
+        }
+        simulator.raw = vec![false; simulator.elements.len()];
+        simulator
+    }
+
+    /// The same simulator at cycle 0: each register holds the value
+    /// `initial` gives it or, failing that, the value the reset gives it.
+    pub fn started(mut self, initial: &Values, reset: Option<(&str, bool)>) -> Self {
+        for (index, element) in self.elements.iter().enumerate() {
+            self.raw[index] = match initial.get(&element.name) {
+                Some(value) => digits(value, 1)[0],
+                None => reset
+                    .and_then(|reset| self.reset_value(index, reset))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "`{}` starts free and the witness gives no value",
+                            element.name
+                        )
+                    }),
+            };
+        }
+        for name in initial.keys() {
+            assert!(
+                self.elements.iter().any(|element| &element.name == name),
+                "`{name}` is not a register"
+            );
+        }
+        self
+    }
+
+    /// The value the reset gives the register `index` when every input and
+    /// every initial state shows the same one in the first cycle, and `None`
+    /// when the reset does not set it.
+    pub fn reset_value(&self, index: usize, reset: (&str, bool)) -> Option<bool> {
+        let ports: Vec<(&str, usize)> = self
+            .module
+            .inputs()
+            .map(|net| (net.name(), net.width()))
+            .collect();
+        let bits: usize = ports.iter().map(|(_, width)| width).sum();
+        let mut shown = None;
+        for assignment in 0..1usize << bits {
+            let mut inputs = Values::new();
+            let mut offset = 0;
+            for (name, width) in &ports {
+                let value: Vec<bool> = (0..*width)
+                    .map(|bit| {
+                        if *name == reset.0 {
+                            reset.1
+                        } else {
+                            assignment >> (offset + *width - 1 - bit) & 1 == 1
+                        }
+                    })
+                    .collect();
+                inputs.insert((*name).to_owned(), sized(&value));
+                offset += width;
+            }
+            for state in 0..1usize << self.elements.len() {
+                let mut simulator = self.clone();
+                simulator.raw = (0..self.elements.len())
+                    .map(|bit| state >> bit & 1 == 1)
+                    .collect();
+                let (shown_now, _, _) = simulator.cycle(&inputs);
+                match shown {
+                    None => shown = Some(shown_now[index]),
+                    Some(value) if value == shown_now[index] => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        shown
+    }
+
+    /// One cycle under `inputs`: the values the registers show, the outputs,
+    /// and the values the registers take at the edge. Nothing moves.
+    fn cycle(&self, inputs: &Values) -> (Vec<bool>, Values, Vec<bool>) {
+        let mut shown = self.raw.clone();
+        let (bits, controls) = loop {
+            let bits = self.settle(inputs, &shown);
+            let controls: Vec<(Option<bool>, Option<bool>)> = self
+                .elements
+                .iter()
+                .map(|element| {
+                    let flag = |expr: Option<&Expr>| {
+                        expr.map(|expr| self.flag(&bits, element, &shown, expr))
+                    };
+                    (flag(element.model.clear()), flag(element.model.preset()))
+                })
+                .collect();
+            let settled: Vec<bool> = self
+                .raw
+                .iter()
+                .zip(&controls)
+                .map(|(held, (clear, preset))| match (clear, preset) {
+                    (Some(true), _) => false,
+                    (_, Some(true)) => true,
+                    _ => *held,
+                })
+                .collect();
+            if settled == shown {
+                break (bits, controls);
+            }
+            shown = settled;
+        };
+        let outputs = self
+            .module
+            .outputs()
+            .map(|net| {
+                let word: Vec<bool> = net
+                    .bits()
+                    .map(|bit| bits[bit.index() as usize].expect("every output settles"))
+                    .collect();
+                (net.name().to_owned(), sized(&word))
+            })
+            .collect();
+        let taken = self
+            .elements
+            .iter()
+            .zip(&controls)
+            .map(|(element, (clear, preset))| match (clear, preset) {
+                (Some(true), _) => false,
+                (_, Some(true)) => true,
+                _ => self.flag(&bits, element, &shown, next_state(element.model)),
+            })
+            .collect();
+        (shown, outputs, taken)
+    }
+
+    /// The names of the registers, in the order [`Simulator::reset_value`]
+    /// numbers them.
+    #[allow(dead_code)]
+    pub fn registers(&self) -> Vec<String> {
+        self.elements
+            .iter()
+            .map(|element| element.name.clone())
+            .collect()
+    }
+
+    /// What the registers hold at the start of the cycle.
+    #[allow(dead_code)]
+    pub fn state(&self) -> Vec<bool> {
+        self.raw.clone()
+    }
+
+    /// The value of the bit `index` of `net`, a scalar when `None`, in the
+    /// cycle under `inputs`. Nothing moves.
+    #[allow(dead_code)]
+    pub fn net(&self, inputs: &Values, net: &str, index: Option<i32>) -> bool {
+        let (shown, _, _) = self.cycle(inputs);
+        let bits = self.settle(inputs, &shown);
+        let net = self.module.net(net).expect("the net exists");
+        let bit = match index {
+            Some(index) => net.bit(index).expect("the bit is in range"),
+            None => net.bits().next().expect("a net has a bit"),
+        };
+        bits[bit.index() as usize].expect("the net settles")
+    }
+
+    /// Moves the registers through one cycle under `inputs` and returns the
+    /// outputs of that cycle.
+    pub fn step(&mut self, inputs: &Values) -> Values {
+        let (_, outputs, taken) = self.cycle(inputs);
+        self.raw = taken;
+        outputs
+    }
+
+    /// The value of a control or next-state expression of `element`, which
+    /// every bit it reads must settle.
+    fn flag(
+        &self,
+        bits: &[Option<bool>],
+        element: &Element<'_>,
+        shown: &[bool],
+        expr: &Expr,
+    ) -> bool {
+        self.expression(bits, element.instance, shown, expr, 0)
+            .expect("every bit a state element reads settles")
+    }
+
+    /// The value of every bit of the module under `inputs` with the
+    /// registers showing `shown`: each statement is retried until no further
+    /// bit becomes known.
+    fn settle(&self, inputs: &Values, shown: &[bool]) -> Vec<Option<bool>> {
+        let mut bits = vec![None; self.module.bit_count() as usize];
+        for net in self.module.inputs() {
+            // The clock is no input of a trace and nothing reads it.
+            if let Some(value) = inputs.get(net.name()) {
+                for (bit, value) in net.bits().zip(digits(value, net.width())) {
+                    bits[bit.index() as usize] = Some(value);
+                }
+            }
+        }
+        // An acyclic module settles in as many rounds as it has statements.
+        for _ in 0..=self.module.connections().len() + self.elements.len() {
+            let known = bits.iter().flatten().count();
+            for connection in self.module.connections() {
+                match connection {
+                    Connection::Gate {
+                        gate,
+                        outputs,
+                        inputs,
+                        ..
+                    } => {
+                        let read: Option<Vec<bool>> =
+                            inputs.iter().map(|&input| signal(&bits, input)).collect();
+                        let Some(read) = read else { continue };
+                        let ones = read.iter().filter(|&&value| value).count();
+                        let value = match gate {
+                            Gate::And => ones == read.len(),
+                            Gate::Nand => ones != read.len(),
+                            Gate::Or => ones != 0,
+                            Gate::Nor => ones == 0,
+                            Gate::Xor => ones % 2 == 1,
+                            Gate::Xnor => ones % 2 == 0,
+                            Gate::Buf => read[0],
+                            Gate::Not => !read[0],
+                        };
+                        for output in outputs {
+                            bits[output.index() as usize] = Some(value);
+                        }
+                    }
+                    Connection::Assign { assignments } => {
+                        for assignment in assignments {
+                            if let Some(value) = bit_expr(&bits, &assignment.source) {
+                                bits[assignment.target.index() as usize] = Some(value);
+                            }
+                        }
+                    }
+                    Connection::Instance { .. } => {}
+                }
+            }
+            for (instance, (cell, pins)) in self.instances.iter().enumerate() {
+                for connection in *pins {
+                    let pin = cell.pin(&connection.pin).expect("a fixture pin exists");
+                    let Some(function) = pin.function() else {
+                        continue;
+                    };
+                    let [Signal::Net(target)] = connection.bits[..] else {
+                        continue;
+                    };
+                    if let Some(value) = self.expression(&bits, instance, shown, function, 0) {
+                        bits[target.index() as usize] = Some(value);
+                    }
+                }
+            }
+            if bits.iter().flatten().count() == known {
+                return bits;
+            }
+        }
+        panic!("the module does not settle");
+    }
+
+    /// A Liberty expression of the cell of the instance `instance`, once
+    /// every name it reads is known. A state symbol reads the value its
+    /// group shows.
+    fn expression(
+        &self,
+        bits: &[Option<bool>],
+        instance: usize,
+        shown: &[bool],
+        expr: &Expr,
+        depth: usize,
+    ) -> Option<bool> {
+        let mut values = BTreeMap::new();
+        for name in expr.supports() {
+            values.insert(name, self.reference(bits, instance, shown, name, depth)?);
+        }
+        Some(expr.evaluate(|name| values[name]))
+    }
+
+    /// What a name in an expression of the cell of the instance `instance`
+    /// stands for: a state value, the function of another pin, or the bit
+    /// tied to an input pin.
+    fn reference(
+        &self,
+        bits: &[Option<bool>],
+        instance: usize,
+        shown: &[bool],
+        name: &str,
+        depth: usize,
+    ) -> Option<bool> {
+        let (cell, pins) = self.instances[instance];
+        match cell.resolve(name)? {
+            Reference::State(group) => {
+                let index = self.first[instance]? + self.position(instance, group);
+                Some(shown[index] == (group.symbols()[0] == name))
+            }
+            Reference::Pin(pin) => match pin.function() {
+                Some(function) if depth < cell.pins().count() => {
+                    self.expression(bits, instance, shown, function, depth + 1)
+                }
+                Some(_) => panic!("a pin function reads itself"),
+                None => {
+                    let connection = pins.iter().find(|connection| connection.pin == name)?;
+                    signal(bits, *connection.bits.first()?)
+                }
+            },
+        }
+    }
+
+    /// The position of the state group `group` among those of its cell.
+    fn position(&self, instance: usize, group: &Sequential) -> usize {
+        let first = self.first[instance].expect("an instance with a state symbol has a group");
+        self.elements[first..]
+            .iter()
+            .take_while(|element| element.instance == instance)
+            .find(|element| std::ptr::eq(element.model, group))
+            .expect("a state symbol resolves to a group of its cell")
+            .group
+    }
+}
+
+/// The `next_state` of a flip-flop model.
+fn next_state(model: &Sequential) -> &Expr {
+    let Sequential::FlipFlop {
+        next_state: Some(expr),
+        ..
+    } = model
+    else {
+        panic!("only flip-flops are simulated");
+    };
+    expr
+}
+
+fn signal(bits: &[Option<bool>], signal: Signal) -> Option<bool> {
+    match signal {
+        Signal::Const(value) => Some(value),
+        Signal::Net(bit) => bits[bit.index() as usize],
+    }
+}
+
+fn bit_expr(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
+    Some(match expr {
+        BitExpr::Const(value) => *value,
+        BitExpr::Net(bit) => bits[bit.index() as usize]?,
+        BitExpr::Not(operand) => !bit_expr(bits, operand)?,
+        BitExpr::And(lhs, rhs) => bit_expr(bits, lhs)? & bit_expr(bits, rhs)?,
+        BitExpr::Or(lhs, rhs) => bit_expr(bits, lhs)? | bit_expr(bits, rhs)?,
+        BitExpr::Xor(lhs, rhs) => bit_expr(bits, lhs)? ^ bit_expr(bits, rhs)?,
+    })
+}

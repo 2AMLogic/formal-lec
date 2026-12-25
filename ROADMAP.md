@@ -99,12 +99,20 @@ Plan step 4, sequential LEC: the bounded half has landed (#61).
   more than one clock are outside it.
 
 Plan step 5, the SVA checker: the property reader and the trace evaluator
-have landed (#81). No property is checked against a netlist yet.
+(#81) and the bounded search over one netlist (#82) have landed. No property
+is checked against a netlist yet: #83 compiles properties onto the search.
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
   trace of net values, with no solver and no netlist. It fixes the meaning
   that compiled properties are to be tested against.
+- [`formal-lec/src/seq/safety.rs`](formal-lec/src/seq/safety.rs): a bounded
+  safety check of one netlist from reset, by the lowering, reset and clock
+  rules of `formal_lec::seq`. It takes net bits that must hold and net bits
+  assumed to hold in every cycle, and answers `BoundedPass { depth }`, which
+  is no proof, `Violated` with a witness, `ContradictoryAssumptions`, or
+  `Unknown` with diagnostics. `formal-lec-harness/tests/safety_oracle.rs`
+  compares it with Yosys, and skips when Yosys is absent.
 
 ## Sequential LEC scope
 
@@ -154,8 +162,8 @@ are outside both halves until an issue says otherwise.
 Step 5 is concurrent `assert property` / `assume property` checking. Its
 first part, the meaning of an accepted property (#81), is `formal_lec::sva`;
 the module documentation states each rule with its IEEE 1800 clause. A
-bounded search over one netlist (#82) and the compilation of properties onto
-it (#83) follow.
+bounded search over one netlist (#82) has landed; the compilation of
+properties onto it (#83) follows.
 
 **Accepted.**
 
@@ -184,7 +192,7 @@ is blocked by #61 until that merges.
 ## Next
 
 Plan steps 4 and 5, described below. Step 4 continues with #62; step 5
-continues with #82 and #83.
+continues with #83.
 
 ## Later
 
@@ -202,8 +210,7 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
 
 ## Blocked and waiting
 
-- **Step 5** compilation (#83) waits on the reader and evaluator (#81) and
-  the single-netlist search (#82). #62 waits on #61. Step 3, which precedes
+- #62 waits on #61. Step 3, which precedes
   steps 4 and 5 in the README's ordering, has landed.
 
 ## Not planned
