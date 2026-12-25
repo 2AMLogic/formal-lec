@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #92**: Check named nets of one netlist in every cycle up to a bound
+- **PR #91**: Read a bounded SVA property subset and evaluate it on a finite trace
+- **PR #90**: Share the adder test circuits between the Tseitin and sweep unit tests
+- **Issue #82** (closed): Check that named nets of one netlist hold in every cycle up to a bound
+- **Issue #81** (closed): Read a bounded SVA property subset and evaluate it on a finite trace
+- **Issue #88** (closed): Share the adder test circuits between the Tseitin and sweep unit tests
 - **PR #87**: Remove the unused AIG fanout index and Aig::fanouts
 - **PR #86**: Build the workbench DRAT preview with Proof::write_drat instead of a second formatter
 - **Issue #67** (closed): Remove the unused AIG fanout index and Aig::fanouts
