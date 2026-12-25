@@ -519,27 +519,6 @@ fn count_ands(aig: &Aig) -> usize {
         .count()
 }
 
-fn format_proof_step(step: &ProofStep) -> String {
-    match step {
-        ProofStep::Add(lits) => {
-            let mut text = String::new();
-            for lit in lits {
-                text.push_str(&format!("{} ", lit.to_dimacs()));
-            }
-            text.push('0');
-            text
-        }
-        ProofStep::Delete(lits) => {
-            let mut text = String::from("d ");
-            for lit in lits {
-                text.push_str(&format!("{} ", lit.to_dimacs()));
-            }
-            text.push('0');
-            text
-        }
-    }
-}
-
 fn build_rup_certificate(cnf: &Cnf, proof: &Proof, proof_basis: &str) -> RupCertificate {
     let steps = proof.steps();
     let total_steps = steps.len();
@@ -548,19 +527,18 @@ fn build_rup_certificate(cnf: &Cnf, proof: &Proof, proof_basis: &str) -> RupCert
         .filter(|s| matches!(s, ProofStep::Add(c) if !c.is_empty()))
         .count();
     let truncated = total_steps > MAX_DRAT_PREVIEW_LINES;
-    let mut drat_preview = Vec::new();
-    if !truncated {
-        for step in steps {
-            drat_preview.push(format_proof_step(step));
-        }
+    let mut drat = Vec::new();
+    proof
+        .write_drat(&mut drat)
+        .expect("writing into a Vec cannot fail");
+    let drat = String::from_utf8(drat).expect("DRAT is ASCII");
+    let lines: Vec<&str> = drat.lines().collect();
+    let mut shown = Vec::new();
+    if truncated {
+        shown.extend_from_slice(&lines[..MAX_DRAT_PREVIEW_LINES - 4]);
+        shown.extend_from_slice(&lines[lines.len() - 4..]);
     } else {
-        let head_count = MAX_DRAT_PREVIEW_LINES - 4;
-        for step in &steps[..head_count] {
-            drat_preview.push(format_proof_step(step));
-        }
-        for step in &steps[total_steps - 4..] {
-            drat_preview.push(format_proof_step(step));
-        }
+        shown.extend_from_slice(&lines);
     }
     RupCertificate {
         verdict: "VERIFIED".to_owned(),
@@ -571,7 +549,7 @@ fn build_rup_certificate(cnf: &Cnf, proof: &Proof, proof_basis: &str) -> RupCert
         learned_lemmas,
         total_steps,
         truncated,
-        drat_preview,
+        drat_preview: shown.into_iter().map(str::to_owned).collect(),
     }
 }
 
@@ -1209,6 +1187,7 @@ fn build_miter_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use formal_lec::sat::Lit;
 
     const DEMO_LIBERTY: &str = r#"
 library ( cmos_stdcells ) {
@@ -1345,6 +1324,53 @@ endmodule
         assert!(graph.shown_aig_and_nodes <= MAX_GRAPH_AND_NODES);
         assert!(!graph.nodes.is_empty());
         assert!(!graph.edges.is_empty());
+    }
+
+    fn one_literal_proof(len: usize) -> Proof {
+        let mut proof = Proof::new();
+        for n in 1..=len {
+            proof.add(&[Lit::from_dimacs(n as i32).unwrap()]);
+        }
+        proof
+    }
+
+    #[test]
+    fn drat_preview_keeps_every_line_of_a_short_proof() {
+        let proof = one_literal_proof(MAX_DRAT_PREVIEW_LINES);
+        let cert = build_rup_certificate(&Cnf::new(), &proof, "swept");
+        assert_eq!(cert.total_steps, MAX_DRAT_PREVIEW_LINES);
+        assert!(!cert.truncated);
+        let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES)
+            .map(|n| format!("{n} 0"))
+            .collect();
+        assert_eq!(cert.drat_preview, expected);
+    }
+
+    #[test]
+    fn drat_preview_keeps_the_head_and_tail_of_a_long_proof() {
+        let len = MAX_DRAT_PREVIEW_LINES + 1;
+        let cert = build_rup_certificate(&Cnf::new(), &one_literal_proof(len), "swept");
+        assert_eq!(cert.total_steps, len);
+        assert!(cert.truncated);
+        let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES - 4)
+            .chain(len - 3..=len)
+            .map(|n| format!("{n} 0"))
+            .collect();
+        assert_eq!(cert.drat_preview, expected);
+    }
+
+    #[test]
+    fn drat_preview_renders_deletions_and_the_empty_clause() {
+        let mut proof = Proof::new();
+        let a = Lit::from_dimacs(1).unwrap();
+        proof.add(&[a, !a]);
+        proof.delete(&[!a]);
+        proof.add(&[]);
+        let cert = build_rup_certificate(&Cnf::new(), &proof, "swept");
+        assert_eq!(cert.drat_preview, ["1 -1 0", "d -1 0", "0"]);
+        assert_eq!(cert.total_steps, 3);
+        assert!(!cert.truncated);
+        assert_eq!(cert.learned_lemmas, 1);
     }
 
     #[test]
