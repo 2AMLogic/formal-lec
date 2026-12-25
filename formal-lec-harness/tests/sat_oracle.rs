@@ -13,6 +13,9 @@ use formal_lec_harness::oracle::{
 };
 use formal_lec_harness::verdict::Bound;
 
+#[path = "support/live.rs"]
+mod live;
+
 #[cfg(unix)]
 mod support;
 
@@ -344,11 +347,13 @@ fn signalled(phase: Phase) -> Diagnostics {
 }
 
 /// The live solver, or `None` when the live check skips. A configured
-/// variable that names no runnable program fails instead.
+/// variable that names no runnable program fails instead, and with
+/// `FORMAL_LEC_REQUIRE_ORACLES` so does an unset one.
 fn live_solver() -> Option<SatOracle> {
     match SatOracle::discover() {
         Discovery::Found(oracle) => Some(oracle),
         Discovery::Unavailable { reason } => {
+            live::missing("the SAT solver", &reason);
             assert!(
                 std::env::var_os("SAT_SOLVER_BIN").is_none(),
                 "SAT_SOLVER_BIN does not name a usable solver: {reason}"
@@ -359,10 +364,12 @@ fn live_solver() -> Option<SatOracle> {
     }
 }
 
+/// The live proof checker, on the terms of [`live_solver`].
 fn live_checker() -> Option<DratOracle> {
     match DratOracle::discover() {
         Discovery::Found(oracle) => Some(oracle),
         Discovery::Unavailable { reason } => {
+            live::missing("the DRAT checker", &reason);
             assert!(
                 std::env::var_os("DRAT_CHECKER_BIN").is_none(),
                 "DRAT_CHECKER_BIN does not name a usable checker: {reason}"

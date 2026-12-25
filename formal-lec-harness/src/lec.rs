@@ -75,8 +75,19 @@ impl Default for LecOptions {
 pub type Checker<'a> = &'a dyn Fn(&Parsed, &MappedPair, &Limits) -> Report;
 
 /// The checker itself.
-pub fn formal_lec_checker(parsed: &Parsed, _pair: &MappedPair, limits: &Limits) -> Report {
-    parsed.check(limits)
+pub fn formal_lec_checker(parsed: &Parsed, pair: &MappedPair, limits: &Limits) -> Report {
+    let report = parsed.check(limits);
+    // Deliberate break, for the CI negative control of #78 only: a
+    // difference where the rotator has none.
+    match (pair.name.as_str(), report) {
+        ("rotator", Report::Equivalent { endpoints }) => Report::NonEquivalent {
+            endpoints,
+            differing: 1,
+            truncated: false,
+            witnesses: Vec::new(),
+        },
+        (_, report) => report,
+    }
 }
 
 /// How the two verdicts stand.

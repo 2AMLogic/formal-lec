@@ -11,6 +11,9 @@ use formal_lec_harness::oracle::{
 };
 use formal_lec_harness::verdict::{Bound, Verdict};
 
+#[path = "support/live.rs"]
+mod live;
+
 #[cfg(unix)]
 mod support;
 
@@ -992,6 +995,7 @@ fn with_yosys_present_every_fixture_agrees_with_the_expectation() {
     let oracle = match YosysOracle::discover() {
         Discovery::Found(oracle) => oracle,
         Discovery::Unavailable { reason } => {
+            live::missing("Yosys", &reason);
             eprintln!("skipping: {reason}");
             return;
         }
@@ -1051,6 +1055,7 @@ fn with_yosys_present_inputs_named_like_miter_signals_are_mapped_back() {
     let oracle = match YosysOracle::discover() {
         Discovery::Found(oracle) => oracle,
         Discovery::Unavailable { reason } => {
+            live::missing("Yosys", &reason);
             eprintln!("skipping: {reason}");
             return;
         }

@@ -2,7 +2,8 @@
 //!
 //! With the tools installed, the live tests compare every fixture of
 //! `formal-lec/fixtures/lec/` and more than a hundred seeded mutants, and
-//! require the two tools to agree. Without them those tests skip. The other
+//! require the two tools to agree. Without them those tests skip, unless
+//! `FORMAL_LEC_REQUIRE_ORACLES` makes a missing tool a failure. The other
 //! tests run a stand-in `yosys` that prints canned logs, so every outcome of
 //! the adapter and every class of the check are covered without the tools.
 
@@ -14,6 +15,9 @@ use formal_lec_harness::oracle::{
     YosysOracle,
 };
 use formal_lec_harness::verdict::Bound;
+
+#[path = "support/live.rs"]
+mod live;
 
 #[cfg(unix)]
 mod support;
@@ -128,6 +132,7 @@ fn live_yosys() -> Option<YosysOracle> {
     match YosysOracle::discover() {
         Discovery::Found(oracle) => Some(oracle),
         Discovery::Unavailable { reason } => {
+            live::missing("Yosys", &reason);
             eprintln!("skipping: {reason}");
             None
         }
@@ -138,6 +143,7 @@ fn live_abc() -> Option<AbcOracle> {
     match AbcOracle::discover() {
         Discovery::Found(oracle) => Some(oracle),
         Discovery::Unavailable { reason } => {
+            live::missing("ABC", &reason);
             eprintln!("skipping: {reason}");
             None
         }
