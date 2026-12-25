@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #87**: Remove the unused AIG fanout index and Aig::fanouts
+- **PR #86**: Build the workbench DRAT preview with Proof::write_drat instead of a second formatter
+- **Issue #67** (closed): Remove the unused AIG fanout index and Aig::fanouts
+- **Issue #79** (closed): Build the workbench DRAT preview with Proof::write_drat instead of a second formatter
+
 ### 2026-12-24
 
 - **PR #77**: Define literal and constant once for lec and seq

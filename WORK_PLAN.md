@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T00:45:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T06:01:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,13 +24,19 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(held)*
+- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof
+- **#81**: Read a bounded SVA property subset and evaluate it on a finite trace
+- **#84**: Write a sequential counterexample as a VCD trace of both netlists
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#62**: Prove sequential equivalence by k-induction
+- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof
+- **#81**: Read a bounded SVA property subset and evaluate it on a finite trace
+- **#82**: Check that named nets of one netlist hold in every cycle up to a bound
+- **#84**: Write a sequential counterexample as a VCD trace of both netlists
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -62,12 +68,14 @@ Issues carrying `loom:curated`.
 
 - **#62**: Prove sequential equivalence by k-induction *(curated)*
 - **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI *(curated)*
+- **#81**: Read a bounded SVA property subset and evaluate it on a finite trace *(curated)*
+- **#82**: Check that named nets of one netlist hold in every cycle up to a bound *(curated)*
+- **#83**: Compile the SVA property subset onto the bounded check of one netlist *(curated)* *(held)*
+- **#84**: Write a sequential counterexample as a VCD trace of both netlists *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(hermit)* *(held)*
-- **#67**: Remove the unused AIG fanout index and Aig::fanouts *(hermit)* *(held)*
-- **#79**: Build the workbench DRAT preview with Proof::write_drat instead of a second formatter *(hermit)*
+- **#88**: Share the adder test circuits between the Tseitin and sweep unit tests *(hermit)*
 
 ## Epics
 
@@ -79,13 +87,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Important | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 5 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 2 |
-| Architect / Hermit proposals | 3 |
+| Curated | 6 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
