@@ -165,9 +165,8 @@ fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 /// `==`: false once a known bit differs, else `x` if any bit is `x`.
 fn equal(a: &[Option<bool>], b: &[Option<bool>]) -> Option<bool> {
-    a.iter()
-        .zip(b)
-        .fold(Some(true), |all, (&a, &b)| and(all, xor(a, b).map(|d| !d)))
+    let differences: Value = a.iter().zip(b).map(|(&a, &b)| xor(a, b)).collect();
+    truth(&differences).map(|differ| !differ)
 }
 
 fn binary(op: BinaryOp, a: &Value, b: &Value) -> Value {

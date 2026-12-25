@@ -98,7 +98,13 @@ Plan step 4, sequential LEC: the bounded half has landed (#61).
   `k`-induction is the open issue #62; latches, clock gating, retiming and
   more than one clock are outside it.
 
-Plan step 5, the SVA checker: not started, and no issue exists for it.
+Plan step 5, the SVA checker: the property reader and the trace evaluator
+have landed (#81). No property is checked against a netlist yet.
+
+- [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
+  the section below, and an evaluator that judges a property on one finite
+  trace of net values, with no solver and no netlist. It fixes the meaning
+  that compiled properties are to be tested against.
 
 ## Sequential LEC scope
 
@@ -143,6 +149,33 @@ equivalence that the bounded half can only search for, and to extend the
 scope to retimed and clock-gated pipelines. Latches and more than one clock
 are outside both halves until an issue says otherwise.
 
+## SVA checker scope
+
+Step 5 is concurrent `assert property` / `assume property` checking. Its
+first part, the meaning of an accepted property (#81), is `formal_lec::sva`;
+the module documentation states each rule with its IEEE 1800 clause. A
+bounded search over one netlist (#82) and the compilation of properties onto
+it (#83) follow.
+
+**Accepted.**
+
+- `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
+  and `negedge`.
+- A body that is a sequence, `sequence |-> sequence` or
+  `sequence |=> sequence`.
+- A sequence of Boolean expressions joined by `##N` with a constant `N`,
+  which may begin with `##N`.
+- Net names, constant bit and part selects, sized constants, `!`, `~`, `&&`,
+  `||`, `&`, `|`, `^`, `==`, `!=`, parentheses, `$past(e)`, `$past(e, n)`,
+  `$rose(e)` and `$fell(e)`. The operands of `&`, `|`, `^`, `==` and `!=`
+  must have one width, which is stricter than the standard.
+
+**Left out**, each a typed error at its line: delay ranges, repetition,
+`disable iff`, local variables, named sequences and properties, `cover` and
+`restrict`, liveness operators, the other sequence and property operators,
+action blocks and other system functions. VCD output and reading properties
+from inside a Verilog module are not part of #81.
+
 ## Now
 
 #62, unbounded proof by `k`-induction, is the next issue of a plan step. It
@@ -151,7 +184,7 @@ is blocked by #61 until that merges.
 ## Next
 
 Plan steps 4 and 5, described below. Step 4 continues with #62; step 5
-cannot be built until it has an issue and a scope; see open question 1.
+continues with #82 and #83.
 
 ## Later
 
@@ -169,9 +202,9 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
 
 ## Blocked and waiting
 
-- **Step 5** waits on a scope being written; see the open questions. The
-  scope of step 4 is written above, and #62 waits on #61. Step 3, which
-  precedes both in the README's ordering, has landed.
+- **Step 5** compilation (#83) waits on the reader and evaluator (#81) and
+  the single-netlist search (#82). #62 waits on #61. Step 3, which precedes
+  steps 4 and 5 in the README's ordering, has landed.
 
 ## Not planned
 
@@ -202,17 +235,13 @@ Only what the repository already rules out.
 
 ## Open direction questions
 
-1. The SVA checker (plan step 5) has no issue and no scope beyond one README
-   sentence. Sequential LEC (step 4) has been decomposed into #61, the
-   bounded half, and #62, the unbounded half; should the SVA checker be
-   decomposed the same way, and before or after #62?
-2. The README says the engine covers RTL as well as gate-level netlists, while
+1. The README says the engine covers RTL as well as gate-level netlists, while
    the Verilog front end is structural (#9 rejects behavioural constructs). Is
    behavioural RTL ingestion in scope for this repository, and if so at which
    plan step?
-3. `CLAUDE.md` sets rules for CLI surfaces, but the checker has landed as a
+2. `CLAUDE.md` sets rules for CLI surfaces, but the checker has landed as a
    library only and no issue plans a binary. Is a `formal-lec` command-line
    tool wanted, and at which milestone?
-4. `CLAUDE.md` says to coordinate shared interchange formats with the sibling
+3. `CLAUDE.md` says to coordinate shared interchange formats with the sibling
    tools. `formal_lec::lec` defines its own JSON report (#11). Is there an
    existing sibling schema it should follow instead?

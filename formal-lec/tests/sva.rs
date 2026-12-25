@@ -225,6 +225,22 @@ fn first_tick_of_sampled_value_functions() {
 }
 
 #[test]
+fn a_known_differing_bit_decides_a_comparison_with_x() {
+    // At tick 0, $past(v) | 4'b0001 is xxx1.
+    let trace = buses();
+    let first = |body: &str| item(body).property.evaluate(&trace).unwrap()[0];
+    let fails = Verdict::Fails { tick: 0 };
+    // Bit 0 is known and differs from 0, so != is true and == is false.
+    assert_eq!(first("($past(v) | 4'b0001) != 4'b0000"), Verdict::Holds);
+    assert_eq!(first("!(($past(v) | 4'b0001) == 4'b0000)"), Verdict::Holds);
+    // No known bit differs from 1111: both are x.
+    assert_eq!(first("($past(v) | 4'b0001) == 4'b1111"), fails);
+    assert_eq!(first("($past(v) | 4'b0001) != 4'b1111"), fails);
+    // One known 1 makes a vector true.
+    assert_eq!(first("$past(v) | 4'b0001"), Verdict::Holds);
+}
+
+#[test]
 fn a_cut_attempt_is_pending_and_nothing_else() {
     // Negative control: counting Pending as a failure or as holding changes
     // one of these verdicts.

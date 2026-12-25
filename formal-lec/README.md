@@ -6,6 +6,6 @@ The combinational checker (`formal_lec::lec::check`) compares mapped netlists us
 
 The bounded sequential checker (`formal_lec::seq::check`) unrolls two netlists from a reset, cycle by cycle up to a depth, and searches for an input sequence on which a primary output differs. It matches inputs and outputs by name and no registers, so designs with different registers can be compared. It reports `bounded_equivalent` with the depth (not a proof), a replayable witness naming the first cycle and output that differ, or diagnostics. Only single-clock flip-flop netlists are supported; latches, gated or multiple clocks, and flip-flops whose clear and preset can be active together are diagnostics.
 
-Bounded SystemVerilog Assertion (SVA) property checking is planned.
+A reader and a trace evaluator for a subset of SystemVerilog concurrent assertions (`formal_lec::sva`) judge an `assert property` or `assume property` on one finite trace of net values; the accepted subset is listed in [`ROADMAP.md`](../ROADMAP.md) §SVA checker scope. Bounded SystemVerilog Assertion (SVA) property checking against a netlist is planned.
 
 See the [workspace README](../README.md) for the architecture and plan.
