@@ -24,6 +24,9 @@ pub mod seq;
 pub mod tseitin;
 
 #[cfg(test)]
+pub(crate) mod test_circuits;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn skeleton_builds() {
