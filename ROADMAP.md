@@ -159,7 +159,8 @@ halves.
 `formal_lec::seq::induction`).
 
 - **The proof.** The base case is the bounded check from reset to depth
-  `k - 1`. The step starts from any state, reachable or not, and asks
+  `k - 1`, or `k + r - 1` when the step is strengthened and the reset is held
+  for `r` cycles. The step starts from any state, reachable or not, and asks
   whether the outputs can agree in cycles `0` to `k - 1` and differ in
   cycle `k`. `k` runs from 1 to a limit, 16 by default, and the first `k`
   at which both hold is reported.
@@ -167,7 +168,8 @@ halves.
   input, in the base case, in the step and in the simulation below.
 - **Strengthening.** Plain induction fails on a state no trace reaches. The
   step assumes that its `k + 1` states are all different, the registers of
-  both sides taken together, and a set of register equalities between the
+  both sides taken together (sound only after the reset hold, hence the
+  longer base case), and a set of register equalities between the
   two sides. Simulation from reset proposes candidates, over 16 cycles on
   64 pseudorandom traces; at each `k` only the candidates that hold from
   reset and that their own step proves under the whole set are kept. A

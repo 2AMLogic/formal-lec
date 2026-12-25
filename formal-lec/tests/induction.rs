@@ -438,7 +438,8 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
 
     // The candidate is false: with the flags as outputs, the pair parts at
     // cycle 17, the first cycle in which a flag can be set from reset, and
-    // the base case finds it once k reaches it.
+    // the base case finds it once it reaches it: at k = 17, one cycle of
+    // reset hold included.
     let output = |source: &str| {
         source
             .replace(
@@ -449,9 +450,9 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
     };
     let case = Case::gold_cells(&output(MARK_GOLD), &output(MARK_GATE));
     assert_eq!(
-        case.check_with("rst_n", false, 1, 17, true, Limits::default()),
+        case.check_with("rst_n", false, 1, 16, true, Limits::default()),
         Report::Unknown {
-            k: 17,
+            k: 16,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -479,19 +480,20 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
 #[test]
 fn a_difference_beyond_the_base_depth_is_never_proved() {
     let case = Case::gold_cells(COUNTER_GOLD, COUNTER_LATE);
-    // The fault shows at cycle 5. Up to k = 5 the base case passes and the
-    // step fails: no proof, and no difference reported before its cycle.
-    for strengthen in [true, false] {
+    // The fault shows at cycle 5. While the base case stops short of it the
+    // step fails: no proof, and no difference reported before its cycle. The
+    // strengthened base case is one cycle (the reset hold) longer.
+    for (strengthen, below) in [(true, 4), (false, 5)] {
         assert_eq!(
-            case.prove_with(5, strengthen),
+            case.prove_with(below, strengthen),
             Report::Unknown {
-                k: 5,
+                k: below,
                 total: 0,
                 truncated: false,
                 diagnostics: Vec::new(),
             }
         );
-        let report = case.prove_with(6, strengthen);
+        let report = case.prove_with(below + 1, strengthen);
         let Report::NonEquivalent(witness) = &report else {
             panic!("{report:?} is not a witness")
         };
@@ -603,6 +605,72 @@ fn gives_the_same_report_every_time() {
                 different.prove().to_json()
             ),
             once
+        );
+    }
+}
+
+/// One register per side, the gate's loading the complement: equal while the
+/// reset is held, different one cycle after the first released one.
+const HELD_GOLD: &str = "module m (input clk, input rst_n, input d, output q);
+    wire r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(r));
+    AND2 g (.A(r), .B(rst_n), .Y(q));
+endmodule";
+
+const HELD_GATE: &str = "module m (input clk, input rst_n, input d, output q);
+    wire r, n;
+    INV i (.A(d), .Y(n));
+    DFFR r0 (.D(n), .CK(clk), .RN(rst_n), .Q(r));
+    AND2 g (.A(r), .B(rst_n), .Y(q));
+endmodule";
+
+#[test]
+fn a_held_reset_does_not_let_distinct_states_prove_a_difference() {
+    let case = Case::gold_cells(HELD_GOLD, HELD_GATE);
+    for cycles in 1..=6 {
+        for strengthen in [true, false] {
+            let report = case.check_with("rst_n", false, cycles, 16, strengthen, Limits::default());
+            let Report::NonEquivalent(witness) = &report else {
+                panic!("{cycles} {strengthen}: {report:?} is not a witness")
+            };
+            assert_eq!(witness.cycle, cycles + 1);
+            case.replay(&report, cycles);
+        }
+    }
+}
+
+#[test]
+fn a_held_reset_is_covered_without_registers() {
+    // With no register the distinct states are contradictory at every k, so
+    // the base case alone must reach the first released cycle.
+    let case = Case::gold_cells(
+        "module m (input rst_n, input d, output q);
+    AND2 g (.A(d), .B(rst_n), .Y(q));
+endmodule",
+        "module m (input rst_n, input d, output q);
+    AND2 g (.A(rst_n), .B(rst_n), .Y(q));
+endmodule",
+    );
+    let report = case.check_with("rst_n", false, 3, 16, true, Limits::default());
+    let Report::NonEquivalent(witness) = &report else {
+        panic!("{report:?} is not a witness")
+    };
+    assert_eq!(witness.cycle, 3);
+    case.replay(&report, 3);
+}
+
+#[test]
+fn the_base_case_of_a_proof_covers_the_reset_hold() {
+    let case = Case::gold_cells(HELD_GOLD, HELD_GOLD);
+    for (strengthen, held) in [(true, 3), (false, 0)] {
+        let report = case.check_with("rst_n", false, 3, 16, strengthen, Limits::default());
+        let Report::Equivalent { k, certificate, .. } = &report else {
+            panic!("{report:?} is no proof")
+        };
+        assert_eq!(certificate.base_cycles(), k + held);
+        assert_eq!(
+            rup::check(certificate.base().cnf(), certificate.base().proof()),
+            Ok(())
         );
     }
 }

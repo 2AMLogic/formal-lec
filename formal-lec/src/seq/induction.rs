@@ -14,17 +14,18 @@
 //! 2000), on the property that the outputs agree in a cycle. For a depth
 //! `k` it has two halves:
 //!
-//! - **Base case.** From reset, the outputs agree in cycles `0` to `k - 1`
-//!   on every input sequence. This is the bounded check at depth `k - 1`.
+//! - **Base case.** From reset, the outputs agree in cycles `0` to `b - 1`
+//!   on every input sequence. This is the bounded check at depth `b - 1`.
+//!   Here `b` is `k`, or `k + r` when the step is strengthened and the reset
+//!   is held for `r` cycles (see Strengthening below).
 //! - **Step.** Starting from any state of the two netlists, reachable or
 //!   not, if the outputs agree in cycles `0` to `k - 1`, they agree in
 //!   cycle `k`.
 //!
-//! A run from reset that first differs at cycle `n` ends with `k + 1`
+//! A run from reset that first differs at cycle `n >= k` ends with `k + 1`
 //! cycles in which the outputs agree in the first `k` and differ in the
-//! last, and no shorter run to a difference repeats a state. The step
-//! therefore rules out every difference at cycle `k` or later, and the base
-//! case every one before. [`check`] tries `k = 1, 2, ...` up to
+//! last. The step therefore rules out a first difference at cycle `b` or
+//! later, and the base case every one before. [`check`] tries `k = 1, 2, ...` up to
 //! [`Options::max_k`] and reports the first `k` at which both halves hold.
 //!
 //! # Reset after release
@@ -45,17 +46,27 @@
 //! - **Distinct states.** The `k + 1` states of the step are all different.
 //!   The state of a cycle is the value every register of both sides holds
 //!   at its start, the two sides taken together: a cycle differs from
-//!   another when any register of either side differs. A shortest run to a
-//!   difference repeats no state, so the run that would refute the step
-//!   still meets this assumption, and the proof stays sound.
+//!   another when any register of either side differs. The reset is a
+//!   condition on the inputs of the first `r` cycles, not on a state, so a
+//!   repeated state can be cut out of a run only from cycle `r` on: if cycles
+//!   `i < j` share a state and `i >= r`, dropping cycles `i` to `j - 1`
+//!   leaves a run from reset that differs earlier. Before cycle `r` the cut
+//!   could move a free reset value into a cycle that must hold the reset. A
+//!   shortest run to a difference therefore repeats no state from cycle `r`
+//!   on. If it differs at `n >= k + r`, its last `k + 1` states are all
+//!   different and it refutes the step; if earlier, the base case of
+//!   `k + r` cycles finds it. The assumption may be unsatisfiable, when
+//!   there are fewer than `k + 1` states: then no shortest run reaches cycle
+//!   `k + r`, and the base case alone is the proof.
 //! - **Register equalities.** A register of the reference netlist and a
 //!   register of the netlist under test that hold the same value, or
 //!   complementary values, in every cycle of every trace from reset.
 //!   Simulation proposes them: the unrolling from reset is evaluated on 64
 //!   pseudorandom input traces over its first 16 cycles, and every pair
 //!   that agrees in each of those cycles is a candidate. A candidate is
-//!   assumed only once it is proved. At each `k` the candidates that hold
-//!   from reset in the base cycles are kept while their own step holds
+//!   assumed only once it is proved (the argument above, applied to the
+//!   outputs and the equalities together, covers them too). At each `k` the
+//!   candidates that hold from reset in the base cycles are kept while their own step holds
 //!   under the assumptions of the whole set, until the set stops changing;
 //!   only what remains is assumed and reported. A candidate that a trace
 //!   from reset refutes, or that the step does not prove at the final `k`,
@@ -69,8 +80,9 @@
 //! of the bounded check: the first cycle and output that differ, and the
 //! inputs of every cycle from the first. [`Report::Unknown`] names the
 //! limit `k` reached when the step failed at every `k` up to it, in which
-//! case the outputs agree from reset up to depth `k - 1`, or `k = 0` with
-//! diagnostics when the netlists could not be compared.
+//! case the outputs agree from reset up to depth `b - 1`, or `k = 0` when no
+//! `k` was tried: with diagnostics when the netlists could not be compared,
+//! and without any when [`Options::max_k`] is 0.
 //!
 //! # Certificate
 //!
@@ -275,7 +287,8 @@ impl Witness {
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Report {
     /// The outputs agree in every cycle of every trace from reset, proved
-    /// with `k` cycles of the base case and a step of `k` transitions.
+    /// with a step of `k` transitions and the base case it needs
+    /// ([`Certificate::base_cycles`]).
     Equivalent {
         /// The depth of the proof.
         k: usize,
@@ -298,7 +311,7 @@ pub enum Report {
     /// `k = max_k`, or the netlists could not be compared.
     Unknown {
         /// The largest `k` tried, which is 0 when the netlists could not be
-        /// compared at all.
+        /// compared at all, or when [`Options::max_k`] is 0.
         k: usize,
         /// The number of diagnostics found.
         total: usize,
@@ -355,7 +368,7 @@ impl Refutation {
 pub struct Proved {
     /// The equality.
     pub equality: Equality,
-    /// From reset, it holds in every cycle up to `k - 1`.
+    /// From reset, it holds in every cycle of the base case.
     pub base: Refutation,
     /// From any state, under what the step assumes, it holds in cycle `k`.
     pub step: Refutation,
@@ -365,6 +378,7 @@ pub struct Proved {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
     k: usize,
+    base_cycles: usize,
     base: Refutation,
     step: Refutation,
     equalities: Vec<Proved>,
@@ -375,6 +389,7 @@ impl Default for Certificate {
     fn default() -> Self {
         Self {
             k: 0,
+            base_cycles: 0,
             base: Refutation::default(),
             step: Refutation::default(),
             equalities: Vec::new(),
@@ -388,7 +403,14 @@ impl Certificate {
         self.k
     }
 
-    /// From reset, the outputs agree in every cycle up to `k - 1`. The
+    /// The number of cycles from reset the base case covers: `k`, plus the
+    /// cycles the reset is held when the step is strengthened.
+    pub fn base_cycles(&self) -> usize {
+        self.base_cycles
+    }
+
+    /// From reset, the outputs agree in every cycle up to
+    /// [`Certificate::base_cycles`] `- 1`. The
     /// formula has no unit clauses, and its last clause says some output
     /// differs in one of those cycles.
     pub fn base(&self) -> &Refutation {
@@ -407,7 +429,7 @@ impl Certificate {
         &self.equalities
     }
 
-    /// The certificate as compact JSON: the depth, and for each refutation
+    /// The certificate as compact JSON: the depth, the base cycles, and for each refutation
     /// the variables and clauses of its formula and the lemmas of its
     /// proof, in a fixed order.
     pub fn to_json(&self) -> String {
@@ -419,6 +441,7 @@ impl Certificate {
         let map = CertificateMap {
             verdict: "equivalent",
             k: self.k,
+            base_cycles: self.base_cycles,
             base: count(&self.base),
             step: count(&self.step),
             equalities: self
@@ -439,6 +462,7 @@ impl Certificate {
 struct CertificateMap {
     verdict: &'static str,
     k: usize,
+    base_cycles: usize,
     base: Count,
     step: Count,
     equalities: Vec<ProvedMap>,
@@ -495,10 +519,16 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     // The base cycles asked about so far. The simulation may have lowered
     // more cycles than these.
     let mut checked = 0;
+    // The cycles the base case needs beyond `k`. Distinct states are assumed
+    // soundly only after the reset hold.
+    let held = match options.reset {
+        Some(reset) if options.strengthen => reset.cycles,
+        _ => 0,
+    };
 
     for k in 1..=options.max_k {
-        // The base case: cycles 0 to k - 1 from reset.
-        while checked < k {
+        // The base case: cycles 0 to k + held - 1 from reset.
+        while checked < k.saturating_add(held) {
             let cycle = checked;
             checked += 1;
             while base.cycles() <= cycle {
@@ -543,7 +573,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         }
         let assumptions = step.assumptions(k, &proved);
         if let SolveResult::Unsat = step.query(&assumptions, step.any[k]) {
-            return equivalent(k, &proved, base, step, options.limits);
+            return equivalent((k, checked), &proved, base, step, options.limits);
         }
     }
     Report::Unknown {
@@ -597,13 +627,13 @@ fn difference(mut base: Unrolling<'_>, cycle: usize, model: sat::Model, limits: 
 /// The `Equivalent` report of a proof at `k`. The certificate is built and
 /// checked first, and a refutation the checker rejects is no verdict.
 fn equivalent(
-    k: usize,
+    (k, base_cycles): (usize, usize),
     proved: &[usize],
     mut base: Unrolling<'_>,
     mut step: Unrolling<'_>,
     limits: Limits,
 ) -> Report {
-    let certificate = match certificate(k, proved, &mut base, &mut step) {
+    let certificate = match certificate((k, base_cycles), proved, &mut base, &mut step) {
         Ok(certificate) => certificate,
         Err((what, rejection)) => {
             let diagnostics = vec![Diagnostic::new(
@@ -641,13 +671,13 @@ fn equivalent(
 /// of `proved`, a base refutation and a step refutation. Every step assumes
 /// the same things. `Err` names the part whose refutation was rejected.
 fn certificate(
-    k: usize,
+    (k, base_cycles): (usize, usize),
     proved: &[usize],
     base: &mut Unrolling<'_>,
     step: &mut Unrolling<'_>,
 ) -> Result<Certificate, (String, Rejection)> {
     let assumptions = step.assumptions(k, proved);
-    // What a base refutation rules out, over the cycles 0 to k - 1.
+    // What a base refutation rules out, over the cycles of the base case.
     let disjunction = |unrolling: &mut Unrolling<'_>, lits: &[Lit]| {
         lits.iter().fold(Lit::ZERO, |claim, &lit| {
             unrolling.product.aig.or(claim, lit)
@@ -656,7 +686,9 @@ fn certificate(
     let mut parts = Vec::with_capacity(proved.len());
     for &index in proved {
         let equality = step.equality_name(index);
-        let violated: Vec<Lit> = (0..k).map(|cycle| !base.holds[index][cycle]).collect();
+        let violated: Vec<Lit> = (0..base_cycles)
+            .map(|cycle| !base.holds[index][cycle])
+            .collect();
         let claim = disjunction(base, &violated);
         let base_proof = refute(&base.product.aig, &[], claim)
             .map_err(|rejection| (format!("the base case for `{}`", equality.gold), rejection))?;
@@ -668,7 +700,7 @@ fn certificate(
             step: step_proof,
         });
     }
-    let any = base.any[..k].to_vec();
+    let any = base.any[..base_cycles].to_vec();
     let claim = disjunction(base, &any);
     let base_proof = refute(&base.product.aig, &[], claim)
         .map_err(|rejection| ("the base case for the outputs".to_owned(), rejection))?;
@@ -676,6 +708,7 @@ fn certificate(
         .map_err(|rejection| ("the step for the outputs".to_owned(), rejection))?;
     Ok(Certificate {
         k,
+        base_cycles,
         base: base_proof,
         step: step_proof,
         equalities: parts,
