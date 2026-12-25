@@ -95,6 +95,11 @@
 //! [`Report::Unknown`] carries diagnostics, in the shape of [`crate::lec`],
 //! and no verdict.
 //!
+//! # One netlist
+//!
+//! [`safety`] unrolls a single netlist by the same rules and asks whether a
+//! named net can take a forbidden value.
+//!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
@@ -126,6 +131,8 @@
 //! };
 //! assert!(matches!(check(&side(&gold), &side(&gate), &options), Report::NonEquivalent { cycle: 0, .. }));
 //! ```
+
+pub mod safety;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,10 +267,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     match Product::build(gold, gate, options, &mut diagnostics) {
         Some(product) => product.search(options),
         None => {
-            diagnostics.sort();
-            diagnostics.dedup();
-            let total = diagnostics.len();
-            diagnostics.truncate(options.limits.diagnostics);
+            let total = bound(&mut diagnostics, options.limits.diagnostics);
             Report::Unknown {
                 total,
                 truncated: total > diagnostics.len(),
@@ -271,6 +275,16 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             }
         }
     }
+}
+
+/// Sorts `diagnostics`, drops repeats and cuts the list at `limit`. Returns
+/// the number there were before the cut.
+fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
+    diagnostics.sort();
+    diagnostics.dedup();
+    let total = diagnostics.len();
+    diagnostics.truncate(limit);
+    total
 }
 
 /// A matched port: its net on the reference side and on the side under test.
@@ -505,33 +519,8 @@ impl<'a> Product<'a> {
             .iter()
             .find_map(|system| system.clock.as_ref().map(|clock| clock.name.clone()))
         {
-            for (index, system) in systems.iter().enumerate() {
-                let placeholder = system
-                    .lowering
-                    .module
-                    .inputs()
-                    .find(|net| net.name() == name)
-                    .and_then(|net| net.bits().next())
-                    .and_then(|bit| system.port_placeholders[bit.index() as usize]);
-                let Some(placeholder) = placeholder else {
-                    continue;
-                };
-                for (root, lits) in &system.roots {
-                    if lits.iter().any(|lit| reads(&aig, *lit, placeholder)) {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticKind::ClockAsData,
-                            Some(match index {
-                                0 => Side::Gold,
-                                _ => Side::Gate,
-                            }),
-                            root,
-                            format!(
-                                "its function reads the clock port `{name}`, and the clock is \
-                                 not an input of a trace"
-                            ),
-                        ));
-                    }
-                }
+            for (system, side) in systems.iter().zip([Side::Gold, Side::Gate]) {
+                system.clock_as_data(&aig, &name, side, &system.roots, diagnostics);
             }
         }
         if !diagnostics.is_empty() {
@@ -572,13 +561,7 @@ impl<'a> Product<'a> {
         }
         let initial: Vec<Vec<Option<Lit>>> = systems
             .iter()
-            .map(|system| {
-                system
-                    .registers
-                    .iter()
-                    .map(|register| (register.initial == Initial::Free).then(|| aig.new_input()))
-                    .collect()
-            })
+            .map(|system| system.free_values(&mut aig))
             .collect();
         Some(Self {
             aig,
@@ -602,57 +585,23 @@ impl<'a> Product<'a> {
             initial,
             frames,
         } = self;
-        let cycle = frames.len();
-        let held = |port: usize| {
-            reset
-                .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
-                .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh))
-        };
-        let frame_inputs: Vec<Vec<Lit>> = inputs
-            .iter()
-            .enumerate()
-            .map(|(port, (gold, _))| {
-                gold.bits()
-                    .map(|_| held(port).unwrap_or_else(|| aig.new_input()))
-                    .collect()
-            })
-            .collect();
-
+        let frame_inputs = cycle_inputs(
+            aig,
+            inputs.iter().map(|(gold, _)| *gold),
+            *reset,
+            frames.len(),
+        );
         let mut frame = Frame {
             inputs: frame_inputs,
             outputs: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
         };
         for (side, system) in systems.iter_mut().enumerate() {
-            // Every input port bit of this side is given the cycle's literal
-            // of its port; the clock port's bit, which nothing reads, is left
-            // the idle literal.
-            let bits = system.lowering.module.bit_count() as usize;
-            let mut given = vec![None; bits];
-            for (lits, net) in frame.inputs.iter().zip(nets(inputs, side)) {
-                for (bit, lit) in net.bits().zip(lits) {
-                    given[bit.index() as usize] = Some(*lit);
-                }
-            }
-            let idle_clock = system.idle_clock;
-            system
-                .lowering
-                .restart(|bit| given[bit.index() as usize].unwrap_or(idle_clock));
-            // The value of each register at the start of the cycle: the
-            // first cycle starts from the initial state.
-            let raw: Vec<Lit> = match frames.last() {
-                Some(last) => last.next[side].clone(),
-                None => system
-                    .registers
-                    .iter()
-                    .zip(&initial[side])
-                    .map(|(register, free)| match register.initial {
-                        Initial::Reset(value) => value,
-                        Initial::Free => free.expect("a free register has a literal"),
-                    })
-                    .collect(),
-            };
-            system.lowering.state_lits.clone_from(&raw);
+            system.begin_cycle(
+                nets(inputs, side).zip(&frame.inputs),
+                frames.last().map(|last| last.next[side].as_slice()),
+                &initial[side],
+            );
             let matched: Vec<&Net> = nets(outputs, side).collect();
             let cycle = system.lower_cycle(aig, diagnostics, &matched);
             let next = cycle.next;
@@ -746,13 +695,8 @@ impl<'a> Product<'a> {
         let word = |lits: &[Lit]| lec::constant(lits, &values);
         let initial = |side: usize| {
             self.systems[side]
-                .registers
-                .iter()
-                .zip(&self.initial[side])
-                .filter_map(|(register, free)| {
-                    let free = (*free)?;
-                    Some((register.name.clone(), word(&[free])))
-                })
+                .free_registers(&self.initial[side])
+                .map(|(name, free)| (name.to_owned(), word(&[free])))
                 .collect()
         };
         let span = cycle + 1;
@@ -791,7 +735,121 @@ impl Clock {
     }
 }
 
+/// The literals of the input ports in cycle `cycle`: a new variable for
+/// every bit, but the asserting level for the reset port while it is held.
+/// `reset` is the reset port as an index into `ports`, its polarity and the
+/// number of cycles it is held.
+fn cycle_inputs<'a>(
+    aig: &mut Aig,
+    ports: impl Iterator<Item = &'a Net>,
+    reset: Option<(usize, Polarity, usize)>,
+    cycle: usize,
+) -> Vec<Vec<Lit>> {
+    ports
+        .enumerate()
+        .map(|(port, net)| {
+            let held = reset
+                .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
+                .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh));
+            net.bits()
+                .map(|_| held.unwrap_or_else(|| aig.new_input()))
+                .collect()
+        })
+        .collect()
+}
+
 impl<'a> System<'a> {
+    /// A new variable for the value in cycle 0 of each register that starts
+    /// free, in register order.
+    fn free_values(&self, aig: &mut Aig) -> Vec<Option<Lit>> {
+        self.registers
+            .iter()
+            .map(|register| (register.initial == Initial::Free).then(|| aig.new_input()))
+            .collect()
+    }
+
+    /// The name and the variable of each register that starts free, `free`
+    /// being what [`System::free_values`] returned.
+    fn free_registers<'s>(
+        &'s self,
+        free: &'s [Option<Lit>],
+    ) -> impl Iterator<Item = (&'s str, Lit)> + 's {
+        self.registers
+            .iter()
+            .zip(free)
+            .filter_map(|(register, free)| Some((register.name.as_str(), (*free)?)))
+    }
+
+    /// Restarts the lowering on one cycle. `inputs` gives the literals of
+    /// the input ports; the clock port's bit, which nothing reads, is left
+    /// the idle literal. Each register holds at its start its value in
+    /// `previous`, what the cycle before gave it, or, in the first cycle,
+    /// its value in the initial state, with `free` for those that are free.
+    fn begin_cycle<'n>(
+        &mut self,
+        inputs: impl Iterator<Item = (&'n Net, &'n Vec<Lit>)>,
+        previous: Option<&[Lit]>,
+        free: &[Option<Lit>],
+    ) {
+        let mut given = vec![None; self.lowering.module.bit_count() as usize];
+        for (net, lits) in inputs {
+            for (bit, lit) in net.bits().zip(lits) {
+                given[bit.index() as usize] = Some(*lit);
+            }
+        }
+        let idle_clock = self.idle_clock;
+        self.lowering
+            .restart(|bit| given[bit.index() as usize].unwrap_or(idle_clock));
+        let raw: Vec<Lit> = match previous {
+            Some(next) => next.to_vec(),
+            None => self
+                .registers
+                .iter()
+                .zip(free)
+                .map(|(register, free)| match register.initial {
+                    Initial::Reset(value) => value,
+                    Initial::Free => free.expect("a free register has a literal"),
+                })
+                .collect(),
+        };
+        self.lowering.state_lits = raw;
+    }
+
+    /// Reports each function of `roots` that reads the clock port `clock`,
+    /// as the analysis lowered it.
+    fn clock_as_data(
+        &self,
+        aig: &Aig,
+        clock: &str,
+        side: Side,
+        roots: &[(String, Vec<Lit>)],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let placeholder = self
+            .lowering
+            .module
+            .inputs()
+            .find(|net| net.name() == clock)
+            .and_then(|net| net.bits().next())
+            .and_then(|bit| self.port_placeholders[bit.index() as usize]);
+        let Some(placeholder) = placeholder else {
+            return;
+        };
+        for (root, lits) in roots {
+            if lits.iter().any(|lit| reads(aig, *lit, placeholder)) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::ClockAsData,
+                    Some(side),
+                    root,
+                    format!(
+                        "its function reads the clock port `{clock}`, and the clock is \
+                         not an input of a trace"
+                    ),
+                ));
+            }
+        }
+    }
+
     /// Lowers one cycle. The lowering must have been restarted on the inputs
     /// of the cycle, with the value each register holds at its start as its
     /// state literal, as [`Lowering::restart`] and `state_lits` give them.
