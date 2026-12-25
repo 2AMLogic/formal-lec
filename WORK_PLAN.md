@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T15:00:50Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T00:45:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -42,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI
 
 ## PRs Awaiting Review
 
@@ -61,12 +61,13 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#62**: Prove sequential equivalence by k-induction *(curated)*
+- **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof *(hermit)* *(held)*
 - **#67**: Remove the unused AIG fanout index and Aig::fanouts *(hermit)* *(held)*
-- **#73**: Define OR and XOR once on Aig instead of copying them per module *(hermit)*
+- **#79**: Build the workbench DRAT preview with Proof::write_drat instead of a second formatter *(hermit)*
 
 ## Epics
 
@@ -80,11 +81,11 @@ _None._
 | Very important | 1 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 3 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
