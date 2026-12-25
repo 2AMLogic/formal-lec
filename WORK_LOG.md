@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #77**: Define literal and constant once for lec and seq
+- **PR #75**: Define OR and XOR once on Aig
+- **Issue #76** (closed): Define the literal and sized-constant helpers once for lec and seq
+- **Issue #73** (closed): Define OR and XOR once on Aig instead of copying them per module
 - **PR #72**: Remove the unused revised_liberty and top_module options from the workbench request
 - **PR #71**: Remove the unused per-fixture report module from the harness
 - **PR #69**: Return a checked DRAT certificate with an Equivalent verdict
