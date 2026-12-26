@@ -121,17 +121,17 @@ proved: the check is bounded, and a pass says so.
   Each property becomes logic over the unrolled cycles, with the evaluator's
   rules: an attempt that the bound cuts short is pending, a net read before
   the first cycle is unknown, and `$rose` and `$fell` take the unknown value
-  as a change. It answers `BoundedPass { depth, antecedents }`, which says
-  per assertion whether its antecedent could match, `Violated` with the
-  start of the failing attempt and a witness, `ContradictoryAssumptions`,
-  or `Unknown` with diagnostics. On three netlists every verdict at every
+  as a change. It returns `Checked` with a result per assertion, subject to
+  the report limit. Each result is a `BoundedPass` with antecedent reachability
+  or a `Violated` with the start of the failing attempt and a witness.
+  `ContradictoryAssumptions` and `Unknown` with diagnostics apply to the
+  whole check. On three netlists every verdict at every
   depth up to 4 is compared with an exhaustive search judged by the trace
   evaluator, every witness is replayed on the cycle simulator and judged by
   the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
   verdicts with Yosys through hand-written observer circuits.
 - Not there: no proof of a property (unbounded, by induction), no delay
-  ranges or repetition, no VCD output, no command-line tool, and the
-  report names the first assertion that can fail, not all of them.
+  ranges or repetition, no VCD output and no command-line tool.
 
 ## Sequential LEC scope
 
@@ -225,27 +225,26 @@ below.
 
 **What the checker answers** (#83, landed as `formal_lec::sva::bounded`).
 
-- **Verdicts.** At each cycle to the depth: contradictory assumptions when
-  no trace that long meets every `assume` property; a violation when an
-  attempt of an `assert` property can fail there, in a trace that meets
-  them; otherwise a bounded pass, which is no proof. The report names the
-  first `assert` property, in the order of the items, that can fail in the
-  first cycle in which any can, with the first start whose attempt can, and
-  a witness that replays.
+- **Verdicts.** If no trace meets the assumptions through a cycle, the
+  report gives the first such cycle. Otherwise each assertion has its own
+  first failing cycle, earliest failing start and replayable witness, or
+  a bounded pass. The checker evaluates all assertions and counts all
+  violations. `Options::max_results` limits the results in item order to
+  100 by default. The report includes the total and whether it was truncated.
 - **Assumptions.** An assumption removes the traces on which one of its
   attempts has failed, in the cycle of the failure and every later one. An
   attempt still pending removes no trace.
 - **Vacuity.** A bounded pass says, per assertion, whether some trace that
-  meets the assumptions matched its antecedent from a start within the
-  depth. One that never did is a vacuous pass, and the report says so.
+  meets the assumptions through the full depth matched its antecedent
+  within that depth. A pass with an unreachable antecedent is vacuous.
 - **First cycle.** A net read before the first cycle is unknown. The
   compiled logic carries the four-state tables of the evaluator, so `$past`
   is true in no trace in cycle 0, `$rose` is a rise there and `$fell` a
   fall, as the evaluator judges a trace.
 - **Clock.** The clock and edge a property names must be those of the
-  netlist. A netlist with no flip-flop has no clock of its own: the clock a
-  property names is then not checked, and its cycles are the ticks of that
-  clock, so a property can be checked on a combinational netlist.
+  netlist. On a combinational netlist the first item supplies the sampling
+  clock and edge. All items must agree, and each cycle is one tick of that
+  clock.
 - **Diagnostics.** Another clock or edge, an unknown net, a select outside
   a net, operands of different widths, and every diagnostic of the bounded
   search, in one report with no verdict.

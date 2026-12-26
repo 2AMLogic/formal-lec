@@ -19,7 +19,8 @@
 //! concurrent assertions and judges them on a finite trace, and
 //! [`sva::bounded`] checks them against a netlist: it compiles each property
 //! onto the bounded search and reports, per assertion, a bounded pass, a
-//! violation with a witness, or diagnostics.
+//! violation with a witness. Contradictory assumptions and diagnostics
+//! apply to the whole check.
 
 pub mod aig;
 pub mod frontend;

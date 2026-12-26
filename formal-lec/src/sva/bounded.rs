@@ -40,16 +40,17 @@
 //!   its cycles, the report is [`Report::ContradictoryAssumptions`]. A trace
 //!   meets an assumption in a cycle when none of its attempts fails there:
 //!   an attempt still pending removes no trace.
-//! - otherwise, when in one of those traces an attempt of an `assert`
-//!   property fails at `n`, the report is [`Report::Violated`], for the first
-//!   such property in the order of the items. Its witness makes the attempt
-//!   that starts at `start` fail at `cycle`, the first start whose attempt
-//!   can.
-//! - when the depth is passed with neither, the report is
-//!   [`Report::BoundedPass`], with one [`Antecedent`] per `assert` property:
-//!   whether a trace that meets the assumptions matches its antecedent from
-//!   a start within the depth. A pass of an implication whose antecedent
-//!   never matches is vacuous, and the report says so.
+//! - otherwise, each assertion gets its own result in [`Report::Checked`].
+//!   [`Assertion::Violated`] records the earliest failing cycle and the
+//!   earliest start that can fail there, with a witness. Only assumptions
+//!   through that cycle constrain the witness.
+//! - [`Assertion::BoundedPass`] describes an assertion with no such failure.
+//!   Its [`Antecedent`] records whether a trace satisfying the assumptions
+//!   through the full depth matches the antecedent within that depth.
+//!
+//! All assertions are checked. The report includes the first
+//! [`Options::max_results`] results in item order and counts all violations,
+//! including those beyond that limit.
 //!
 //! A bounded pass is no proof: a longer trace may still fail an attempt, or
 //! show that the assumptions cannot be met. The witness lists at most
@@ -62,9 +63,9 @@
 //! port its flip-flops are clocked by, and the edge they take. Another port,
 //! the other edge or a name that is no input port is a
 //! [`DiagnosticKind::PropertyClock`] diagnostic. A netlist with no flip-flop
-//! has no clock of its own: the clock a property names is then not checked,
-//! and the cycles are the ticks of that clock. A property can so be checked
-//! on a combinational netlist, over sequences of its inputs.
+//! has no clock of its own. On a combinational netlist, the first item
+//! defines the sampling clock and edge for all items. Its clock name need
+//! not be a port. Each cycle represents one tick of that clock.
 //!
 //! A property that names a net the module lacks, selects outside a net or
 //! compares operands of different widths is a [`DiagnosticKind::Property`]
@@ -77,7 +78,7 @@
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
 //! use formal_lec::lec::Netlist;
-//! use formal_lec::sva::bounded::{check, Antecedent, Options, Report};
+//! use formal_lec::sva::bounded::{check, Antecedent, Assertion, Options, Report};
 //! use formal_lec::sva::parse;
 //!
 //! let library = Library::parse(
@@ -102,23 +103,23 @@
 //! // The register starts free, so `q` can be the other value than `d` in
 //! // cycle 0.
 //! let items = parse("assert property (@(posedge clk) d |-> q);").unwrap();
-//! assert!(matches!(
-//!     check(&netlist, &items, &options),
-//!     Report::Violated { cycle: 0, property: 0, start: 0, .. }
-//! ));
+//! let Report::Checked { results, .. } = check(&netlist, &items, &options) else {
+//!     panic!("expected results");
+//! };
+//! assert!(matches!(results[0], Assertion::Violated { cycle: 0, property: 0, start: 0, .. }));
 //! // From cycle 1 on, `q` is what `d` was one cycle before. At cycle 0 the
 //! // antecedent is unknown, so that attempt is vacuous.
 //! let items = parse("assert property (@(posedge clk) $past(d) |-> q);").unwrap();
-//! assert_eq!(
-//!     check(&netlist, &items, &options),
-//!     Report::BoundedPass {
-//!         depth: 3,
-//!         antecedents: vec![Antecedent::Matches],
-//!     }
-//! );
+//! let Report::Checked { results, .. } = check(&netlist, &items, &options) else {
+//!     panic!("expected results");
+//! };
+//! assert!(matches!(results[0], Assertion::BoundedPass {
+//!     depth: 3, antecedent: Antecedent::Matches, ..
+//! }));
 //! ```
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -126,7 +127,7 @@ use super::{BinaryOp, Body, Directive, Edge, Expr, ExprKind, Item, Select, Seque
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
-use crate::seq::safety::{CycleConditions, Frame, Outcome, Trace, Unrolling};
+use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{bound, InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
@@ -136,6 +137,8 @@ pub use crate::seq::safety::Limits;
 pub struct Options<'a> {
     /// The last cycle in which a failing attempt is looked for.
     pub depth: usize,
+    /// The most assertion results to include, in item order. Defaults to 100.
+    pub max_results: usize,
     /// The bounds of the report.
     pub limits: Limits,
     /// The reset. `None` asserts none, so every register starts free.
@@ -148,6 +151,7 @@ impl Default for Options<'_> {
     fn default() -> Self {
         Self {
             depth: 0,
+            max_results: 100,
             limits: Limits::default(),
             reset: None,
         }
@@ -172,39 +176,16 @@ pub enum Antecedent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Report {
-    /// No attempt of an `assert` property fails in any cycle up to the
-    /// depth, in a trace that meets the assumptions. This is no proof: a
-    /// longer trace may fail one.
-    BoundedPass {
-        /// The last cycle checked.
-        depth: usize,
-        /// One entry per `assert` property, in the order of the items: how
-        /// its antecedent could be matched within the depth.
-        antecedents: Vec<Antecedent>,
-    },
-    /// An attempt of an `assert` property fails, first at `cycle`.
-    Violated {
-        /// The first cycle in which an attempt can fail.
-        cycle: usize,
-        /// The index, in the items, of the first `assert` property an
-        /// attempt of which can fail in that cycle.
-        property: usize,
-        /// The label of that property, when it has one.
-        label: Option<String>,
-        /// The cycle the failing attempt starts at: the first start whose
-        /// attempt can fail at `cycle`.
-        start: usize,
-        /// The first registers that start free, by state element name, and
-        /// their values in cycle 0.
-        initial: InitialState,
-        /// Whether `initial` leaves out some registers.
-        initial_truncated: bool,
-        /// The inputs of every cycle from the first to the one reported, each
-        /// a value for every input port but the clock, most significant bit
-        /// first. The list is cut at [`Limits::cycles`].
-        cycles: Vec<BTreeMap<String, String>>,
-        /// Whether `cycles` leaves out some cycles.
+    /// The assumptions are consistent through the requested depth.
+    Checked {
+        /// The total number of assertions.
+        total: usize,
+        /// The number of violated assertions, including omitted results.
+        violated: usize,
+        /// Whether the result limit omitted any assertions.
         truncated: bool,
+        /// The first results in item order, skipping assumptions.
+        results: Vec<Assertion>,
     },
     /// No trace that ends in `cycle` meets the assumptions, while a shorter
     /// one does or `cycle` is 0. Nothing is said about the `assert`
@@ -221,6 +202,46 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+    },
+}
+
+/// The outcome for one assertion, identified by its index in the input items.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum Assertion {
+    /// No attempt fails through the depth.
+    BoundedPass {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The last cycle checked.
+        depth: usize,
+        /// Whether the antecedent could match under the full assumptions.
+        antecedent: Antecedent,
+    },
+    /// An attempt of an `assert` property fails, first at `cycle`.
+    Violated {
+        /// The first cycle in which an attempt can fail.
+        cycle: usize,
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The cycle the failing attempt starts at: the first start whose
+        /// attempt can fail at `cycle`.
+        start: usize,
+        /// The first registers that start free, by state element name, and
+        /// their values in cycle 0.
+        initial: InitialState,
+        /// Whether `initial` leaves out some registers.
+        initial_truncated: bool,
+        /// The inputs of every cycle from the first to the one reported.
+        /// Each input is most significant bit first. The flip-flop clock
+        /// port is omitted. The list is cut at [`Limits::cycles`].
+        cycles: Vec<BTreeMap<String, String>>,
+        /// Whether `cycles` leaves out some cycles.
+        truncated: bool,
     },
 }
 
@@ -252,97 +273,133 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     let Some(mut unrolling) = unrolling else {
         return unknown(diagnostics, options.limits);
     };
-    let clock = unrolling.clock();
-    for item in items {
-        check_clock(item, clock, &mut diagnostics);
+    if let Some(clock) = unrolling
+        .clock()
+        .or_else(|| items.first().map(sampling_clock))
+    {
+        for item in items {
+            check_clock(item, clock, &mut diagnostics);
+        }
     }
     if !diagnostics.is_empty() {
         return unknown(diagnostics, options.limits);
     }
-    let asserts: Vec<usize> = items
+
+    let mut assertions: Vec<_> = items
         .iter()
         .enumerate()
-        .filter_map(|(index, item)| (item.directive == Directive::Assert).then_some(index))
+        .filter(|(_, item)| item.directive == Directive::Assert)
+        .enumerate()
+        .map(|(index, (property, _))| Pending {
+            index,
+            property,
+            matched: Lit::ZERO,
+            failures: Vec::new(),
+        })
         .collect();
-    // The ways each property can fail in the cycle being searched, by start.
-    let mut failures: Vec<Vec<(usize, Lit)>> = vec![Vec::new(); items.len()];
-    let outcome = unrolling.search(options.depth, |aig, frames| {
-        let cycle = frames.len() - 1;
+    let total = assertions.len();
+    let mut results = vec![None; total.min(options.max_results)];
+    let mut cache = BTreeMap::new();
+    for cycle in 0..=options.depth {
+        let (aig, frames) = unrolling.advance();
         let mut compiler = Compiler {
             aig,
             frames,
             module,
             watched: &watched.index,
+            cache: &mut cache,
         };
-        let mut conditions = CycleConditions {
-            required: Vec::new(),
-            assumed: Vec::new(),
-            events: Vec::new(),
-        };
-        for (index, plan) in plans.iter().enumerate() {
-            let (fails, holds) = compiler.holds(plan, cycle);
-            failures[index] = fails;
-            match items[index].directive {
-                Directive::Assert => {
-                    conditions.required.push(holds);
-                    // Whether the antecedent of an implication can match
-                    // from the start whose match ends in this cycle.
-                    if let Some(start) = plan.antecedent_start(cycle as i64) {
-                        let (antecedent, offsets, _) = plan
-                            .antecedent
-                            .as_ref()
-                            .expect("a start comes from an antecedent");
-                        let matched = compiler.matches(antecedent, offsets, start);
-                        conditions.events.push((index, matched));
-                    }
-                }
-                Directive::Assume => conditions.assumed.push(holds),
+        let assumed: Vec<_> = items
+            .iter()
+            .zip(&plans)
+            .filter(|(item, _)| item.directive == Directive::Assume)
+            .flat_map(|(_, plan)| compiler.failures(plan, cycle))
+            .map(|(_, fail)| !fail)
+            .collect();
+        for assertion in &mut assertions {
+            let plan = &plans[assertion.property];
+            if let Some(start) = plan.antecedent_start(cycle as i64) {
+                let (sequence, offsets, _) = plan
+                    .antecedent
+                    .as_ref()
+                    .expect("a start comes from an antecedent");
+                let matched = compiler.matches(sequence, offsets, start);
+                assertion.matched = compiler.aig.or(assertion.matched, matched);
             }
+            assertion.failures = compiler.failures(plan, cycle);
         }
-        conditions
-    });
-    match outcome {
-        Outcome::Passed => Report::BoundedPass {
-            depth: options.depth,
-            antecedents: asserts
-                .iter()
-                .map(|&index| {
-                    let implication =
-                        matches!(items[index].property.body, Body::Implication { .. });
-                    match (implication, unrolling.may_happen.contains(&index)) {
-                        (false, _) => Antecedent::None,
-                        (true, false) => Antecedent::NeverMatches,
-                        (true, true) => Antecedent::Matches,
-                    }
-                })
-                .collect(),
-        },
-        Outcome::Contradictory { cycle } => Report::ContradictoryAssumptions { cycle },
-        Outcome::Violated { cycle, index, .. } => {
-            let property = asserts[index];
-            let fails = std::mem::take(&mut failures[property]);
-            let lits: Vec<Lit> = fails.iter().map(|&(_, fail)| fail).collect();
-            let (first, model) = unrolling
-                .first_true(&lits)
-                .expect("a property that can fail has an attempt that can");
-            let Trace {
-                initial,
-                initial_truncated,
-                cycles,
-                truncated,
-            } = unrolling.trace(cycle, &model, options.limits);
-            Report::Violated {
-                cycle,
+        if !unrolling.assume(&assumed) {
+            return Report::ContradictoryAssumptions { cycle };
+        }
+        assertions.retain(|assertion| {
+            let failures = &assertion.failures;
+            let Some((first, model)) = unrolling.first_true(failures.iter().map(|&(_, fail)| fail))
+            else {
+                return true;
+            };
+            let property = assertion.property;
+            if let Some(result) = results.get_mut(assertion.index) {
+                let Trace {
+                    initial,
+                    initial_truncated,
+                    cycles,
+                    truncated,
+                } = unrolling.trace(cycle, &model, options.limits);
+                *result = Some(Assertion::Violated {
+                    cycle,
+                    property,
+                    label: items[property].label.clone(),
+                    start: failures[first].0,
+                    initial,
+                    initial_truncated,
+                    cycles,
+                    truncated,
+                });
+            }
+            false
+        });
+    }
+
+    let violated = total - assertions.len();
+    for assertion in assertions {
+        let property = assertion.property;
+        let antecedent = if plans[property].antecedent.is_none() {
+            Antecedent::None
+        } else if unrolling
+            .first_true(std::iter::once(assertion.matched))
+            .is_some()
+        {
+            Antecedent::Matches
+        } else {
+            Antecedent::NeverMatches
+        };
+        if let Some(result) = results.get_mut(assertion.index) {
+            *result = Some(Assertion::BoundedPass {
                 property,
                 label: items[property].label.clone(),
-                start: fails[first].0,
-                initial,
-                initial_truncated,
-                cycles,
-                truncated,
-            }
+                depth: options.depth,
+                antecedent,
+            });
         }
     }
+    Report::Checked {
+        total,
+        violated,
+        truncated: results.len() < total,
+        results: results
+            .into_iter()
+            .map(|result| result.expect("each assertion has a result"))
+            .collect(),
+    }
+}
+
+/// An assertion still under search. Its match literal is the disjunction
+/// of all antecedent matches so far, queried only at the full depth.
+struct Pending {
+    index: usize,
+    property: usize,
+    matched: Lit,
+    failures: Vec<(usize, Lit)>,
 }
 
 /// The report of a check that could not be run.
@@ -518,38 +575,27 @@ fn name_of(item: &Item) -> String {
         .unwrap_or_else(|| format!("line {}", item.line))
 }
 
-/// Reports a property whose clock is not the clock of the netlist, when the
-/// netlist has one.
-fn check_clock(item: &Item, clock: Option<(&str, bool)>, diagnostics: &mut Vec<Diagnostic>) {
-    let property = &item.property;
-    let falling = property.edge == Edge::Negedge;
-    let Some((name, netlist_falling)) = clock else {
-        // A netlist without a flip-flop has no clock of its own.
+fn sampling_clock(item: &Item) -> (&str, bool) {
+    (&item.property.clock, item.property.edge == Edge::Negedge)
+}
+
+fn check_clock(item: &Item, clock: (&str, bool), diagnostics: &mut Vec<Diagnostic>) {
+    let (name, expected_falling) = clock;
+    let (actual, falling) = sampling_clock(item);
+    if (actual, falling) == clock {
         return;
-    };
+    }
     let edge = |falling: bool| if falling { "negedge" } else { "posedge" };
-    let detail = if property.clock != name {
-        format!(
-            "property at line {} is clocked by the {} of `{}`, and the netlist by the {} of `{name}`",
-            item.line,
-            edge(falling),
-            property.clock,
-            edge(netlist_falling)
-        )
-    } else if falling != netlist_falling {
-        format!(
-            "property at line {} takes the {} of `{name}`, and the flip-flops of the netlist the {}",
-            item.line,
-            edge(falling),
-            edge(netlist_falling)
-        )
-    } else {
-        return;
-    };
+    let detail = format!(
+        "property at line {} samples the {} of `{actual}`, expected the {} of `{name}`",
+        item.line,
+        edge(falling),
+        edge(expected_falling)
+    );
     diagnostics.push(Diagnostic::new(
         DiagnosticKind::PropertyClock,
         None,
-        &property.clock,
+        actual,
         detail,
     ));
 }
@@ -629,6 +675,7 @@ fn one_width(op: BinaryOp, a: usize, b: usize) -> Result<usize, String> {
 
 /// Compiles the terms of the properties over the cycles lowered so far.
 struct Compiler<'a> {
+    cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
     aig: &'a mut Aig,
     frames: &'a [Frame],
     module: &'a Module,
@@ -638,17 +685,7 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
-    /// The ways the property can fail at `tick`, each the start of the
-    /// attempt and a literal that is 1 when it fails there, by start; and a
-    /// literal that is 1 when no attempt fails there.
-    fn holds(&mut self, plan: &Plan<'_>, tick: usize) -> (Vec<(usize, Lit)>, Lit) {
-        let failures = self.failures(plan, tick);
-        let any = failures
-            .iter()
-            .fold(Lit::ZERO, |any, &(_, fail)| self.aig.or(any, fail));
-        (failures, !any)
-    }
-
+    /// The failing attempts due at this tick, in start order.
     fn failures(&mut self, plan: &Plan<'_>, tick: usize) -> Vec<(usize, Lit)> {
         let tick = i64::try_from(tick).expect("a cycle number fits in an i64");
         let (sequence, offsets) = &plan.consequent;
@@ -714,7 +751,19 @@ impl Compiler<'_> {
 
     /// The bits of `expr` at `tick`, most significant first. Every net read
     /// before the first cycle is unknown.
-    fn value(&mut self, expr: &Expr, tick: i64) -> Vec<Sample> {
+    fn value(&mut self, expr: &Expr, tick: i64) -> Rc<[Sample]> {
+        // The input trees stay in place for the whole check. All negative
+        // ticks share the same default sampled value.
+        let key = (expr as *const Expr, tick.max(-1));
+        if let Some(value) = self.cache.get(&key) {
+            return Rc::clone(value);
+        }
+        let value: Rc<[Sample]> = self.compile(expr, key.1).into();
+        self.cache.insert(key, Rc::clone(&value));
+        value
+    }
+
+    fn compile(&mut self, expr: &Expr, tick: i64) -> Vec<Sample> {
         match expr.kind() {
             ExprKind::Net { name, select } => self.net(name, *select, tick),
             ExprKind::Const(bits) => bits.iter().map(|&bit| Sample::constant(bit)).collect(),
@@ -722,12 +771,20 @@ impl Compiler<'_> {
                 let value = self.value(a, tick);
                 vec![self.truth(&value).flips()]
             }
-            ExprKind::BitNot(a) => self.value(a, tick).into_iter().map(Sample::flips).collect(),
+            ExprKind::BitNot(a) => self
+                .value(a, tick)
+                .iter()
+                .copied()
+                .map(Sample::flips)
+                .collect(),
             ExprKind::Binary(op, a, b) => {
                 let (a, b) = (self.value(a, tick), self.value(b, tick));
                 let zip =
                     |this: &mut Self, f: fn(&mut Aig, Sample, Sample) -> Sample| -> Vec<Sample> {
-                        a.iter().zip(&b).map(|(&a, &b)| f(this.aig, a, b)).collect()
+                        a.iter()
+                            .zip(b.iter())
+                            .map(|(&a, &b)| f(this.aig, a, b))
+                            .collect()
                     };
                 match op {
                     BinaryOp::And => zip(self, both),
@@ -751,7 +808,7 @@ impl Compiler<'_> {
                     }
                 }
             }
-            ExprKind::Past(a, back) => self.value(a, tick - i64::from(back.unwrap_or(1))),
+            ExprKind::Past(a, back) => self.value(a, tick - i64::from(back.unwrap_or(1))).to_vec(),
             ExprKind::Rose(a) => self.changed(a, tick, true),
             ExprKind::Fell(a) => self.changed(a, tick, false),
         }
@@ -760,11 +817,8 @@ impl Compiler<'_> {
     /// The least significant bit of `a` went to `to` at `tick`, and was not
     /// `to` the cycle before. Nothing changes before the first cycle.
     fn changed(&mut self, a: &Expr, tick: i64, to: bool) -> Vec<Sample> {
-        let (mut now, mut was) = (self.value(a, tick), self.value(a, tick - 1));
-        let (now, was) = (
-            now.pop().expect("a value has a bit"),
-            was.pop().expect("a value has a bit"),
-        );
+        let now = *self.value(a, tick).last().expect("a value has a bit");
+        let was = *self.value(a, tick - 1).last().expect("a value has a bit");
         let is = |this: &mut Self, sample: Sample, to: bool| {
             let value = if to { sample.value } else { !sample.value };
             this.aig.and(sample.known, value)

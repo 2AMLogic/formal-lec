@@ -25,7 +25,7 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Options, Report};
+use formal_lec::sva::bounded::{check, Assertion, Options, Report};
 use formal_lec::sva::parse;
 use formal_lec_harness::oracle::{Discovery, YosysOracle};
 
@@ -284,7 +284,7 @@ endmodule",
     ]
 }
 
-fn checker(case: &Case) -> Report {
+fn checker(case: &Case) -> Assertion {
     let design = Design::parse(&case.netlist).expect("the netlist parses");
     let library = Library::parse(CELLS).expect("the library parses");
     let items = parse(&format!(
@@ -292,7 +292,11 @@ fn checker(case: &Case) -> Report {
         case.property
     ))
     .expect("the property parses");
-    check(
+    let Report::Checked {
+        mut results,
+        total: 1,
+        ..
+    } = check(
         &Netlist {
             design: &design,
             library: &library,
@@ -309,6 +313,10 @@ fn checker(case: &Case) -> Report {
             ..Options::default()
         },
     )
+    else {
+        panic!("expected one assertion")
+    };
+    results.pop().unwrap()
 }
 
 /// A private directory for the runs of the oracle, removed when dropped.
@@ -381,14 +389,13 @@ fn with_yosys_present_property_verdicts_agree_with_hand_written_observers() {
         let report = checker(case);
         let context = format!("case {number}, `{}`: {report:?}", case.property);
         match report {
-            Report::BoundedPass { depth, .. } => {
+            Assertion::BoundedPass { depth, .. } => {
                 assert!(!violable(&program, &dir, case, depth + 1), "{context}");
             }
-            Report::Violated { cycle, .. } => {
+            Assertion::Violated { cycle, .. } => {
                 assert!(!violable(&program, &dir, case, cycle), "{context}");
                 assert!(violable(&program, &dir, case, cycle + 1), "{context}");
             }
-            report => panic!("{context}: {report:?}"),
         }
     }
 }
@@ -399,7 +406,7 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
     let verdicts: Vec<Option<usize>> = cases()
         .iter()
         .map(|case| match checker(case) {
-            Report::Violated { cycle, .. } => Some(cycle),
+            Assertion::Violated { cycle, .. } => Some(cycle),
             _ => None,
         })
         .collect();
@@ -470,7 +477,7 @@ endmodule",
     assert!(
         matches!(
             report,
-            Report::Violated {
+            Assertion::Violated {
                 cycle: 1,
                 property: 0,
                 label: None,

@@ -426,8 +426,8 @@ pub enum DiagnosticKind {
     /// of the property, or `line N` at its line. Only
     /// [`crate::sva::bounded`] reports it.
     Property,
-    /// A property whose clock is not the clock of the netlist: another port,
-    /// the other edge, or a name that is no input port. `name` is the clock
+    /// A property with a different clock or edge from the netlist, or from
+    /// the first item for a combinational netlist. `name` is the clock
     /// the property names. Only [`crate::sva::bounded`] reports it.
     PropertyClock,
 }

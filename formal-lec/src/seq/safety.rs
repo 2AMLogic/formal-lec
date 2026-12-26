@@ -71,7 +71,7 @@
 //! assert_eq!(check(&netlist, &options), Report::BoundedPass { depth: 0 });
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -233,31 +233,26 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
             diagnostics,
         };
     };
-    let outcome = unrolling.search(options.depth, |_, frames| {
+    for cycle in 0..=options.depth {
+        let (_, frames) = unrolling.advance();
         let frame = frames.last().expect("the cycle was lowered");
         let mut holds = frame
             .watched
             .iter()
             .zip(&conditions)
             .map(|(&lit, condition)| if condition.value { lit } else { !lit });
-        CycleConditions {
-            required: holds.by_ref().take(options.require.len()).collect(),
-            assumed: holds.collect(),
-            events: Vec::new(),
+        let failures: Vec<_> = holds
+            .by_ref()
+            .take(options.require.len())
+            .map(|lit| !lit)
+            .collect();
+        let assumed: Vec<_> = holds.collect();
+        if !unrolling.assume(&assumed) {
+            return Report::ContradictoryAssumptions { cycle };
         }
-    });
-    match outcome {
-        Outcome::Passed => Report::BoundedPass {
-            depth: options.depth,
-        },
-        Outcome::Contradictory { cycle } => Report::ContradictoryAssumptions { cycle },
-        Outcome::Violated {
-            cycle,
-            index,
-            model,
-        } => {
+        if let Some((index, model)) = unrolling.first_true(failures.iter().copied()) {
             let condition = &options.require[index];
-            unrolling.witness(
+            return unrolling.witness(
                 cycle,
                 Violation {
                     index,
@@ -267,8 +262,11 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
                 },
                 &model,
                 options.limits,
-            )
+            );
         }
+    }
+    Report::BoundedPass {
+        depth: options.depth,
     }
 }
 
@@ -280,34 +278,6 @@ pub(crate) struct Frame {
     pub(crate) watched: Vec<Lit>,
     /// The value each register takes at the edge that ends the cycle.
     next: Vec<Lit>,
-}
-
-/// What one cycle adds to a search, as literals that are 1 when a condition
-/// holds.
-pub(crate) struct CycleConditions {
-    /// The conditions that must hold in the cycle.
-    pub(crate) required: Vec<Lit>,
-    /// The conditions assumed to hold in it.
-    pub(crate) assumed: Vec<Lit>,
-    /// What the caller wants to know can happen in the cycle, in a trace
-    /// that meets the assumptions: each an id and a literal that is 1 when
-    /// it does. [`Unrolling::may_happen`] collects the ids that can.
-    pub(crate) events: Vec<(usize, Lit)>,
-}
-
-/// How a search ends.
-pub(crate) enum Outcome {
-    Passed,
-    /// The required literal `index` of cycle `cycle` is 0 under `model`.
-    Violated {
-        cycle: usize,
-        index: usize,
-        model: sat::Model,
-    },
-    /// The assumed literals of the cycles up to `cycle` cannot all be 1.
-    Contradictory {
-        cycle: usize,
-    },
 }
 
 /// One netlist, the bits watched in it, and the cycles lowered so far.
@@ -322,9 +292,6 @@ pub(crate) struct Unrolling<'a> {
     initial: Vec<Option<Lit>>,
     frames: Vec<Frame>,
     formula: Formula,
-    /// The ids of the events of [`CycleConditions::events`] that can happen,
-    /// in a trace that meets the assumptions, in some cycle so far.
-    pub(crate) may_happen: BTreeSet<usize>,
 }
 
 /// The values of a trace of cycles `0` to `cycle` under one model, as the
@@ -430,7 +397,6 @@ impl<'a> Unrolling<'a> {
             initial,
             frames: Vec::new(),
             formula: Formula::default(),
-            may_happen: BTreeSet::new(),
         })
     }
 
@@ -445,7 +411,7 @@ impl<'a> Unrolling<'a> {
     }
 
     /// Lowers the cycle after those in `frames`.
-    fn lower_frame(&mut self) {
+    pub(crate) fn advance(&mut self) -> (&mut Aig, &[Frame]) {
         let inputs = cycle_inputs(
             &mut self.aig,
             self.inputs.iter().copied(),
@@ -481,87 +447,50 @@ impl<'a> Unrolling<'a> {
             watched,
             next: cycle.next,
         });
+        (&mut self.aig, &self.frames)
     }
 
-    /// Unrolls cycle by cycle to `depth`. `conditions` is called once for
-    /// each cycle, in order, with the graph and the cycles so far, the last
-    /// being the one asked about, so it may relate a cycle to earlier ones.
-    /// The events of a cycle are asked about once the assumptions of the
-    /// cycles so far are known to hold in some trace.
-    pub(crate) fn search(
+    /// Add this cycle's assumptions permanently. Without a new assumption
+    /// every trace so far extends by a cycle.
+    pub(crate) fn assume(&mut self, assumed: &[Lit]) -> bool {
+        for &lit in assumed {
+            let lit = self.formula.push(&self.aig, lit);
+            self.formula.solver.add_clause(&[lit]);
+        }
+        assumed.is_empty() || matches!(self.formula.solve(&[]), SolveResult::Sat(_))
+    }
+
+    /// The first literal that can be 1 under the assumptions, with a model
+    /// that makes it 1. A query never constrains later queries.
+    pub(crate) fn first_true(
         &mut self,
-        depth: usize,
-        mut conditions: impl FnMut(&mut Aig, &[Frame]) -> CycleConditions,
-    ) -> Outcome {
-        for cycle in 0..=depth {
-            self.lower_frame();
-            let CycleConditions {
-                required,
-                assumed,
-                events,
-            } = conditions(&mut self.aig, &self.frames);
-            // Without a new assumption every trace so far extends by a cycle.
-            if !assumed.is_empty() {
-                for lit in assumed {
-                    let lit = self.formula.push(&self.aig, lit);
-                    self.formula.solver.add_clause(&[lit]);
-                }
-                if matches!(self.formula.solve(&[]), SolveResult::Unsat) {
-                    return Outcome::Contradictory { cycle };
-                }
-            }
-            for (id, event) in events {
-                if self.may_happen.contains(&id) {
-                    continue;
-                }
-                let event = self.formula.push(&self.aig, event);
-                if matches!(self.formula.solve(&[event]), SolveResult::Sat(_)) {
-                    self.may_happen.insert(id);
-                }
-            }
-            let any = required
-                .iter()
-                .fold(Lit::ZERO, |any, &holds| self.aig.or(any, !holds));
-            let any = self.formula.push(&self.aig, any);
-            match self.formula.solve(&[any]) {
-                SolveResult::Sat(model) => {
-                    // The first condition that can be false in this cycle. A
-                    // single condition is the one that was.
-                    let found = (required.len() == 1).then_some((0, model)).or_else(|| {
-                        required.iter().enumerate().find_map(|(index, &holds)| {
-                            let fails = self.formula.push(&self.aig, !holds);
-                            match self.formula.solve(&[fails]) {
-                                SolveResult::Sat(model) => Some((index, model)),
-                                SolveResult::Unsat => None,
-                            }
-                        })
-                    });
-                    let (index, model) =
-                        found.expect("a cycle with a violation has a violated condition");
-                    return Outcome::Violated {
-                        cycle,
-                        index,
-                        model,
-                    };
-                }
-                // The formula defines every gate, so it implies the negation
-                // of what it cannot satisfy. Later assumptions only narrow it.
-                SolveResult::Unsat => self.formula.solver.add_clause(&[!any]),
+        lits: impl ExactSizeIterator<Item = Lit> + Clone,
+    ) -> Option<(usize, sat::Model)> {
+        // A single query suffices when no condition can fail. Only a
+        // satisfiable disjunction needs a search in item or start order.
+        if lits.len() > 1 {
+            let any = lits
+                .clone()
+                .fold(Lit::ZERO, |any, lit| self.aig.or(any, lit));
+            self.solve_for(any)?;
+        }
+        lits.enumerate()
+            .find_map(|(index, lit)| self.solve_for(lit).map(|model| (index, model)))
+    }
+
+    fn solve_for(&mut self, lit: Lit) -> Option<sat::Model> {
+        if lit == Lit::ZERO {
+            return None;
+        }
+        let lit = self.formula.push(&self.aig, lit);
+        match self.formula.solve(&[lit]) {
+            SolveResult::Sat(model) => Some(model),
+            SolveResult::Unsat => {
+                // Later assumptions can only narrow the set of traces.
+                self.formula.solver.add_clause(&[!lit]);
+                None
             }
         }
-        Outcome::Passed
-    }
-
-    /// The first literal of `lits` that can be 1 under the formula, with a
-    /// model that makes it 1. `None` when none can.
-    pub(crate) fn first_true(&mut self, lits: &[Lit]) -> Option<(usize, sat::Model)> {
-        lits.iter().enumerate().find_map(|(index, &lit)| {
-            let lit = self.formula.push(&self.aig, lit);
-            match self.formula.solve(&[lit]) {
-                SolveResult::Sat(model) => Some((index, model)),
-                SolveResult::Unsat => None,
-            }
-        })
     }
 
     /// The witness of a violation in cycle `cycle`, read from `model`.
