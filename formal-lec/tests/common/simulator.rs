@@ -63,6 +63,12 @@ pub struct Simulator<'a> {
     raw: Vec<bool>,
 }
 
+struct Cycle {
+    shown: Vec<bool>,
+    bits: Vec<Option<bool>>,
+    taken: Vec<bool>,
+}
+
 impl<'a> Simulator<'a> {
     /// The simulator of `module` in `cells`, every register at 0.
     pub fn new(module: &'a Module, cells: &'a Library) -> Self {
@@ -157,7 +163,7 @@ impl<'a> Simulator<'a> {
                 simulator.raw = (0..self.elements.len())
                     .map(|bit| state >> bit & 1 == 1)
                     .collect();
-                let (shown_now, _, _) = simulator.cycle(&inputs);
+                let shown_now = simulator.shows(&inputs);
                 match shown {
                     None => shown = Some(shown_now[index]),
                     Some(value) if value == shown_now[index] => {}
@@ -168,9 +174,8 @@ impl<'a> Simulator<'a> {
         shown
     }
 
-    /// One cycle under `inputs`: the values the registers show, the outputs,
-    /// and the values the registers take at the edge. Nothing moves.
-    fn cycle(&self, inputs: &Values) -> (Vec<bool>, Values, Vec<bool>) {
+    /// Settles the nets and registers and computes the next state. Nothing moves.
+    fn cycle(&self, inputs: &Values) -> Cycle {
         let mut shown = self.raw.clone();
         let (bits, controls) = loop {
             let bits = self.settle(inputs, &shown);
@@ -199,17 +204,6 @@ impl<'a> Simulator<'a> {
             }
             shown = settled;
         };
-        let outputs = self
-            .module
-            .outputs()
-            .map(|net| {
-                let word: Vec<bool> = net
-                    .bits()
-                    .map(|bit| bits[bit.index() as usize].expect("every output settles"))
-                    .collect();
-                (net.name().to_owned(), sized(&word))
-            })
-            .collect();
         let taken = self
             .elements
             .iter()
@@ -220,7 +214,7 @@ impl<'a> Simulator<'a> {
                 _ => self.flag(&bits, element, &shown, next_state(element.model)),
             })
             .collect();
-        (shown, outputs, taken)
+        Cycle { shown, bits, taken }
     }
 
     /// The names of the registers, in the order [`Simulator::reset_value`]
@@ -244,14 +238,19 @@ impl<'a> Simulator<'a> {
     /// controls applied. Nothing moves.
     #[allow(dead_code)]
     pub fn shows(&self, inputs: &Values) -> Vec<bool> {
-        self.cycle(inputs).0
+        self.cycle(inputs).shown
     }
 
     /// The value of the bit `index` of `net`, a scalar when `None`, in the
     /// cycle under `inputs`, or `None` if the bit remains unknown. Nothing moves.
     #[allow(dead_code)]
     pub fn net_value(&self, inputs: &Values, net: &str, index: Option<i32>) -> Option<bool> {
-        self.net_values(inputs, &[(net, index)])[0]
+        let net = self.module.net(net).expect("the net exists");
+        let bit = match index {
+            Some(index) => net.bit(index).expect("the bit is in range"),
+            None => net.bits().next().expect("a net has a bit"),
+        };
+        self.cycle(inputs).bits[bit.index() as usize]
     }
 
     /// The value of the bit `index` of `net`, a scalar when `None`, in the
@@ -261,38 +260,28 @@ impl<'a> Simulator<'a> {
         self.net_value(inputs, net, index).expect("the net settles")
     }
 
-    /// Reads several bits in one cycle, settling the cycle once.
-    #[allow(dead_code)]
-    fn net_values(&self, inputs: &Values, wanted: &[(&str, Option<i32>)]) -> Vec<Option<bool>> {
-        let bits = self.settle(inputs, &self.shows(inputs));
-        wanted
-            .iter()
-            .map(|&(net, index)| {
-                let net = self.module.net(net).expect("the net exists");
-                let bit = match index {
-                    Some(index) => net.bit(index).expect("the bit is in range"),
-                    None => net.bits().next().expect("a net has a bit"),
-                };
-                bits[bit.index() as usize]
-            })
-            .collect()
-    }
-
-    /// Reads the values of `wanted` in order, with every bit required to settle.
-    #[allow(dead_code)]
-    pub fn bits(&self, inputs: &Values, wanted: &[(&str, Option<i32>)]) -> Vec<bool> {
-        self.net_values(inputs, wanted)
-            .into_iter()
-            .map(|value| value.expect("the net settles"))
-            .collect()
+    /// Advances one edge and returns the sampled net values from before it,
+    /// indexed by module bit. A bit without a known value stays unknown.
+    pub fn sample(&mut self, inputs: &Values) -> Vec<Option<bool>> {
+        let cycle = self.cycle(inputs);
+        self.raw = cycle.taken;
+        cycle.bits
     }
 
     /// Moves the registers through one cycle under `inputs` and returns the
     /// outputs of that cycle.
     pub fn step(&mut self, inputs: &Values) -> Values {
-        let (_, outputs, taken) = self.cycle(inputs);
-        self.raw = taken;
-        outputs
+        let bits = self.sample(inputs);
+        self.module
+            .outputs()
+            .map(|net| {
+                let word: Vec<bool> = net
+                    .bits()
+                    .map(|bit| bits[bit.index() as usize].expect("every output settles"))
+                    .collect();
+                (net.name().to_owned(), sized(&word))
+            })
+            .collect()
     }
 
     /// The value of a control or next-state expression of `element`, which

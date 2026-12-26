@@ -28,9 +28,9 @@
 //! A net read before the first cycle is unknown, as it is for the trace
 //! evaluator (16.5.1), and the compiled expressions carry that: each bit is
 //! a literal that says whether it is known and one that gives its value,
-//! combined by the four-state tables (11.4.5, 11.4.7, 11.4.8). So `$past(a)`
-//! is true in no trace at cycle 0, `$rose(a)` is `a` there, `$fell(a)` is
-//! `!a`, and `!($past(a) && 1'b0)` is true, all as the evaluator judges them.
+//! combined by the four-state tables (11.4.5, 11.4.7, 11.4.8). For a one-bit
+//! net `a`, at cycle 0 `$past(a)` is unknown, `$rose(a)` is `a` and `$fell(a)`
+//! is `!a`. Both `$past(1'b1)` and `!($past(a) && 1'b0)` are true there.
 //!
 //! # Verdicts
 //!

@@ -249,10 +249,10 @@ below.
 - **Vacuity.** A bounded pass says, per assertion, whether some trace that
   meets the assumptions through the full depth matched its antecedent
   within that depth. A pass with an unreachable antecedent is vacuous.
-- **First cycle.** A net read before the first cycle is unknown. The
-  compiled logic carries the four-state tables of the evaluator, so `$past`
-  is true in no trace in cycle 0, `$rose` is a rise there and `$fell` a
-  fall, as the evaluator judges a trace.
+- **First cycle.** Before the first tick, nets are unknown and constants
+  retain their values. In cycle 0, `$past(a)` is unknown for a one-bit
+  net `a`, and `$past(1'b1)` is true. At that tick `$rose(a)` is true
+  when `a` is 1 and `$fell(a)` when `a` is 0.
 - **Clock.** On a sequential netlist, the property must name the one-bit
   primary input and edge that clock the flip-flops. On a combinational
   netlist the first item supplies the sampling

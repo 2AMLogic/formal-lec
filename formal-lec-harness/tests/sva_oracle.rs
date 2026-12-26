@@ -295,11 +295,7 @@ fn checker(case: &Case) -> Assertion {
         case.property
     ))
     .expect("the property parses");
-    let Report::Checked {
-        mut results,
-        total: 1,
-        ..
-    } = check(
+    let report = check(
         &Netlist {
             design: &design,
             library: &library,
@@ -315,11 +311,33 @@ fn checker(case: &Case) -> Assertion {
             }),
             ..Options::default()
         },
-    )
+    );
+    let Report::Checked {
+        mut results,
+        total: 1,
+        ..
+    } = report
     else {
-        panic!("expected one assertion")
+        panic!(
+            "expected one checked assertion for `{}`: {report:?}",
+            case.property
+        )
     };
     results.pop().unwrap()
+}
+
+/// Each observer case expects either a failure cycle or a pass through its depth.
+fn first_failure(case: &Case, result: &Assertion) -> Option<usize> {
+    match result {
+        Assertion::Violated { cycle, .. } => Some(*cycle),
+        Assertion::BoundedPass { depth, .. } => {
+            assert_eq!(*depth, case.depth, "{}", case.property);
+            None
+        }
+        Assertion::ContradictoryAssumptions { .. } | Assertion::Unknown { .. } => {
+            panic!("unexpected verdict for `{}`: {result:?}", case.property);
+        }
+    }
 }
 
 /// Whether an attempt of the property can fail within `steps` cycles, as
@@ -385,16 +403,16 @@ fn with_yosys_present_property_verdicts_agree_with_hand_written_observers() {
     for (number, case) in cases().iter().enumerate() {
         let report = checker(case);
         let context = format!("case {number}, `{}`: {report:?}", case.property);
-        match report {
-            Assertion::BoundedPass { depth, .. } => {
-                assert!(!violable(&program, dir.dir(), case, depth + 1), "{context}");
+        match first_failure(case, &report) {
+            None => {
+                assert!(
+                    !violable(&program, dir.dir(), case, case.depth + 1),
+                    "{context}"
+                );
             }
-            Assertion::Violated { cycle, .. } => {
+            Some(cycle) => {
                 assert!(!violable(&program, dir.dir(), case, cycle), "{context}");
                 assert!(violable(&program, dir.dir(), case, cycle + 1), "{context}");
-            }
-            Assertion::ContradictoryAssumptions { .. } | Assertion::Unknown { .. } => {
-                panic!("{context}")
             }
         }
     }
@@ -405,10 +423,7 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
     // The oracle test above has these fixed targets.
     let verdicts: Vec<Option<usize>> = cases()
         .iter()
-        .map(|case| match checker(case) {
-            Assertion::Violated { cycle, .. } => Some(cycle),
-            _ => None,
-        })
+        .map(|case| first_failure(case, &checker(case)))
         .collect();
     assert_eq!(
         verdicts,
@@ -428,6 +443,16 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             Some(1)
         ]
     );
+}
+
+#[test]
+#[should_panic(expected = "unexpected verdict for `absent_net`: Unknown")]
+fn an_unbindable_property_cannot_count_as_an_observer_pass() {
+    let case = Case {
+        property: "absent_net",
+        ..cases().remove(1)
+    };
+    first_failure(&case, &checker(&case));
 }
 
 #[test]

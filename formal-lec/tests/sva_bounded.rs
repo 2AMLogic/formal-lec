@@ -15,11 +15,11 @@ mod simulator;
 use std::collections::BTreeSet;
 
 use formal_lec::frontend::liberty::Library;
-use formal_lec::frontend::verilog::{Design, Module};
+use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
-use formal_lec::sva::{parse, Directive, Expr, ExprKind, Item, Verdict};
+use formal_lec::sva::{parse, Directive, Expr, ExprKind, Item, Select, Verdict};
 use simulator::{digits, sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -164,11 +164,10 @@ impl Case {
         Simulator::new(self.module(), &self.cells)
     }
 
-    /// The values of every net of `names` over the witness, as the evaluator
-    /// reads them.
-    fn trace(
+    /// The values the items read over the witness.
+    fn trace<'i>(
         &self,
-        names: &[String],
+        items: impl IntoIterator<Item = &'i Item>,
         initial: &Values,
         reset: Option<(&str, bool)>,
         cycles: &[Values],
@@ -184,8 +183,7 @@ impl Case {
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
         let mut simulator = self.simulator().started(&start, reset);
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut recorder = Recorder::new(self.module(), &names);
+        let mut recorder = Recorder::new(self.module(), items);
         for inputs in cycles {
             recorder.step(&mut simulator, inputs);
         }
@@ -225,12 +223,14 @@ impl Case {
         let assumptions = items
             .iter()
             .filter(|item| item.directive == Directive::Assume);
-        let names = nets(
+        let trace = self.trace(
             assumptions
                 .clone()
                 .chain(std::iter::once(&items[*property])),
+            initial,
+            initial_reset_level(options.reset),
+            cycles,
         );
-        let trace = self.trace(&names, initial, initial_reset_level(options.reset), cycles);
         for item in assumptions {
             for (attempt, verdict) in item
                 .property
@@ -274,14 +274,16 @@ impl Case {
                 (name, value)
             })
             .collect();
+        // These properties share a sampling event. An external clock has no
+        // corresponding port, so every primary input then carries data.
+        let clock = items.first().map(|item| item.property.clock.as_str());
         let ports: Vec<(&str, usize)> = module
             .inputs()
-            .filter(|net| net.name() != "clk")
+            .filter(|net| Some(net.name()) != clock)
             .map(|net| (net.name(), net.width()))
             .collect();
         let width: usize = ports.iter().map(|(_, width)| width).sum();
-        let owned = nets(items);
-        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let empty_recorder = Recorder::new(module, items);
         let free: Vec<usize> = registers
             .iter()
             .enumerate()
@@ -305,7 +307,7 @@ impl Case {
                 .collect();
             for sequence in 0..1usize << (width * length) {
                 let mut simulator = self.simulator().started(&initial, level);
-                let mut recorder = Recorder::new(module, &names);
+                let mut recorder = empty_recorder.clone();
                 for n in 0..length {
                     let inputs = assignment(
                         &ports,
@@ -335,70 +337,69 @@ impl Case {
     }
 }
 
-/// The values of the nets the properties read over a run of the simulator,
-/// settling each cycle once.
+/// A trace column retains the declared width and order for the evaluator.
+#[derive(Clone)]
+struct RecordedNet<'a> {
+    net: &'a Net,
+    /// The offset and simulator bit of each bit read by at least one item.
+    selected: Vec<(usize, Bit)>,
+    values: Vec<Vec<bool>>,
+}
+
+#[derive(Clone)]
 struct Recorder<'a> {
-    module: &'a Module,
-    /// Per net: its name, and the value of each of its bits per cycle, most
-    /// significant first.
-    columns: Vec<(&'a str, Vec<Vec<bool>>)>,
-    /// The bits of every net, in order, as the simulator names them.
-    wanted: Vec<(&'a str, Option<i32>)>,
+    columns: Vec<RecordedNet<'a>>,
     ticks: usize,
 }
 
 impl<'a> Recorder<'a> {
-    fn new(module: &'a Module, names: &[&'a str]) -> Self {
-        let net = |name: &str| module.net(name).expect("a net a property names");
-        let columns = names.iter().map(|&name| (name, Vec::new())).collect();
-        let wanted = names
+    fn new<'i>(module: &'a Module, items: impl IntoIterator<Item = &'i Item>) -> Self {
+        let wanted = bits_read(module, items);
+        let columns = module
+            .nets()
             .iter()
-            .flat_map(|&name| {
-                net(name).bits().map(move |bit| {
-                    let index = module.location(bit).and_then(|(_, index)| index);
-                    (name, index)
+            .filter_map(|net| {
+                let selected: Vec<_> = net
+                    .bits()
+                    .enumerate()
+                    .filter(|(_, bit)| wanted.contains(bit))
+                    .collect();
+                (!selected.is_empty()).then_some(RecordedNet {
+                    net,
+                    selected,
+                    values: Vec::new(),
                 })
             })
             .collect();
-        Self {
-            module,
-            columns,
-            wanted,
-            ticks: 0,
-        }
+        Self { columns, ticks: 0 }
     }
 
     /// Records the cycle under `inputs` and moves through it.
     fn step(&mut self, simulator: &mut Simulator<'_>, inputs: &Values) {
-        let values = simulator.bits(inputs, &self.wanted);
-        let mut values = values.into_iter();
-        for (name, column) in &mut self.columns {
-            let width = self
-                .module
-                .net(name)
-                .expect("a net a property names")
-                .width();
-            column.push(values.by_ref().take(width).collect());
+        let bits = simulator.sample(inputs);
+        for column in &mut self.columns {
+            // Trace takes a full binary word. Padding is outside every select
+            // in these items. Every bit the evaluator can read must settle.
+            let mut word = vec![false; column.net.width()];
+            for &(offset, bit) in &column.selected {
+                word[offset] = bits[bit.index() as usize].expect("a selected bit settles");
+            }
+            column.values.push(word);
         }
         self.ticks += 1;
-        simulator.step(inputs);
     }
 
     /// The trace of the cycles recorded so far, as the evaluator reads it.
-    fn trace(&self) -> formal_lec::sva::Trace {
+    fn trace(self) -> formal_lec::sva::Trace {
         let mut trace = formal_lec::sva::Trace::new(self.ticks);
-        for &(name, ref column) in &self.columns {
-            let range = self
-                .module
-                .net(name)
-                .expect("a net a property names")
-                .range();
-            match range {
+        for column in self.columns {
+            let name = column.net.name();
+            match column.net.range() {
                 Some(range) => trace
-                    .add_bus_with_signed_bounds(name, (range.msb(), range.lsb()), column.clone())
+                    .add_bus_with_signed_bounds(name, (range.msb(), range.lsb()), column.values)
                     .expect("the trace takes the net"),
                 None => {
-                    let bits: Vec<bool> = column.iter().map(|value| value[0]).collect();
+                    let bits: Vec<bool> = column.values.iter().map(|value| value[0]).collect();
                     trace.add_bit(name, &bits).expect("the trace takes the net");
                 }
             }
@@ -477,19 +478,32 @@ fn expressions(item: &Item) -> Vec<&Expr> {
         .collect()
 }
 
-/// The names of the nets the items read, sorted.
-fn nets<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<String> {
-    let mut names = BTreeSet::new();
+/// The union of bit selects, part selects and whole-net reads in the items.
+fn bits_read<'a>(module: &Module, items: impl IntoIterator<Item = &'a Item>) -> BTreeSet<Bit> {
+    let mut bits = BTreeSet::new();
     for item in items {
         for expr in expressions(item) {
             visit(expr, &mut |expr| {
-                if let ExprKind::Net { name, .. } = expr.kind() {
-                    names.insert(name.clone());
+                let ExprKind::Net { name, select } = expr.kind() else {
+                    return;
+                };
+                let net = module.net(name).expect("a net a property names");
+                if let Some(select) = *select {
+                    let (a, b) = match select {
+                        Select::Bit(i) => (i, i),
+                        Select::Part(a, b) => (a, b),
+                    };
+                    for index in a.min(b)..=a.max(b) {
+                        let index = i32::try_from(index).expect("a Verilog index");
+                        bits.insert(net.bit(index).expect("the selected bit exists"));
+                    }
+                } else {
+                    bits.extend(net.bits());
                 }
             });
         }
     }
-    names.into_iter().collect()
+    bits
 }
 
 fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
@@ -566,6 +580,7 @@ fn every_operator_on_the_counter_matches_an_exhaustive_search() {
             "4'b0",
             "1'b0 || en",
             "$past(en)",
+            "$past(1'b1)",
             "$past(count, 2) == 4'd0",
             "$past(en) == 1'b0",
             "$rose(en)",
@@ -1483,6 +1498,20 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
 }
 
 #[test]
+fn exhaustive_search_enumerates_data_inputs_even_when_one_is_named_clk() {
+    let case = Case::new("module m (input clk, input sample, output q); assign q = clk; endmodule");
+    for (clock, traces) in [("sample", 2), ("external", 4)] {
+        let source = format!("assert property (@(negedge {clock}) q);");
+        let judged = case.judge(&items(&source), None, 1);
+        assert_eq!(judged.len(), traces, "{clock}");
+        let failing = judged.iter().filter(|trace| trace.fails[0][0]).count();
+        assert_eq!(failing, traces / 2, "{clock}");
+        assert_eq!(expected(&judged, 0, &[], 0), [Expected::Violated(0)]);
+        assert_eq!(shape(&case.run(&source, None, 0)), Expected::Violated(0));
+    }
+}
+
+#[test]
 fn watched_nets_and_controls_read_settled_registers_in_either_declaration_order() {
     let aux = "dfqr a (.D(d), .CP(clk), .CDN(aux_cdn), .Q(aux));";
     let sampled = "dfqr b (.D(d), .CP(clk), .CDN(rst_n), .Q(q));";
@@ -1627,6 +1656,42 @@ fn replay_preserves_bus_bounds_that_cross_zero() {
         };
         assert_eq!((cycle, start), (0, 0));
         assert_eq!(cycles[0]["d"], "3'b010");
+    }
+}
+
+#[test]
+fn replay_only_requires_selected_bits_of_a_bus_to_settle() {
+    for other_bit in ["assign tap[1] = clk;", ""] {
+        let case = Case::new(&format!(
+            "module m (input clk, input d, output q);
+                wire [3:0] tap;
+                assign q = d;
+                assign tap[0] = d;
+                {other_bit}
+                assign tap[3] = d;
+                assign tap[2] = 1'b0;
+            endmodule"
+        ));
+        for (source, data) in [
+            ("assert property (@(posedge clk) tap[0]);", "1'b0"),
+            (
+                "assume property (@(posedge clk) tap[3:2] == 2'b10);
+                 assert property (@(posedge clk) !tap[0]);",
+                "1'b1",
+            ),
+        ] {
+            let Assertion::Violated {
+                cycle,
+                start,
+                cycles,
+                ..
+            } = case.run(source, None, 0)
+            else {
+                panic!("expected a violation for {source}");
+            };
+            assert_eq!((cycle, start), (0, 0));
+            assert_eq!(cycles[0]["d"], data);
+        }
     }
 }
 
