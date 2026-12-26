@@ -18,7 +18,7 @@
 //! Without Yosys the test skips, with a message.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use formal_lec::frontend::liberty::Library;
@@ -27,6 +27,10 @@ use formal_lec::lec::Netlist;
 use formal_lec::seq::safety::{check, Condition, Options, Report};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec_harness::oracle::{parse_sequence_outcome, Discovery, SequenceOutcome, YosysOracle};
+
+#[path = "support/run_dir.rs"]
+mod run_dir;
+use run_dir::RunDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
 const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v");
@@ -136,15 +140,6 @@ fn checker(case: &Case) -> Report {
     )
 }
 
-/// A private directory for the runs of the oracle, removed when dropped.
-struct RunDir(PathBuf);
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The `sat` option arguments that name a bit and its value.
 fn argument(&(net, bit, value): &Bit) -> String {
     let index = bit.map_or(String::new(), |bit| format!("[{bit}]"));
@@ -154,7 +149,7 @@ fn argument(&(net, bit, value): &Bit) -> String {
 /// The log of `sat` over `steps` cycles of the case, with its required
 /// conditions to prove when `prove`, and otherwise only asked whether the
 /// assumptions have a model.
-fn yosys(program: &Path, dir: &RunDir, case: &Case, steps: usize, prove: bool) -> String {
+fn yosys(program: &Path, run: &RunDir, case: &Case, steps: usize, prove: bool) -> String {
     let top = Design::parse(case.source)
         .expect("the fixture parses")
         .modules()[0]
@@ -180,12 +175,13 @@ fn yosys(program: &Path, dir: &RunDir, case: &Case, steps: usize, prove: bool) -
         }
     }
     script.push_str(&format!(" {top}\n"));
-    fs::write(dir.0.join("cells.lib"), CELLS).expect("run file");
-    fs::write(dir.0.join("net.v"), case.source).expect("run file");
-    fs::write(dir.0.join("run.ys"), &script).expect("run file");
+    let dir = run.dir();
+    fs::write(dir.join("cells.lib"), CELLS).expect("run file");
+    fs::write(dir.join("net.v"), case.source).expect("run file");
+    fs::write(dir.join("run.ys"), &script).expect("run file");
     let output = Command::new(program)
         .args(["-s", "run.ys"])
-        .current_dir(&dir.0)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .expect("yosys runs");
@@ -224,6 +220,26 @@ fn satisfiable(program: &Path, dir: &RunDir, case: &Case, steps: usize) -> bool 
 }
 
 #[test]
+fn simultaneous_runs_clean_up_their_own_files() {
+    let first = RunDir::default();
+    let second = RunDir::default();
+    let first_path = first.dir().to_owned();
+    let second_path = second.dir().to_owned();
+    assert_ne!(first_path, second_path);
+    fs::write(first_path.join("run.ys"), "first").unwrap();
+    fs::write(second_path.join("run.ys"), "second").unwrap();
+
+    drop(first);
+    assert!(!first_path.exists());
+    assert_eq!(
+        fs::read_to_string(second_path.join("run.ys")).unwrap(),
+        "second"
+    );
+    drop(second);
+    assert!(!second_path.exists());
+}
+
+#[test]
 fn with_yosys_present_safety_verdicts_agree_on_every_case() {
     let program = match YosysOracle::discover() {
         Discovery::Found(oracle) => oracle.program().to_path_buf(),
@@ -232,10 +248,7 @@ fn with_yosys_present_safety_verdicts_agree_on_every_case() {
             return;
         }
     };
-    let dir = RunDir(
-        std::env::temp_dir().join(format!("formal-lec-harness-safety-{}", std::process::id())),
-    );
-    fs::create_dir_all(&dir.0).expect("run directory");
+    let dir = RunDir::default();
     // The counter with a net that is 1 in every cycle, as the unit tests of
     // the checker build it.
     let probe = "    wire ok;\n    xr2 u_ok (.A1(count[0]), .A2(qn[0]), .Z(ok));\nendmodule";
