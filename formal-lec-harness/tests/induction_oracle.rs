@@ -11,10 +11,7 @@
 //! at its limit. The two tools then agree on the verdict of every pair.
 //! Without Yosys the test skips, with a message.
 
-use std::fs::{self, File};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
@@ -26,9 +23,8 @@ use formal_lec_harness::oracle::{
     YosysOracle,
 };
 
-#[path = "support/run_dir.rs"]
-mod run_dir;
-use run_dir::RunDir;
+#[path = "support/yosys_run.rs"]
+mod yosys_run;
 
 const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
 const GATE_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
@@ -196,8 +192,6 @@ const PAIRS: [Pair; 8] = [
     },
 ];
 
-const TIMEOUT: Duration = Duration::from_secs(120);
-
 /// The induction report of the pair under its options.
 fn checker(pair: &Pair) -> Report {
     let (gold, gate) = (
@@ -245,40 +239,17 @@ fn yosys(program: &Path, pair: &Pair, max_steps: usize) -> (InductionOutcome, Op
     let reset = pair.reset.then_some(("rst_n", false, 1));
     let script = induction_script(&design(pair.gold), &design(pair.gate), max_steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let run = RunDir::default();
-    let dir = run.dir();
-    for (name, contents) in [
-        ("gold.lib", pair.gold_cells),
-        ("gold.v", pair.gold),
-        ("gate.lib", pair.gate_cells),
-        ("gate.v", pair.gate),
-        ("run.ys", &script),
-    ] {
-        fs::write(dir.join(name), contents).expect("run file");
-    }
-    let log = File::create(dir.join("run.log")).expect("log file");
-    let errors = File::create(dir.join("run.err")).expect("log file");
-    let mut command = Command::new(program);
-    command
-        .arg("-s")
-        .arg("run.ys")
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(errors));
-    let mut child = command.spawn().expect("yosys starts");
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            status => panic!("{}: {status:?}", pair.name),
-        }
-    }
-    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
-    let log = format!("{}{}", read("run.log"), read("run.err"));
+    let log = yosys_run::run(
+        program,
+        &[
+            ("gold.lib", pair.gold_cells),
+            ("gold.v", pair.gold),
+            ("gate.lib", pair.gate_cells),
+            ("gate.v", pair.gate),
+        ],
+        &script,
+        pair.name,
+    );
     let outcome = parse_induction_outcome(&log)
         .unwrap_or_else(|| panic!("{}: no induction result in the log:\n{log}", pair.name));
     (outcome, parse_version(&log))
