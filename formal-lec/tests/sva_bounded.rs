@@ -1323,6 +1323,7 @@ fn assertions_have_independent_results_in_item_order() {
     let Report::Checked {
         total: 4,
         violated: 3,
+        unknown: 0,
         truncated: false,
         results,
     } = case.batch(source, None, 1)
@@ -1482,6 +1483,68 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
 }
 
 #[test]
+fn watched_nets_and_controls_read_settled_registers_in_either_declaration_order() {
+    let aux = "dfqr a (.D(d), .CP(clk), .CDN(aux_cdn), .Q(aux));";
+    let sampled = "dfqr b (.D(d), .CP(clk), .CDN(rst_n), .Q(q));";
+    for (first, second) in [(aux, sampled), (sampled, aux)] {
+        // Lowering the constant aux_cdn visits q. A third register reads
+        // the same net as a real asynchronous control.
+        let case = Case::new(&format!(
+            "module m (input clk, input rst_n, input d, output q, output aux, output follow);
+                wire aux_cdn;
+                or (aux_cdn, q, 1'b1);
+                {first}
+                {second}
+                dfqr c (.D(d), .CP(clk), .CDN(q), .Q(follow));
+            endmodule"
+        ));
+        for (body, expected) in [
+            ("(d && rst_n) |=> q", Expected::Violated(1)),
+            ("!rst_n |-> !q", Expected::Passed),
+            ("!rst_n |-> !follow", Expected::Passed),
+        ] {
+            let source = format!("assert property (@(posedge clk) {body});");
+            // run also replays every violation on the independent simulator.
+            assert_eq!(
+                shape(&case.run(&source, None, 2)),
+                expected,
+                "{body}, {first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_latch_in_a_flip_flop_control_is_a_shared_diagnostic() {
+    let flop = "dfqr b (.D(d), .CP(clk), .CDN(latch_q), .Q(q));";
+    let latch = "latq l (.D(d), .E(en), .Q(latch_q));";
+    let cells = Library::parse(CELLS).unwrap();
+    for (first, second) in [(flop, latch), (latch, flop)] {
+        let design = Design::parse(&format!(
+            "module m (input clk, input en, input d, output q);
+                wire latch_q;
+                {first}
+                {second}
+            endmodule"
+        ))
+        .unwrap();
+        let netlist = Netlist {
+            design: &design,
+            library: &cells,
+            top: None,
+        };
+        let report = check(&netlist, &one("q"), &Options::default());
+        assert!(
+            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics }
+            if diagnostics[0].kind == DiagnosticKind::Latch
+                && diagnostics[0].name == "l"
+                && diagnostics[0].side.is_none()),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
 fn a_flip_flop_sampling_clock_must_be_a_one_bit_input() {
     for (port, connection) in [
         ("[1:0] clk", "clk[1]"),
@@ -1611,6 +1674,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             cycle: 1,
             total: 4,
             violated: 2,
+            unknown: 1,
             truncated: false,
             results,
         } = report
@@ -1644,6 +1708,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             cycle: 1,
             total: 4,
             violated: 2,
+            unknown: 1,
             truncated,
             results,
         } = report
@@ -1661,11 +1726,12 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
 }
 
 #[test]
-fn the_result_limit_counts_violations_outside_the_report() {
+fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() {
     let case = Case::new(PIPE);
     let mut items = items(&"assert property (@(posedge clk) 1'b1);".repeat(40));
     items.extend(one("##1 1'b0"));
-    for max_results in [0, 2, 41] {
+    items.extend(one("absent"));
+    for max_results in [0, 1, 41, 42] {
         let options = Options {
             depth: 1,
             max_results,
@@ -1679,13 +1745,17 @@ fn the_result_limit_counts_violations_outside_the_report() {
         let Report::Checked {
             total,
             violated,
+            unknown,
             truncated,
             results,
         } = check(&case.netlist(), &items, &options)
         else {
             panic!("expected results");
         };
-        assert_eq!((total, violated, truncated), (41, 1, max_results < 41));
+        assert_eq!(
+            (total, violated, unknown, truncated),
+            (42, 1, 1, max_results < 42)
+        );
         assert_eq!(results.len(), max_results);
         if !results.is_empty() {
             assert!(matches!(
@@ -1798,13 +1868,14 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     let Report::Checked {
         total,
         violated,
+        unknown,
         truncated,
         results,
     } = case.batch(source, None, 0)
     else {
         panic!("expected results");
     };
-    assert_eq!((total, violated, truncated), (5, 1, false));
+    assert_eq!((total, violated, unknown, truncated), (5, 1, 3, false));
     assert_eq!(results.len(), 5);
     let Assertion::Unknown {
         property: 0,
@@ -1854,7 +1925,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     );
     assert!(matches!(
         report,
-        Report::Checked { total: 5, violated: 1, truncated: true, results }
+        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results }
             if matches!(results.as_slice(),
                 [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
                     if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
@@ -2007,18 +2078,18 @@ fn the_json_is_deterministic_and_round_trips() {
     };
     assert_eq!(
         check(&case.netlist(), &asserted, &options).to_json(),
-        r#"{"verdict":"checked","total":1,"violated":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"matches"}]}"#
+        r#"{"verdict":"checked","total":1,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"matches"}]}"#
     );
     let assumed =
         items("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);");
     assert_eq!(
         check(&case.netlist(), &assumed, &options).to_json(),
-        r#"{"verdict":"contradictory_assumptions","cycle":0,"total":0,"violated":0,"truncated":false,"results":[]}"#
+        r#"{"verdict":"contradictory_assumptions","cycle":0,"total":0,"violated":0,"unknown":0,"truncated":false,"results":[]}"#
     );
     let items = items("assert property (@(posedge clk) count == 4'd15 |-> 1'b0); assert property (@(posedge clk) !wrap);");
     assert_eq!(
         check(&case.netlist(), &items, &options).to_json(),
-        r#"{"verdict":"checked","total":2,"violated":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"never_matches"},{"verdict":"bounded_pass","property":1,"label":null,"depth":1,"antecedent":"none"}]}"#
+        r#"{"verdict":"checked","total":2,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"never_matches"},{"verdict":"bounded_pass","property":1,"label":null,"depth":1,"antecedent":"none"}]}"#
     );
     let items = one("en |-> !wrap");
     let options = Options {
@@ -2028,7 +2099,7 @@ fn the_json_is_deterministic_and_round_trips() {
         limits: limits(),
     };
     let json = check(&case.netlist(), &items, &options).to_json();
-    assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
+    assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
 }
 
 #[test]
@@ -2052,6 +2123,7 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
         Report::Checked {
             total: 0,
             violated: 0,
+            unknown: 0,
             truncated: false,
             results: vec![]
         }
@@ -2064,6 +2136,7 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             cycle: 0,
             total: 0,
             violated: 0,
+            unknown: 0,
             truncated: false,
             results: vec![]
         }

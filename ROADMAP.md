@@ -238,11 +238,11 @@ below.
 - **Verdicts.** Each violated assertion has its own first failing cycle,
   earliest failing start and replayable witness. If the assumptions become
   contradictory, the report keeps those violations and gives the first
-  unreachable cycle for the remaining assertions. If a trace reaches the
-  requested depth, the remaining assertions pass to that depth.
-  The checker evaluates all assertions and counts all
-  violations. `Options::max_results` limits the results in item order to
-  100 by default. The report includes the total and whether it was truncated.
+  unreachable cycle for the remaining bound assertions. If a trace reaches
+  the requested depth, those assertions pass to that depth. An assertion
+  that cannot be bound has an unknown result. `Options::max_results` limits
+  the results in item order to 100 by default. The report says whether it
+  was truncated and counts all assertions, violations and unknowns.
 - **Assumptions.** An assumption removes the traces on which one of its
   attempts has failed, in the cycle of the failure and every later one. An
   attempt still pending removes no trace.

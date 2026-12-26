@@ -1431,6 +1431,8 @@ pub(crate) struct Lowering<'a> {
     drivers: Vec<Option<Driver<'a>>>,
     /// The function of each bit lowered so far.
     values: Vec<Option<Lit>>,
+    /// Derived bits in `values`, to discard when the register values change.
+    computed: Vec<Bit>,
     /// The bits whose function is being lowered: a bit that reads one of
     /// them closes a loop.
     visiting: Vec<bool>,
@@ -1454,6 +1456,7 @@ impl<'a> Lowering<'a> {
             state_lits: Vec::new(),
             drivers: vec![None; bits],
             values: vec![None; bits],
+            computed: Vec::new(),
             visiting: vec![false; bits],
         };
         for net in module.inputs() {
@@ -1650,10 +1653,23 @@ impl<'a> Lowering<'a> {
     /// Forgets every function lowered so far and gives each input port bit
     /// the literal `input` returns for it.
     pub(crate) fn restart(&mut self, mut input: impl FnMut(Bit) -> Lit) {
-        self.values.iter_mut().for_each(|value| *value = None);
+        self.values.fill(None);
+        self.computed.clear();
         for net in self.module.inputs() {
             for bit in net.bits() {
                 self.values[bit.index() as usize] = Some(input(bit));
+            }
+        }
+    }
+
+    /// Changes the value a register shows within a cycle. Lowering a control
+    /// may have visited nets whose dependence on this register disappeared
+    /// from the simplified control. Their cached values still need refreshing.
+    pub(crate) fn settle_state(&mut self, state: usize, shown: Lit) {
+        if self.state_lits[state] != shown {
+            self.state_lits[state] = shown;
+            for bit in self.computed.drain(..) {
+                self.values[bit.index() as usize] = None;
             }
         }
     }
@@ -1734,6 +1750,7 @@ impl<'a> Lowering<'a> {
             };
             let lit = self.driven(&mut pass, bit);
             self.values[index] = Some(lit);
+            self.computed.push(bit);
             self.visiting[index] = false;
             stack.pop();
         }

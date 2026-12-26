@@ -158,7 +158,9 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Net, Signal};
-use crate::lec::{self, Diagnostic, DiagnosticKind, EndpointKind, Lowering, Netlist, Side};
+use crate::lec::{
+    self, Diagnostic, DiagnosticKind, EndpointKind, Lowering, Netlist, Side, StateElement,
+};
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -329,8 +331,6 @@ enum Initial {
 
 /// One flip-flop of one side.
 struct Register {
-    /// Its state element, as an index into the state elements of the side.
-    state: usize,
     /// Its name: the instance, or `instance.symbol` when the cell holds
     /// several groups. No two share one: the reader rejects a repeated
     /// instance name and an escaped identifier, so no instance is named
@@ -341,7 +341,6 @@ struct Register {
 }
 
 /// The flip-flop expressions of one register, in one cycle.
-#[derive(Clone)]
 struct Controls {
     clock: Lit,
     next: Lit,
@@ -977,59 +976,25 @@ impl<'a> System<'a> {
         diagnostics: &mut Vec<Diagnostic>,
         outputs: &[&Net],
     ) -> Cycle {
-        // `raw`, `controls` and `next` are indexed by register, `state_lits`
-        // by state element. The two agree: only a latch is no register, and
-        // it fails the analysis.
-        debug_assert!(self
-            .registers
-            .iter()
-            .enumerate()
-            .all(|(index, register)| register.state == index));
-        let raw: Vec<Lit> = self.lowering.state_lits.clone();
-        // A control that reads another register reads the value it shows in
-        // this cycle, controls applied: so each controlled register is
-        // settled before any register whose control reads it.
-        let mut controls: Vec<Controls> = vec![
-            Controls {
-                clock: Lit::ZERO,
-                next: Lit::ZERO,
-                clear: None,
-                preset: None,
-            };
-            self.registers.len()
-        ];
-        let order = std::mem::take(&mut self.order);
-        for &index in &order {
-            let state = self.registers[index].state;
+        let raw = self.lowering.state_lits.clone();
+        // An asynchronous control reads the value its predecessors show
+        // this cycle. Only after settling them all can outputs, next-state
+        // functions and watched bits share one set of cached values.
+        for &state in &self.order {
             let [clear, preset] = self.lowering.asynchronous(aig, diagnostics, state);
-            self.lowering.state_lits[state] = mux(aig, clear, preset, raw[index]);
-            controls[index] = Controls {
-                clock: Lit::ZERO,
-                next: Lit::ZERO,
-                clear,
-                preset,
-            };
+            let shown = mux(aig, clear, preset, raw[state]);
+            self.lowering.settle_state(state, shown);
         }
-        self.order = order;
         let outputs = outputs
             .iter()
             .map(|net| self.lowering.lower_net(aig, diagnostics, net))
             .collect();
-        let next = raw
+        let controls: Vec<_> = (0..raw.len())
+            .map(|state| controls_of(&mut self.lowering, aig, diagnostics, state))
+            .collect();
+        let next = controls
             .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                let control = controls_of(
-                    &mut self.lowering,
-                    aig,
-                    diagnostics,
-                    self.registers[index].state,
-                );
-                let next = mux(aig, control.clear, control.preset, control.next);
-                controls[index].clock = control.clock;
-                controls[index].next = control.next;
-                next
-            })
+            .map(|control| mux(aig, control.clear, control.preset, control.next))
             .collect();
         Cycle {
             state: raw,
@@ -1057,52 +1022,44 @@ impl<'a> System<'a> {
         lowering.state_lits.clone_from(&state_ph);
         let port_ph = placeholders(&mut lowering, aig);
 
-        // Every state element, as a register or a diagnostic, and what its
-        // controls read before any control has been applied.
-        let elements: Vec<(String, usize, &'a Sequential)> = lowering
+        // The control graph uses state-element indices, including while
+        // diagnosing a netlist that contains unsupported latches.
+        let controlled: BTreeMap<Lit, usize> = lowering
             .states
             .iter()
-            .map(|element| (element.name.clone(), element.instance, element.model))
+            .enumerate()
+            .filter(|(_, element)| {
+                matches!(element.model, Sequential::FlipFlop { .. })
+                    && (element.model.clear().is_some() || element.model.preset().is_some())
+            })
+            .map(|(state, _)| (state_ph[state], state))
             .collect();
-        let mut registers: Vec<Register> = Vec::new();
-        let mut controlled: Vec<bool> = Vec::new();
+        let mut dependencies = vec![BTreeSet::new(); states];
         let mut clocks = Vec::new();
-        let mut reads_states: Vec<BTreeSet<usize>> = Vec::new();
-        for (state, (name, instance, model)) in elements.iter().enumerate() {
-            let (cell_name, instance_name) = {
-                let instance = &lowering.instances[*instance];
-                (instance.cell_name, instance.name)
-            };
-            if let Sequential::Latch { .. } = model {
+        for state in 0..states {
+            let element = &lowering.states[state];
+            let instance = element.instance;
+            let cell_name = lowering.instances[instance].cell_name;
+            let instance_name = lowering.instances[instance].name;
+            let Sequential::FlipFlop { clocked_on, .. } = element.model else {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::Latch,
                     Some(side),
-                    name,
+                    &element.name,
                     format!("cell `{cell_name}` holds a latch, and latches are not modelled"),
                 ));
                 continue;
-            }
-            let control = controls_of(&mut lowering, aig, diagnostics, state);
-            registers.push(Register {
-                state,
-                name: name.clone(),
-                initial: Initial::Free,
-            });
-            controlled.push(control.clear.is_some() || control.preset.is_some());
-            reads_states.push(BTreeSet::new());
-            let index = registers.len() - 1;
-            let Sequential::FlipFlop { clocked_on, .. } = model else {
-                unreachable!("a flip-flop is a flip-flop")
             };
+            let control = controls_of(&mut lowering, aig, diagnostics, state);
             if let Some(expr) = clocked_on {
                 if let Some(clock) = Clock::on_port(&lowering, &port_ph, control.clock) {
-                    clocks.push((index, clock));
+                    clocks.push((state, clock));
                 } else {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::GatedClock,
                         Some(side),
-                        name,
-                        clock_detail(&lowering, *instance, expr),
+                        &lowering.states[state].name,
+                        clock_detail(&lowering, instance, expr),
                     ));
                 }
             }
@@ -1110,19 +1067,18 @@ impl<'a> System<'a> {
                 .into_iter()
                 .filter_map(|(attribute, lit)| lit.map(|lit| (attribute, lit)))
             {
-                if reads(aig, lit, state_ph[state]) {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticKind::UnsupportedCell,
-                        Some(side),
-                        instance_name,
-                        format!(
-                            "the `{attribute}` of cell `{cell_name}` reads the state of its own cell"
-                        ),
-                    ));
-                }
-                for (other, placeholder) in state_ph.iter().enumerate() {
-                    if reads(aig, lit, *placeholder) {
-                        reads_states[index].insert(other);
+                for node in aig.cone_of_influence(lit) {
+                    if node == state_ph[state] {
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticKind::UnsupportedCell,
+                            Some(side),
+                            instance_name,
+                            format!(
+                                "the `{attribute}` of cell `{cell_name}` reads the state of its own cell"
+                            ),
+                        ));
+                    } else if let Some(&other) = controlled.get(&node) {
+                        dependencies[state].insert(other);
                     }
                 }
             }
@@ -1133,11 +1089,11 @@ impl<'a> System<'a> {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::MultipleClocks,
                         Some(side),
-                        &registers[other].name,
+                        &lowering.states[other].name,
                         format!(
                             "it is clocked by {} and `{}` by {}",
                             clock.describe(),
-                            registers[first].name,
+                            lowering.states[first].name,
                             first_clock.describe()
                         ),
                     ));
@@ -1145,22 +1101,26 @@ impl<'a> System<'a> {
             }
         }
         let clock = clocks.first().map(|&(_, clock)| clock);
-        let dependencies: Vec<Vec<usize>> = reads_states
-            .iter()
-            .enumerate()
-            .map(|(index, reads)| {
-                reads
-                    .iter()
-                    .copied()
-                    .filter(|&other| other != index && controlled[other])
-                    .collect()
-            })
-            .collect();
-        let order = dependency_order(&controlled, &dependencies, &registers, side, diagnostics);
+        let order = dependency_order(
+            controlled.into_values(),
+            &dependencies,
+            &lowering.states,
+            side,
+            diagnostics,
+        );
         if diagnostics.len() > before {
             return None;
         }
 
+        // Every state element of an accepted design is a flip-flop.
+        let registers = lowering
+            .states
+            .iter()
+            .map(|element| Register {
+                name: element.name.clone(),
+                initial: Initial::Free,
+            })
+            .collect();
         let mut system = Self {
             lowering,
             registers,
@@ -1188,7 +1148,8 @@ impl<'a> System<'a> {
         });
         for (index, register) in system.registers.iter_mut().enumerate() {
             let control = &cycle.controls[index];
-            let cell_name = system.lowering.instances[elements[register.state].1].cell_name;
+            let cell_name =
+                system.lowering.instances[system.lowering.states[index].instance].cell_name;
             let (clear, preset) = (control.clear, control.preset);
             if let (Some(clear), Some(preset)) = (clear, preset) {
                 if scratch.satisfiable(aig, &[clear, preset]) {
@@ -1284,17 +1245,17 @@ fn controls_of(
 /// its controls read. A circle of such reads is reported for each member
 /// that closes one.
 fn dependency_order(
-    controlled: &[bool],
-    dependencies: &[Vec<usize>],
-    registers: &[Register],
+    controlled: impl Iterator<Item = usize>,
+    dependencies: &[BTreeSet<usize>],
+    states: &[StateElement<'_>],
     side: Side,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<usize> {
     // 0 is unvisited, 1 on the stack and 2 settled.
-    let mut color = vec![0; controlled.len()];
+    let mut color = vec![0; states.len()];
     let mut order = Vec::new();
-    for start in 0..controlled.len() {
-        if !controlled[start] || color[start] != 0 {
+    for start in controlled {
+        if color[start] != 0 {
             continue;
         }
         color[start] = 1;
@@ -1313,11 +1274,11 @@ fn dependency_order(
                         diagnostics.push(Diagnostic::new(
                             DiagnosticKind::CombinationalLoop,
                             Some(side),
-                            &registers[current].name,
+                            &states[current].name,
                             format!(
                                 "its `clear` or `preset` reads the shown value of `{}`, which \
                                  reads it back through no state element",
-                                registers[other].name
+                                states[other].name
                             ),
                         ));
                         color[other] = 2;
@@ -1376,13 +1337,6 @@ fn nets<'a>(ports: &'a [Port<'a>], side: usize) -> impl Iterator<Item = &'a Net>
     ports
         .iter()
         .map(move |&port| if side == 0 { port.0 } else { port.1 })
-}
-
-/// Whether the cone of `lit` holds the node of `target`.
-fn reads(aig: &Aig, lit: Lit, target: Lit) -> bool {
-    aig.cone_of_influence(lit)
-        .iter()
-        .any(|node| node.node_id() == target.node_id())
 }
 
 /// The value a register shows, or takes at the edge, when its controls are

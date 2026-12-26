@@ -50,8 +50,8 @@
 //!   through the full depth matches the antecedent within that depth.
 //!
 //! All assertions are checked. The report includes the first
-//! [`Options::max_results`] results in item order and counts all violations,
-//! including those beyond that limit.
+//! [`Options::max_results`] results in item order. The counts of violated and
+//! unknown assertions include results beyond that limit.
 //!
 //! A bounded pass is no proof: a longer trace may still fail an attempt, or
 //! show that the assumptions cannot be met. The witness lists at most
@@ -185,6 +185,8 @@ pub enum Report {
         total: usize,
         /// The number of violated assertions, including omitted results.
         violated: usize,
+        /// The number of assertions that could not be bound, including omitted results.
+        unknown: usize,
         /// Whether the result limit omitted any assertions.
         truncated: bool,
         /// The first results in item order, skipping assumptions.
@@ -200,6 +202,8 @@ pub enum Report {
         total: usize,
         /// The number of assertions violated before `cycle`, including omitted results.
         violated: usize,
+        /// The number of assertions that could not be bound, including omitted results.
+        unknown: usize,
         /// Whether the result limit omitted any assertions.
         truncated: bool,
         /// The first results in item order. Assertions that could be bound
@@ -349,6 +353,7 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     }
 
     let bound_assertions = assertions.len();
+    let unknown = total - bound_assertions;
     let mut cache = BTreeMap::new();
     let mut contradiction = None;
     for cycle in 0..=options.depth {
@@ -450,12 +455,14 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             cycle,
             total,
             violated,
+            unknown,
             truncated,
             results,
         },
         None => Report::Checked {
             total,
             violated,
+            unknown,
             truncated,
             results,
         },
