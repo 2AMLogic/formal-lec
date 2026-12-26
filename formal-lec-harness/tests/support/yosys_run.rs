@@ -1,31 +1,24 @@
-//! One run of Yosys on a script, for a live oracle test.
-//!
-//! `tests/sequence_oracle.rs` and `tests/induction_oracle.rs` include this
-//! module by path, `#[path = "support/yosys_run.rs"] mod yosys_run;`. Each
-//! call to [`run`] has a directory of its own, removed when it returns.
+//! File-backed Yosys runs for the live oracle tests.
 
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-
-#[path = "run_dir.rs"]
-mod run_dir;
-
-use run_dir::RunDir;
 
 /// The longest one run may take.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Runs `program` on `script` in a new private directory that also holds
-/// `inputs`, and returns the log of the run: its standard output, then its
-/// standard error, read once the process has exited, whatever its status.
-/// A run that has not exited after 120 seconds panics with `context`, the
-/// case being run.
-pub fn run(program: &Path, inputs: &[(&str, &str)], script: &str, context: impl Display) -> String {
-    let run = RunDir::default();
-    let dir = run.dir();
+/// Writes the inputs and script in the caller's private directory. Returns
+/// the exit status and the combined log (stdout followed by stderr).
+/// A timeout kills and reaps the child before reporting the failing case.
+pub fn run(
+    program: &Path,
+    dir: &Path,
+    inputs: &[(&str, &str)],
+    script: &str,
+    context: impl Display,
+) -> (ExitStatus, String) {
     for (name, contents) in inputs {
         fs::write(dir.join(name), contents).expect("run file");
     }
@@ -42,15 +35,30 @@ pub fn run(program: &Path, inputs: &[(&str, &str)], script: &str, context: impl 
         .stderr(Stdio::from(errors));
     let mut child = command.spawn().expect("yosys starts");
     let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            status => panic!("{context}: {status:?}"),
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .unwrap_or_else(|err| panic!("{context}: waiting for Yosys: {err}"))
+        {
+            break status;
         }
-    }
-    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
-    format!("{}{}", read("run.log"), read("run.err"))
+        if started.elapsed() >= TIMEOUT {
+            child.kill().expect("kill timed-out Yosys");
+            child.wait().expect("reap timed-out Yosys");
+            panic!(
+                "{context}: Yosys timed out after {} seconds",
+                TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let read = |name: &str| {
+        fs::read(dir.join(name)).unwrap_or_else(|err| panic!("{context}: {name}: {err}"))
+    };
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&read("run.log")),
+        String::from_utf8_lossy(&read("run.err"))
+    );
+    (status, log)
 }

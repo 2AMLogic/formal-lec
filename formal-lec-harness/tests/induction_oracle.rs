@@ -23,6 +23,8 @@ use formal_lec_harness::oracle::{
     YosysOracle,
 };
 
+#[path = "support/run_dir.rs"]
+mod run_dir;
 #[path = "support/yosys_run.rs"]
 mod yosys_run;
 
@@ -239,8 +241,9 @@ fn yosys(program: &Path, pair: &Pair, max_steps: usize) -> (InductionOutcome, Op
     let reset = pair.reset.then_some(("rst_n", false, 1));
     let script = induction_script(&design(pair.gold), &design(pair.gate), max_steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let log = yosys_run::run(
+    let (_, log) = yosys_run::run(
         program,
+        run_dir::RunDir::default().dir(),
         &[
             ("gold.lib", pair.gold_cells),
             ("gold.v", pair.gold),

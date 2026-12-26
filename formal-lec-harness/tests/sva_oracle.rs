@@ -19,7 +19,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
@@ -30,6 +29,8 @@ use formal_lec::sva::parse;
 use formal_lec_harness::oracle::{Discovery, YosysOracle};
 
 mod support;
+#[path = "support/yosys_run.rs"]
+mod yosys_run;
 use support::StubDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
@@ -361,32 +362,27 @@ fn violable(program: &Path, dir: &Path, case: &Case, steps: usize) -> bool {
         script.push_str(" -set-at 1 rst_n 0");
     }
     script.push_str(" -prove fail 0 observer\n");
-    fs::write(dir.join("cells.lib"), CELLS).expect("run file");
-    fs::write(dir.join("net.v"), &case.netlist).expect("run file");
-    fs::write(dir.join("observer.v"), case.observer).expect("run file");
-    fs::write(dir.join("run.ys"), &script).expect("run file");
-    let output = Command::new(program)
-        .args(["-s", "run.ys"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("yosys runs");
-    let log = format!(
-        "{script}{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let (status, log) = yosys_run::run(
+        program,
+        dir,
+        &[
+            ("cells.lib", CELLS),
+            ("net.v", &case.netlist),
+            ("observer.v", case.observer),
+        ],
+        &script,
+        format_args!("{} over {steps} cycles", case.property),
     );
     assert!(
-        output.status.success(),
-        "Yosys exited with {}\n{log}",
-        output.status
+        status.success(),
+        "Yosys exited with {status}\n{script}{log}"
     );
     if log.contains("SAT proof finished - model found: FAIL!") {
         true
     } else if log.contains("SAT proof finished - no model found: SUCCESS!") {
         false
     } else {
-        panic!("no result:\n{log}")
+        panic!("no result:\n{script}{log}")
     }
 }
 
@@ -514,10 +510,17 @@ endmodule",
 
 #[cfg(unix)]
 #[test]
-#[should_panic(expected = "late error after SAT result")]
+#[should_panic(
+    expected = "-prove fail 0 observer\nSAT proof finished - no model found: SUCCESS!\n\u{fffd}late error after SAT result"
+)]
 fn a_failed_yosys_exit_rejects_the_result_and_reports_the_log() {
     let dir = StubDir::new("failed-yosys");
-    let program = dir.shell("yosys", "echo 'SAT proof finished - no model found: SUCCESS!'\necho 'late error after SAT result' >&2\nexit 1");
+    let program = dir.shell(
+        "yosys",
+        r"echo 'SAT proof finished - no model found: SUCCESS!'
+printf '\377late error after SAT result\n' >&2
+exit 1",
+    );
     violable(&program, dir.dir(), &cases()[0], 1);
 }
 
