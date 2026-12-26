@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T14:15:55Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T17:56:03Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,23 +18,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#62**: Prove sequential equivalence by k-induction
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof
-- **#83**: Compile the SVA property subset onto the bounded check of one netlist
-- **#84**: Write a sequential counterexample as a VCD trace of both netlists
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#62**: Prove sequential equivalence by k-induction
-- **#63**: Remove the workbench's swept-graph proof path, which reports VERIFIED for an unchecked proof
-- **#84**: Write a sequential counterexample as a VCD trace of both netlists
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -64,10 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#62**: Prove sequential equivalence by k-induction *(curated)*
 - **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI *(curated)*
-- **#83**: Compile the SVA property subset onto the bounded check of one netlist *(curated)*
-- **#84**: Write a sequential counterexample as a VCD trace of both netlists *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -82,14 +75,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
+| Very important | 0 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 4 |
+| Curated | 1 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
