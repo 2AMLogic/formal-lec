@@ -1,10 +1,5 @@
-//! Stand-in executables for the suites that run an external tool as a
-//! black-box program.
-//!
-//! Unix-only: a stand-in is a file with its executable permission bits set,
-//! most often a `/bin/sh` script. Each suite declares this module under
-//! `#[cfg(unix)]` and adds the stand-ins of its own tools in an
-//! `impl StubDir` block of its own.
+//! Private directories for black-box tool tests. On Unix they can also
+//! hold stand-in executables, most often `/bin/sh` scripts.
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +43,7 @@ impl StubDir {
 
     /// Writes `contents`, byte for byte, as the executable file `name` and
     /// returns its path. An earlier file of that name is replaced.
+    #[cfg(unix)]
     pub fn raw(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = self.dir.join(name);
@@ -59,6 +55,7 @@ impl StubDir {
 
     /// Writes a `/bin/sh` script that runs `body` as the executable `name`
     /// and returns its path.
+    #[cfg(unix)]
     pub fn shell(&self, name: &str, body: &str) -> PathBuf {
         self.raw(name, format!("#!/bin/sh\n{body}"))
     }

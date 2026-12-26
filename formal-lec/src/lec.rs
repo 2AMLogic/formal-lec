@@ -420,6 +420,17 @@ pub enum DiagnosticKind {
     /// or the bit is outside it or not given for a bus. `name` is the net or
     /// net bit asked for. Only [`crate::seq::safety`] reports it.
     Condition,
+    /// A property that cannot be read against the netlist: a name that is
+    /// no net of the module, a select on a scalar, outside a net or against
+    /// its direction, or operands of different widths. `name` is the label
+    /// of the property, or `line N` at its line. Only
+    /// [`crate::sva::bounded`] reports it.
+    Property,
+    /// A property with a different clock or edge from the netlist, or from
+    /// the first item for a combinational netlist. Also covers an unsupported
+    /// sampling clock declared on a combinational netlist. `name` is the
+    /// clock the property names. Only [`crate::sva::bounded`] reports it.
+    PropertyClock,
 }
 
 /// One reason, with the name it is about.
@@ -1189,7 +1200,7 @@ fn pin_function<'a>(
 }
 
 /// The module `netlist` asks to compare.
-fn top_module<'a>(
+pub(crate) fn top_module<'a>(
     netlist: &Netlist<'a>,
     side: Side,
     diagnostics: &mut Vec<Diagnostic>,
@@ -1377,6 +1388,9 @@ enum Driver<'a> {
 struct Pass<'p> {
     aig: &'p mut Aig,
     reads: Option<Vec<Bit>>,
+    /// Whether building this function read a state symbol, even if the AIG
+    /// simplified away that operand for the current register values.
+    reads_state: bool,
     diagnostics: &'p mut Vec<Diagnostic>,
 }
 
@@ -1420,6 +1434,10 @@ pub(crate) struct Lowering<'a> {
     drivers: Vec<Option<Driver<'a>>>,
     /// The function of each bit lowered so far.
     values: Vec<Option<Lit>>,
+    /// Whether each bit reads a state symbol directly or through another bit.
+    reads_state: Vec<bool>,
+    /// Cached bits to discard when a register changes within a cycle.
+    cached_state_bits: Vec<Bit>,
     /// The bits whose function is being lowered: a bit that reads one of
     /// them closes a loop.
     visiting: Vec<bool>,
@@ -1443,6 +1461,8 @@ impl<'a> Lowering<'a> {
             state_lits: Vec::new(),
             drivers: vec![None; bits],
             values: vec![None; bits],
+            reads_state: vec![false; bits],
+            cached_state_bits: Vec::new(),
             visiting: vec![false; bits],
         };
         for net in module.inputs() {
@@ -1639,10 +1659,23 @@ impl<'a> Lowering<'a> {
     /// Forgets every function lowered so far and gives each input port bit
     /// the literal `input` returns for it.
     pub(crate) fn restart(&mut self, mut input: impl FnMut(Bit) -> Lit) {
-        self.values.iter_mut().for_each(|value| *value = None);
+        self.values.fill(None);
+        self.cached_state_bits.clear();
         for net in self.module.inputs() {
             for bit in net.bits() {
                 self.values[bit.index() as usize] = Some(input(bit));
+            }
+        }
+    }
+
+    /// Changes the value a register shows within a cycle. Lowering a control
+    /// may have visited nets whose dependence on this register disappeared
+    /// from the simplified control. Their cached values still need refreshing.
+    pub(crate) fn settle_state(&mut self, state: usize, shown: Lit) {
+        if self.state_lits[state] != shown {
+            self.state_lits[state] = shown;
+            for bit in self.cached_state_bits.drain(..) {
+                self.values[bit.index() as usize] = None;
             }
         }
     }
@@ -1689,6 +1722,7 @@ impl<'a> Lowering<'a> {
                 let mut pass = Pass {
                     aig,
                     reads: Some(Vec::new()),
+                    reads_state: false,
                     diagnostics,
                 };
                 self.driven(&mut pass, bit);
@@ -1719,10 +1753,15 @@ impl<'a> Lowering<'a> {
             let mut pass = Pass {
                 aig,
                 reads: None,
+                reads_state: false,
                 diagnostics,
             };
             let lit = self.driven(&mut pass, bit);
             self.values[index] = Some(lit);
+            self.reads_state[index] = pass.reads_state;
+            if pass.reads_state {
+                self.cached_state_bits.push(bit);
+            }
             self.visiting[index] = false;
             stack.pop();
         }
@@ -1740,6 +1779,7 @@ impl<'a> Lowering<'a> {
         let mut pass = Pass {
             aig,
             reads: Some(Vec::new()),
+            reads_state: false,
             diagnostics,
         };
         self.cell_expr(&mut pass, instance, expr, 0);
@@ -1749,6 +1789,7 @@ impl<'a> Lowering<'a> {
         let mut pass = Pass {
             aig,
             reads: None,
+            reads_state: false,
             diagnostics,
         };
         self.cell_expr(&mut pass, instance, expr, 0)
@@ -1848,7 +1889,11 @@ impl<'a> Lowering<'a> {
             }
             // A bit on a loop was never lowered. It reads as 0, under the
             // diagnostic that reported the loop.
-            None => self.values[bit.index() as usize].unwrap_or(Lit::ZERO),
+            None => {
+                let index = bit.index() as usize;
+                pass.reads_state |= self.reads_state[index];
+                self.values[index].unwrap_or(Lit::ZERO)
+            }
         }
     }
 
@@ -1971,6 +2016,7 @@ impl<'a> Lowering<'a> {
         } = self.instances[instance];
         let detail = match cell.resolve(name) {
             Some(Reference::State(model)) => {
+                pass.reads_state = true;
                 let group = cell
                     .sequential()
                     .iter()
@@ -2043,6 +2089,62 @@ mod tests {
         let apart = |probe: &&Probe| probe.gold != probe.gate;
         let name = |probe: &'p Probe| probe.endpoint.name.as_str();
         product.probes.iter().filter(apart).map(name).collect()
+    }
+
+    #[test]
+    fn settling_registers_reuses_the_input_logic_of_their_shared_clear() {
+        let design = Design::parse(
+            "module m (input clk, input rst_n, input en, input d, output either);
+                wire cdn, q0, q1;
+                and (cdn, rst_n, en);
+                dfqr r0 (.CP(clk), .D(d), .CDN(cdn), .Q(q0));
+                dfqr r1 (.CP(clk), .D(d), .CDN(cdn), .Q(q1));
+                or (either, q0, q1);
+            endmodule",
+        )
+        .unwrap();
+        let cells = Library::parse(GATE_CELLS).unwrap();
+        let netlist = Netlist {
+            design: &design,
+            library: &cells,
+            top: None,
+        };
+        let mut diagnostics = Vec::new();
+        let mut lowering = Lowering::new(&netlist, Side::Gold, &mut diagnostics).unwrap();
+        let cdn = lowering.module.net("cdn").unwrap().bits().next().unwrap();
+        let either = lowering
+            .module
+            .net("either")
+            .unwrap()
+            .bits()
+            .next()
+            .unwrap();
+        let mut aig = Aig::new();
+        lowering.restart(|_| aig.new_input());
+        lowering.state_lits.fill(Lit::ONE);
+        let clear_net = lowering.lower_bit(&mut aig, &mut diagnostics, cdn);
+        for state in 0..2 {
+            // At least one register still holds one. The OR folds to one
+            // until both registers show the value allowed by the clear.
+            assert_eq!(
+                lowering.lower_bit(&mut aig, &mut diagnostics, either),
+                Lit::ONE
+            );
+            let [clear, preset] = lowering.asynchronous(&mut aig, &mut diagnostics, state);
+            assert_eq!((clear, preset), (Some(!clear_net), None));
+            lowering.settle_state(state, clear_net);
+            assert_eq!(lowering.values[cdn.index() as usize], Some(clear_net));
+        }
+        assert_eq!(
+            lowering.lower_bit(&mut aig, &mut diagnostics, either),
+            clear_net
+        );
+        lowering.restart(|_| Lit::ONE);
+        assert_eq!(
+            lowering.lower_bit(&mut aig, &mut diagnostics, cdn),
+            Lit::ONE
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

@@ -75,9 +75,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{bound, cycle_inputs, Formula, InitialState, Polarity, Reset, Start, System};
+use super::{bound, cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
-use crate::frontend::verilog::{Bit, Module, Net};
+use crate::frontend::verilog::{Bit, Direction, Module, Net};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
 use crate::sat::{self, SolveResult};
 
@@ -220,7 +220,8 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
         .map(|condition| (condition.net, condition.bit))
         .collect();
     let mut diagnostics = Vec::new();
-    let Some(mut unrolling) = Unrolling::build(netlist, options.reset, &watch, &mut diagnostics)
+    let Some(mut unrolling) =
+        Unrolling::build(netlist, options.reset, &watch, None, &mut diagnostics)
     else {
         // There is one netlist, so no diagnostic is about a side.
         for diagnostic in &mut diagnostics {
@@ -233,30 +234,26 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
             diagnostics,
         };
     };
-    let outcome = unrolling.search(options.depth, |_, frames| {
+    for cycle in 0..=options.depth {
+        let (_, frames) = unrolling.advance();
         let frame = frames.last().expect("the cycle was lowered");
         let mut holds = frame
             .watched
             .iter()
             .zip(&conditions)
             .map(|(&lit, condition)| if condition.value { lit } else { !lit });
-        CycleConditions {
-            required: holds.by_ref().take(options.require.len()).collect(),
-            assumed: holds.collect(),
+        let failures: Vec<_> = holds
+            .by_ref()
+            .take(options.require.len())
+            .map(|lit| !lit)
+            .collect();
+        let assumed: Vec<_> = holds.collect();
+        if !unrolling.assume(&assumed) {
+            return Report::ContradictoryAssumptions { cycle };
         }
-    });
-    match outcome {
-        Outcome::Passed => Report::BoundedPass {
-            depth: options.depth,
-        },
-        Outcome::Contradictory { cycle } => Report::ContradictoryAssumptions { cycle },
-        Outcome::Violated {
-            cycle,
-            index,
-            model,
-        } => {
+        if let Some((index, model)) = unrolling.first_true(failures.iter().copied()) {
             let condition = &options.require[index];
-            unrolling.witness(
+            return unrolling.witness(
                 cycle,
                 Violation {
                     index,
@@ -266,8 +263,11 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
                 },
                 &model,
                 options.limits,
-            )
+            );
         }
+    }
+    Report::BoundedPass {
+        depth: options.depth,
     }
 }
 
@@ -279,30 +279,6 @@ pub(crate) struct Frame {
     pub(crate) watched: Vec<Lit>,
     /// The value each register takes at the edge that ends the cycle.
     next: Vec<Lit>,
-}
-
-/// What one cycle adds to a search, as literals that are 1 when a condition
-/// holds.
-pub(crate) struct CycleConditions {
-    /// The conditions that must hold in the cycle.
-    pub(crate) required: Vec<Lit>,
-    /// The conditions assumed to hold in it.
-    pub(crate) assumed: Vec<Lit>,
-}
-
-/// How a search ends.
-pub(crate) enum Outcome {
-    Passed,
-    /// The required literal `index` of cycle `cycle` is 0 under `model`.
-    Violated {
-        cycle: usize,
-        index: usize,
-        model: sat::Model,
-    },
-    /// The assumed literals of the cycles up to `cycle` cannot all be 1.
-    Contradictory {
-        cycle: usize,
-    },
 }
 
 /// One netlist, the bits watched in it, and the cycles lowered so far.
@@ -319,14 +295,32 @@ pub(crate) struct Unrolling<'a> {
     formula: Formula,
 }
 
+/// The values of a trace of cycles `0` to `cycle` under one model, as the
+/// witnesses of the reports give them.
+pub(crate) struct Trace {
+    /// The first registers that start free, by state element name, and
+    /// their values in cycle 0.
+    pub(crate) initial: InitialState,
+    /// Whether `initial` leaves out some registers.
+    pub(crate) initial_truncated: bool,
+    /// The inputs of every cycle from the first to `cycle`, each a value
+    /// for every input port but the clock, most significant bit first. The
+    /// list is cut at [`Limits::cycles`].
+    pub(crate) cycles: Vec<BTreeMap<String, String>>,
+    /// Whether `cycles` leaves out some cycles.
+    pub(crate) truncated: bool,
+}
+
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
     /// unrolled with the net bits of `watch` read in every cycle, each given
-    /// as in a [`Condition`]. `None` leaves at least one diagnostic.
+    /// as in a [`Condition`]. A combinational netlist may be sampled on
+    /// an input clock or on a clock external to the module.
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
         watch: &[(&str, Option<i32>)],
+        sampling_clock: Option<(&str, bool)>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let lowering = Lowering::new(netlist, Side::Gold, diagnostics)?;
@@ -359,22 +353,34 @@ impl<'a> Unrolling<'a> {
         let held = reset
             .filter(|(_, _, cycles)| *cycles > 0)
             .map(|(port, polarity, _)| (inputs[port], polarity));
-        // The analysis lowers only the cones of the outputs and flip-flops.
-        // A watched bit may lie outside them, so its cone is lowered here,
-        // over the same cycle, to find its diagnostics before the search.
         let mut system = System::analyse(lowering, &mut aig, held, diagnostics)?;
-        let roots: Vec<(String, Vec<Lit>)> = watched
-            .iter()
-            .map(|(name, bit)| {
-                let lit = system.lowering.lower_bit(&mut aig, diagnostics, *bit);
-                (name.clone(), vec![lit])
-            })
-            .collect();
+        if let Some((name, falling)) = sampling_clock {
+            // Use the inferred clock on a sequential netlist. Otherwise a
+            // declared input or an external event can supply the ticks.
+            let port = system
+                .clock
+                .map(|clock| clock.port)
+                .or_else(|| module.net(name));
+            if let Some(port) = port {
+                if port.direction() != Some(Direction::Input) || port.width() != 1 {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::PropertyClock,
+                        None,
+                        port.name(),
+                        "a declared sampling clock must be a one-bit primary input",
+                    ));
+                    return None;
+                }
+                system.clock = system.clock.or(Some(Clock {
+                    port,
+                    index: port.range().map(|range| range.msb()),
+                    falling,
+                }));
+            }
+        }
         let mut reset = reset;
         if let Some(clock) = system.clock {
-            for roots in [&system.roots, &roots] {
-                system.clock_as_data(&aig, clock.port, roots, diagnostics);
-            }
+            system.clock_as_data(&aig, clock.port, &system.roots, diagnostics);
             // The clock port is no input of a trace, and cannot be the reset.
             let index = inputs
                 .iter()
@@ -393,24 +399,70 @@ impl<'a> Unrolling<'a> {
                 (port - usize::from(index < port), polarity, cycles)
             });
         }
-        if !diagnostics.is_empty() {
-            return None;
-        }
         let initial = system.free_values(&mut aig);
-        Some(Self {
+        let mut unrolling = Self {
             aig,
             system,
             inputs,
             reset,
-            watched: watched.into_iter().map(|(_, bit)| bit).collect(),
+            watched: Vec::new(),
             initial,
             frames: Vec::new(),
             formula: Formula::default(),
-        })
+        };
+        unrolling.watch(&watched, diagnostics)?;
+        diagnostics.is_empty().then_some(unrolling)
+    }
+
+    /// The clock input and whether the sampling edge is falling.
+    pub(crate) fn clock(&self) -> Option<(&'a str, bool)> {
+        self.system
+            .clock
+            .map(|clock| (clock.port.name(), clock.falling))
+    }
+
+    /// Registers a group of watched bits before the first frame. Returns
+    /// the first column index if every bit can be read.
+    pub(crate) fn watch(
+        &mut self,
+        bits: &[(String, Bit)],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<usize> {
+        debug_assert!(self.frames.is_empty());
+        if bits.is_empty() {
+            return Some(self.watched.len());
+        }
+        let before = diagnostics.len();
+        let roots: Vec<_> = bits
+            .iter()
+            .map(|(name, bit)| {
+                let lit = self
+                    .system
+                    .lowering
+                    .lower_bit(&mut self.aig, diagnostics, *bit);
+                (name.clone(), vec![lit])
+            })
+            .collect();
+        if let Some(clock) = self.system.clock {
+            self.system
+                .clock_as_data(&self.aig, clock.port, &roots, diagnostics);
+        }
+        if diagnostics.len() > before {
+            // A failed cone can leave a placeholder value cached. Discard
+            // those values so the next group still diagnoses any shared fault.
+            let placeholders = &self.system.port_placeholders;
+            self.system.lowering.restart(|bit| {
+                placeholders[bit.index() as usize].expect("an input has a placeholder")
+            });
+            return None;
+        }
+        let start = self.watched.len();
+        self.watched.extend(bits.iter().map(|&(_, bit)| bit));
+        Some(start)
     }
 
     /// Lowers the cycle after those in `frames`.
-    fn lower_frame(&mut self) {
+    pub(crate) fn advance(&mut self) -> (&mut Aig, &[Frame]) {
         let inputs = cycle_inputs(
             &mut self.aig,
             self.inputs.iter().copied(),
@@ -446,60 +498,50 @@ impl<'a> Unrolling<'a> {
             watched,
             next: cycle.next,
         });
+        (&mut self.aig, &self.frames)
     }
 
-    /// Unrolls cycle by cycle to `depth`. `conditions` is called once for
-    /// each cycle, in order, with the graph and the cycles so far, the last
-    /// being the one asked about, so it may relate a cycle to earlier ones.
-    pub(crate) fn search(
+    /// Add this cycle's assumptions permanently. Without a new assumption
+    /// every trace so far extends by a cycle.
+    pub(crate) fn assume(&mut self, assumed: &[Lit]) -> bool {
+        for &lit in assumed {
+            let lit = self.formula.push(&self.aig, lit);
+            self.formula.solver.add_clause(&[lit]);
+        }
+        assumed.is_empty() || matches!(self.formula.solve(&[]), SolveResult::Sat(_))
+    }
+
+    /// The first literal that can be 1 under the assumptions, with a model
+    /// that makes it 1. A query never constrains later queries.
+    pub(crate) fn first_true(
         &mut self,
-        depth: usize,
-        mut conditions: impl FnMut(&mut Aig, &[Frame]) -> CycleConditions,
-    ) -> Outcome {
-        for cycle in 0..=depth {
-            self.lower_frame();
-            let CycleConditions { required, assumed } = conditions(&mut self.aig, &self.frames);
-            // Without a new assumption every trace so far extends by a cycle.
-            if !assumed.is_empty() {
-                for lit in assumed {
-                    let lit = self.formula.push(&self.aig, lit);
-                    self.formula.solver.add_clause(&[lit]);
-                }
-                if matches!(self.formula.solve(&[]), SolveResult::Unsat) {
-                    return Outcome::Contradictory { cycle };
-                }
-            }
-            let any = required
-                .iter()
-                .fold(Lit::ZERO, |any, &holds| self.aig.or(any, !holds));
-            let any = self.formula.push(&self.aig, any);
-            match self.formula.solve(&[any]) {
-                SolveResult::Sat(model) => {
-                    // The first condition that can be false in this cycle. A
-                    // single condition is the one that was.
-                    let found = (required.len() == 1).then_some((0, model)).or_else(|| {
-                        required.iter().enumerate().find_map(|(index, &holds)| {
-                            let fails = self.formula.push(&self.aig, !holds);
-                            match self.formula.solve(&[fails]) {
-                                SolveResult::Sat(model) => Some((index, model)),
-                                SolveResult::Unsat => None,
-                            }
-                        })
-                    });
-                    let (index, model) =
-                        found.expect("a cycle with a violation has a violated condition");
-                    return Outcome::Violated {
-                        cycle,
-                        index,
-                        model,
-                    };
-                }
-                // The formula defines every gate, so it implies the negation
-                // of what it cannot satisfy. Later assumptions only narrow it.
-                SolveResult::Unsat => self.formula.solver.add_clause(&[!any]),
+        lits: impl ExactSizeIterator<Item = Lit> + Clone,
+    ) -> Option<(usize, sat::Model)> {
+        // A single query suffices when no condition can fail. Only a
+        // satisfiable disjunction needs a search in item or start order.
+        if lits.len() > 1 {
+            let any = lits
+                .clone()
+                .fold(Lit::ZERO, |any, lit| self.aig.or(any, lit));
+            self.solve_for(any)?;
+        }
+        lits.enumerate()
+            .find_map(|(index, lit)| self.solve_for(lit).map(|model| (index, model)))
+    }
+
+    fn solve_for(&mut self, lit: Lit) -> Option<sat::Model> {
+        if lit == Lit::ZERO {
+            return None;
+        }
+        let lit = self.formula.push(&self.aig, lit);
+        match self.formula.solve(&[lit]) {
+            SolveResult::Sat(model) => Some(model),
+            SolveResult::Unsat => {
+                // Later assumptions can only narrow the set of traces.
+                self.formula.solver.add_clause(&[!lit]);
+                None
             }
         }
-        Outcome::Passed
     }
 
     /// The witness of a violation in cycle `cycle`, read from `model`.
@@ -510,6 +552,24 @@ impl<'a> Unrolling<'a> {
         model: &sat::Model,
         limits: Limits,
     ) -> Report {
+        let Trace {
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = self.trace(cycle, model, limits);
+        Report::Violated {
+            cycle,
+            condition,
+            initial_truncated,
+            initial,
+            cycles,
+            truncated,
+        }
+    }
+
+    /// The cycles `0` to `cycle` of the trace that `model` describes.
+    pub(crate) fn trace(&self, cycle: usize, model: &sat::Model, limits: Limits) -> Trace {
         let values = self.aig.evaluate(|input| {
             self.formula
                 .encoder
@@ -537,9 +597,7 @@ impl<'a> Unrolling<'a> {
                     .collect()
             })
             .collect();
-        Report::Violated {
-            cycle,
-            condition,
+        Trace {
             initial_truncated: registers > initial.len(),
             initial,
             cycles,

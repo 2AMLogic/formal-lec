@@ -7,7 +7,8 @@ structurally hashed AIG, incremental CDCL SAT solver, Tseitin AIG-to-SAT
 encoder, RUP-checked DRAT proofs, Liberty cell-function parser, structural
 Verilog parser, combinational miter checker with replayable JSON witnesses,
 SAT sweeping of the miter, bounded sequential checker that unrolls two
-netlists from reset, and differential harness with optional Yosys, ABC, SAT
+netlists from reset, bounded checker of SystemVerilog concurrent assertions
+against one netlist, and differential harness with optional Yosys, ABC, SAT
 solver, and DRAT checker oracles are in place. A browser (WebAssembly)
 workbench for combinational checks is in [`formal-lec-wasm/`](formal-lec-wasm/)
 and [`site/`](site/).
@@ -26,7 +27,7 @@ Synthesis transformations, buffer trees, ECO netlist repairs, and multi-PDK reta
 2. **And-Inverter Graph (AIG) and clean-room CDCL SAT core.** Structural hashing, constant propagation, Tseitin CNF encoding, watched-literal CDCL solver, and UNSAT DRAT proof emission.
 3. **Combinational LEC miter builder.** Structural Verilog + Liberty cell Boolean function ingestion, key-point matching (ports and state elements), fraiging/sweeping, and minimal counterexample vector extraction.
 4. **Sequential LEC (`k`-induction and bounded model checking).** Latch/flip-flop state-correspondence unrolling, reset initialization, and invariant induction across retimed or clock-gated pipelines. The first half, bounded model checking from reset over single-clock flip-flop netlists, has landed as `formal_lec::seq` ([`ROADMAP.md`](ROADMAP.md) §Sequential LEC scope).
-5. **Bounded SVA safety property checker.** Concurrent `assert property` / `assume property` sequence compilation (`|->`, `|=>`, `##N`, `$past`, `$rose`, `$fell`) producing VCD counterexample traces readable by [wavequery](https://github.com/2AMLogic/wavequery).
+5. **Bounded SVA safety property checker.** Concurrent `assert property` / `assume property` checking against one netlist, to a depth: a body that is a sequence, `sequence |-> sequence` or `sequence |=> sequence`, whose sequences join Boolean expressions by `##N` with a constant `N` and read `$past`, `$rose` and `$fell`. It has landed as `formal_lec::sva` and `formal_lec::sva::bounded` ([`ROADMAP.md`](ROADMAP.md) §SVA checker scope), with replayable JSON witnesses; VCD output is not part of it.
 
 ## Correctness
 

@@ -1,0 +1,2298 @@
+//! The bounded check of properties against a netlist.
+//!
+//! Every witness is replayed on the cycle simulator of `common/simulator.rs`,
+//! which uses neither the AIG nor the solver, and judged by the trace
+//! evaluator: the attempt the report names fails where it says, no
+//! assumption fails through that cycle, and that assertion has no earlier failure. On three small
+//! netlists the verdict and the first failing cycle of every property are
+//! also compared, at each depth up to 4, with an exhaustive search over every
+//! free initial value and every input sequence, each trace judged by the
+//! evaluator under the rules the module documentation states.
+
+#[path = "common/simulator.rs"]
+mod simulator;
+
+use std::collections::BTreeSet;
+
+use formal_lec::frontend::liberty::Library;
+use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
+use formal_lec::lec::{DiagnosticKind, Netlist};
+use formal_lec::seq::{Polarity, Reset};
+use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
+use formal_lec::sva::{parse, Directive, Edge, Expr, ExprKind, Item, Select, Verdict};
+use simulator::{digits, sized, Simulator, Values};
+
+const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
+const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
+const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+
+const RESET: Reset<'static> = Reset {
+    input: "rst_n",
+    polarity: Polarity::ActiveLow,
+    cycles: 1,
+};
+
+fn initial_reset_level(reset: Option<Reset<'_>>) -> Option<(&str, bool)> {
+    reset
+        .filter(|reset| reset.cycles > 0)
+        .map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh))
+}
+
+/// Every cycle of a witness is replayed.
+fn limits() -> Limits {
+    Limits {
+        cycles: usize::MAX,
+        ..Limits::default()
+    }
+}
+
+fn items(source: &str) -> Vec<Item> {
+    parse(source).expect("the properties parse")
+}
+
+fn one(body: &str) -> Vec<Item> {
+    items(&format!("assert property (@(posedge clk) {body});"))
+}
+
+/// A verdict without its witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expected {
+    Passed,
+    Violated(usize),
+    Contradictory(usize),
+}
+
+fn single(report: Report) -> Assertion {
+    let Report::Checked {
+        mut results,
+        total: 1,
+        ..
+    } = report
+    else {
+        panic!("expected one assertion: {report:?}");
+    };
+    results.pop().unwrap()
+}
+
+fn shape(report: &Assertion) -> Expected {
+    match report {
+        Assertion::BoundedPass { .. } => Expected::Passed,
+        Assertion::Violated { cycle, .. } => Expected::Violated(*cycle),
+        Assertion::ContradictoryAssumptions { cycle, .. } => Expected::Contradictory(*cycle),
+        Assertion::Unknown { .. } => panic!("unexpected binding error: {report:?}"),
+    }
+}
+
+/// One netlist in the gate cells.
+struct Case {
+    design: Design,
+    cells: Library,
+    /// What [`RESET`] gives each register it sets, found once: the
+    /// simulator looks it up by trying every input and state otherwise.
+    reset_values: Values,
+}
+
+impl Case {
+    fn new(source: &str) -> Self {
+        let design = Design::parse(source).expect("the netlist parses");
+        let cells = Library::parse(CELLS).expect("the library parses");
+        let case = Self {
+            design,
+            cells,
+            reset_values: Values::new(),
+        };
+        let values = case.reset_values_of(Some(("rst_n", false)));
+        Self {
+            reset_values: values,
+            ..case
+        }
+    }
+
+    /// The value the reset `level` gives each register it sets, by name.
+    fn reset_values_of(&self, level: Option<(&str, bool)>) -> Values {
+        let blank = self.simulator();
+        blank
+            .registers()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                let value = blank.reset_value(index, level?)?;
+                Some((name, sized(&[value])))
+            })
+            .collect()
+    }
+
+    fn module(&self) -> &Module {
+        &self.design.modules()[0]
+    }
+
+    fn netlist(&self) -> Netlist<'_> {
+        Netlist {
+            design: &self.design,
+            library: &self.cells,
+            top: None,
+        }
+    }
+
+    fn run(&self, source: &str, reset: Option<Reset<'_>>, depth: usize) -> Assertion {
+        single(self.batch(source, reset, depth))
+    }
+
+    fn batch(&self, source: &str, reset: Option<Reset<'_>>, depth: usize) -> Report {
+        let items = items(source);
+        let options = Options {
+            max_results: 100,
+            depth,
+            reset,
+            limits: limits(),
+        };
+        let report = check(&self.netlist(), &items, &options);
+        if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
+            &report
+        {
+            for result in results {
+                if matches!(result, Assertion::Violated { .. }) {
+                    self.replay(result, &items, &options);
+                }
+            }
+        }
+        report
+    }
+
+    fn simulator(&self) -> Simulator<'_> {
+        Simulator::new(self.module(), &self.cells)
+    }
+
+    /// The values the items read over the witness.
+    fn trace<'i>(
+        &self,
+        items: impl IntoIterator<Item = &'i Item>,
+        initial: &Values,
+        reset: Option<(&str, bool)>,
+        cycles: &[Values],
+    ) -> formal_lec::sva::Trace {
+        let mut start = match reset {
+            Some(("rst_n", false)) => self.reset_values.clone(),
+            Some(level) => self.reset_values_of(Some(level)),
+            None => Values::new(),
+        };
+        start.extend(
+            initial
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        let mut simulator = self.simulator().started(&start, reset);
+        let mut recorder = Recorder::new(self.module(), items);
+        for inputs in cycles {
+            recorder.step(&mut simulator, inputs.clone());
+        }
+        recorder.trace()
+    }
+
+    /// Replays a witness on the simulator: the reset is held as given, the
+    /// assumptions hold in every cycle up to the reported one, no assertion
+    /// fails earlier, and the attempt the report names fails where it says.
+    fn replay(&self, report: &Assertion, items: &[Item], options: &Options<'_>) {
+        let Assertion::Violated {
+            cycle,
+            property,
+            label,
+            start,
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = report
+        else {
+            panic!("{report:?} carries no witness");
+        };
+        assert!(!truncated && !initial_truncated, "{report:?}");
+        assert_eq!(cycles.len(), cycle + 1, "{report:?}");
+        assert_eq!(label, &items[*property].label, "{report:?}");
+        assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
+        for (n, inputs) in cycles.iter().enumerate() {
+            if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
+                assert_eq!(
+                    inputs[reset.input],
+                    sized(&[reset.polarity == Polarity::ActiveHigh]),
+                    "the reset is held in cycle {n}: {report:?}"
+                );
+            }
+        }
+        let assumptions = items
+            .iter()
+            .filter(|item| item.directive == Directive::Assume);
+        let trace = self.trace(
+            assumptions
+                .clone()
+                .chain(std::iter::once(&items[*property])),
+            initial,
+            initial_reset_level(options.reset),
+            cycles,
+        );
+        for item in assumptions {
+            for (attempt, verdict) in item
+                .property
+                .evaluate(&trace)
+                .unwrap()
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    !matches!(verdict, Verdict::Fails { tick } if tick <= *cycle),
+                    "{item} fails from {attempt}: {report:?}"
+                );
+            }
+        }
+        for verdict in items[*property].property.evaluate(&trace).unwrap() {
+            if let Verdict::Fails { tick } = verdict {
+                assert!(tick >= *cycle, "{report:?}");
+            }
+        }
+        assert_eq!(
+            items[*property].property.evaluate(&trace).unwrap()[*start],
+            Verdict::Fails { tick: *cycle },
+            "{report:?}"
+        );
+    }
+
+    /// Every trace of `length` cycles, judged by the evaluator: for each
+    /// item, the cycles in which some attempt of it fails.
+    fn judge(&self, items: &[Item], reset: Option<Reset<'_>>, length: usize) -> Vec<Judged> {
+        let module = self.module();
+        let level = initial_reset_level(reset);
+        // Every register, free or set by the reset, so that no trace start
+        // looks the reset value up again.
+        let set: Values = self.reset_values_of(level);
+        let blank = self.simulator();
+        let registers: Vec<(String, Option<bool>)> = blank
+            .registers()
+            .into_iter()
+            .map(|name| {
+                let value = set.get(&name).map(|value| digits(value, 1)[0]);
+                (name, value)
+            })
+            .collect();
+        // These properties share a sampling event. An external clock has no
+        // corresponding port, so every primary input then carries data.
+        let empty_recorder = Recorder::new(module, items);
+        let clock = empty_recorder.clock.map(|(port, _)| port);
+        let ports: Vec<(&str, usize)> = module
+            .inputs()
+            .filter(|net| Some(net.name()) != clock)
+            .map(|net| (net.name(), net.width()))
+            .collect();
+        let width: usize = ports.iter().map(|(_, width)| width).sum();
+        let free: Vec<usize> = registers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, set))| set.is_none().then_some(index))
+            .collect();
+        let mut judged = Vec::new();
+        for values in 0..1usize << free.len() {
+            let initial: Values = registers
+                .iter()
+                .enumerate()
+                .map(|(index, (name, set))| {
+                    let value = set.unwrap_or_else(|| {
+                        let bit = free
+                            .iter()
+                            .position(|&free| free == index)
+                            .expect("a free register");
+                        values >> bit & 1 == 1
+                    });
+                    (name.clone(), sized(&[value]))
+                })
+                .collect();
+            for sequence in 0..1usize << (width * length) {
+                let mut simulator = self.simulator().started(&initial, level);
+                let mut recorder = empty_recorder.clone();
+                for n in 0..length {
+                    let inputs = assignment(
+                        &ports,
+                        sequence,
+                        n * width,
+                        reset.filter(|reset| n < reset.cycles),
+                    );
+                    recorder.step(&mut simulator, inputs);
+                }
+                let trace = recorder.trace();
+                let fails = items
+                    .iter()
+                    .map(|item| {
+                        let mut fails = vec![false; length];
+                        for verdict in item.property.evaluate(&trace).unwrap() {
+                            if let Verdict::Fails { tick } = verdict {
+                                fails[tick] = true;
+                            }
+                        }
+                        fails
+                    })
+                    .collect();
+                judged.push(Judged { fails });
+            }
+        }
+        judged
+    }
+}
+
+/// A trace column retains the declared width and order for the evaluator.
+#[derive(Clone)]
+struct RecordedNet<'a> {
+    net: &'a Net,
+    /// The offset and simulator bit of each bit read by at least one item.
+    selected: Vec<(usize, Bit)>,
+    values: Vec<Vec<bool>>,
+}
+
+#[derive(Clone)]
+struct Recorder<'a> {
+    /// A declared sampling input and its level immediately before the edge.
+    clock: Option<(&'a str, bool)>,
+    columns: Vec<RecordedNet<'a>>,
+    ticks: usize,
+}
+
+impl<'a> Recorder<'a> {
+    fn new<'i>(module: &'a Module, items: impl IntoIterator<Item = &'i Item>) -> Self {
+        let mut items = items.into_iter().peekable();
+        let clock = items.peek().and_then(|item| {
+            let port = module
+                .inputs()
+                .find(|net| net.name() == item.property.clock)?;
+            Some((port.name(), item.property.edge == Edge::Negedge))
+        });
+        let wanted = bits_read(module, items);
+        let columns = module
+            .nets()
+            .iter()
+            .filter_map(|net| {
+                let selected: Vec<_> = net
+                    .bits()
+                    .enumerate()
+                    .filter(|(_, bit)| wanted.contains(bit))
+                    .collect();
+                (!selected.is_empty()).then_some(RecordedNet {
+                    net,
+                    selected,
+                    values: Vec::new(),
+                })
+            })
+            .collect();
+        Self {
+            clock,
+            columns,
+            ticks: 0,
+        }
+    }
+
+    /// Records the cycle under `inputs` and moves through it.
+    fn step(&mut self, simulator: &mut Simulator<'_>, mut inputs: Values) {
+        if let Some((port, level)) = self.clock {
+            inputs.insert(port.to_owned(), sized(&[level]));
+        }
+        let bits = simulator.sample(&inputs);
+        for column in &mut self.columns {
+            // Trace takes a full binary word. Padding is outside every select
+            // in these items. Every bit the evaluator can read must settle.
+            let mut word = vec![false; column.net.width()];
+            for &(offset, bit) in &column.selected {
+                word[offset] = bits[bit.index() as usize].expect("a selected bit settles");
+            }
+            column.values.push(word);
+        }
+        self.ticks += 1;
+    }
+
+    /// The trace of the cycles recorded so far, as the evaluator reads it.
+    fn trace(self) -> formal_lec::sva::Trace {
+        let mut trace = formal_lec::sva::Trace::new(self.ticks);
+        for column in self.columns {
+            let name = column.net.name();
+            match column.net.range() {
+                Some(range) => trace
+                    .add_bus_with_signed_bounds(name, (range.msb(), range.lsb()), column.values)
+                    .expect("the trace takes the net"),
+                None => {
+                    let bits: Vec<bool> = column.values.iter().map(|value| value[0]).collect();
+                    trace.add_bit(name, &bits).expect("the trace takes the net");
+                }
+            }
+        }
+        trace
+    }
+}
+
+/// The cycles in which some attempt of each item fails, on one trace.
+struct Judged {
+    fails: Vec<Vec<bool>>,
+}
+
+/// The inputs of one cycle of `sequence`: a bit per input bit, the reset
+/// held at its level while `reset` names it.
+fn assignment(
+    ports: &[(&str, usize)],
+    sequence: usize,
+    offset: usize,
+    reset: Option<Reset<'_>>,
+) -> Values {
+    let mut inputs = Values::new();
+    let mut offset = offset;
+    for &(name, width) in ports {
+        let held = reset.filter(|reset| reset.input == name);
+        let bits: Vec<bool> = (0..width)
+            .map(|bit| match held {
+                Some(reset) => reset.polarity == Polarity::ActiveHigh,
+                None => sequence >> (offset + bit) & 1 == 1,
+            })
+            .collect();
+        inputs.insert(name.to_owned(), sized(&bits));
+        offset += width;
+    }
+    inputs
+}
+
+/// The verdicts the exhaustive search gives at each depth from 0 to `depth`:
+/// a trace meets the assumptions up to a cycle when no attempt of one fails
+/// there or earlier.
+fn expected(judged: &[Judged], assertion: usize, assumes: &[usize], depth: usize) -> Vec<Expected> {
+    (0..=depth)
+        .map(|depth| {
+            for cycle in 0..=depth {
+                let meets = |trace: &Judged| {
+                    assumes
+                        .iter()
+                        .all(|&item| trace.fails[item][..=cycle].iter().all(|fails| !fails))
+                };
+                let traces: Vec<&Judged> = judged.iter().filter(|trace| meets(trace)).collect();
+                if traces.is_empty() {
+                    return Expected::Contradictory(cycle);
+                }
+                if traces.iter().any(|trace| trace.fails[assertion][cycle]) {
+                    return Expected::Violated(cycle);
+                }
+            }
+            Expected::Passed
+        })
+        .collect()
+}
+
+/// The terms of the sequences of a body.
+fn expressions(item: &Item) -> Vec<&Expr> {
+    let sequences: Vec<&formal_lec::sva::Sequence> = match &item.property.body {
+        formal_lec::sva::Body::Sequence(sequence) => vec![sequence],
+        formal_lec::sva::Body::Implication {
+            antecedent,
+            consequent,
+            ..
+        } => vec![antecedent, consequent],
+    };
+    sequences
+        .into_iter()
+        .flat_map(|sequence| sequence.terms.iter().map(|term| &term.expr))
+        .collect()
+}
+
+/// The union of bit selects, part selects and whole-net reads in the items.
+fn bits_read<'a>(module: &Module, items: impl IntoIterator<Item = &'a Item>) -> BTreeSet<Bit> {
+    let mut bits = BTreeSet::new();
+    for item in items {
+        for expr in expressions(item) {
+            visit(expr, &mut |expr| {
+                let ExprKind::Net { name, select } = expr.kind() else {
+                    return;
+                };
+                let net = module.net(name).expect("a net a property names");
+                if let Some(select) = *select {
+                    let (a, b) = match select {
+                        Select::Bit(i) => (i, i),
+                        Select::Part(a, b) => (a, b),
+                    };
+                    for index in a.min(b)..=a.max(b) {
+                        let index = i32::try_from(index).expect("a Verilog index");
+                        bits.insert(net.bit(index).expect("the selected bit exists"));
+                    }
+                } else {
+                    bits.extend(net.bits());
+                }
+            });
+        }
+    }
+    bits
+}
+
+fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
+    f(expr);
+    match expr.kind() {
+        ExprKind::Net { .. } | ExprKind::Const(_) => {}
+        ExprKind::LogicalNot(a)
+        | ExprKind::BitNot(a)
+        | ExprKind::Past(a, _)
+        | ExprKind::Rose(a)
+        | ExprKind::Fell(a) => visit(a, f),
+        ExprKind::Binary(_, a, b) => {
+            visit(a, f);
+            visit(b, f);
+        }
+    }
+}
+
+/// Checks every property of `bodies` alone, as an assertion, at each depth
+/// up to `max`, against the exhaustive search.
+fn against_exhaustive(case: &Case, reset: Option<Reset<'_>>, bodies: &[&str], max: usize) {
+    let all: Vec<Item> = bodies.iter().flat_map(|body| one(body)).collect();
+    let judged = case.judge(&all, reset, max + 1);
+    for (index, body) in bodies.iter().enumerate() {
+        let items = one(body);
+        let expected = expected(&judged, index, &[], max);
+        for (depth, expected) in expected.into_iter().enumerate() {
+            let options = Options {
+                max_results: 100,
+                depth,
+                reset,
+                limits: limits(),
+            };
+            let report = single(check(&case.netlist(), &items, &options));
+            if matches!(report, Assertion::Violated { .. }) {
+                case.replay(&report, &items, &options);
+            }
+            assert_eq!(
+                shape(&report),
+                expected,
+                "{body} at depth {depth}: {report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_operator_on_the_counter_matches_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en",
+            "!en",
+            "~count[0]",
+            "~count",
+            "~(count & 4'b0101)",
+            "en && wrap",
+            "en || wrap",
+            "!en || wrap",
+            "count[1] & count[2]",
+            "count[1] | count[2]",
+            "count[1] ^ count[2]",
+            "count[1:0] & 2'b01",
+            "count == 4'b0011",
+            "count != 4'h3",
+            "count == 4'd7",
+            "count[3:2] == 2'b01",
+            "count[2:1] != 2'o2",
+            "count[0]",
+            "(en | wrap) & !wrap",
+            "1'b1",
+            "1'b0",
+            "4'b0",
+            "1'b0 || en",
+            "$past(en)",
+            "$past(1'b1)",
+            "$past(count, 2) == 4'd0",
+            "$past(en) == 1'b0",
+            "$rose(en)",
+            "$fell(en)",
+            "$rose(count)",
+            "$fell(count[3])",
+            "!$past(en)",
+            "$past($past(en))",
+            "$rose($past(en))",
+            "en ##1 !en",
+            "en ##0 wrap",
+            "##2 en",
+            "##0 en",
+            "en ##1 en ##1 !en",
+            "##1 en ##1 en",
+            "en |-> !wrap",
+            "en |=> !en",
+            "en ##1 !en |-> count == $past(count)",
+            "en |-> ##2 !wrap",
+            "wrap |-> ##1 !wrap",
+            "$rose(en) |=> $fell(en)",
+            "$fell(rst_n) |-> count == 4'd0",
+            "$past(en) |-> en",
+            "count == 4'd3 |-> ##2 count == 4'd5",
+            "count[1:0] == 2'b11 |-> count[3:2] == 2'b00",
+            "en & count == 4'd15 |=> count == 4'd0",
+            "en |-> $past(en)",
+            "$rose(en) |-> 1'b0",
+            "$fell(en) |-> 1'b0",
+            "$past(en) |-> 1'b0",
+            "1'b1 |-> $past(en) == 1'b0",
+            "1'b1 |-> !($past(en) && 1'b0)",
+            "##4294967295 en",
+            "en ##4294967295 en |-> !wrap",
+            "$past(en, 4294967295) |-> !wrap",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn every_operator_on_the_pipe_and_the_pair_matches_an_exhaustive_search() {
+    let bodies = [
+        "d",
+        "!d",
+        "d && q",
+        "d || r1",
+        "r0 & r0n",
+        "d ^ r0",
+        "differ | both",
+        "$past(d)",
+        "$past(q, 2)",
+        "$rose(r0)",
+        "$fell(r1)",
+        "$rose(r0n)",
+        "##1 q",
+        "d ##1 r0 ##1 r1 ##1 q",
+        "d |-> r0",
+        "d |=> r0",
+        "r0 |-> q",
+        "r0 |=> q",
+        "r0 ##1 r1 |-> q",
+        "d |-> ##2 q",
+        "$past(r0) |-> r1",
+        "$fell(d) |=> r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    let bodies = [
+        "en",
+        "keep",
+        "count",
+        "!count",
+        "count == 2'b11",
+        "count != 2'b00",
+        "count[0] & count[1]",
+        "count[0] | en",
+        "count ^ 2'b01",
+        "full |-> step == keep",
+        "step |-> full && keep",
+        "$past(count) == 2'b01",
+        "$rose(count[1])",
+        "$fell(count[0])",
+        "en |=> count == $past(count)",
+        "!en |=> count == $past(count, 1)",
+        "en ##1 !en |=> count == $past(count, 2)",
+        "count == 2'b11 |-> ##1 count == 2'b00",
+        "keep |-> step",
+        "$rose(en) |-> count[0] == $past(count[0])",
+    ];
+    against_exhaustive(&Case::new(PAIR), None, &bodies, 4);
+}
+
+#[test]
+fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
+    let case = Case::new(COUNTER);
+    let pass = |depth, antecedent| Assertion::BoundedPass {
+        property: 0,
+        label: Some("a".to_owned()),
+        depth,
+        antecedent,
+    };
+    // `wrap` is `en` and a count of 15, which `en` held high first reaches
+    // in cycle 16.
+    assert_eq!(
+        case.run(
+            "a: assert property (@(posedge clk) en |-> !wrap);",
+            Some(RESET),
+            15
+        ),
+        pass(15, Antecedent::Matches)
+    );
+    let report = case.run(
+        "a: assert property (@(posedge clk) en |-> !wrap);",
+        Some(RESET),
+        20,
+    );
+    assert!(
+        matches!(&report, Assertion::Violated { cycle: 16, property: 0, label: Some(label), start: 16, .. } if label == "a"),
+        "{report:?}"
+    );
+    // The counter wraps: the attempt that starts in 16 is due in 17.
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) en & count == 4'd15 |=> count == 4'd0);",
+            Some(RESET),
+            20
+        )),
+        Expected::Passed
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) en & count == 4'd15 |=> count == 4'd0);",
+            Some(RESET),
+            20
+        ),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 20,
+            antecedent: Antecedent::Matches
+        }
+    );
+    // With `en` free the count holds still, so the count of 15 can stay.
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) count == 4'd15 |=> count == 4'd0);",
+            Some(RESET),
+            20
+        )),
+        Expected::Violated(17)
+    );
+    let report = case.run(
+        "assert property (@(posedge clk) count == 4'd15 |=> count == 4'd0);",
+        Some(RESET),
+        20,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 17,
+                start: 16,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // A bare sequence has no antecedent to match.
+    assert_eq!(
+        case.run("assert property (@(posedge clk) !wrap);", Some(RESET), 15),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 15,
+            antecedent: Antecedent::None
+        }
+    );
+    assert_eq!(
+        shape(&case.run("assert property (@(posedge clk) !wrap);", Some(RESET), 16)),
+        Expected::Violated(16)
+    );
+    // A leading delay: the attempt that starts in 13 reads `!wrap` in 16,
+    // where it is first false.
+    let report = case.run(
+        "assert property (@(posedge clk) ##3 !wrap);",
+        Some(RESET),
+        16,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 16,
+                start: 13,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) ##3 !wrap);",
+            Some(RESET),
+            15
+        ),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 15,
+            antecedent: Antecedent::None
+        }
+    );
+}
+
+#[test]
+fn a_consequent_due_after_the_bound_is_pending() {
+    let case = Case::new(COUNTER);
+    let source = "assert property (@(posedge clk) en & count == 4'd14 |=> count == 4'd0);";
+    // The count of 14 is first reached in cycle 15; what the counter shows
+    // in 16 is 15 or 14, never 0. Up to 15 the attempt is pending.
+    assert_eq!(
+        case.run(source, Some(RESET), 15),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 15,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    let report = case.run(source, Some(RESET), 16);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 16,
+                start: 15,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // The same with a sequence: every attempt fails two cycles after it
+    // starts, so the first failure is decided in cycle 2.
+    let source = "assert property (@(posedge clk) 1'b1 ##1 1'b1 ##1 1'b0);";
+    assert_eq!(
+        case.run(source, Some(RESET), 1),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 1,
+            antecedent: Antecedent::None,
+        }
+    );
+    let report = case.run(source, Some(RESET), 2);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 2,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
+    let case = Case::new(COUNTER);
+    let vacuous = |depth| Assertion::BoundedPass {
+        property: 0,
+        label: None,
+        depth,
+        antecedent: Antecedent::NeverMatches,
+    };
+    // `wrap` says the count is 15, so `wrap` with a count of 14 never holds.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) wrap & count == 4'd14 |-> 1'b0);",
+            Some(RESET),
+            20
+        ),
+        vacuous(20)
+    );
+    // Negative control: the same assertion with a reachable antecedent
+    // fails as soon as the antecedent can match.
+    let report = case.run(
+        "assert property (@(posedge clk) wrap & count == 4'd15 |-> 1'b0);",
+        Some(RESET),
+        20,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 16,
+                start: 16,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // Within the bound: the count of 15 is first reached in cycle 16.
+    let source = "assert property (@(posedge clk) count == 4'd15 |-> 1'b0);";
+    assert_eq!(case.run(source, Some(RESET), 15), vacuous(15));
+    assert_eq!(
+        shape(&case.run(source, Some(RESET), 16)),
+        Expected::Violated(16)
+    );
+    // An antecedent that reads before the first cycle is unknown there, so
+    // it never matches from cycle 0.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) $past(en, 4294967295) |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        vacuous(4)
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) en ##4294967295 en |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        vacuous(4)
+    );
+    // Under an assumption that holds `en` low, `en |-> !wrap` is vacuous.
+    let source =
+        "assume property (@(posedge clk) !en); assert property (@(posedge clk) en |-> !wrap);";
+    assert!(matches!(
+        case.run(source, Some(RESET), 20),
+        Assertion::BoundedPass {
+            property: 1,
+            antecedent: Antecedent::NeverMatches,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn non_overlapping_is_not_compiled_as_overlapping() {
+    // In the pipe the second register takes the first at the edge.
+    let case = Case::new(PIPE);
+    let source = "assert property (@(posedge clk) r0 |=> q);";
+    assert_eq!(
+        case.run(source, Some(RESET), 8),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 8,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    // Negative control: the overlapping implication reads `q` in the same
+    // cycle, where it is `r0` one cycle before. The reset clears `r0` at the
+    // edge that ends cycle 0 too, so `r0` is first 1 in cycle 2.
+    let report = case.run("assert property (@(posedge clk) r0 |-> q);", Some(RESET), 8);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 2,
+                start: 2,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // And `a |=> b` is `a |-> ##1 b`.
+    let case = Case::new(COUNTER);
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) en & count == 4'd15 |-> ##1 count == 4'd0);",
+            Some(RESET),
+            20
+        )),
+        Expected::Passed
+    );
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) en & count == 4'd15 |-> count == 4'd0);",
+            Some(RESET),
+            20
+        )),
+        Expected::Violated(16)
+    );
+}
+
+#[test]
+fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
+    let case = Case::new(COUNTER);
+    // Before the first cycle `$past(en)` is unknown, so a consequent that
+    // reads it is false there: `en` in cycle 0 fails the attempt of cycle 0.
+    // Had it read `en` itself, the first failure would be at a fall of `en`.
+    let report = case.run(
+        "assert property (@(posedge clk) en |-> $past(en));",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // A comparison with an unknown value is not true either.
+    let report = case.run(
+        "assert property (@(posedge clk) 1'b1 |-> $past(en) == 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // In an antecedent the unknown value is false, so the attempt of cycle 0
+    // is vacuous and the first that can fail starts in 1.
+    let report = case.run(
+        "assert property (@(posedge clk) $past(en) |-> 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 1,
+                start: 1,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) $past(en) |-> 1'b0);",
+            Some(RESET),
+            0
+        )),
+        Expected::Passed
+    );
+    // Known operands decide: `x && 0` is 0 whatever `en` is.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) 1'b1 |-> !($past(en) && 1'b0));",
+            Some(RESET),
+            4
+        ),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 4,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    // The unknown value of `en` rising to 1 is a rise, and falling to 0 a
+    // fall: with `en` free both are met in cycle 0.
+    let report = case.run(
+        "assert property (@(posedge clk) $rose(en) |-> 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    let report = case.run(
+        "assert property (@(posedge clk) $fell(en) |-> 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // A fall from the unknown to 0 in cycle 0 makes the attempt of cycle 0
+    // due in cycle 1: had nothing fallen before cycle 1, the first due
+    // attempt would start in 2, at the first fall from 1.
+    let report = case.run(
+        "assert property (@(posedge clk) $fell(en) |=> 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 1,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // The reset is low in cycle 0, so `$fell(rst_n)` holds there; the count
+    // is 0 in cycle 1 because the clear acts at the edge that ends cycle 0.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) $fell(rst_n) |=> count == 4'd0);",
+            Some(RESET),
+            4
+        ),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 4,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    // Nothing changes before the first cycle: `$rose($past(en))` is false
+    // in cycle 0 whatever `en` is, and the attempt there is vacuous. In
+    // cycle 1 it reads `en` of cycle 0, a rise from the unknown value.
+    let report = case.run(
+        "assert property (@(posedge clk) $rose($past(en)) |-> 1'b0);",
+        Some(RESET),
+        4,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 1,
+                start: 1,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) $rose($past(en)) |-> 1'b0);",
+            Some(RESET),
+            0
+        )),
+        Expected::Passed
+    );
+}
+
+#[test]
+fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
+    // The reset clears `r0` at the edge that ends cycle 0, whatever `d` is.
+    let case = Case::new(PIPE);
+    let report = case.run("assert property (@(posedge clk) d |=> r0);", Some(RESET), 4);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 1,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // After the reset the reset port is a free input: with `d` high in
+    // cycles 0 and 1, a reset in cycle 1 clears `r0` in cycle 2.
+    let source = "assert property (@(posedge clk) d ##1 d |=> r0);";
+    let Assertion::Violated {
+        cycle,
+        start,
+        cycles,
+        ..
+    } = case.run(source, Some(RESET), 4)
+    else {
+        panic!("no violation")
+    };
+    assert_eq!((cycle, start), (2, 0));
+    assert_eq!(
+        (cycles[1]["d"].as_str(), cycles[1]["rst_n"].as_str()),
+        ("1'b1", "1'b0")
+    );
+    // Assuming the reset stays high from cycle 1 on rules that out.
+    let source = "assume property (@(posedge clk) ##1 rst_n); assert property (@(posedge clk) d ##1 d |=> r0);";
+    assert_eq!(
+        case.run(source, Some(RESET), 4),
+        Assertion::BoundedPass {
+            property: 1,
+            label: None,
+            depth: 4,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    // The free register starts at either value, and the witness says which.
+    let report = case.run(
+        "assert property (@(posedge clk) 1'b1 |-> q == 1'b0);",
+        Some(RESET),
+        4,
+    );
+    let Assertion::Violated {
+        cycle,
+        start,
+        initial,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!((cycle, start), (&0, &0));
+    assert_eq!(initial.get("second").map(String::as_str), Some("1'b1"));
+    // Assuming `q` low in every cycle picks the other value.
+    let source = "assume property (@(posedge clk) q == 1'b0); assert property (@(posedge clk) 1'b1 |-> q == 1'b1);";
+    let report = case.run(source, Some(RESET), 4);
+    let Assertion::Violated { cycle, initial, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert_eq!(*cycle, 0);
+    assert_eq!(initial.get("second").map(String::as_str), Some("1'b0"));
+
+    let case = Case::new(COUNTER);
+    // Contradictory assumptions are no pass, whatever the assertion says.
+    let both = "assume property (@(posedge clk) en); assume property (@(posedge clk) !en);";
+    for assertion in [
+        "assert property (@(posedge clk) !wrap);",
+        "assert property (@(posedge clk) wrap);",
+    ] {
+        for depth in 0..4 {
+            let source = format!("{assertion} {both}");
+            assert!(
+                matches!(
+                    case.batch(&source, Some(RESET), depth),
+                    Report::ContradictoryAssumptions {
+                        cycle: 0,
+                        violated: 0,
+                        ..
+                    }
+                ),
+                "{source} at {depth}"
+            );
+        }
+    }
+    // A temporal assumption removes a trace only once one of its attempts
+    // has failed: `en` in one cycle and `!wrap` in the next fails in 17 for
+    // the trace that holds the count at 15, so the attempt of `en |-> !wrap`
+    // that starts in 17 is caught rather than the one in 16.
+    let source = "assume property (@(posedge clk) en |=> !wrap); assert property (@(posedge clk) en |-> !wrap);";
+    assert_eq!(shape(&case.run(source, Some(RESET), 16)), Expected::Passed);
+    assert_eq!(
+        shape(&case.run(source, Some(RESET), 20)),
+        Expected::Violated(17)
+    );
+    // An assumption whose attempt fails in every trace in cycle 0 leaves
+    // none: `$past(en)` is unknown there.
+    let source = "assume property (@(posedge clk) 1'b1 |-> $past(en)); assert property (@(posedge clk) !wrap);";
+    assert!(matches!(
+        case.batch(source, Some(RESET), 4),
+        Report::ContradictoryAssumptions {
+            cycle: 0,
+            violated: 0,
+            ..
+        }
+    ));
+    // The consequent is first due in the unreachable cycle.
+    let source = "assume property (@(posedge clk) en ##1 !en); assume property (@(posedge clk) en); assert property (@(posedge clk) en |=> count == $past(count));";
+    assert!(matches!(
+        case.batch(source, Some(RESET), 4),
+        Report::ContradictoryAssumptions {
+            cycle: 1,
+            violated: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn assumptions_match_an_exhaustive_search() {
+    let case = Case::new(COUNTER);
+    let all = items(
+        "assume property (@(posedge clk) en);
+        assume property (@(posedge clk) !en);
+        assume property (@(posedge clk) en |=> !wrap);
+        assume property (@(posedge clk) en ##1 !en);
+        assume property (@(posedge clk) ##1 !en ##1 !en);
+        assume property (@(posedge clk) $rose(en) |-> count == 4'd0);
+        assert property (@(posedge clk) en |-> !wrap);
+        assert property (@(posedge clk) !wrap);
+        assert property (@(posedge clk) en |=> count == $past(count));
+        assert property (@(posedge clk) count == 4'd15 |=> count == 4'd0);
+        assert property (@(posedge clk) wrap & count == 4'd14 |-> 1'b0);
+        assert property (@(posedge clk) en & count == 4'd15 |-> 1'b0);
+        assert property (@(posedge clk) 1'b0);",
+    );
+    let judged = case.judge(&all, Some(RESET), 5);
+    for assumes in [&[0][..], &[1], &[2], &[3], &[4], &[5], &[0, 1], &[2, 4]] {
+        let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
+        chosen.extend_from_slice(&all[6..]);
+        let verdicts: Vec<_> = (6..all.len())
+            .map(|index| expected(&judged, index, assumes, 4))
+            .collect();
+        for depth in 0..=4 {
+            let options = Options {
+                depth,
+                reset: Some(RESET),
+                limits: limits(),
+                ..Options::default()
+            };
+            let report = check(&case.netlist(), &chosen, &options);
+            let results = match report {
+                Report::Checked { results, .. }
+                | Report::ContradictoryAssumptions { results, .. } => results,
+                Report::Unknown { .. } => panic!("{report:?}"),
+            };
+            assert_eq!(results.len(), verdicts.len());
+            for (index, (result, expected)) in results.iter().zip(&verdicts).enumerate() {
+                if let Assertion::Violated { property, .. } = result {
+                    assert_eq!(*property, assumes.len() + index, "{result:?}");
+                    case.replay(result, &chosen, &options);
+                }
+                assert_eq!(
+                    shape(result),
+                    expected[depth],
+                    "assumes {assumes:?}, item {index} at {depth}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn assertions_have_independent_results_in_item_order() {
+    let case = Case::new(PAIR);
+    let source = "late: assert property (@(posedge clk) ##1 1'b0);
+        assume property (@(posedge clk) !keep);
+        now: assert property (@(posedge clk) en |-> 1'b0);
+        assert property (@(posedge clk) 1'b1);
+        also: assert property (@(posedge clk) count == 2'b01 |-> 1'b0);";
+    let Report::Checked {
+        total: 4,
+        violated: 3,
+        unknown: 0,
+        truncated: false,
+        results,
+    } = case.batch(source, None, 1)
+    else {
+        panic!("expected four results");
+    };
+    assert!(
+        matches!(&results[0], Assertion::Violated { property: 0, cycle: 1, start: 0, label: Some(label), .. } if label == "late")
+    );
+    assert!(
+        matches!(&results[1], Assertion::Violated { property: 2, cycle: 0, start: 0, label: Some(label), .. } if label == "now")
+    );
+    assert_eq!(
+        results[2],
+        Assertion::BoundedPass {
+            property: 3,
+            label: None,
+            depth: 1,
+            antecedent: Antecedent::None
+        }
+    );
+    assert!(matches!(
+        results[3],
+        Assertion::Violated {
+            property: 4,
+            cycle: 0,
+            start: 0,
+            ..
+        }
+    ));
+    let result = case.run("assume property (@(posedge clk) !en); assert property (@(posedge clk) count == 2'b11 |-> 1'b0);", None, 2);
+    assert!(matches!(
+        result,
+        Assertion::Violated {
+            property: 1,
+            cycle: 0,
+            label: None,
+            start: 0,
+            ..
+        }
+    ));
+
+    let source = "assume property (@(posedge clk) !en);
+        assert property (@(posedge clk) en |-> 1'b1);
+        assert property (@(posedge clk) count == 2'b11 ##1 count == 2'b11 |-> 1'b1);
+        assert property (@(posedge clk) ##1 count == $past(count));
+        assert property (@(posedge clk) count == 2'b11 ##2 count == 2'b11 |-> 1'b1);";
+    for (depth, last) in [(1, Antecedent::NeverMatches), (2, Antecedent::Matches)] {
+        let Report::Checked { results, .. } = case.batch(source, None, depth) else {
+            panic!("expected results");
+        };
+        let expected = [
+            Antecedent::NeverMatches,
+            Antecedent::Matches,
+            Antecedent::None,
+            last,
+        ];
+        for (index, antecedent) in expected.into_iter().enumerate() {
+            assert_eq!(
+                results[index],
+                Assertion::BoundedPass {
+                    property: index + 1,
+                    label: None,
+                    depth,
+                    antecedent
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_combinational_property_supplies_its_clock() {
+    let case = Case::new(
+        "module m (input a, input b, input clk, output y);
+            an2 u (.A1(a), .A2(b), .Z(y));
+        endmodule",
+    );
+    // The cycles are ticks of the clock the single property names.
+    assert_eq!(
+        case.run("assert property (@(posedge clk) a && b |-> y);", None, 3),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 3,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(negedge anywhere) a && b |-> y);",
+            None,
+            3
+        ),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 3,
+            antecedent: Antecedent::Matches,
+        }
+    );
+    // The shared netlist uses the proposed sampling clock as data.
+    let report = case.batch("assert property (@(posedge a) a |=> y);", None, 3);
+    let Report::Unknown { diagnostics, .. } = report else {
+        panic!("{report:?}")
+    };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::ClockAsData
+                && diagnostic.name == "y")
+    );
+    let report = case.run("assert property (@(posedge clk) $rose(a) |-> y);", None, 3);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // The witness carries both data inputs in each cycle.
+    let Assertion::Violated { cycles, .. } =
+        case.run("assert property (@(posedge clk) a |=> y);", None, 1)
+    else {
+        panic!("no witness")
+    };
+    assert_eq!(cycles.len(), 2);
+    for inputs in &cycles {
+        assert_eq!(
+            inputs.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+}
+
+#[test]
+fn combinational_items_share_one_sampling_clock_and_edge() {
+    let case = Case::new("module m (input d, output q); assign q = d; endmodule");
+    for clock in ["negedge clk", "posedge other"] {
+        let source = format!(
+            "assume property (@(posedge clk) d);
+            assert property (@({clock}) d);"
+        );
+        let Assertion::Unknown { diagnostics, .. } = case.run(&source, None, 1) else {
+            panic!("mixed sampling clocks: {clock}");
+        };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+    }
+    let source = "assume property (@(negedge clk) d);
+        assert property (@(negedge clk) q);";
+    assert_eq!(shape(&case.run(source, None, 1)), Expected::Passed);
+}
+
+#[test]
+fn replay_and_enumeration_sample_a_declared_clock_at_both_edges() {
+    let case = Case::new(
+        "module m (input clk, input d, output q);
+            wire cancel;
+            xor (cancel, clk, clk);
+            xor (q, d, cancel);
+        endmodule",
+    );
+    for edge in ["posedge", "negedge"] {
+        let source = format!("assert property (@({edge} clk) q);");
+        // The clock cancels in the selected output. The concrete simulator
+        // still needs its value to compute q from either assignment of d.
+        assert_eq!(shape(&case.run(&source, None, 0)), Expected::Violated(0));
+        // Probe the clock itself in the simulator to distinguish the
+        // pre-edge level from the post-edge level.
+        let probes = items(&format!("{source} assert property (@({edge} clk) clk);"));
+        let judged = case.judge(&probes, None, 1);
+        assert_eq!(judged.len(), 2);
+        assert!(judged[0].fails[0][0]);
+        assert!(!judged[1].fails[0][0]);
+        assert!(judged
+            .iter()
+            .all(|trace| trace.fails[1][0] == (edge == "posedge")));
+    }
+}
+
+#[test]
+fn exhaustive_search_enumerates_data_inputs_even_when_one_is_named_clk() {
+    let case = Case::new("module m (input clk, input sample, output q); assign q = clk; endmodule");
+    for (clock, traces) in [("sample", 2), ("external", 4)] {
+        let source = format!("assert property (@(negedge {clock}) q);");
+        let judged = case.judge(&items(&source), None, 1);
+        assert_eq!(judged.len(), traces, "{clock}");
+        let failing = judged.iter().filter(|trace| trace.fails[0][0]).count();
+        assert_eq!(failing, traces / 2, "{clock}");
+        assert_eq!(expected(&judged, 0, &[], 0), [Expected::Violated(0)]);
+        assert_eq!(shape(&case.run(&source, None, 0)), Expected::Violated(0));
+    }
+}
+
+#[test]
+fn watched_nets_and_controls_read_settled_registers_in_either_declaration_order() {
+    let aux = "dfqr a (.D(d), .CP(clk), .CDN(aux_cdn), .Q(aux));";
+    let sampled = "dfqr b (.D(d), .CP(clk), .CDN(rst_n), .Q(q));";
+    for (first, second) in [(aux, sampled), (sampled, aux)] {
+        // Lowering the constant aux_cdn visits q. A third register reads
+        // the same net as a real asynchronous control.
+        let case = Case::new(&format!(
+            "module m (input clk, input rst_n, input d, output q, output aux, output follow);
+                wire aux_cdn;
+                or (aux_cdn, q, 1'b1);
+                {first}
+                {second}
+                dfqr c (.D(d), .CP(clk), .CDN(q), .Q(follow));
+            endmodule"
+        ));
+        for (body, expected) in [
+            ("(d && rst_n) |=> q", Expected::Violated(1)),
+            ("!rst_n |-> !q", Expected::Passed),
+            ("!rst_n |-> !follow", Expected::Passed),
+        ] {
+            let source = format!("assert property (@(posedge clk) {body});");
+            // run also replays every violation on the independent simulator.
+            assert_eq!(
+                shape(&case.run(&source, None, 2)),
+                expected,
+                "{body}, {first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_latch_in_a_flip_flop_control_is_a_shared_diagnostic() {
+    let flop = "dfqr b (.D(d), .CP(clk), .CDN(latch_q), .Q(q));";
+    let latch = "latq l (.D(d), .E(en), .Q(latch_q));";
+    let cells = Library::parse(CELLS).unwrap();
+    for (first, second) in [(flop, latch), (latch, flop)] {
+        let design = Design::parse(&format!(
+            "module m (input clk, input en, input d, output q);
+                wire latch_q;
+                {first}
+                {second}
+            endmodule"
+        ))
+        .unwrap();
+        let netlist = Netlist {
+            design: &design,
+            library: &cells,
+            top: None,
+        };
+        let report = check(&netlist, &one("q"), &Options::default());
+        assert!(
+            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics }
+            if diagnostics[0].kind == DiagnosticKind::Latch
+                && diagnostics[0].name == "l"
+                && diagnostics[0].side.is_none()),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn a_flip_flop_sampling_clock_must_be_a_one_bit_input() {
+    for (port, connection) in [
+        ("[1:0] clk", "clk[1]"),
+        ("[1:1] clk", "clk[1]"),
+        ("clk", "clk"),
+    ] {
+        let case = Case::new(&format!(
+            "module m (input {port}, input d, output q);
+                dfq r (.D(d), .CP({connection}), .Q(q));
+            endmodule"
+        ));
+        let report = case.batch("assert property (@(posedge clk) d |=> q);", None, 1);
+        if port == "[1:0] clk" {
+            assert!(matches!(
+                report,
+                Report::Unknown { diagnostics, .. }
+                    if diagnostics.len() == 1
+                        && diagnostics[0].kind == DiagnosticKind::PropertyClock
+                        && diagnostics[0].name == "clk"
+            ));
+        } else {
+            assert_eq!(shape(&single(report)), Expected::Passed);
+        }
+    }
+}
+
+#[test]
+fn combinational_sampling_requires_an_external_clock_or_a_one_bit_input() {
+    let case = Case::new(
+        "module m (input clk, input [1:0] d, output q);
+            wire stuck, gated;
+            assign stuck = 1'b0;
+            assign gated = clk & d[0];
+            assign q = d[1];
+        endmodule",
+    );
+    for name in ["stuck", "gated", "q", "d"] {
+        let source = format!("assert property (@(posedge {name}) ##1 1'b0);");
+        let Report::Unknown { diagnostics, .. } = case.batch(&source, None, 1) else {
+            panic!("expected a clock diagnostic for {name}");
+        };
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::PropertyClock && diagnostic.name == name
+        }));
+    }
+    for name in ["external", "clk"] {
+        let source = format!("assert property (@(negedge {name}) ##1 1'b0);");
+        assert_eq!(shape(&case.run(&source, None, 1)), Expected::Violated(1));
+    }
+    let reset = Reset {
+        input: "clk",
+        ..RESET
+    };
+    let report = case.batch("assert property (@(posedge clk) q);", Some(reset), 1);
+    assert!(
+        matches!(report, Report::Unknown { diagnostics, .. } if diagnostics.iter().any(
+            |diagnostic| diagnostic.kind == DiagnosticKind::ResetPort && diagnostic.name == "clk"
+        ))
+    );
+}
+
+#[test]
+fn replay_preserves_bus_bounds_that_cross_zero() {
+    for range in ["[1:-1]", "[-1:1]"] {
+        let case = Case::new(&format!(
+            "module m (input {range} d, output q); assign q = d[0]; endmodule"
+        ));
+        // Replay evaluates the whole bus in the assumption and the selected bit
+        // in the assertion on the same witness.
+        let source = "assume property (@(posedge clk) d == 3'b010);
+            assert property (@(posedge clk) d[0] == 1'b0);";
+        let Assertion::Violated {
+            cycle,
+            start,
+            cycles,
+            ..
+        } = case.run(source, None, 0)
+        else {
+            panic!("expected a violation for d{range}");
+        };
+        assert_eq!((cycle, start), (0, 0));
+        assert_eq!(cycles[0]["d"], "3'b010");
+    }
+}
+
+#[test]
+fn replay_only_requires_selected_bits_of_a_bus_to_settle() {
+    for other_bit in ["assign tap[1] = clk;", ""] {
+        let case = Case::new(&format!(
+            "module m (input clk, input d, output q);
+                wire [3:0] tap;
+                assign q = d;
+                assign tap[0] = d;
+                {other_bit}
+                assign tap[3] = d;
+                assign tap[2] = 1'b0;
+            endmodule"
+        ));
+        for (source, data) in [
+            ("assert property (@(posedge clk) tap[0]);", "1'b0"),
+            (
+                "assume property (@(posedge clk) tap[3:2] == 2'b10);
+                 assert property (@(posedge clk) !tap[0]);",
+                "1'b1",
+            ),
+        ] {
+            let Assertion::Violated {
+                cycle,
+                start,
+                cycles,
+                ..
+            } = case.run(source, None, 0)
+            else {
+                panic!("expected a violation for {source}");
+            };
+            assert_eq!((cycle, start), (0, 0));
+            assert_eq!(cycles[0]["d"], data);
+        }
+    }
+}
+
+#[test]
+fn later_assumptions_can_rule_out_earlier_matches_but_preserve_prefix_failures() {
+    let case = Case::new(PIPE);
+    let source = "assume property (@(posedge clk) ##1 (!d && !$past(d)));
+        assert property (@(posedge clk) d |-> 1'b1);
+        assert property (@(posedge clk) d |-> 1'b0);";
+    for (depth, expected) in [(0, Antecedent::Matches), (1, Antecedent::NeverMatches)] {
+        let Report::Checked { results, .. } = case.batch(source, None, depth) else {
+            panic!("expected results");
+        };
+        assert!(
+            matches!(results[0], Assertion::BoundedPass { antecedent, .. } if antecedent == expected)
+        );
+        assert!(matches!(
+            results[1],
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
+    let case = Case::new(PIPE);
+    let source = "assume property (@(posedge clk) ##1 1'b0);
+        due: assert property (@(posedge clk) ##1 1'b0);
+        now: assert property (@(posedge clk) 1'b0);
+        other: assert property (@(posedge clk) q);
+        unbound: assert property (@(posedge clk) absent);";
+    let Report::Checked {
+        results: prefix, ..
+    } = case.batch(source, None, 0)
+    else {
+        panic!("cycle zero is reachable");
+    };
+    for depth in [1, 3] {
+        let report = case.batch(source, None, depth);
+        let Report::ContradictoryAssumptions {
+            cycle: 1,
+            total: 4,
+            violated: 2,
+            unknown: 1,
+            truncated: false,
+            results,
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            results[0],
+            Assertion::ContradictoryAssumptions {
+                property: 1,
+                label: Some("due".into()),
+                cycle: 1,
+            }
+        );
+        assert_eq!(results[1..], prefix[1..]);
+        assert!(matches!(results[3], Assertion::Unknown { property: 4, .. }));
+    }
+    for max_results in 0..=4 {
+        let options = Options {
+            depth: 2,
+            max_results,
+            limits: Limits {
+                cycles: 0,
+                registers: 0,
+                ..limits()
+            },
+            ..Options::default()
+        };
+        let report = check(&case.netlist(), &items(source), &options);
+        let Report::ContradictoryAssumptions {
+            cycle: 1,
+            total: 4,
+            violated: 2,
+            unknown: 1,
+            truncated,
+            results,
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(results.len(), max_results);
+        assert_eq!(truncated, max_results < 4);
+        for (index, result) in results.iter().enumerate().take(3).skip(1) {
+            assert!(matches!(result, Assertion::Violated {
+                property, cycle: 0, start: 0, initial_truncated: true, truncated: true, initial, cycles, ..
+            } if *property == index + 1 && initial.is_empty() && cycles.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() {
+    let case = Case::new(PIPE);
+    let mut items = items(&"assert property (@(posedge clk) 1'b1);".repeat(40));
+    items.extend(one("##1 1'b0"));
+    items.extend(one("absent"));
+    for max_results in [0, 1, 41, 42] {
+        let options = Options {
+            depth: 1,
+            max_results,
+            limits: Limits {
+                cycles: 0,
+                registers: 0,
+                diagnostics: 0,
+            },
+            ..Options::default()
+        };
+        let Report::Checked {
+            total,
+            violated,
+            unknown,
+            truncated,
+            results,
+        } = check(&case.netlist(), &items, &options)
+        else {
+            panic!("expected results");
+        };
+        assert_eq!(
+            (total, violated, unknown, truncated),
+            (42, 1, 1, max_results < 42)
+        );
+        assert_eq!(results.len(), max_results);
+        if !results.is_empty() {
+            assert!(matches!(
+                results[0],
+                Assertion::BoundedPass { property: 0, .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn nested_sampled_values_at_the_expression_limit_match_the_evaluator() {
+    let case = Case::new(PIPE);
+    let depth = formal_lec::sva::MAX_DEPTH - 1;
+    for op in ["$rose(", "$fell(", "$past("] {
+        let body = format!("{}d{}", op.repeat(depth), ")".repeat(depth));
+        against_exhaustive(&case, None, &[&body], 2);
+    }
+}
+
+#[test]
+fn invalid_assertion_bindings_have_typed_diagnostics() {
+    let case = Case::new(COUNTER);
+    for (clock, body, kind, detail) in [
+        (
+            "negedge clk",
+            "en",
+            DiagnosticKind::PropertyClock,
+            "negedge",
+        ),
+        (
+            "posedge other",
+            "en",
+            DiagnosticKind::PropertyClock,
+            "other",
+        ),
+        (
+            "posedge rst_n",
+            "en",
+            DiagnosticKind::PropertyClock,
+            "rst_n",
+        ),
+        (
+            "posedge clk",
+            "nope",
+            DiagnosticKind::Property,
+            "is not a net",
+        ),
+        (
+            "posedge clk",
+            "count[4]",
+            DiagnosticKind::Property,
+            "outside [3:0]",
+        ),
+        (
+            "posedge clk",
+            "count == 3'b000",
+            DiagnosticKind::Property,
+            "4 and 3 bits",
+        ),
+        (
+            "posedge clk",
+            "en[0]",
+            DiagnosticKind::Property,
+            "is a scalar",
+        ),
+        (
+            "posedge clk",
+            "count[1:2]",
+            DiagnosticKind::Property,
+            "against [3:0]",
+        ),
+        (
+            "posedge clk",
+            "$rose(clk)",
+            DiagnosticKind::ClockAsData,
+            "reads the clock",
+        ),
+    ] {
+        let source = format!("assert property (@({clock}) {body});");
+        let Assertion::Unknown {
+            diagnostics,
+            total: 1,
+            truncated: false,
+            ..
+        } = case.run(&source, Some(RESET), 4)
+        else {
+            panic!("expected one diagnostic for {source}");
+        };
+        assert_eq!(diagnostics.len(), 1, "{source}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.kind, kind, "{source}");
+        assert_eq!(diagnostic.side, None, "{source}");
+        assert!(diagnostic.detail.contains(detail), "{diagnostic:?}");
+    }
+}
+
+#[test]
+fn invalid_assertions_keep_their_place_alongside_valid_results() {
+    let case = Case::new(&PIPE.replace(
+        "endmodule",
+        "wire floating; wire tap; assign tap = floating; endmodule",
+    ));
+    let source = "missing: assert property (@(posedge clk) absent && missing_net);
+        assume property (@(posedge clk) d);
+        assert property (@(posedge clk) tap);
+        fails: assert property (@(posedge clk) !d);
+        assert property (@(posedge clk) floating);
+        assert property (@(posedge clk) d);";
+    let Report::Checked {
+        total,
+        violated,
+        unknown,
+        truncated,
+        results,
+    } = case.batch(source, None, 0)
+    else {
+        panic!("expected results");
+    };
+    assert_eq!((total, violated, unknown, truncated), (5, 1, 3, false));
+    assert_eq!(results.len(), 5);
+    let Assertion::Unknown {
+        property: 0,
+        label: Some(label),
+        total: 2,
+        truncated: false,
+        diagnostics,
+    } = &results[0]
+    else {
+        panic!("expected a diagnostic result: {:?}", results[0]);
+    };
+    assert_eq!(label, "missing");
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics[0].detail.contains("absent"));
+    assert!(diagnostics[1].detail.contains("missing_net"));
+    for (result, item) in [(&results[1], 2), (&results[3], 4)] {
+        assert!(
+            matches!(result, Assertion::Unknown { property, diagnostics, .. }
+                if *property == item && diagnostics.iter().any(|diagnostic|
+                    diagnostic.kind == DiagnosticKind::UndrivenNet
+                        && diagnostic.name == "floating"
+                        && diagnostic.side.is_none())),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        &results[2],
+        Assertion::Violated { cycle: 0, property: 3, label: Some(label), start: 0, cycles, .. }
+            if label == "fails" && cycles[0]["d"] == "1'b1"
+    ));
+    assert!(matches!(
+        results[4],
+        Assertion::BoundedPass { property: 5, .. }
+    ));
+
+    let report = check(
+        &case.netlist(),
+        &items(source),
+        &Options {
+            max_results: 1,
+            limits: Limits {
+                diagnostics: 1,
+                ..Limits::default()
+            },
+            ..Options::default()
+        },
+    );
+    assert!(matches!(
+        report,
+        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results }
+            if matches!(results.as_slice(),
+                [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
+                    if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
+    ));
+}
+
+#[test]
+fn an_invalid_assumption_withholds_all_assertion_results() {
+    let case = Case::new(PIPE);
+    let source = "assert property (@(posedge clk) 1'b0);
+        broken: assume property (@(posedge clk) absent && missing_net);";
+    let report = check(
+        &case.netlist(),
+        &items(source),
+        &Options {
+            limits: Limits {
+                diagnostics: 1,
+                ..Limits::default()
+            },
+            ..Options::default()
+        },
+    );
+    assert!(matches!(
+        report,
+        Report::Unknown { total: 2, truncated: true, diagnostics }
+            if diagnostics.len() == 1
+                && diagnostics[0].kind == DiagnosticKind::Property
+                && diagnostics[0].name == "broken"
+                && diagnostics[0].detail.contains("absent")
+    ));
+}
+
+#[test]
+fn zero_reset_cycles_leave_the_initial_register_free_in_the_oracle_and_witness() {
+    let case = Case::new(PIPE);
+    let reset = Some(Reset { cycles: 0, ..RESET });
+    against_exhaustive(&case, reset, &["!r0"], 0);
+    let report = case.run("assert property (@(posedge clk) !r0);", reset, 0);
+    assert!(matches!(
+        report,
+        Assertion::Violated { cycle: 0, start: 0, initial, cycles, .. }
+            if initial["first"] == "1'b1" && cycles[0]["rst_n"] == "1'b1"
+    ));
+    assert_eq!(
+        shape(&case.run("assert property (@(posedge clk) !r0);", Some(RESET), 0)),
+        Expected::Passed
+    );
+}
+
+#[test]
+fn the_report_is_bounded() {
+    let case = Case::new(COUNTER);
+    let items = one("en |-> !wrap");
+    let report = single(check(
+        &case.netlist(),
+        &items,
+        &Options {
+            max_results: 100,
+            depth: 16,
+            reset: Some(RESET),
+            limits: Limits {
+                cycles: 3,
+                ..Limits::default()
+            },
+        },
+    ));
+    let Assertion::Violated {
+        cycle,
+        cycles,
+        truncated,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(*cycle, 16);
+    assert_eq!(cycles.len(), 3);
+    assert!(*truncated);
+    // The listed cycles are the first of the witness: they hold the reset.
+    assert_eq!(cycles[0]["rst_n"], "1'b0");
+    assert_eq!(cycles[1]["en"], "1'b1");
+    let case = Case::new(PIPE);
+    let items = one("1'b1 |-> q == 1'b0");
+    let report = single(check(
+        &case.netlist(),
+        &items,
+        &Options {
+            max_results: 100,
+            depth: 4,
+            reset: Some(RESET),
+            limits: Limits {
+                registers: 0,
+                ..Limits::default()
+            },
+        },
+    ));
+    assert!(
+        matches!(report, Assertion::Violated { initial_truncated: true, ref initial, .. } if initial.is_empty()),
+        "{report:?}"
+    );
+    // The default limits cut a witness of 17 cycles at 16.
+    let case = Case::new(COUNTER);
+    let items = one("en |-> !wrap");
+    let report = single(check(
+        &case.netlist(),
+        &items,
+        &Options {
+            max_results: 100,
+            depth: 20,
+            reset: Some(RESET),
+            limits: Limits::default(),
+        },
+    ));
+    assert!(
+        matches!(report, Assertion::Violated { truncated: true, initial_truncated: false, ref cycles, .. } if cycles.len() == 16),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn the_json_is_deterministic_and_round_trips() {
+    let case = Case::new(COUNTER);
+    for (source, depth) in [
+        ("assert property (@(posedge clk) en |-> !wrap);", 20),
+        ("assert property (@(posedge clk) en |-> !wrap);", 15),
+        ("assert property (@(posedge clk) en |-> !wrap); assert property (@(posedge clk) wrap & count == 4'd14 |-> 1'b0);", 15),
+        ("assert property (@(posedge clk) nope);", 15),
+        ("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);", 15),
+        ("assume property (@(posedge clk) ##1 1'b0); assert property (@(posedge clk) 1'b0); assert property (@(posedge clk) !wrap);", 1),
+    ] {
+        let items = items(source);
+        let options = Options {
+            max_results: 100,
+            depth,
+            reset: Some(RESET),
+            limits: limits(),
+        };
+        let report = check(&case.netlist(), &items, &options);
+        let again = check(&case.netlist(), &items, &options);
+        assert_eq!(report.to_json(), again.to_json(), "{source}");
+        let parsed: Report = serde_json::from_str(&report.to_json()).expect("the JSON reads back");
+        assert_eq!(parsed, report, "{source}");
+    }
+    let asserted = one("en |-> !wrap");
+    let options = Options {
+        max_results: 100,
+        depth: 1,
+        reset: Some(RESET),
+        limits: limits(),
+    };
+    assert_eq!(
+        check(&case.netlist(), &asserted, &options).to_json(),
+        r#"{"verdict":"checked","total":1,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"matches"}]}"#
+    );
+    let assumed =
+        items("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);");
+    assert_eq!(
+        check(&case.netlist(), &assumed, &options).to_json(),
+        r#"{"verdict":"contradictory_assumptions","cycle":0,"total":0,"violated":0,"unknown":0,"truncated":false,"results":[]}"#
+    );
+    let items = items("assert property (@(posedge clk) count == 4'd15 |-> 1'b0); assert property (@(posedge clk) !wrap);");
+    assert_eq!(
+        check(&case.netlist(), &items, &options).to_json(),
+        r#"{"verdict":"checked","total":2,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"never_matches"},{"verdict":"bounded_pass","property":1,"label":null,"depth":1,"antecedent":"none"}]}"#
+    );
+    let items = one("en |-> !wrap");
+    let options = Options {
+        max_results: 100,
+        depth: 16,
+        reset: Some(RESET),
+        limits: limits(),
+    };
+    let json = check(&case.netlist(), &items, &options).to_json();
+    assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
+}
+
+#[test]
+fn the_default_options_check_cycle_zero_without_a_reset() {
+    let case = Case::new(PAIR);
+    let asserted = one("count == 2'b00 |-> 1'b0");
+    let report = single(check(&case.netlist(), &asserted, &Options::default()));
+    assert_eq!(
+        report,
+        case.run(
+            "assert property (@(posedge clk) count == 2'b00 |-> 1'b0);",
+            None,
+            0
+        )
+    );
+    assert_eq!(Options::default().max_results, 100);
+    // An empty list has nothing to fail and no antecedent to match.
+    let report = check(&case.netlist(), &[], &Options::default());
+    assert_eq!(
+        report,
+        Report::Checked {
+            total: 0,
+            violated: 0,
+            unknown: 0,
+            truncated: false,
+            results: vec![]
+        }
+    );
+    let assumed =
+        items("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);");
+    assert_eq!(
+        check(&case.netlist(), &assumed, &Options::default()),
+        Report::ContradictoryAssumptions {
+            cycle: 0,
+            total: 0,
+            violated: 0,
+            unknown: 0,
+            truncated: false,
+            results: vec![]
+        }
+    );
+}
+
+#[test]
+fn a_witness_names_its_cycles_and_the_free_registers() {
+    // The count of 3 is first reached in cycle 4, and is 5 two cycles later
+    // only when `en` stayed high: the attempt that starts in 4 fails in 6.
+    let case = Case::new(COUNTER);
+    let asserted = one("count == 4'd3 |-> ##2 count == 4'd5");
+    let options = Options {
+        max_results: 100,
+        depth: 10,
+        reset: Some(RESET),
+        limits: limits(),
+    };
+    let Assertion::Violated {
+        cycle,
+        start,
+        initial,
+        cycles,
+        truncated,
+        initial_truncated,
+        ..
+    } = single(check(&case.netlist(), &asserted, &options))
+    else {
+        panic!("no violation")
+    };
+    assert_eq!((cycle, start), (6, 4));
+    assert!(!truncated && !initial_truncated);
+    assert!(
+        initial.is_empty(),
+        "every register of the counter is set by the reset"
+    );
+    assert_eq!(cycles.len(), 7);
+    assert_eq!(cycles[0]["rst_n"], "1'b0");
+    // On the simulator, the count is 3 in cycle 4 and not 5 in cycle 6.
+    let mut simulator = case.simulator().started(&initial, Some(("rst_n", false)));
+    let mut counts = Vec::new();
+    for inputs in &cycles {
+        let count: u8 = (0..4).fold(0, |count, bit| {
+            count | u8::from(simulator.net(inputs, "count", Some(bit))) << bit
+        });
+        counts.push(count);
+        simulator.step(inputs);
+    }
+    assert_eq!(counts[4], 3);
+    assert_ne!(counts[6], 5);
+}
