@@ -28,6 +28,7 @@ pub mod sat;
 pub mod seq;
 pub mod sva;
 pub mod tseitin;
+pub mod vcd;
 
 #[cfg(test)]
 pub(crate) mod test_circuits;
