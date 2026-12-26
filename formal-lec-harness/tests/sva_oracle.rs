@@ -18,7 +18,7 @@
 //! Without Yosys the test skips, with a message.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use formal_lec::frontend::liberty::Library;
@@ -28,6 +28,9 @@ use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Options, Report};
 use formal_lec::sva::parse;
 use formal_lec_harness::oracle::{Discovery, YosysOracle};
+
+mod support;
+use support::StubDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
 const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v");
@@ -319,18 +322,9 @@ fn checker(case: &Case) -> Assertion {
     results.pop().unwrap()
 }
 
-/// A private directory for the runs of the oracle, removed when dropped.
-struct RunDir(PathBuf);
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Whether an attempt of the property can fail within `steps` cycles, as
 /// the observer says it.
-fn violable(program: &Path, dir: &RunDir, case: &Case, steps: usize) -> bool {
+fn violable(program: &Path, dir: &Path, case: &Case, steps: usize) -> bool {
     // No cycle, no failure.
     if steps == 0 {
         return false;
@@ -349,13 +343,13 @@ fn violable(program: &Path, dir: &RunDir, case: &Case, steps: usize) -> bool {
         script.push_str(" -set-at 1 rst_n 0");
     }
     script.push_str(" -prove fail 0 observer\n");
-    fs::write(dir.0.join("cells.lib"), CELLS).expect("run file");
-    fs::write(dir.0.join("net.v"), &case.netlist).expect("run file");
-    fs::write(dir.0.join("observer.v"), case.observer).expect("run file");
-    fs::write(dir.0.join("run.ys"), &script).expect("run file");
+    fs::write(dir.join("cells.lib"), CELLS).expect("run file");
+    fs::write(dir.join("net.v"), &case.netlist).expect("run file");
+    fs::write(dir.join("observer.v"), case.observer).expect("run file");
+    fs::write(dir.join("run.ys"), &script).expect("run file");
     let output = Command::new(program)
         .args(["-s", "run.ys"])
-        .current_dir(&dir.0)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .expect("yosys runs");
@@ -363,6 +357,11 @@ fn violable(program: &Path, dir: &RunDir, case: &Case, steps: usize) -> bool {
         "{script}{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "Yosys exited with {}\n{log}",
+        output.status
     );
     if log.contains("SAT proof finished - model found: FAIL!") {
         true
@@ -382,20 +381,19 @@ fn with_yosys_present_property_verdicts_agree_with_hand_written_observers() {
             return;
         }
     };
-    let dir =
-        RunDir(std::env::temp_dir().join(format!("formal-lec-harness-sva-{}", std::process::id())));
-    fs::create_dir_all(&dir.0).expect("run directory");
+    let dir = StubDir::new("observers");
     for (number, case) in cases().iter().enumerate() {
         let report = checker(case);
         let context = format!("case {number}, `{}`: {report:?}", case.property);
         match report {
             Assertion::BoundedPass { depth, .. } => {
-                assert!(!violable(&program, &dir, case, depth + 1), "{context}");
+                assert!(!violable(&program, dir.dir(), case, depth + 1), "{context}");
             }
             Assertion::Violated { cycle, .. } => {
-                assert!(!violable(&program, &dir, case, cycle), "{context}");
-                assert!(violable(&program, &dir, case, cycle + 1), "{context}");
+                assert!(!violable(&program, dir.dir(), case, cycle), "{context}");
+                assert!(violable(&program, dir.dir(), case, cycle + 1), "{context}");
             }
+            Assertion::ContradictoryAssumptions { .. } => panic!("{context}"),
         }
     }
 }
@@ -444,11 +442,7 @@ fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
             return;
         }
     };
-    let dir = RunDir(std::env::temp_dir().join(format!(
-        "formal-lec-harness-sva-naive-{}",
-        std::process::id()
-    )));
-    fs::create_dir_all(&dir.0).expect("run directory");
+    let dir = StubDir::new("naive");
     let Case {
         netlist,
         property,
@@ -487,6 +481,24 @@ endmodule",
         ),
         "{report:?}"
     );
-    assert!(!violable(&program, &dir, &naive, 2));
-    assert!(violable(&program, &dir, &naive, 3));
+    assert!(!violable(&program, dir.dir(), &naive, 2));
+    assert!(violable(&program, dir.dir(), &naive, 3));
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "late error after SAT result")]
+fn a_failed_yosys_exit_rejects_the_result_and_reports_the_log() {
+    let dir = StubDir::new("failed-yosys");
+    let program = dir.shell("yosys", "echo 'SAT proof finished - no model found: SUCCESS!'\necho 'late error after SAT result' >&2\nexit 1");
+    violable(&program, dir.dir(), &cases()[0], 1);
+}
+
+#[test]
+fn an_existing_oracle_directory_keeps_its_contents() {
+    let dir = StubDir::new("collision");
+    let marker = dir.dir().join("existing-file");
+    fs::write(&marker, "keep").unwrap();
+    assert!(std::panic::catch_unwind(|| StubDir::new("collision")).is_err());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
 }

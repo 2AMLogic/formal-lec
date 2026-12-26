@@ -298,10 +298,10 @@ pub(crate) fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
 /// A matched port: its net on the reference side and on the side under test.
 type Port<'a> = (&'a Net, &'a Net);
 
-/// The clock of one side: the port every flip-flop is clocked by.
+/// The input clock of one side or the sampling clock of a combinational netlist.
 struct Clock {
     name: String,
-    /// Whether the flip-flops are clocked on the falling edge.
+    /// Whether the active edge is falling.
     falling: bool,
 }
 

@@ -31,7 +31,7 @@ pub struct Trace {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetValues {
-    range: Option<(u32, u32)>,
+    range: Option<(i64, i64)>,
     /// One value per tick, its bits from the left range bound to the right.
     values: Vec<Vec<bool>>,
 }
@@ -78,17 +78,31 @@ impl Trace {
         range: (u32, u32),
         values: Vec<Vec<bool>>,
     ) -> Result<(), TraceError> {
-        self.add(name, Some(range), values)
+        self.add(name, Some((range.0.into(), range.1.into())), values)
+    }
+
+    /// Adds a bus using its signed Verilog range. Each value runs from the
+    /// left bound to the right in declaration order.
+    pub fn add_bus_with_signed_bounds(
+        &mut self,
+        name: &str,
+        range: (i32, i32),
+        values: Vec<Vec<bool>>,
+    ) -> Result<(), TraceError> {
+        self.add(name, Some((range.0.into(), range.1.into())), values)
     }
 
     fn add(
         &mut self,
         name: &str,
-        range: Option<(u32, u32)>,
+        range: Option<(i64, i64)>,
         values: Vec<Vec<bool>>,
     ) -> Result<(), TraceError> {
         let fail = |message: String| Err(TraceError { message });
-        let width = range.map_or(1, |(left, right)| u64::from(left.abs_diff(right)) + 1);
+        let width = range.map_or(1, |(left, right)| left.abs_diff(right) + 1);
+        let width = usize::try_from(width).map_err(|_| TraceError {
+            message: format!("the range of {name} is too wide"),
+        })?;
         if values.len() != self.ticks {
             return fail(format!(
                 "{name} has {} values for {} ticks",
@@ -96,7 +110,7 @@ impl Trace {
                 self.ticks
             ));
         }
-        if values.iter().any(|value| value.len() as u64 != width) {
+        if values.iter().any(|value| value.len() != width) {
             return fail(format!("a value of {name} does not have {width} bits"));
         }
         if self.nets.contains_key(name) {
@@ -274,7 +288,8 @@ fn net(line: usize, name: &str, select: Option<Select>, trace: &Trace) -> Result
                 Select::Bit(index) => (index, index),
                 Select::Part(high, low) => (high, low),
             };
-            let within = |i: u32| left.min(right) <= i && i <= left.max(right);
+            let (high, low) = (i64::from(high), i64::from(low));
+            let within = |i: i64| left.min(right) <= i && i <= left.max(right);
             if !within(high) || !within(low) {
                 return Err(bad(format!(
                     "a select of {name} is outside [{left}:{right}]"

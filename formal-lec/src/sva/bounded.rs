@@ -37,7 +37,8 @@
 //! An attempt starts at every cycle (16.14). At cycle `n`:
 //!
 //! - when no trace of `n + 1` cycles meets every `assume` property in all
-//!   its cycles, the report is [`Report::ContradictoryAssumptions`]. A trace
+//!   its cycles, the report is [`Report::ContradictoryAssumptions`]. It keeps
+//!   each violation found on a shorter prefix. A trace
 //!   meets an assumption in a cycle when none of its attempts fails there:
 //!   an attempt still pending removes no trace.
 //! - otherwise, each assertion gets its own result in [`Report::Checked`].
@@ -64,8 +65,10 @@
 //! the other edge or a name that is no input port is a
 //! [`DiagnosticKind::PropertyClock`] diagnostic. A netlist with no flip-flop
 //! has no clock of its own. On a combinational netlist, the first item
-//! defines the sampling clock and edge for all items. Its clock name need
-//! not be a port. Each cycle represents one tick of that clock.
+//! defines the sampling clock and edge for all items. A name absent from
+//! the module denotes an external clock. A declared sampling clock must
+//! be a one-bit primary input and follows the same clock-as-data and reset
+//! rules as a flip-flop clock. Each cycle represents one tick of that clock.
 //!
 //! A property that names a net the module lacks, selects outside a net or
 //! compares operands of different widths is a [`DiagnosticKind::Property`]
@@ -193,6 +196,15 @@ pub enum Report {
     ContradictoryAssumptions {
         /// The first cycle that no trace reaches under the assumptions.
         cycle: usize,
+        /// The total number of assertions.
+        total: usize,
+        /// The number of assertions violated before `cycle`, including omitted results.
+        violated: usize,
+        /// Whether the result limit omitted any assertions.
+        truncated: bool,
+        /// The first results in item order. Assertions without an earlier
+        /// violation report the contradiction.
+        results: Vec<Assertion>,
     },
     /// The properties could not be checked.
     Unknown {
@@ -209,6 +221,15 @@ pub enum Report {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Assertion {
+    /// No earlier attempt failed, and no trace reaches `cycle` under the assumptions.
+    ContradictoryAssumptions {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The first cycle the assumptions prevent reaching.
+        cycle: usize,
+    },
     /// No attempt fails through the depth.
     BoundedPass {
         /// The index in the input items.
@@ -237,7 +258,7 @@ pub enum Assertion {
         /// Whether `initial` leaves out some registers.
         initial_truncated: bool,
         /// The inputs of every cycle from the first to the one reported.
-        /// Each input is most significant bit first. The flip-flop clock
+        /// Each input is most significant bit first. The sampling clock
         /// port is omitted. The list is cut at [`Limits::cycles`].
         cycles: Vec<BTreeMap<String, String>>,
         /// Whether `cycles` leaves out some cycles.
@@ -268,15 +289,19 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     // The build stops at the first diagnostic it is given, so it is asked
     // about the netlist alone.
     let mut found = Vec::new();
-    let unrolling = Unrolling::build(netlist, options.reset, &watched.bits, &mut found);
+    let first_clock = items.first().map(sampling_clock);
+    let unrolling = Unrolling::build(
+        netlist,
+        options.reset,
+        &watched.bits,
+        first_clock,
+        &mut found,
+    );
     diagnostics.append(&mut found);
     let Some(mut unrolling) = unrolling else {
         return unknown(diagnostics, options.limits);
     };
-    if let Some(clock) = unrolling
-        .clock()
-        .or_else(|| items.first().map(sampling_clock))
-    {
+    if let Some(clock) = unrolling.clock().or(first_clock) {
         for item in items {
             check_clock(item, clock, &mut diagnostics);
         }
@@ -300,6 +325,7 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     let total = assertions.len();
     let mut results = vec![None; total.min(options.max_results)];
     let mut cache = BTreeMap::new();
+    let mut contradiction = None;
     for cycle in 0..=options.depth {
         let (aig, frames) = unrolling.advance();
         let mut compiler = Compiler {
@@ -329,7 +355,8 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             assertion.failures = compiler.failures(plan, cycle);
         }
         if !unrolling.assume(&assumed) {
-            return Report::ContradictoryAssumptions { cycle };
+            contradiction = Some(cycle);
+            break;
         }
         assertions.retain(|assertion| {
             let failures = &assertion.failures;
@@ -362,34 +389,53 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
 
     let violated = total - assertions.len();
     for assertion in assertions {
-        let property = assertion.property;
-        let antecedent = if plans[property].antecedent.is_none() {
-            Antecedent::None
-        } else if unrolling
-            .first_true(std::iter::once(assertion.matched))
-            .is_some()
-        {
-            Antecedent::Matches
-        } else {
-            Antecedent::NeverMatches
+        let Some(result) = results.get_mut(assertion.index) else {
+            continue;
         };
-        if let Some(result) = results.get_mut(assertion.index) {
-            *result = Some(Assertion::BoundedPass {
+        let property = assertion.property;
+        let label = items[property].label.clone();
+        *result = Some(match contradiction {
+            Some(cycle) => Assertion::ContradictoryAssumptions {
                 property,
-                label: items[property].label.clone(),
+                label,
+                cycle,
+            },
+            None => Assertion::BoundedPass {
+                property,
+                label,
                 depth: options.depth,
-                antecedent,
-            });
-        }
+                antecedent: if plans[property].antecedent.is_none() {
+                    Antecedent::None
+                } else if unrolling
+                    .first_true(std::iter::once(assertion.matched))
+                    .is_some()
+                {
+                    Antecedent::Matches
+                } else {
+                    Antecedent::NeverMatches
+                },
+            },
+        });
     }
-    Report::Checked {
-        total,
-        violated,
-        truncated: results.len() < total,
-        results: results
-            .into_iter()
-            .map(|result| result.expect("each assertion has a result"))
-            .collect(),
+    let truncated = results.len() < total;
+    let results = results
+        .into_iter()
+        .map(|result| result.expect("each assertion has a result"))
+        .collect();
+    match contradiction {
+        Some(cycle) => Report::ContradictoryAssumptions {
+            cycle,
+            total,
+            violated,
+            truncated,
+            results,
+        },
+        None => Report::Checked {
+            total,
+            violated,
+            truncated,
+            results,
+        },
     }
 }
 
@@ -701,8 +747,8 @@ impl Compiler<'_> {
             };
             let consequent = start + base;
             let mut fails = !self.holds_at(&sequence.terms[j].expr, tick);
-            for i in 0..j {
-                let before = self.holds_at(&sequence.terms[i].expr, consequent + offsets[i]);
+            for (&offset, term) in offsets[..j].iter().zip(&sequence.terms) {
+                let before = self.holds_at(&term.expr, consequent + offset);
                 fails = self.aig.and(fails, before);
             }
             if let Some((antecedent, offsets, _)) = &plan.antecedent {

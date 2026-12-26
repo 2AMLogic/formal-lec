@@ -75,9 +75,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{bound, cycle_inputs, Formula, InitialState, Polarity, Reset, Start, System};
+use super::{bound, cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
-use crate::frontend::verilog::{Bit, Module, Net};
+use crate::frontend::verilog::{Bit, Direction, Module, Net};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
 use crate::sat::{self, SolveResult};
 
@@ -220,7 +220,8 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
         .map(|condition| (condition.net, condition.bit))
         .collect();
     let mut diagnostics = Vec::new();
-    let Some(mut unrolling) = Unrolling::build(netlist, options.reset, &watch, &mut diagnostics)
+    let Some(mut unrolling) =
+        Unrolling::build(netlist, options.reset, &watch, None, &mut diagnostics)
     else {
         // There is one netlist, so no diagnostic is about a side.
         for diagnostic in &mut diagnostics {
@@ -313,11 +314,13 @@ pub(crate) struct Trace {
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
     /// unrolled with the net bits of `watch` read in every cycle, each given
-    /// as in a [`Condition`]. `None` leaves at least one diagnostic.
+    /// as in a [`Condition`]. A combinational netlist may be sampled on
+    /// an input clock or on a clock external to the module.
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
         watch: &[(&str, Option<i32>)],
+        sampling_clock: Option<(&str, bool)>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let lowering = Lowering::new(netlist, Side::Gold, diagnostics)?;
@@ -354,6 +357,27 @@ impl<'a> Unrolling<'a> {
         // A watched bit may lie outside them, so its cone is lowered here,
         // over the same cycle, to find its diagnostics before the search.
         let mut system = System::analyse(lowering, &mut aig, held, diagnostics)?;
+        if system.clock.is_none() {
+            system.clock = sampling_clock.and_then(|(name, falling)| {
+                // An absent name denotes an external sampling event. A declared
+                // net must supply ticks independently of the simulated logic.
+                let net = module.net(name)?;
+                if net.direction() == Some(Direction::Input) && net.width() == 1 {
+                    Some(Clock {
+                        name: name.to_owned(),
+                        falling,
+                    })
+                } else {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::PropertyClock,
+                        None,
+                        name,
+                        "a declared sampling clock must be a one-bit primary input",
+                    ));
+                    None
+                }
+            });
+        }
         let roots: Vec<(String, Vec<Lit>)> = watched
             .iter()
             .map(|(name, bit)| {
@@ -400,9 +424,7 @@ impl<'a> Unrolling<'a> {
         })
     }
 
-    /// The clock port of the netlist and whether its flip-flops take the
-    /// falling edge. `None` when the netlist has no flip-flop, so no clock
-    /// of its own.
+    /// The clock input and whether the sampling edge is falling.
     pub(crate) fn clock(&self) -> Option<(&str, bool)> {
         self.system
             .clock

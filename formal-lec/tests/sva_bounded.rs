@@ -73,6 +73,7 @@ fn shape(report: &Assertion) -> Expected {
     match report {
         Assertion::BoundedPass { .. } => Expected::Passed,
         Assertion::Violated { cycle, .. } => Expected::Violated(*cycle),
+        Assertion::ContradictoryAssumptions { cycle, .. } => Expected::Contradictory(*cycle),
     }
 }
 
@@ -140,7 +141,9 @@ impl Case {
             limits: limits(),
         };
         let report = check(&self.netlist(), &items, &options);
-        if let Report::Checked { results, .. } = &report {
+        if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
+            &report
+        {
             for result in results {
                 if matches!(result, Assertion::Violated { .. }) {
                     self.replay(result, &items, &options);
@@ -386,11 +389,7 @@ impl<'a> Recorder<'a> {
                 .range();
             match range {
                 Some(range) => trace
-                    .add_bus(
-                        name,
-                        (range.msb() as u32, range.lsb() as u32),
-                        column.clone(),
-                    )
+                    .add_bus_with_signed_bounds(name, (range.msb(), range.lsb()), column.clone())
                     .expect("the trace takes the net"),
                 None => {
                     let bits: Vec<bool> = column.iter().map(|value| value[0]).collect();
@@ -1207,9 +1206,15 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
     ] {
         for depth in 0..4 {
             let source = format!("{assertion} {both}");
-            assert_eq!(
-                case.batch(&source, Some(RESET), depth),
-                Report::ContradictoryAssumptions { cycle: 0 },
+            assert!(
+                matches!(
+                    case.batch(&source, Some(RESET), depth),
+                    Report::ContradictoryAssumptions {
+                        cycle: 0,
+                        violated: 0,
+                        ..
+                    }
+                ),
                 "{source} at {depth}"
             );
         }
@@ -1227,16 +1232,24 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
     // An assumption whose attempt fails in every trace in cycle 0 leaves
     // none: `$past(en)` is unknown there.
     let source = "assume property (@(posedge clk) 1'b1 |-> $past(en)); assert property (@(posedge clk) !wrap);";
-    assert_eq!(
+    assert!(matches!(
         case.batch(source, Some(RESET), 4),
-        Report::ContradictoryAssumptions { cycle: 0 }
-    );
-    // A violation in a cycle that some trace reaches stands.
+        Report::ContradictoryAssumptions {
+            cycle: 0,
+            violated: 0,
+            ..
+        }
+    ));
+    // The consequent is first due in the unreachable cycle.
     let source = "assume property (@(posedge clk) en ##1 !en); assume property (@(posedge clk) en); assert property (@(posedge clk) en |=> count == $past(count));";
-    assert_eq!(
+    assert!(matches!(
         case.batch(source, Some(RESET), 4),
-        Report::ContradictoryAssumptions { cycle: 1 }
-    );
+        Report::ContradictoryAssumptions {
+            cycle: 1,
+            violated: 0,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1254,7 +1267,8 @@ fn assumptions_match_an_exhaustive_search() {
         assert property (@(posedge clk) en |=> count == $past(count));
         assert property (@(posedge clk) count == 4'd15 |=> count == 4'd0);
         assert property (@(posedge clk) wrap & count == 4'd14 |-> 1'b0);
-        assert property (@(posedge clk) en & count == 4'd15 |-> 1'b0);",
+        assert property (@(posedge clk) en & count == 4'd15 |-> 1'b0);
+        assert property (@(posedge clk) 1'b0);",
     );
     let judged = case.judge(&all, Some(RESET), 5);
     for assumes in [&[0][..], &[1], &[2], &[3], &[4], &[5], &[0, 1], &[2, 4]] {
@@ -1271,14 +1285,10 @@ fn assumptions_match_an_exhaustive_search() {
                 ..Options::default()
             };
             let report = check(&case.netlist(), &chosen, &options);
-            if let Report::ContradictoryAssumptions { cycle } = report {
-                for expected in &verdicts {
-                    assert_eq!(Expected::Contradictory(cycle), expected[depth]);
-                }
-                continue;
-            }
-            let Report::Checked { results, .. } = report else {
-                panic!("{report:?}");
+            let results = match report {
+                Report::Checked { results, .. }
+                | Report::ContradictoryAssumptions { results, .. } => results,
+                Report::Unknown { .. } => panic!("{report:?}"),
             };
             assert_eq!(results.len(), verdicts.len());
             for (index, (result, expected)) in results.iter().zip(&verdicts).enumerate() {
@@ -1408,20 +1418,17 @@ fn a_single_combinational_property_supplies_its_clock() {
             antecedent: Antecedent::Matches,
         }
     );
-    // Over a sequence of inputs: `y` in the next cycle depends on the next
-    // `b`.
-    let report = case.run("assert property (@(posedge a) a |=> y);", None, 3);
-    assert!(
-        matches!(
-            report,
-            Assertion::Violated {
-                cycle: 1,
-                start: 0,
-                ..
-            }
-        ),
-        "{report:?}"
-    );
+    // The property and the output both read the proposed clock as data.
+    let report = case.batch("assert property (@(posedge a) a |=> y);", None, 3);
+    let Report::Unknown { diagnostics, .. } = report else {
+        panic!("{report:?}")
+    };
+    for root in ["a", "y"] {
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::ClockAsData
+                && diagnostic.name == root));
+    }
     let report = case.run("assert property (@(posedge clk) $rose(a) |-> y);", None, 3);
     assert!(
         matches!(
@@ -1434,7 +1441,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         ),
         "{report:?}"
     );
-    // No cycle of a witness names a clock that is no input.
+    // The witness carries both data inputs in each cycle.
     let Assertion::Violated { cycles, .. } =
         case.run("assert property (@(posedge clk) a |=> y);", None, 1)
     else {
@@ -1442,7 +1449,10 @@ fn a_single_combinational_property_supplies_its_clock() {
     };
     assert_eq!(cycles.len(), 2);
     for inputs in &cycles {
-        assert_eq!(inputs.len(), 3, "every input but the clock: {inputs:?}");
+        assert_eq!(
+            inputs.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
     }
 }
 
@@ -1466,6 +1476,65 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
 }
 
 #[test]
+fn combinational_sampling_requires_an_external_clock_or_a_one_bit_input() {
+    let case = Case::new(
+        "module m (input clk, input [1:0] d, output q);
+            wire stuck, gated;
+            assign stuck = 1'b0;
+            assign gated = clk & d[0];
+            assign q = d[1];
+        endmodule",
+    );
+    for name in ["stuck", "gated", "q", "d"] {
+        let source = format!("assert property (@(posedge {name}) ##1 1'b0);");
+        let Report::Unknown { diagnostics, .. } = case.batch(&source, None, 1) else {
+            panic!("expected a clock diagnostic for {name}");
+        };
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::PropertyClock && diagnostic.name == name
+        }));
+    }
+    for name in ["external", "clk"] {
+        let source = format!("assert property (@(negedge {name}) ##1 1'b0);");
+        assert_eq!(shape(&case.run(&source, None, 1)), Expected::Violated(1));
+    }
+    let reset = Reset {
+        input: "clk",
+        ..RESET
+    };
+    let report = case.batch("assert property (@(posedge clk) q);", Some(reset), 1);
+    assert!(
+        matches!(report, Report::Unknown { diagnostics, .. } if diagnostics.iter().any(
+            |diagnostic| diagnostic.kind == DiagnosticKind::ResetPort && diagnostic.name == "clk"
+        ))
+    );
+}
+
+#[test]
+fn replay_preserves_bus_bounds_that_cross_zero() {
+    for range in ["[1:-1]", "[-1:1]"] {
+        let case = Case::new(&format!(
+            "module m (input {range} d, output q); assign q = d[0]; endmodule"
+        ));
+        // Replay evaluates the whole bus in the assumption and the selected bit
+        // in the assertion on the same witness.
+        let source = "assume property (@(posedge clk) d == 3'b010);
+            assert property (@(posedge clk) d[0] == 1'b0);";
+        let Assertion::Violated {
+            cycle,
+            start,
+            cycles,
+            ..
+        } = case.run(source, None, 0)
+        else {
+            panic!("expected a violation for d{range}");
+        };
+        assert_eq!((cycle, start), (0, 0));
+        assert_eq!(cycles[0]["d"], "3'b010");
+    }
+}
+
+#[test]
 fn later_assumptions_can_rule_out_earlier_matches_but_preserve_prefix_failures() {
     let case = Case::new(PIPE);
     let source = "assume property (@(posedge clk) ##1 (!d && !$past(d)));
@@ -1486,6 +1555,73 @@ fn later_assumptions_can_rule_out_earlier_matches_but_preserve_prefix_failures()
                 ..
             }
         ));
+    }
+}
+
+#[test]
+fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
+    let case = Case::new(PIPE);
+    let source = "assume property (@(posedge clk) ##1 1'b0);
+        due: assert property (@(posedge clk) ##1 1'b0);
+        now: assert property (@(posedge clk) 1'b0);
+        other: assert property (@(posedge clk) q);";
+    let Report::Checked {
+        results: prefix, ..
+    } = case.batch(source, None, 0)
+    else {
+        panic!("cycle zero is reachable");
+    };
+    for depth in [1, 3] {
+        let report = case.batch(source, None, depth);
+        let Report::ContradictoryAssumptions {
+            cycle: 1,
+            total: 3,
+            violated: 2,
+            truncated: false,
+            results,
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            results[0],
+            Assertion::ContradictoryAssumptions {
+                property: 1,
+                label: Some("due".into()),
+                cycle: 1,
+            }
+        );
+        assert_eq!(results[1..], prefix[1..]);
+    }
+    for max_results in 0..=3 {
+        let options = Options {
+            depth: 2,
+            max_results,
+            limits: Limits {
+                cycles: 0,
+                registers: 0,
+                ..limits()
+            },
+            ..Options::default()
+        };
+        let report = check(&case.netlist(), &items(source), &options);
+        let Report::ContradictoryAssumptions {
+            cycle: 1,
+            total: 3,
+            violated: 2,
+            truncated,
+            results,
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(results.len(), max_results);
+        assert_eq!(truncated, max_results < 3);
+        for (index, result) in results.iter().enumerate().skip(1) {
+            assert!(matches!(result, Assertion::Violated {
+                property, cycle: 0, start: 0, initial_truncated: true, truncated: true, initial, cycles, ..
+            } if *property == index + 1 && initial.is_empty() && cycles.is_empty()));
+        }
     }
 }
 
@@ -1749,6 +1885,7 @@ fn the_json_is_deterministic_and_round_trips() {
         ("assert property (@(posedge clk) en |-> !wrap); assert property (@(posedge clk) wrap & count == 4'd14 |-> 1'b0);", 15),
         ("assert property (@(posedge clk) nope);", 15),
         ("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);", 15),
+        ("assume property (@(posedge clk) ##1 1'b0); assert property (@(posedge clk) 1'b0); assert property (@(posedge clk) !wrap);", 1),
     ] {
         let items = items(source);
         let options = Options {
@@ -1778,7 +1915,7 @@ fn the_json_is_deterministic_and_round_trips() {
         items("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);");
     assert_eq!(
         check(&case.netlist(), &assumed, &options).to_json(),
-        r#"{"verdict":"contradictory_assumptions","cycle":0}"#
+        r#"{"verdict":"contradictory_assumptions","cycle":0,"total":0,"violated":0,"truncated":false,"results":[]}"#
     );
     let items = items("assert property (@(posedge clk) count == 4'd15 |-> 1'b0); assert property (@(posedge clk) !wrap);");
     assert_eq!(
@@ -1825,7 +1962,13 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
         items("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);");
     assert_eq!(
         check(&case.netlist(), &assumed, &Options::default()),
-        Report::ContradictoryAssumptions { cycle: 0 }
+        Report::ContradictoryAssumptions {
+            cycle: 0,
+            total: 0,
+            violated: 0,
+            truncated: false,
+            results: vec![]
+        }
     );
 }
 

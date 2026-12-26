@@ -124,8 +124,9 @@ proved: the check is bounded, and a pass says so.
   as a change. It returns `Checked` with a result per assertion, subject to
   the report limit. Each result is a `BoundedPass` with antecedent reachability
   or a `Violated` with the start of the failing attempt and a witness.
-  `ContradictoryAssumptions` and `Unknown` with diagnostics apply to the
-  whole check. On three netlists every verdict at every
+  `ContradictoryAssumptions` gives the first unreachable cycle and retains
+  earlier violations. `Unknown` gives diagnostics for the whole check.
+  On three netlists every verdict at every
   depth up to 4 is compared with an exhaustive search judged by the trace
   evaluator, every witness is replayed on the cycle simulator and judged by
   the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
@@ -225,10 +226,12 @@ below.
 
 **What the checker answers** (#83, landed as `formal_lec::sva::bounded`).
 
-- **Verdicts.** If no trace meets the assumptions through a cycle, the
-  report gives the first such cycle. Otherwise each assertion has its own
-  first failing cycle, earliest failing start and replayable witness, or
-  a bounded pass. The checker evaluates all assertions and counts all
+- **Verdicts.** Each violated assertion has its own first failing cycle,
+  earliest failing start and replayable witness. If the assumptions become
+  contradictory, the report keeps those violations and gives the first
+  unreachable cycle for the remaining assertions. If a trace reaches the
+  requested depth, the remaining assertions pass to that depth.
+  The checker evaluates all assertions and counts all
   violations. `Options::max_results` limits the results in item order to
   100 by default. The report includes the total and whether it was truncated.
 - **Assumptions.** An assumption removes the traces on which one of its
@@ -244,7 +247,9 @@ below.
 - **Clock.** The clock and edge a property names must be those of the
   netlist. On a combinational netlist the first item supplies the sampling
   clock and edge. All items must agree, and each cycle is one tick of that
-  clock.
+  clock. A name absent from the module denotes an external clock. A declared
+  sampling clock must be a one-bit primary input. Reading it as data or
+  using it as reset gives the same diagnostic as for a flip-flop clock.
 - **Diagnostics.** Another clock or edge, an unknown net, a select outside
   a net, operands of different widths, and every diagnostic of the bounded
   search, in one report with no verdict.

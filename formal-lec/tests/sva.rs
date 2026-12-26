@@ -117,6 +117,24 @@ fn vectors_selects_and_constants() {
 }
 
 #[test]
+fn selects_use_declared_indices_for_signed_and_unsigned_bus_ranges() {
+    let mut trace = Trace::new(1);
+    let word = vec![bits("1100")];
+    trace
+        .add_bus_with_signed_bounds("down", (1, -2), word.clone())
+        .unwrap();
+    trace
+        .add_bus_with_signed_bounds("up", (-2, 1), word.clone())
+        .unwrap();
+    trace
+        .add_bus("high", (u32::MAX, u32::MAX - 3), word)
+        .unwrap();
+    assert_eq!(judge("down[1:0] == 2'b11", &trace), "H");
+    assert_eq!(judge("up[0:1] == 2'b00", &trace), "H");
+    assert_eq!(judge("high[4294967295:4294967294] == 2'b11", &trace), "H");
+}
+
+#[test]
 fn delays() {
     // tick         0 1 2 3 4
     let ab: &[(&str, &str)] = &[("a", "11010"), ("b", "01100")];
