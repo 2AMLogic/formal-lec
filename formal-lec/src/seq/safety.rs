@@ -71,7 +71,7 @@
 //! assert_eq!(check(&netlist, &options), Report::BoundedPass { depth: 0 });
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +243,7 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
         CycleConditions {
             required: holds.by_ref().take(options.require.len()).collect(),
             assumed: holds.collect(),
+            events: Vec::new(),
         }
     });
     match outcome {
@@ -288,6 +289,10 @@ pub(crate) struct CycleConditions {
     pub(crate) required: Vec<Lit>,
     /// The conditions assumed to hold in it.
     pub(crate) assumed: Vec<Lit>,
+    /// What the caller wants to know can happen in the cycle, in a trace
+    /// that meets the assumptions: each an id and a literal that is 1 when
+    /// it does. [`Unrolling::may_happen`] collects the ids that can.
+    pub(crate) events: Vec<(usize, Lit)>,
 }
 
 /// How a search ends.
@@ -317,6 +322,25 @@ pub(crate) struct Unrolling<'a> {
     initial: Vec<Option<Lit>>,
     frames: Vec<Frame>,
     formula: Formula,
+    /// The ids of the events of [`CycleConditions::events`] that can happen,
+    /// in a trace that meets the assumptions, in some cycle so far.
+    pub(crate) may_happen: BTreeSet<usize>,
+}
+
+/// The values of a trace of cycles `0` to `cycle` under one model, as the
+/// witnesses of the reports give them.
+pub(crate) struct Trace {
+    /// The first registers that start free, by state element name, and
+    /// their values in cycle 0.
+    pub(crate) initial: InitialState,
+    /// Whether `initial` leaves out some registers.
+    pub(crate) initial_truncated: bool,
+    /// The inputs of every cycle from the first to `cycle`, each a value
+    /// for every input port but the clock, most significant bit first. The
+    /// list is cut at [`Limits::cycles`].
+    pub(crate) cycles: Vec<BTreeMap<String, String>>,
+    /// Whether `cycles` leaves out some cycles.
+    pub(crate) truncated: bool,
 }
 
 impl<'a> Unrolling<'a> {
@@ -406,7 +430,18 @@ impl<'a> Unrolling<'a> {
             initial,
             frames: Vec::new(),
             formula: Formula::default(),
+            may_happen: BTreeSet::new(),
         })
+    }
+
+    /// The clock port of the netlist and whether its flip-flops take the
+    /// falling edge. `None` when the netlist has no flip-flop, so no clock
+    /// of its own.
+    pub(crate) fn clock(&self) -> Option<(&str, bool)> {
+        self.system
+            .clock
+            .as_ref()
+            .map(|clock| (clock.name.as_str(), clock.falling))
     }
 
     /// Lowers the cycle after those in `frames`.
@@ -451,6 +486,8 @@ impl<'a> Unrolling<'a> {
     /// Unrolls cycle by cycle to `depth`. `conditions` is called once for
     /// each cycle, in order, with the graph and the cycles so far, the last
     /// being the one asked about, so it may relate a cycle to earlier ones.
+    /// The events of a cycle are asked about once the assumptions of the
+    /// cycles so far are known to hold in some trace.
     pub(crate) fn search(
         &mut self,
         depth: usize,
@@ -458,7 +495,11 @@ impl<'a> Unrolling<'a> {
     ) -> Outcome {
         for cycle in 0..=depth {
             self.lower_frame();
-            let CycleConditions { required, assumed } = conditions(&mut self.aig, &self.frames);
+            let CycleConditions {
+                required,
+                assumed,
+                events,
+            } = conditions(&mut self.aig, &self.frames);
             // Without a new assumption every trace so far extends by a cycle.
             if !assumed.is_empty() {
                 for lit in assumed {
@@ -467,6 +508,15 @@ impl<'a> Unrolling<'a> {
                 }
                 if matches!(self.formula.solve(&[]), SolveResult::Unsat) {
                     return Outcome::Contradictory { cycle };
+                }
+            }
+            for (id, event) in events {
+                if self.may_happen.contains(&id) {
+                    continue;
+                }
+                let event = self.formula.push(&self.aig, event);
+                if matches!(self.formula.solve(&[event]), SolveResult::Sat(_)) {
+                    self.may_happen.insert(id);
                 }
             }
             let any = required
@@ -502,6 +552,18 @@ impl<'a> Unrolling<'a> {
         Outcome::Passed
     }
 
+    /// The first literal of `lits` that can be 1 under the formula, with a
+    /// model that makes it 1. `None` when none can.
+    pub(crate) fn first_true(&mut self, lits: &[Lit]) -> Option<(usize, sat::Model)> {
+        lits.iter().enumerate().find_map(|(index, &lit)| {
+            let lit = self.formula.push(&self.aig, lit);
+            match self.formula.solve(&[lit]) {
+                SolveResult::Sat(model) => Some((index, model)),
+                SolveResult::Unsat => None,
+            }
+        })
+    }
+
     /// The witness of a violation in cycle `cycle`, read from `model`.
     fn witness(
         &self,
@@ -510,6 +572,24 @@ impl<'a> Unrolling<'a> {
         model: &sat::Model,
         limits: Limits,
     ) -> Report {
+        let Trace {
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = self.trace(cycle, model, limits);
+        Report::Violated {
+            cycle,
+            condition,
+            initial_truncated,
+            initial,
+            cycles,
+            truncated,
+        }
+    }
+
+    /// The cycles `0` to `cycle` of the trace that `model` describes.
+    pub(crate) fn trace(&self, cycle: usize, model: &sat::Model, limits: Limits) -> Trace {
         let values = self.aig.evaluate(|input| {
             self.formula
                 .encoder
@@ -537,9 +617,7 @@ impl<'a> Unrolling<'a> {
                     .collect()
             })
             .collect();
-        Report::Violated {
-            cycle,
-            condition,
+        Trace {
             initial_truncated: registers > initial.len(),
             initial,
             cycles,

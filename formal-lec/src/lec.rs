@@ -420,6 +420,16 @@ pub enum DiagnosticKind {
     /// or the bit is outside it or not given for a bus. `name` is the net or
     /// net bit asked for. Only [`crate::seq::safety`] reports it.
     Condition,
+    /// A property that cannot be read against the netlist: a name that is
+    /// no net of the module, a select on a scalar, outside a net or against
+    /// its direction, or operands of different widths. `name` is the label
+    /// of the property, or `line N` at its line. Only
+    /// [`crate::sva::bounded`] reports it.
+    Property,
+    /// A property whose clock is not the clock of the netlist: another port,
+    /// the other edge, or a name that is no input port. `name` is the clock
+    /// the property names. Only [`crate::sva::bounded`] reports it.
+    PropertyClock,
 }
 
 /// One reason, with the name it is about.
@@ -1189,7 +1199,7 @@ fn pin_function<'a>(
 }
 
 /// The module `netlist` asks to compare.
-fn top_module<'a>(
+pub(crate) fn top_module<'a>(
     netlist: &Netlist<'a>,
     side: Side,
     diagnostics: &mut Vec<Diagnostic>,

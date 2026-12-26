@@ -1,0 +1,485 @@
+//! The bounded check of properties against Yosys as a black-box program,
+//! through hand-written observer circuits.
+//!
+//! Each case names a netlist, a property and an observer module written for
+//! it: a module that instantiates the netlist and raises `fail` in exactly
+//! the cycles in which an attempt of the property fails, built from plain
+//! registers with the first-cycle rule of the trace evaluator. With a Yosys
+//! executable (`YOSYS_BIN`, or `yosys` on `PATH`), the observer is checked
+//! with `async2sync` and `sat -seq`:
+//!
+//! - a bounded pass: no trace of `depth + 1` cycles raises `fail`;
+//! - a violation at cycle `n`: no trace of `n` cycles does, and one of
+//!   `n + 1` does.
+//!
+//! The reset port is held at its level in the first cycle. A register the
+//! reset does not set is left free, as the checker leaves it.
+//!
+//! Without Yosys the test skips, with a message.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use formal_lec::frontend::liberty::Library;
+use formal_lec::frontend::verilog::Design;
+use formal_lec::lec::Netlist;
+use formal_lec::seq::{Polarity, Reset};
+use formal_lec::sva::bounded::{check, Options, Report};
+use formal_lec::sva::parse;
+use formal_lec_harness::oracle::{Discovery, YosysOracle};
+
+const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
+const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v");
+const PIPE: &str = include_str!("../../formal-lec/fixtures/lec/safety_pipe.v");
+const PAIR: &str = include_str!("../../formal-lec/fixtures/lec/safety_pair.v");
+
+/// One case: a netlist, a property, and an observer that raises `fail`
+/// where an attempt of the property fails.
+struct Case {
+    /// The netlist under test, with every net the property reads a port.
+    netlist: String,
+    /// The module `observer`.
+    observer: &'static str,
+    /// The property, as the checker reads it.
+    property: &'static str,
+    /// Whether `rst_n` is low in the first cycle.
+    reset: bool,
+    /// The depth the checker is run to.
+    depth: usize,
+}
+
+/// The pipe with its first register as a port, so that an observer can
+/// read it.
+fn pipe_with_r0() -> String {
+    PIPE.replace(
+        "    output wire q\n",
+        "    output wire q,\n    output wire r0\n",
+    )
+    .replace("    wire r0;\n", "")
+}
+
+fn cases() -> Vec<Case> {
+    let case =
+        |netlist: String, observer: &'static str, property: &'static str, reset, depth| Case {
+            netlist,
+            observer,
+            property,
+            reset,
+            depth,
+        };
+    let pipe = pipe_with_r0();
+    vec![
+        // en |-> !wrap
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = en & wrap;
+endmodule",
+            "en |-> !wrap",
+            true,
+            20,
+        ),
+        // en & count == 4'd15 |=> count == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg a = 1'b0;
+    always @(posedge clk) a <= en & count == 4'd15;
+    assign fail = a & count != 4'd0;
+endmodule",
+            "en & count == 4'd15 |=> count == 4'd0",
+            true,
+            20,
+        ),
+        // count == 4'd15 |=> count == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg a = 1'b0;
+    always @(posedge clk) a <= count == 4'd15;
+    assign fail = a & count != 4'd0;
+endmodule",
+            "count == 4'd15 |=> count == 4'd0",
+            true,
+            20,
+        ),
+        // count == 4'd3 |-> ##2 count == 4'd5
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg seen = 1'b0;
+    reg two_ago = 1'b0;
+    always @(posedge clk) begin
+        seen <= count == 4'd3;
+        two_ago <= seen;
+    end
+    assign fail = two_ago & count != 4'd5;
+endmodule",
+            "count == 4'd3 |-> ##2 count == 4'd5",
+            true,
+            10,
+        ),
+        // $rose(en) |-> 1'b0: unknown to 1 in the first cycle is a rise.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg past = 1'b0;
+    reg first = 1'b1;
+    always @(posedge clk) begin
+        past <= en;
+        first <= 1'b0;
+    end
+    wire rose = (en & !past) | (first & en);
+    assign fail = rose;
+endmodule",
+            "$rose(en) |-> 1'b0",
+            true,
+            4,
+        ),
+        // $fell(en) |=> 1'b0: unknown to 0 in the first cycle is a fall.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg past = 1'b0;
+    reg first = 1'b1;
+    reg due = 1'b0;
+    always @(posedge clk) begin
+        past <= en;
+        first <= 1'b0;
+    end
+    wire fell = (!en & past) | (first & !en);
+    always @(posedge clk) due <= fell;
+    assign fail = due;
+endmodule",
+            "$fell(en) |=> 1'b0",
+            true,
+            4,
+        ),
+        // r0 |=> q
+        case(
+            pipe.clone(),
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg a = 1'b0;
+    always @(posedge clk) a <= r0;
+    assign fail = a & !q;
+endmodule",
+            "r0 |=> q",
+            true,
+            8,
+        ),
+        // r0 |-> q
+        case(
+            pipe.clone(),
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    assign fail = r0 & !q;
+endmodule",
+            "r0 |-> q",
+            true,
+            8,
+        ),
+        // $past(d) |-> r0: unknown in the first cycle, so vacuous there.
+        case(
+            pipe.clone(),
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg a = 1'b0;
+    always @(posedge clk) a <= d;
+    assign fail = a & !r0;
+endmodule",
+            "$past(d) |-> r0",
+            true,
+            8,
+        ),
+        // d ##1 d |=> r0
+        case(
+            pipe,
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg a = 1'b0, b = 1'b0;
+    always @(posedge clk) begin
+        a <= d;
+        b <= a;
+    end
+    assign fail = a & b & !r0;
+endmodule",
+            "d ##1 d |=> r0",
+            true,
+            8,
+        ),
+        // !en |=> count == $past(count)
+        case(
+            PAIR.to_owned(),
+            "module observer (input clk, input en, input keep, output fail);
+    wire [1:0] count;
+    pair dut (.clk(clk), .en(en), .keep(keep), .count(count));
+    reg a = 1'b0;
+    reg [1:0] c = 2'b00;
+    always @(posedge clk) begin
+        a <= !en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "!en |=> count == $past(count)",
+            false,
+            6,
+        ),
+        // en |=> count == $past(count)
+        case(
+            PAIR.to_owned(),
+            "module observer (input clk, input en, input keep, output fail);
+    wire [1:0] count;
+    pair dut (.clk(clk), .en(en), .keep(keep), .count(count));
+    reg a = 1'b0;
+    reg [1:0] c = 2'b00;
+    always @(posedge clk) begin
+        a <= en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "en |=> count == $past(count)",
+            false,
+            6,
+        ),
+        // count == 2'b11 ##1 count == 2'b00 |-> 1'b0
+        case(
+            PAIR.to_owned(),
+            "module observer (input clk, input en, input keep, output fail);
+    wire [1:0] count;
+    pair dut (.clk(clk), .en(en), .keep(keep), .count(count));
+    reg a = 1'b0;
+    always @(posedge clk) a <= count == 2'b11;
+    assign fail = a & count == 2'b00;
+endmodule",
+            "count == 2'b11 ##1 count == 2'b00 |-> 1'b0",
+            false,
+            6,
+        ),
+    ]
+}
+
+fn checker(case: &Case) -> Report {
+    let design = Design::parse(&case.netlist).expect("the netlist parses");
+    let library = Library::parse(CELLS).expect("the library parses");
+    let items = parse(&format!(
+        "assert property (@(posedge clk) {});",
+        case.property
+    ))
+    .expect("the property parses");
+    check(
+        &Netlist {
+            design: &design,
+            library: &library,
+            top: None,
+        },
+        &items,
+        &Options {
+            depth: case.depth,
+            reset: case.reset.then_some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            ..Options::default()
+        },
+    )
+}
+
+/// A private directory for the runs of the oracle, removed when dropped.
+struct RunDir(PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether an attempt of the property can fail within `steps` cycles, as
+/// the observer says it.
+fn violable(program: &Path, dir: &RunDir, case: &Case, steps: usize) -> bool {
+    // No cycle, no failure.
+    if steps == 0 {
+        return false;
+    }
+    let mut script = format!(
+        "read_liberty cells.lib\n\
+         read_verilog net.v\n\
+         read_verilog observer.v\n\
+         hierarchy -top observer\n\
+         proc\n\
+         flatten\n\
+         async2sync\n\
+         sat -seq {steps}"
+    );
+    if case.reset {
+        script.push_str(" -set-at 1 rst_n 0");
+    }
+    script.push_str(" -prove fail 0 observer\n");
+    fs::write(dir.0.join("cells.lib"), CELLS).expect("run file");
+    fs::write(dir.0.join("net.v"), &case.netlist).expect("run file");
+    fs::write(dir.0.join("observer.v"), case.observer).expect("run file");
+    fs::write(dir.0.join("run.ys"), &script).expect("run file");
+    let output = Command::new(program)
+        .args(["-s", "run.ys"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::null())
+        .output()
+        .expect("yosys runs");
+    let log = format!(
+        "{script}{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if log.contains("SAT proof finished - model found: FAIL!") {
+        true
+    } else if log.contains("SAT proof finished - no model found: SUCCESS!") {
+        false
+    } else {
+        panic!("no result:\n{log}")
+    }
+}
+
+#[test]
+fn with_yosys_present_property_verdicts_agree_with_hand_written_observers() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => oracle.program().to_path_buf(),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping: {reason}");
+            return;
+        }
+    };
+    let dir =
+        RunDir(std::env::temp_dir().join(format!("formal-lec-harness-sva-{}", std::process::id())));
+    fs::create_dir_all(&dir.0).expect("run directory");
+    for (number, case) in cases().iter().enumerate() {
+        let report = checker(case);
+        let context = format!("case {number}, `{}`: {report:?}", case.property);
+        match report {
+            Report::BoundedPass { depth, .. } => {
+                assert!(!violable(&program, &dir, case, depth + 1), "{context}");
+            }
+            Report::Violated { cycle, .. } => {
+                assert!(!violable(&program, &dir, case, cycle), "{context}");
+                assert!(violable(&program, &dir, case, cycle + 1), "{context}");
+            }
+            report => panic!("{context}: {report:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
+    // The oracle test above has these fixed targets.
+    let verdicts: Vec<Option<usize>> = cases()
+        .iter()
+        .map(|case| match checker(case) {
+            Report::Violated { cycle, .. } => Some(cycle),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            Some(16),
+            None,
+            Some(17),
+            Some(6),
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(1),
+            Some(2),
+            None,
+            Some(1),
+            Some(1)
+        ]
+    );
+}
+
+#[test]
+fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
+    // The same `$fell(en) |=> 1'b0` on the counter, with an observer that
+    // takes no fall from the unknown value of the first cycle: its first
+    // failure is in cycle 2, after `en` has first been 1 and then 0. The
+    // checker, like the evaluator, names cycle 1: `en` low in cycle 0 is
+    // a fall from the unknown value.
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => oracle.program().to_path_buf(),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping: {reason}");
+            return;
+        }
+    };
+    let dir = RunDir(std::env::temp_dir().join(format!(
+        "formal-lec-harness-sva-naive-{}",
+        std::process::id()
+    )));
+    fs::create_dir_all(&dir.0).expect("run directory");
+    let Case {
+        netlist,
+        property,
+        reset,
+        depth,
+        ..
+    } = cases().remove(5);
+    let naive = Case {
+        netlist,
+        property,
+        reset,
+        depth,
+        observer: "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg past = 1'b0;
+    reg due = 1'b0;
+    always @(posedge clk) past <= en;
+    wire fell = !en & past;
+    always @(posedge clk) due <= fell;
+    assign fail = due;
+endmodule",
+    };
+    let report = checker(&naive);
+    assert!(
+        matches!(
+            report,
+            Report::Violated {
+                cycle: 1,
+                property: 0,
+                label: None,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert!(!violable(&program, &dir, &naive, 2));
+    assert!(violable(&program, &dir, &naive, 3));
+}

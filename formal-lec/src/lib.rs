@@ -16,9 +16,10 @@
 //! by `k`-induction, with a certificate of checked DRAT refutations.
 //! [`seq::safety`] unrolls one netlist the same way and asks whether a named
 //! net can take a forbidden value. [`sva`] reads a subset of SystemVerilog
-//! concurrent assertions and judges them on a finite trace. Bounded
-//! SystemVerilog Assertion (SVA) property checking against a netlist is
-//! planned.
+//! concurrent assertions and judges them on a finite trace, and
+//! [`sva::bounded`] checks them against a netlist: it compiles each property
+//! onto the bounded search and reports, per assertion, a bounded pass, a
+//! violation with a witness, or diagnostics.
 
 pub mod aig;
 pub mod frontend;
