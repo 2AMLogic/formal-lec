@@ -371,20 +371,20 @@ impl<'a> Unrolling<'a> {
             })
             .collect();
         let mut reset = reset;
-        if let Some(clock) = system.clock.as_ref().map(|clock| clock.name.clone()) {
+        if let Some(clock) = system.clock {
             for roots in [&system.roots, &roots] {
-                system.clock_as_data(&aig, &clock, Side::Gold, roots, diagnostics);
+                system.clock_as_data(&aig, clock.port, roots, diagnostics);
             }
             // The clock port is no input of a trace, and cannot be the reset.
             let index = inputs
                 .iter()
-                .position(|net| net.name() == clock)
+                .position(|net| net.name() == clock.port.name())
                 .expect("a clock port is an input");
             if reset.is_some_and(|(port, _, _)| port == index) {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::ResetPort,
                     None,
-                    &clock,
+                    clock.port.name(),
                     "the reset input is the clock port",
                 ));
             }

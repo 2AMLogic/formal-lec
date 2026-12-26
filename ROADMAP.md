@@ -104,6 +104,8 @@ Plan step 4, sequential LEC: landed (#61, #62).
 Plan step 5, the SVA checker: the property reader and the trace evaluator
 (#81) and the bounded search over one netlist (#82) have landed. No property
 is checked against a netlist yet: #83 compiles properties onto the search.
+The writer of the VCD counterexample traces has landed, over the witness of
+the sequential checker (#84).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -116,6 +118,15 @@ is checked against a netlist yet: #83 compiles properties onto the search.
   is no proof, `Violated` with a witness, `ContradictoryAssumptions`, or
   `Unknown` with diagnostics. `formal-lec-harness/tests/safety_oracle.rs`
   compares it with Yosys, and skips when Yosys is absent.
+- [`formal-lec/src/vcd.rs`](formal-lec/src/vcd.rs) and
+  [`formal-lec/src/seq/trace.rs`](formal-lec/src/seq/trace.rs): a writer for
+  VCD files (IEEE Std 1364), and `formal_lec::seq::trace::vcd`, which
+  replays the witness of a `NonEquivalent` report of `formal_lec::seq` on
+  both netlists and writes every named net and register of each, from the
+  first cycle to the one that differs, one cycle every 10 time units. The
+  replay is checked against the report before the file is returned; a
+  witness cut at its limit, or one that does not replay to the reported
+  difference, is refused with a typed error (#84).
 
 ## Sequential LEC scope
 
