@@ -9,9 +9,8 @@
 //! Without Yosys the test skips, with a message.
 
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use formal_lec::frontend::liberty::Library;
@@ -21,6 +20,10 @@ use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 use formal_lec_harness::oracle::{
     parse_sequence_outcome, parse_version, sequence_script, Discovery, SequenceOutcome, YosysOracle,
 };
+
+#[path = "support/run_dir.rs"]
+mod run_dir;
+use run_dir::RunDir;
 
 const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
 const GATE_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
@@ -84,8 +87,6 @@ const PAIRS: [Pair; 5] = [
 const DEPTH: usize = 20;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// The bounded report of the pair to `depth`, from `reset` when it is held.
 fn checker(pair: &Pair, depth: usize, reset: bool) -> Report {
     let (gold, gate) = (
@@ -120,36 +121,6 @@ fn side<'a>(design: &'a Design, library: &'a Library) -> Netlist<'a> {
     }
 }
 
-/// A private directory for one run of the oracle, removed with everything
-/// in it when dropped.
-struct RunDir(PathBuf);
-
-impl RunDir {
-    fn new(steps: usize) -> RunDir {
-        let path = std::env::temp_dir().join(format!(
-            "formal-lec-harness-sequence-{}-{}-{steps}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).expect("run directory");
-        RunDir(path)
-    }
-
-    fn write(&self, name: &str, contents: &str) {
-        fs::write(self.0.join(name), contents).expect("run file");
-    }
-
-    fn read(&self, name: &str) -> String {
-        fs::read_to_string(self.0.join(name)).unwrap_or_default()
-    }
-}
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The oracle's answer for the pair over `steps` cycles, with the version
 /// line of its log: `steps` is the depth of a [`checker`] report plus one,
 /// and `reset` holds `rst_n` low in the first cycle.
@@ -167,19 +138,24 @@ fn yosys(
     let reset = reset.then_some(("rst_n", false, 1));
     let script = sequence_script(&design(pair.gold), &design(pair.gate), steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let dir = RunDir::new(steps);
-    dir.write("gold.lib", pair.gold_cells);
-    dir.write("gold.v", pair.gold);
-    dir.write("gate.lib", pair.gate_cells);
-    dir.write("gate.v", pair.gate);
-    dir.write("run.ys", &script);
-    let log = File::create(dir.0.join("run.log")).expect("log file");
-    let errors = File::create(dir.0.join("run.err")).expect("log file");
+    let run = RunDir::default();
+    let dir = run.dir();
+    for (name, contents) in [
+        ("gold.lib", pair.gold_cells),
+        ("gold.v", pair.gold),
+        ("gate.lib", pair.gate_cells),
+        ("gate.v", pair.gate),
+        ("run.ys", &script),
+    ] {
+        fs::write(dir.join(name), contents).expect("run file");
+    }
+    let log = File::create(dir.join("run.log")).expect("log file");
+    let errors = File::create(dir.join("run.err")).expect("log file");
     let mut command = Command::new(program);
     command
         .arg("-s")
         .arg("run.ys")
-        .current_dir(&dir.0)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(errors));
@@ -194,7 +170,8 @@ fn yosys(
             status => panic!("{} over {steps} cycles: {status:?}", pair.name),
         }
     }
-    let log = format!("{}{}", dir.read("run.log"), dir.read("run.err"));
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let log = format!("{}{}", read("run.log"), read("run.err"));
     let outcome = parse_sequence_outcome(&log).unwrap_or_else(|| {
         panic!(
             "{} over {steps} cycles: no sat result in the log:\n{log}",

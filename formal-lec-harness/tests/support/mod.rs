@@ -1,13 +1,15 @@
 //! Private directories for black-box tool tests. On Unix they can also
 //! hold stand-in executables, most often `/bin/sh` scripts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+mod run_dir;
 
 /// A private directory of stand-in executables, removed with everything in
 /// it when dropped.
-pub struct StubDir {
-    dir: PathBuf,
-}
+pub use run_dir::RunDir as StubDir;
 
 impl StubDir {
     /// A new directory for the test `name`, under the system temporary
@@ -27,18 +29,7 @@ impl StubDir {
     /// share a directory as long as `name` is unique within its suite. A
     /// directory that already exists is a failure and is never reused.
     pub fn in_dir(parent: &Path, name: &str) -> StubDir {
-        let dir = parent.join(format!(
-            "formal-lec-harness-{}-stub-{}-{name}",
-            env!("CARGO_CRATE_NAME"),
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).expect("stub directory");
-        StubDir { dir }
-    }
-
-    /// The directory itself.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+        Self::create(parent, "stub", name)
     }
 
     /// Writes `contents`, byte for byte, as the executable file `name` and
@@ -46,7 +37,7 @@ impl StubDir {
     #[cfg(unix)]
     pub fn raw(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
+        let path = self.dir().join(name);
         std::fs::write(&path, contents).expect("stub file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("executable stub");
@@ -58,11 +49,5 @@ impl StubDir {
     #[cfg(unix)]
     pub fn shell(&self, name: &str, body: &str) -> PathBuf {
         self.raw(name, format!("#!/bin/sh\n{body}"))
-    }
-}
-
-impl Drop for StubDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
