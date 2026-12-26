@@ -71,10 +71,11 @@
 //! # Supported designs
 //!
 //! One clock and one active edge: every flip-flop of both sides is clocked
-//! by the same primary input port, directly or through an inverter, and on
-//! the same edge. A clock that is logic rather than a port is a
-//! [`DiagnosticKind::GatedClock`] diagnostic, flip-flops on different ports
-//! or edges a [`DiagnosticKind::MultipleClocks`] diagnostic, a `latch` group
+//! by the same primary input bit, directly or through an inverter, and on
+//! the same edge. Clock buses match by port name and bit position from the
+//! left bound. A clock driven by other logic is a
+//! [`DiagnosticKind::GatedClock`] diagnostic, flip-flops on different input
+//! bits or edges a [`DiagnosticKind::MultipleClocks`] diagnostic, a `latch` group
 //! a [`DiagnosticKind::Latch`] diagnostic, a clock port that a compared
 //! function also reads as data a [`DiagnosticKind::ClockAsData`] diagnostic,
 //! and a reset port that is missing or wider than one bit a
@@ -94,6 +95,13 @@
 //! most [`Limits::cycles`] cycles, from the first, and says when it was cut.
 //! [`Report::Unknown`] carries diagnostics, in the shape of [`crate::lec`],
 //! and no verdict.
+//!
+//! # Traces
+//!
+//! [`trace::vcd`] writes the witness of a `NonEquivalent` report as a VCD
+//! file ([`crate::vcd`]): both netlists replayed over the cycles of the
+//! witness, every named net and register of each, from the first cycle to
+//! the one that differs.
 //!
 //! # One netlist
 //!
@@ -141,6 +149,7 @@
 
 pub mod induction;
 pub mod safety;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -298,9 +307,12 @@ fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
 /// A matched port: its net on the reference side and on the side under test.
 type Port<'a> = (&'a Net, &'a Net);
 
-/// The clock of one side: the port every flip-flop is clocked by.
-struct Clock {
-    name: String,
+/// The input bit every flip-flop on one side is clocked by.
+#[derive(Clone, Copy)]
+struct Clock<'a> {
+    port: &'a Net,
+    /// The declared bit index when the port is a bus.
+    index: Option<i32>,
     /// Whether the flip-flops are clocked on the falling edge.
     falling: bool,
 }
@@ -344,9 +356,9 @@ struct System<'a> {
     /// The registers with a `clear` or a `preset`, each after every register
     /// whose value its controls read.
     order: Vec<usize>,
-    clock: Option<Clock>,
-    /// The literal the clock port's bit is given in every cycle. Nothing
-    /// reads it: a compared function that does is a diagnostic.
+    clock: Option<Clock<'a>>,
+    /// The literal the clock port's bits are given in every cycle. A
+    /// compared function that reads the port is a diagnostic.
     idle_clock: Lit,
     /// The placeholder the analysis gave each input port bit of its first
     /// cycle, by bit index.
@@ -399,6 +411,7 @@ struct Product<'a> {
     inputs: Vec<Port<'a>>,
     outputs: Vec<Port<'a>>,
     reset: Option<(usize, Polarity, usize)>,
+    clock: Option<Clock<'a>>,
     systems: [System<'a>; 2],
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
@@ -525,8 +538,8 @@ impl<'a> Product<'a> {
         let gold = System::analyse(gold, &mut aig, reset_of(0), diagnostics);
         let gate = System::analyse(gate, &mut aig, reset_of(1), diagnostics);
         let systems = [gold?, gate?];
-        if let (Some(gold), Some(gate)) = (&systems[0].clock, &systems[1].clock) {
-            if gold.name != gate.name || gold.falling != gate.falling {
+        if let (Some(gold), Some(gate)) = (systems[0].clock, systems[1].clock) {
+            if !gold.matches(gate) {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::MultipleClocks,
                     Some(Side::Gate),
@@ -539,43 +552,34 @@ impl<'a> Product<'a> {
                 ));
             }
         }
-        // The clock port of the product is left out of every trace. A
-        // compared function that reads it would read the clock as data.
-        if let Some(name) = systems
-            .iter()
-            .find_map(|system| system.clock.as_ref().map(|clock| clock.name.clone()))
-        {
-            for (system, side) in systems.iter().zip([Side::Gold, Side::Gate]) {
-                system.clock_as_data(&aig, &name, side, &system.roots, diagnostics);
+        // The clock port is omitted from the witness, so compared functions
+        // cannot depend on any bit of that port.
+        let clock = systems.iter().find_map(|system| system.clock);
+        let clock_port = clock.map(|clock| {
+            let index = inputs
+                .iter()
+                .position(|(gold, _)| gold.name() == clock.port.name())
+                .expect("a clock port is a matched input");
+            let (gold, gate) = inputs[index];
+            for (system, port) in systems.iter().zip([gold, gate]) {
+                system.clock_as_data(&aig, port, &system.roots, diagnostics);
             }
-        }
+            index
+        });
         if !diagnostics.is_empty() {
             return None;
         }
-        // The clock port is no input of a trace. It leaves the matched
-        // inputs here, and cannot be the reset.
-        let reset = match systems
-            .iter()
-            .find_map(|system| system.clock.as_ref().map(|clock| clock.name.clone()))
-        {
-            Some(clock) => {
-                let index = inputs
-                    .iter()
-                    .position(|(gold, _)| gold.name() == clock)
-                    .expect("a clock port is a matched input");
-                let reset = reset.filter(|(port, _, _)| {
-                    let is_clock = *port == index;
-                    if is_clock {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticKind::ResetPort,
-                            None,
-                            &clock,
-                            "the reset input is the clock port",
-                        ));
-                    }
-                    !is_clock
-                });
-                inputs.retain(|(gold, _)| gold.name() != clock);
+        let reset = match clock_port {
+            Some(index) => {
+                let (gold, _) = inputs.remove(index);
+                if reset.is_some_and(|(port, _, _)| port == index) {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::ResetPort,
+                        None,
+                        gold.name(),
+                        "the reset input is the clock port",
+                    ));
+                }
                 reset.map(|(port, polarity, cycles)| {
                     (port - usize::from(index < port), polarity, cycles)
                 })
@@ -609,6 +613,7 @@ impl<'a> Product<'a> {
             inputs,
             outputs,
             reset,
+            clock,
             systems,
             initial,
             start,
@@ -627,6 +632,7 @@ impl<'a> Product<'a> {
             initial,
             start,
             frames,
+            ..
         } = self;
         // From any state the reset port is no special input.
         let reset = match start {
@@ -799,12 +805,43 @@ impl<'a> Product<'a> {
     }
 }
 
-impl Clock {
+impl<'a> Clock<'a> {
+    /// Finds the input bit whose placeholder is the node of the clock literal.
+    fn on_port(lowering: &Lowering<'a>, placeholders: &[Option<Lit>], lit: Lit) -> Option<Self> {
+        let bit = placeholders
+            .iter()
+            .position(|placeholder| placeholder.is_some_and(|it| it.node_id() == lit.node_id()))?;
+        let (port, index) = lowering.module.location(Bit::from_index(bit as u32))?;
+        Some(Self {
+            port,
+            index,
+            falling: lit.is_complemented(),
+        })
+    }
+
+    /// The bit position from the left bound, the order used to match ports.
+    fn offset(&self) -> usize {
+        self.port
+            .range()
+            .zip(self.index)
+            .map_or(0, |(range, index)| range.msb().abs_diff(index) as usize)
+    }
+
+    fn matches(&self, other: Clock<'_>) -> bool {
+        self.port.name() == other.port.name()
+            && self.offset() == other.offset()
+            && self.falling == other.falling
+    }
+
     fn describe(&self) -> String {
+        let name = self.port.name();
+        let bit = self
+            .index
+            .map_or_else(|| name.to_owned(), |index| format!("{name}[{index}]"));
         if self.falling {
-            format!("the falling edge of `{}`", self.name)
+            format!("the falling edge of `{bit}`")
         } else {
-            format!("`{}`", self.name)
+            format!("`{bit}`")
         }
     }
 }
@@ -855,8 +892,8 @@ impl<'a> System<'a> {
     }
 
     /// Restarts the lowering on one cycle. `inputs` gives the literals of the
-    /// input ports; the clock port's bit, which nothing reads, is left
-    /// the idle literal. Each register holds at its start its value in
+    /// input ports; the clock port's bits are left at the idle literal.
+    /// Each register holds at its start its value in
     /// `previous`, what the cycle before gave it, or, in the first cycle,
     /// its value in the initial state: with `free` for those that are free
     /// when `start` is [`Start::FromReset`], and with a free value for every
@@ -896,35 +933,33 @@ impl<'a> System<'a> {
         self.lowering.state_lits = raw;
     }
 
-    /// Reports each function of `roots` that reads the clock port `clock`,
+    /// Reports each function of `roots` that reads a bit of `port`,
     /// as the analysis lowered it.
     fn clock_as_data(
         &self,
         aig: &Aig,
-        clock: &str,
-        side: Side,
+        port: &Net,
         roots: &[(String, Vec<Lit>)],
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let placeholder = self
-            .lowering
-            .module
-            .inputs()
-            .find(|net| net.name() == clock)
-            .and_then(|net| net.bits().next())
-            .and_then(|bit| self.port_placeholders[bit.index() as usize]);
-        let Some(placeholder) = placeholder else {
-            return;
-        };
+        let placeholders: BTreeSet<Lit> = port
+            .bits()
+            .filter_map(|bit| self.port_placeholders[bit.index() as usize])
+            .collect();
         for (root, lits) in roots {
-            if lits.iter().any(|lit| reads(aig, *lit, placeholder)) {
+            if lits.iter().any(|&lit| {
+                aig.cone_of_influence(lit)
+                    .iter()
+                    .any(|node| placeholders.contains(node))
+            }) {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::ClockAsData,
-                    Some(side),
+                    Some(self.lowering.side()),
                     root,
                     format!(
-                        "its function reads the clock port `{clock}`, and the clock is \
-                         not an input of a trace"
+                        "its function reads the clock port `{}`, and the clock is \
+                         not an input of a trace",
+                        port.name()
                     ),
                 ));
             }
@@ -1031,7 +1066,7 @@ impl<'a> System<'a> {
             .collect();
         let mut registers: Vec<Register> = Vec::new();
         let mut controlled: Vec<bool> = Vec::new();
-        let mut clocks: Vec<(usize, Lit)> = Vec::new();
+        let mut clocks = Vec::new();
         let mut reads_states: Vec<BTreeSet<usize>> = Vec::new();
         for (state, (name, instance, model)) in elements.iter().enumerate() {
             let (cell_name, instance_name) = {
@@ -1060,12 +1095,8 @@ impl<'a> System<'a> {
                 unreachable!("a flip-flop is a flip-flop")
             };
             if let Some(expr) = clocked_on {
-                let on_port = port_ph
-                    .iter()
-                    .flatten()
-                    .any(|placeholder| placeholder.node_id() == control.clock.node_id());
-                if on_port {
-                    clocks.push((index, control.clock));
+                if let Some(clock) = Clock::on_port(&lowering, &port_ph, control.clock) {
+                    clocks.push((index, clock));
                 } else {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::GatedClock,
@@ -1098,25 +1129,22 @@ impl<'a> System<'a> {
         }
         if let Some(&(first, first_clock)) = clocks.first() {
             for &(other, clock) in &clocks[1..] {
-                if clock != first_clock {
+                if !clock.matches(first_clock) {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::MultipleClocks,
                         Some(side),
                         &registers[other].name,
                         format!(
                             "it is clocked by {} and `{}` by {}",
-                            describe(&lowering, &port_ph, clock),
+                            clock.describe(),
                             registers[first].name,
-                            describe(&lowering, &port_ph, first_clock)
+                            first_clock.describe()
                         ),
                     ));
                 }
             }
         }
-        let clock = clocks.first().map(|&(_, lit)| Clock {
-            name: port_name(&lowering, &port_ph, lit).expect("a clock on a port is a port"),
-            falling: lit.is_complemented(),
-        });
+        let clock = clocks.first().map(|&(_, clock)| clock);
         let dependencies: Vec<Vec<usize>> = reads_states
             .iter()
             .enumerate()
@@ -1214,25 +1242,6 @@ fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> 
         lit
     });
     placeholders
-}
-
-/// The port a clock literal reads, and the edge: `clk` or `the falling
-/// edge of `clk``. A clock that is no port is named as such.
-fn describe(lowering: &Lowering<'_>, placeholders: &[Option<Lit>], clock: Lit) -> String {
-    match port_name(lowering, placeholders, clock) {
-        Some(name) if clock.is_complemented() => format!("the falling edge of `{name}`"),
-        Some(name) => format!("`{name}`"),
-        None => "logic that is not a clock port".to_owned(),
-    }
-}
-
-/// The name of the input port whose placeholder has the node of `lit`.
-fn port_name(lowering: &Lowering<'_>, placeholders: &[Option<Lit>], lit: Lit) -> Option<String> {
-    placeholders
-        .iter()
-        .position(|placeholder| placeholder.is_some_and(|it| it.node_id() == lit.node_id()))
-        .and_then(|index| lowering.module.location(Bit::from_index(index as u32)))
-        .map(|(net, _)| net.name().to_owned())
 }
 
 impl Controls {

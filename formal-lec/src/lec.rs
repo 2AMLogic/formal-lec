@@ -1647,6 +1647,15 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Give undriven bits a value for tracing nets outside the compared cones.
+    pub(crate) fn tie_undriven(&mut self, lit: Lit) {
+        for (driver, value) in self.drivers.iter().zip(&mut self.values) {
+            if driver.is_none() {
+                *value = Some(lit);
+            }
+        }
+    }
+
     /// The function of every bit of `net`, most significant first.
     pub(crate) fn lower_net(
         &mut self,

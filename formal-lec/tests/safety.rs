@@ -536,6 +536,14 @@ fn a_condition_that_reads_the_clock_is_a_diagnostic() {
             [(DiagnosticKind::ClockAsData, net.to_owned())]
         );
     }
+    let bus = source
+        .replace("input clk", "input [2:0] clk")
+        .replace(".CP(clk)", ".CP(clk[0])")
+        .replace(".I(clk)", ".I(clk[1])");
+    assert_eq!(
+        unknown(&bus, &[high("n", None)]),
+        [(DiagnosticKind::ClockAsData, "n".to_owned())]
+    );
 }
 
 #[test]
