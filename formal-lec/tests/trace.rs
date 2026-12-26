@@ -16,7 +16,7 @@ use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::Netlist;
 use formal_lec::seq::trace::{self, Error, Replay, CYCLE};
 use formal_lec::seq::{self, Limits, Options, Polarity, Report, Reset};
-use simulator::{sized, Simulator, Values};
+use simulator::{Simulator, Values};
 use vcd::Vcd;
 
 const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
@@ -239,13 +239,14 @@ fn digit(bit: Option<bool>) -> char {
 /// Replays the witness of `report` on the cycle simulator and checks every
 /// net and register of both scopes of `file` against it, in every cycle, at
 /// the time the cycle starts and at the time the clock returns to its idle
-/// level. `clock` names the clock port and says whether its edge is falling.
+/// level. `clock` gives the port name, bit position from the left bound, and
+/// whether the active edge is falling.
 fn agrees_with_simulator(
     case: &Case,
     options: &Options<'_>,
     report: &Report,
     file: &Vcd,
-    clock: Option<(&str, bool)>,
+    clock: Option<(&str, usize, bool)>,
 ) {
     let witness = witness_of(report);
     let reset = options
@@ -272,13 +273,19 @@ fn agrees_with_simulator(
             // there is a clock: the clock itself is an input of the
             // simulator, at one level at a time.
             let times = match clock {
-                Some((_, falling)) => vec![(!falling, start), (falling, start + idle)],
+                Some((_, _, falling)) => vec![(!falling, start), (falling, start + idle)],
                 None => vec![(false, start)],
             };
             for (level, time) in times {
                 let mut given = inputs.clone();
-                if let Some((name, _)) = clock {
-                    given.insert(name.to_owned(), sized(&[level]));
+                if let Some((name, position, _)) = clock {
+                    let width = module.net(name).unwrap().width();
+                    let mut word = vec!['x'; width];
+                    word[position] = digit(Some(level));
+                    given.insert(
+                        name.to_owned(),
+                        format!("{width}'b{}", word.iter().collect::<String>()),
+                    );
                 }
                 for net in module.nets() {
                     let variable = file.find(&format!("{scope}.{}", net.name()));
@@ -412,7 +419,34 @@ fn the_counter_difference_is_at_its_cycle_in_the_file() {
         assert_ne!(file.value(gold, time), file.value(gate, time));
     }
 
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
+}
+
+#[test]
+fn replay_toggles_the_connected_bit_of_a_clock_bus() {
+    let clock_bus = |source: &str, range: &str, select: &str| {
+        source
+            .replace("wire       clk", &format!("wire {range} clk"))
+            .replace(
+                ");\n    wire",
+                &format!(");\n    wire actual_clock;\n    assign actual_clock = clk[{select}];\n    wire"),
+            )
+            .replace("(clk)", "(actual_clock)")
+    };
+    let gold = clock_bus(COUNTER_GOLD, "[1:0]", "0");
+    let gate = clock_bus(COUNTER_BUG, "[0:1]", "1");
+    let case = Case::new(&gold, GOLD_CELLS, &gate, GATE_CELLS);
+    let (options, report) = case.witness(1, 20);
+    let witness = witness_of(&report);
+    assert_eq!((witness.cycle, witness.output), (3, "count"));
+    assert!(witness
+        .cycles
+        .iter()
+        .all(|inputs| !inputs.contains_key("clk")));
+    let file = case.trace(&options, &report);
+    assert_eq!(file.variables()[file.find("gold.clk")].range, Some((1, 0)));
+    assert_eq!(file.variables()[file.find("gate.clk")].range, Some((0, 1)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 1, false)));
 }
 
 #[test]
@@ -433,7 +467,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
         assert_eq!(file.value(file.find("gold.nclk"), start + CYCLE / 2), "0");
         assert_eq!(file.value(file.find("gate.nclk"), start + CYCLE / 2), "0");
     }
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", true)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, true)));
 
     // A register that starts free.
     let case = Case::gold_cells(FREE, FREE);
@@ -453,7 +487,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
     );
     // The register the reset clears shows the value of the reset, as the
     // simulator finds it without being told.
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
 
     // Buses declared `[3:0]` on one side and `[0:3]` on the other.
     let case = Case::gold_cells(BUS_GOLD, BUS_GATE);
@@ -483,7 +517,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
             .count(),
         1
     );
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
 }
 
 #[test]
@@ -538,7 +572,7 @@ fn a_bit_that_nothing_drives_is_x_and_does_not_stop_the_trace() {
             format!("{}x", &count[..3])
         );
     }
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
 
     // A loop that no compared function cuts is a diagnostic of the checker,
     // which the report did not hold as its compared cones do not read it.
@@ -587,7 +621,7 @@ fn names_with_a_dollar_and_a_dotted_register_name_are_written_as_they_are() {
     assert!(text.contains("$var wire 1 % data$in $end\n"));
     assert!(text.contains("$var reg 1 ) u.IQ $end\n"));
     assert!(text.contains("$var reg 1 * u.IQ2 $end\n"));
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
 }
 
 #[test]

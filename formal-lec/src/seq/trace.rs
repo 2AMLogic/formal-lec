@@ -37,6 +37,8 @@
 //! three-valued logic at each timestamp. For example, `x & en` is `0`
 //! when `en` is low and `x` when it is high. The checker withholds a
 //! verdict if a compared output or register reads an undriven bit.
+//! When the clock is a bit of a bus, only that bit carries the clock
+//! waveform. The other bits are `x` because the witness omits the clock port.
 //! A combinational loop that no compared function cuts is not `x`: the
 //! checker reports a loop, and [`Error::Unknown`] carries that diagnostic.
 //!
@@ -128,7 +130,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bound, InitialState, Options, Polarity, Product, Report, Start};
+use super::{bound, Clock, InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
@@ -569,16 +571,12 @@ impl<'a> Trace<'a> {
         diagnostics_limit: usize,
     ) -> Result<Self, Error> {
         let mut diagnostics = Vec::new();
-        let clock = product
-            .systems
-            .iter()
-            .find_map(|system| system.clock.as_ref());
         let mut lower = |index: usize, side| {
             Nets::new(
                 netlists[index],
                 side,
                 super::nets(&product.inputs, index),
-                clock.map(|clock| clock.name.as_str()),
+                product.clock,
                 &mut diagnostics,
             )
         };
@@ -654,12 +652,7 @@ impl<'a> Trace<'a> {
             }
         }
         // The clock port of the product, which no function reads as data.
-        let clock = self
-            .product
-            .systems
-            .iter()
-            .find_map(|system| system.clock.as_ref())
-            .map(|clock| !clock.falling);
+        let clock = self.product.clock.map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
         let values = self
             .product
@@ -754,7 +747,7 @@ impl Nets {
         netlist: &Netlist<'a>,
         side: Side,
         ports: impl Iterator<Item = &'a Net>,
-        clock: Option<&str>,
+        clock: Option<Clock<'a>>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let mut lowering = Lowering::new(netlist, side, diagnostics)?;
@@ -763,12 +756,13 @@ impl Nets {
         let port_bit =
             |bit: Bit| placeholders[bit.index() as usize].expect("a port bit has a placeholder");
         let inputs = ports.flat_map(Net::bits).map(port_bit).collect();
-        let clock = clock.map(|name| {
-            let net = lowering
+        let clock = clock.map(|clock| {
+            let bit = lowering
                 .module
-                .net(name)
-                .expect("the clock is a matched input port");
-            port_bit(net.bits().next().expect("the clock is one bit"))
+                .net(clock.port.name())
+                .and_then(|net| net.bits().nth(clock.offset()))
+                .expect("the clock bit is in a matched input port");
+            port_bit(bit)
         });
         lowering.tie_undriven(aig.new_input());
         for lit in &mut lowering.state_lits {

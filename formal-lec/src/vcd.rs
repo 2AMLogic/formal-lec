@@ -159,6 +159,8 @@ pub enum Error {
     /// A scope or variable name that is empty, that starts with `$`, or that
     /// holds a character outside the printable ASCII characters but space.
     Name(String),
+    /// A declaration whose range width exceeds the target's `usize`.
+    RangeWidth { name: String, width: u64 },
     /// A value of `found` bits for the variable `name`, which is `expected`
     /// bits wide.
     Width {
@@ -188,6 +190,11 @@ impl fmt::Display for Error {
                 f,
                 "`{name}` is not a VCD name: a name is not empty, does not start with `$`, and \
                  holds only printable ASCII characters but space"
+            ),
+            Self::RangeWidth { name, width } => write!(
+                f,
+                "the range of `{name}` is {width} bits wide and exceeds the supported width of {}",
+                usize::MAX
             ),
             Self::Width {
                 name,
@@ -287,7 +294,8 @@ impl Writer {
 
     /// Declares a variable `name` in the innermost scope open: one bit, or
     /// the bits from `msb` to `lsb` of a bus declared `[msb:lsb]`, most
-    /// significant first.
+    /// significant first. A range wider than `usize::MAX` returns
+    /// [`Error::RangeWidth`].
     pub fn variable(
         &mut self,
         type_: Type,
@@ -297,7 +305,11 @@ impl Writer {
         if !writable(name) {
             return Err(Error::Name(name.to_owned()));
         }
-        let width = range.map_or(1, |(msb, lsb)| msb.abs_diff(lsb) as usize + 1);
+        let width = range.map_or(1, |(msb, lsb)| u64::from(msb.abs_diff(lsb)) + 1);
+        let width = usize::try_from(width).map_err(|_| Error::RangeWidth {
+            name: name.to_owned(),
+            width,
+        })?;
         static LAST_ID: Mutex<u64> = Mutex::new(0);
         let id = {
             let mut last = LAST_ID.lock().expect("VCD declaration ID lock");

@@ -170,6 +170,41 @@ fn a_value_of_another_width_a_time_going_back_and_an_open_scope_are_errors() {
 }
 
 #[test]
+fn range_width_is_checked_before_declaring_a_variable() {
+    let mut writer = Writer::new();
+    writer.scope("top").unwrap();
+    let full_range = Some((i32::MAX, i32::MIN));
+    let full_width = 1_u64 << 32;
+    let wide = writer.variable(Type::Wire, "bus", full_range);
+    let width = match usize::try_from(full_width) {
+        Ok(width) => {
+            wide.unwrap();
+            width
+        }
+        Err(_) => {
+            assert_eq!(
+                wide,
+                Err(Error::RangeWidth {
+                    name: "bus".to_owned(),
+                    width: full_width,
+                })
+            );
+            // The failed declaration leaves the name and first code free.
+            writer
+                .variable(Type::Wire, "bus", Some((i32::MIN + 1, i32::MAX)))
+                .unwrap();
+            usize::MAX
+        }
+    };
+    writer.upscope().unwrap();
+    let file = Vcd::parse(&writer.end_definitions().unwrap().finish());
+    assert_eq!(file.variables().len(), 1);
+    let bus = &file.variables()[file.find("top.bus")];
+    assert_eq!(bus.width, width);
+    assert_eq!(bus.code, "!");
+}
+
+#[test]
 fn rejected_scope_and_dump_transitions_leave_a_readable_file() {
     let mut writer = Writer::new();
     assert_eq!(writer.upscope(), Err(Error::NoOpenScope));

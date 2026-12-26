@@ -98,8 +98,10 @@ impl Vcd {
                         Some((msb.parse().expect("a bound"), lsb.parse().expect("a bound")))
                     };
                     assert_eq!(
-                        range.map_or(1, |(msb, lsb): (i32, i32)| msb.abs_diff(lsb) as usize + 1),
-                        width,
+                        range.map_or(1, |(msb, lsb): (i32, i32)| {
+                            (i64::from(msb) - i64::from(lsb)).unsigned_abs() + 1
+                        }),
+                        width as u64,
                         "the width of `{name}` is not that of its range"
                     );
                     let scope = scopes.join(".");

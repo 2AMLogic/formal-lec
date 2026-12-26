@@ -23,17 +23,22 @@ pub fn sized(bits: &[bool]) -> String {
 
 /// The bits of a sized binary constant of exactly `width` bits.
 pub fn digits(value: &str, width: usize) -> Vec<bool> {
+    input_digits(value, width)
+        .map(|bit| bit.expect("a binary constant is fully known"))
+        .collect()
+}
+
+/// Sampled inputs may leave some bits of a clock bus unknown.
+fn input_digits(value: &str, width: usize) -> impl Iterator<Item = Option<bool>> + '_ {
     let (size, digits) = value.split_once("'b").expect("a sized binary constant");
     assert_eq!(size.parse(), Ok(width), "the size of {value}");
     assert_eq!(digits.len(), width, "the digits of {value}");
-    digits
-        .chars()
-        .map(|digit| match digit {
-            '0' => false,
-            '1' => true,
-            _ => panic!("{value} holds a digit that is not binary"),
-        })
-        .collect()
+    digits.chars().map(move |digit| match digit {
+        '0' => Some(false),
+        '1' => Some(true),
+        'x' => None,
+        _ => panic!("{value} holds an invalid digit"),
+    })
 }
 
 /// One `ff` or `latch` group of one instance, as the simulator drives it.
@@ -290,10 +295,9 @@ impl<'a> Simulator<'a> {
     fn settle(&self, inputs: &Values, shown: &[bool]) -> Vec<Option<bool>> {
         let mut bits = vec![None; self.module.bit_count() as usize];
         for net in self.module.inputs() {
-            // The clock is no input of a trace and nothing reads it.
             if let Some(value) = inputs.get(net.name()) {
-                for (bit, value) in net.bits().zip(digits(value, net.width())) {
-                    bits[bit.index() as usize] = Some(value);
+                for (bit, value) in net.bits().zip(input_digits(value, net.width())) {
+                    bits[bit.index() as usize] = value;
                 }
             }
         }
