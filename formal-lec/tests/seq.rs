@@ -567,6 +567,19 @@ fn reports_a_latch_a_gated_clock_and_two_clocks() {
             "r".to_owned()
         )]
     );
+
+    let bus = rising.replace("input clk", "input [1:0] clk");
+    let gold = bus.replace(".CK(clk)", ".CK(clk[0])");
+    let gate = bus.replace(".CK(clk)", ".CK(clk[1])");
+    let case = Case::more_cells(&gold, &gate);
+    assert_eq!(
+        case.unknown("rst_n", false, 1),
+        [(
+            DiagnosticKind::MultipleClocks,
+            Some(Side::Gate),
+            "r".to_owned()
+        )]
+    );
 }
 
 #[test]
@@ -575,22 +588,31 @@ fn reports_a_clock_port_read_as_data() {
         DFFR r (.D(d), .CK(clk), .RN(rst_n), .Q(q));
         assign y = clk & d;
     endmodule";
-    let case = Case::more_cells(source, source);
-    assert_eq!(
-        case.unknown("rst_n", false, 1),
-        [
-            (
-                DiagnosticKind::ClockAsData,
-                Some(Side::Gold),
-                "y".to_owned()
-            ),
-            (
-                DiagnosticKind::ClockAsData,
-                Some(Side::Gate),
-                "y".to_owned()
-            )
-        ]
-    );
+    let bus = source
+        .replace("input clk", "input [2:0] clk")
+        .replace(".CK(clk)", ".CK(clk[0])");
+    for source in [
+        source.to_owned(),
+        bus.replace("y = clk", "y = clk[0]"),
+        bus.replace("y = clk", "y = clk[1]"),
+    ] {
+        let case = Case::more_cells(&source, &source);
+        assert_eq!(
+            case.unknown("rst_n", false, 1),
+            [
+                (
+                    DiagnosticKind::ClockAsData,
+                    Some(Side::Gold),
+                    "y".to_owned()
+                ),
+                (
+                    DiagnosticKind::ClockAsData,
+                    Some(Side::Gate),
+                    "y".to_owned()
+                )
+            ]
+        );
+    }
 }
 
 #[test]

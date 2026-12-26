@@ -83,6 +83,7 @@ pub enum Node {
 pub struct Aig {
     nodes: Vec<Node>,
     ands: HashMap<(Lit, Lit), Lit>,
+    fold_complements: bool,
 }
 
 impl Default for Aig {
@@ -90,6 +91,7 @@ impl Default for Aig {
         Self {
             nodes: vec![Node::Const0],
             ands: HashMap::new(),
+            fold_complements: true,
         }
     }
 }
@@ -98,6 +100,15 @@ impl Aig {
     /// Start with only node zero, which supplies both constants.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Build a graph for three-valued simulation. Keep `a & !a` so it can
+    /// evaluate to unknown when `a` is unknown.
+    pub(crate) fn for_ternary_simulation() -> Self {
+        Self {
+            fold_complements: false,
+            ..Self::default()
+        }
     }
 
     /// All nodes, including the constant, in topological order.
@@ -123,7 +134,7 @@ impl Aig {
         }
         assert!(rhs.node_id() < self.nodes.len(), "unknown AIG node");
         // Both constants sort before every nonconstant literal.
-        if lhs == Lit::ZERO || lhs == !rhs {
+        if lhs == Lit::ZERO || (self.fold_complements && lhs == !rhs) {
             return Lit::ZERO;
         }
         if lhs == Lit::ONE || lhs == rhs {

@@ -15,13 +15,15 @@
 //! not a proof. [`seq::induction`] proves the same equivalence for all time
 //! by `k`-induction, with a certificate of checked DRAT refutations.
 //! [`seq::safety`] unrolls one netlist the same way and asks whether a named
-//! net can take a forbidden value. [`sva`] reads a subset of SystemVerilog
+//! net can take a forbidden value. [`seq::trace`] writes the witness of a
+//! sequential difference as a VCD file of both netlists, with [`vcd`], a
+//! writer for the format of IEEE Std 1364. [`sva`] reads a subset of SystemVerilog
 //! concurrent assertions and judges them on a finite trace, and
 //! [`sva::bounded`] checks them against a netlist: it compiles each property
-//! onto the bounded search and reports a bounded pass or a violation with
-//! a witness for each assertion. If assumptions become contradictory, the
-//! report retains earlier violations and gives the first unreachable cycle.
-//! Diagnostics apply to the whole check.
+//! onto the bounded search and reports a bounded pass, a violation with
+//! a witness, or binding diagnostics for each assertion. If assumptions
+//! become contradictory, the report retains earlier results and gives the
+//! first unreachable cycle.
 
 pub mod aig;
 pub mod frontend;
@@ -31,6 +33,7 @@ pub mod sat;
 pub mod seq;
 pub mod sva;
 pub mod tseitin;
+pub mod vcd;
 
 #[cfg(test)]
 pub(crate) mod test_circuits;

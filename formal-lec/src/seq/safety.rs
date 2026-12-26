@@ -353,53 +353,44 @@ impl<'a> Unrolling<'a> {
         let held = reset
             .filter(|(_, _, cycles)| *cycles > 0)
             .map(|(port, polarity, _)| (inputs[port], polarity));
-        // The analysis lowers only the cones of the outputs and flip-flops.
-        // A watched bit may lie outside them, so its cone is lowered here,
-        // over the same cycle, to find its diagnostics before the search.
         let mut system = System::analyse(lowering, &mut aig, held, diagnostics)?;
-        if system.clock.is_none() {
-            system.clock = sampling_clock.and_then(|(name, falling)| {
-                // An absent name denotes an external sampling event. A declared
-                // net must supply ticks independently of the simulated logic.
-                let net = module.net(name)?;
-                if net.direction() == Some(Direction::Input) && net.width() == 1 {
-                    Some(Clock {
-                        name: name.to_owned(),
-                        falling,
-                    })
-                } else {
+        if let Some((name, falling)) = sampling_clock {
+            // Use the inferred clock on a sequential netlist. Otherwise a
+            // declared input or an external event can supply the ticks.
+            let port = system
+                .clock
+                .map(|clock| clock.port)
+                .or_else(|| module.net(name));
+            if let Some(port) = port {
+                if port.direction() != Some(Direction::Input) || port.width() != 1 {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::PropertyClock,
                         None,
-                        name,
+                        port.name(),
                         "a declared sampling clock must be a one-bit primary input",
                     ));
-                    None
+                    return None;
                 }
-            });
-        }
-        let roots: Vec<(String, Vec<Lit>)> = watched
-            .iter()
-            .map(|(name, bit)| {
-                let lit = system.lowering.lower_bit(&mut aig, diagnostics, *bit);
-                (name.clone(), vec![lit])
-            })
-            .collect();
-        let mut reset = reset;
-        if let Some(clock) = system.clock.as_ref().map(|clock| clock.name.clone()) {
-            for roots in [&system.roots, &roots] {
-                system.clock_as_data(&aig, &clock, Side::Gold, roots, diagnostics);
+                system.clock = system.clock.or(Some(Clock {
+                    port,
+                    index: port.range().map(|range| range.msb()),
+                    falling,
+                }));
             }
+        }
+        let mut reset = reset;
+        if let Some(clock) = system.clock {
+            system.clock_as_data(&aig, clock.port, &system.roots, diagnostics);
             // The clock port is no input of a trace, and cannot be the reset.
             let index = inputs
                 .iter()
-                .position(|net| net.name() == clock)
+                .position(|net| net.name() == clock.port.name())
                 .expect("a clock port is an input");
             if reset.is_some_and(|(port, _, _)| port == index) {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::ResetPort,
                     None,
-                    &clock,
+                    clock.port.name(),
                     "the reset input is the clock port",
                 ));
             }
@@ -408,28 +399,66 @@ impl<'a> Unrolling<'a> {
                 (port - usize::from(index < port), polarity, cycles)
             });
         }
-        if !diagnostics.is_empty() {
-            return None;
-        }
         let initial = system.free_values(&mut aig);
-        Some(Self {
+        let mut unrolling = Self {
             aig,
             system,
             inputs,
             reset,
-            watched: watched.into_iter().map(|(_, bit)| bit).collect(),
+            watched: Vec::new(),
             initial,
             frames: Vec::new(),
             formula: Formula::default(),
-        })
+        };
+        unrolling.watch(&watched, diagnostics)?;
+        diagnostics.is_empty().then_some(unrolling)
     }
 
     /// The clock input and whether the sampling edge is falling.
-    pub(crate) fn clock(&self) -> Option<(&str, bool)> {
+    pub(crate) fn clock(&self) -> Option<(&'a str, bool)> {
         self.system
             .clock
-            .as_ref()
-            .map(|clock| (clock.name.as_str(), clock.falling))
+            .map(|clock| (clock.port.name(), clock.falling))
+    }
+
+    /// Registers a group of watched bits before the first frame. Returns
+    /// the first column index if every bit can be read.
+    pub(crate) fn watch(
+        &mut self,
+        bits: &[(String, Bit)],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<usize> {
+        debug_assert!(self.frames.is_empty());
+        if bits.is_empty() {
+            return Some(self.watched.len());
+        }
+        let before = diagnostics.len();
+        let roots: Vec<_> = bits
+            .iter()
+            .map(|(name, bit)| {
+                let lit = self
+                    .system
+                    .lowering
+                    .lower_bit(&mut self.aig, diagnostics, *bit);
+                (name.clone(), vec![lit])
+            })
+            .collect();
+        if let Some(clock) = self.system.clock {
+            self.system
+                .clock_as_data(&self.aig, clock.port, &roots, diagnostics);
+        }
+        if diagnostics.len() > before {
+            // A failed cone can leave a placeholder value cached. Discard
+            // those values so the next group still diagnoses any shared fault.
+            let placeholders = &self.system.port_placeholders;
+            self.system.lowering.restart(|bit| {
+                placeholders[bit.index() as usize].expect("an input has a placeholder")
+            });
+            return None;
+        }
+        let start = self.watched.len();
+        self.watched.extend(bits.iter().map(|&(_, bit)| bit));
+        Some(start)
     }
 
     /// Lowers the cycle after those in `frames`.

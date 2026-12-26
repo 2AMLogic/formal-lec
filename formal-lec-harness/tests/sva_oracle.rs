@@ -393,7 +393,9 @@ fn with_yosys_present_property_verdicts_agree_with_hand_written_observers() {
                 assert!(!violable(&program, dir.dir(), case, cycle), "{context}");
                 assert!(violable(&program, dir.dir(), case, cycle + 1), "{context}");
             }
-            Assertion::ContradictoryAssumptions { .. } => panic!("{context}"),
+            Assertion::ContradictoryAssumptions { .. } | Assertion::Unknown { .. } => {
+                panic!("{context}")
+            }
         }
     }
 }

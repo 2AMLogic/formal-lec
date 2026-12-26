@@ -33,6 +33,12 @@ const RESET: Reset<'static> = Reset {
     cycles: 1,
 };
 
+fn initial_reset_level(reset: Option<Reset<'_>>) -> Option<(&str, bool)> {
+    reset
+        .filter(|reset| reset.cycles > 0)
+        .map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh))
+}
+
 /// Every cycle of a witness is replayed.
 fn limits() -> Limits {
     Limits {
@@ -74,6 +80,7 @@ fn shape(report: &Assertion) -> Expected {
         Assertion::BoundedPass { .. } => Expected::Passed,
         Assertion::Violated { cycle, .. } => Expected::Violated(*cycle),
         Assertion::ContradictoryAssumptions { cycle, .. } => Expected::Contradictory(*cycle),
+        Assertion::Unknown { .. } => panic!("unexpected binding error: {report:?}"),
     }
 }
 
@@ -206,14 +213,8 @@ impl Case {
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
-        let reset = options
-            .reset
-            .map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh));
         for (n, inputs) in cycles.iter().enumerate() {
-            if let Some(reset) = options
-                .reset
-                .filter(|_| n < options.reset.expect("a reset").cycles)
-            {
+            if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
                 assert_eq!(
                     inputs[reset.input],
                     sized(&[reset.polarity == Polarity::ActiveHigh]),
@@ -221,11 +222,16 @@ impl Case {
                 );
             }
         }
-        let trace = self.trace(&nets(items), initial, reset, cycles);
-        for item in items
+        let assumptions = items
             .iter()
-            .filter(|item| item.directive == Directive::Assume)
-        {
+            .filter(|item| item.directive == Directive::Assume);
+        let names = nets(
+            assumptions
+                .clone()
+                .chain(std::iter::once(&items[*property])),
+        );
+        let trace = self.trace(&names, initial, initial_reset_level(options.reset), cycles);
+        for item in assumptions {
             for (attempt, verdict) in item
                 .property
                 .evaluate(&trace)
@@ -255,7 +261,7 @@ impl Case {
     /// item, the cycles in which some attempt of it fails.
     fn judge(&self, items: &[Item], reset: Option<Reset<'_>>, length: usize) -> Vec<Judged> {
         let module = self.module();
-        let level = reset.map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh));
+        let level = initial_reset_level(reset);
         // Every register, free or set by the reset, so that no trace start
         // looks the reset value up again.
         let set: Values = self.reset_values_of(level);
@@ -305,7 +311,7 @@ impl Case {
                         &ports,
                         sequence,
                         n * width,
-                        reset.filter(|_| n < reset.map_or(0, |reset| reset.cycles)),
+                        reset.filter(|reset| n < reset.cycles),
                     );
                     recorder.step(&mut simulator, &inputs);
                 }
@@ -472,7 +478,7 @@ fn expressions(item: &Item) -> Vec<&Expr> {
 }
 
 /// The names of the nets the items read, sorted.
-fn nets(items: &[Item]) -> Vec<String> {
+fn nets<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<String> {
     let mut names = BTreeSet::new();
     for item in items {
         for expr in expressions(item) {
@@ -1418,17 +1424,17 @@ fn a_single_combinational_property_supplies_its_clock() {
             antecedent: Antecedent::Matches,
         }
     );
-    // The property and the output both read the proposed clock as data.
+    // The shared netlist uses the proposed sampling clock as data.
     let report = case.batch("assert property (@(posedge a) a |=> y);", None, 3);
     let Report::Unknown { diagnostics, .. } = report else {
         panic!("{report:?}")
     };
-    for root in ["a", "y"] {
-        assert!(diagnostics
+    assert!(
+        diagnostics
             .iter()
             .any(|diagnostic| diagnostic.kind == DiagnosticKind::ClockAsData
-                && diagnostic.name == root));
-    }
+                && diagnostic.name == "y")
+    );
     let report = case.run("assert property (@(posedge clk) $rose(a) |-> y);", None, 3);
     assert!(
         matches!(
@@ -1464,7 +1470,7 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
             "assume property (@(posedge clk) d);
             assert property (@({clock}) d);"
         );
-        let Report::Unknown { diagnostics, .. } = case.batch(&source, None, 1) else {
+        let Assertion::Unknown { diagnostics, .. } = case.run(&source, None, 1) else {
             panic!("mixed sampling clocks: {clock}");
         };
         assert_eq!(diagnostics.len(), 1);
@@ -1473,6 +1479,33 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
     let source = "assume property (@(negedge clk) d);
         assert property (@(negedge clk) q);";
     assert_eq!(shape(&case.run(source, None, 1)), Expected::Passed);
+}
+
+#[test]
+fn a_flip_flop_sampling_clock_must_be_a_one_bit_input() {
+    for (port, connection) in [
+        ("[1:0] clk", "clk[1]"),
+        ("[1:1] clk", "clk[1]"),
+        ("clk", "clk"),
+    ] {
+        let case = Case::new(&format!(
+            "module m (input {port}, input d, output q);
+                dfq r (.D(d), .CP({connection}), .Q(q));
+            endmodule"
+        ));
+        let report = case.batch("assert property (@(posedge clk) d |=> q);", None, 1);
+        if port == "[1:0] clk" {
+            assert!(matches!(
+                report,
+                Report::Unknown { diagnostics, .. }
+                    if diagnostics.len() == 1
+                        && diagnostics[0].kind == DiagnosticKind::PropertyClock
+                        && diagnostics[0].name == "clk"
+            ));
+        } else {
+            assert_eq!(shape(&single(report)), Expected::Passed);
+        }
+    }
 }
 
 #[test]
@@ -1564,7 +1597,8 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
     let source = "assume property (@(posedge clk) ##1 1'b0);
         due: assert property (@(posedge clk) ##1 1'b0);
         now: assert property (@(posedge clk) 1'b0);
-        other: assert property (@(posedge clk) q);";
+        other: assert property (@(posedge clk) q);
+        unbound: assert property (@(posedge clk) absent);";
     let Report::Checked {
         results: prefix, ..
     } = case.batch(source, None, 0)
@@ -1575,7 +1609,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
         let report = case.batch(source, None, depth);
         let Report::ContradictoryAssumptions {
             cycle: 1,
-            total: 3,
+            total: 4,
             violated: 2,
             truncated: false,
             results,
@@ -1592,8 +1626,9 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             }
         );
         assert_eq!(results[1..], prefix[1..]);
+        assert!(matches!(results[3], Assertion::Unknown { property: 4, .. }));
     }
-    for max_results in 0..=3 {
+    for max_results in 0..=4 {
         let options = Options {
             depth: 2,
             max_results,
@@ -1607,7 +1642,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
         let report = check(&case.netlist(), &items(source), &options);
         let Report::ContradictoryAssumptions {
             cycle: 1,
-            total: 3,
+            total: 4,
             violated: 2,
             truncated,
             results,
@@ -1616,8 +1651,8 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             panic!("{report:?}");
         };
         assert_eq!(results.len(), max_results);
-        assert_eq!(truncated, max_results < 3);
-        for (index, result) in results.iter().enumerate().skip(1) {
+        assert_eq!(truncated, max_results < 4);
+        for (index, result) in results.iter().enumerate().take(3).skip(1) {
             assert!(matches!(result, Assertion::Violated {
                 property, cycle: 0, start: 0, initial_truncated: true, truncated: true, initial, cycles, ..
             } if *property == index + 1 && initial.is_empty() && cycles.is_empty()));
@@ -1672,138 +1707,201 @@ fn nested_sampled_values_at_the_expression_limit_match_the_evaluator() {
 }
 
 #[test]
-fn a_property_on_another_clock_edge_clock_or_net_is_a_diagnostic() {
+fn invalid_assertion_bindings_have_typed_diagnostics() {
     let case = Case::new(COUNTER);
-    let source = "a: assert property (@(negedge clk) en |-> !wrap);";
-    let report = case.batch(source, Some(RESET), 4);
-    let Report::Unknown { diagnostics, .. } = &report else {
-        panic!("{report:?}")
-    };
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
-    assert_eq!(diagnostics[0].name, "clk");
-    assert_eq!(diagnostics[0].side, None);
-    assert!(
-        diagnostics[0].detail.contains("negedge"),
-        "{}",
-        diagnostics[0].detail
-    );
-    for (clock, name) in [("other", "other"), ("rst_n", "rst_n")] {
-        let report = case.batch(
-            &format!("assert property (@(posedge {clock}) en);"),
-            Some(RESET),
-            4,
-        );
-        let Report::Unknown { diagnostics, .. } = &report else {
-            panic!("{report:?}")
-        };
-        assert_eq!(diagnostics.len(), 1, "{clock}");
-        assert_eq!(
-            diagnostics[0].kind,
+    for (clock, body, kind, detail) in [
+        (
+            "negedge clk",
+            "en",
             DiagnosticKind::PropertyClock,
-            "{clock}"
-        );
-        assert_eq!(diagnostics[0].name, name);
+            "negedge",
+        ),
+        (
+            "posedge other",
+            "en",
+            DiagnosticKind::PropertyClock,
+            "other",
+        ),
+        (
+            "posedge rst_n",
+            "en",
+            DiagnosticKind::PropertyClock,
+            "rst_n",
+        ),
+        (
+            "posedge clk",
+            "nope",
+            DiagnosticKind::Property,
+            "is not a net",
+        ),
+        (
+            "posedge clk",
+            "count[4]",
+            DiagnosticKind::Property,
+            "outside [3:0]",
+        ),
+        (
+            "posedge clk",
+            "count == 3'b000",
+            DiagnosticKind::Property,
+            "4 and 3 bits",
+        ),
+        (
+            "posedge clk",
+            "en[0]",
+            DiagnosticKind::Property,
+            "is a scalar",
+        ),
+        (
+            "posedge clk",
+            "count[1:2]",
+            DiagnosticKind::Property,
+            "against [3:0]",
+        ),
+        (
+            "posedge clk",
+            "$rose(clk)",
+            DiagnosticKind::ClockAsData,
+            "reads the clock",
+        ),
+    ] {
+        let source = format!("assert property (@({clock}) {body});");
+        let Assertion::Unknown {
+            diagnostics,
+            total: 1,
+            truncated: false,
+            ..
+        } = case.run(&source, Some(RESET), 4)
+        else {
+            panic!("expected one diagnostic for {source}");
+        };
+        assert_eq!(diagnostics.len(), 1, "{source}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.kind, kind, "{source}");
+        assert_eq!(diagnostic.side, None, "{source}");
+        assert!(diagnostic.detail.contains(detail), "{diagnostic:?}");
     }
-    // Every problem is named in one report, sorted, and an assumption is
-    // checked like an assertion.
-    let source = "x: assert property (@(negedge clk) nope);
-        assume property (@(posedge clk) count[4]);
-        assert property (@(posedge clk) en == 1'b0 |-> wrap);
-        assert property (@(posedge clk) count == 3'b000);
-        assert property (@(posedge clk) en[0]);
-        assert property (@(posedge clk) count[1:2] == 2'b01);";
-    let report = case.batch(source, Some(RESET), 4);
-    let Report::Unknown {
-        total,
-        truncated,
-        diagnostics,
-    } = report
-    else {
-        panic!("expected Unknown")
-    };
-    assert_eq!((total, truncated), (6, false), "{diagnostics:?}");
-    assert_eq!(diagnostics.len(), 6);
-    // Sorted by kind, then by name.
-    let kinds: Vec<DiagnosticKind> = diagnostics.iter().map(|d| d.kind).collect();
-    assert!(kinds[..5]
-        .iter()
-        .all(|kind| *kind == DiagnosticKind::Property));
-    assert_eq!(kinds[5], DiagnosticKind::PropertyClock);
-    let names: Vec<&str> = diagnostics.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["line 2", "line 4", "line 5", "line 6", "x", "clk"]);
-    assert!(
-        diagnostics[5].detail.contains("negedge"),
-        "{}",
-        diagnostics[5].detail
-    );
-    // The details say what is wrong.
-    let details: Vec<&str> = diagnostics.iter().map(|d| d.detail.as_str()).collect();
-    assert!(
-        details.iter().any(|d| d.contains("`nope` is not a net")),
-        "{details:?}"
-    );
-    assert!(
-        details.iter().any(|d| d.contains("outside [3:0]")),
-        "{details:?}"
-    );
-    assert!(
-        details
-            .iter()
-            .any(|d| d.contains("the operands of == have 4 and 3 bits")),
-        "{details:?}"
-    );
-    assert!(details.iter().any(|d| d.contains("scalar")), "{details:?}");
-    assert!(
-        details.iter().any(|d| d.contains("against [3:0]")),
-        "{details:?}"
-    );
-    // Cut at the limit.
-    let items = items(source);
-    let report = check(
-        &case.netlist(),
-        &items,
-        &Options {
-            max_results: 100,
-            depth: 4,
-            reset: Some(RESET),
-            limits: Limits {
-                diagnostics: 2,
-                ..Limits::default()
-            },
-        },
-    );
-    assert!(
-        matches!(report, Report::Unknown { total: 6, truncated: true, ref diagnostics } if diagnostics.len() == 2)
-    );
 }
 
 #[test]
-fn a_property_that_reads_an_undriven_net_or_the_clock_is_a_diagnostic() {
-    let case = Case::new(&COUNTER.replace("endmodule", "    wire floating;\nendmodule"));
-    let report = case.batch(
-        "assert property (@(posedge clk) floating |-> !wrap);",
-        Some(RESET),
-        4,
-    );
-    assert!(
-        matches!(report, Report::Unknown { ref diagnostics, .. } if diagnostics.iter().any(|d| d.kind == DiagnosticKind::UndrivenNet && d.name == "floating")),
-        "{report:?}"
-    );
-    let report = case.batch(
-        "assert property (@(posedge clk) $rose(clk) |-> !wrap);",
-        Some(RESET),
-        4,
-    );
-    assert!(
-        matches!(report, Report::Unknown { ref diagnostics, .. } if diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClockAsData)),
-        "{report:?}"
-    );
-    // Nothing is left of the side the diagnostics of a comparison carry.
-    let Report::Unknown { diagnostics, .. } = report else {
-        panic!("expected Unknown")
+fn invalid_assertions_keep_their_place_alongside_valid_results() {
+    let case = Case::new(&PIPE.replace(
+        "endmodule",
+        "wire floating; wire tap; assign tap = floating; endmodule",
+    ));
+    let source = "missing: assert property (@(posedge clk) absent && missing_net);
+        assume property (@(posedge clk) d);
+        assert property (@(posedge clk) tap);
+        fails: assert property (@(posedge clk) !d);
+        assert property (@(posedge clk) floating);
+        assert property (@(posedge clk) d);";
+    let Report::Checked {
+        total,
+        violated,
+        truncated,
+        results,
+    } = case.batch(source, None, 0)
+    else {
+        panic!("expected results");
     };
-    assert!(diagnostics.iter().all(|d| d.side.is_none()));
+    assert_eq!((total, violated, truncated), (5, 1, false));
+    assert_eq!(results.len(), 5);
+    let Assertion::Unknown {
+        property: 0,
+        label: Some(label),
+        total: 2,
+        truncated: false,
+        diagnostics,
+    } = &results[0]
+    else {
+        panic!("expected a diagnostic result: {:?}", results[0]);
+    };
+    assert_eq!(label, "missing");
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics[0].detail.contains("absent"));
+    assert!(diagnostics[1].detail.contains("missing_net"));
+    for (result, item) in [(&results[1], 2), (&results[3], 4)] {
+        assert!(
+            matches!(result, Assertion::Unknown { property, diagnostics, .. }
+                if *property == item && diagnostics.iter().any(|diagnostic|
+                    diagnostic.kind == DiagnosticKind::UndrivenNet
+                        && diagnostic.name == "floating"
+                        && diagnostic.side.is_none())),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        &results[2],
+        Assertion::Violated { cycle: 0, property: 3, label: Some(label), start: 0, cycles, .. }
+            if label == "fails" && cycles[0]["d"] == "1'b1"
+    ));
+    assert!(matches!(
+        results[4],
+        Assertion::BoundedPass { property: 5, .. }
+    ));
+
+    let report = check(
+        &case.netlist(),
+        &items(source),
+        &Options {
+            max_results: 1,
+            limits: Limits {
+                diagnostics: 1,
+                ..Limits::default()
+            },
+            ..Options::default()
+        },
+    );
+    assert!(matches!(
+        report,
+        Report::Checked { total: 5, violated: 1, truncated: true, results }
+            if matches!(results.as_slice(),
+                [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
+                    if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
+    ));
+}
+
+#[test]
+fn an_invalid_assumption_withholds_all_assertion_results() {
+    let case = Case::new(PIPE);
+    let source = "assert property (@(posedge clk) 1'b0);
+        broken: assume property (@(posedge clk) absent && missing_net);";
+    let report = check(
+        &case.netlist(),
+        &items(source),
+        &Options {
+            limits: Limits {
+                diagnostics: 1,
+                ..Limits::default()
+            },
+            ..Options::default()
+        },
+    );
+    assert!(matches!(
+        report,
+        Report::Unknown { total: 2, truncated: true, diagnostics }
+            if diagnostics.len() == 1
+                && diagnostics[0].kind == DiagnosticKind::Property
+                && diagnostics[0].name == "broken"
+                && diagnostics[0].detail.contains("absent")
+    ));
+}
+
+#[test]
+fn zero_reset_cycles_leave_the_initial_register_free_in_the_oracle_and_witness() {
+    let case = Case::new(PIPE);
+    let reset = Some(Reset { cycles: 0, ..RESET });
+    against_exhaustive(&case, reset, &["!r0"], 0);
+    let report = case.run("assert property (@(posedge clk) !r0);", reset, 0);
+    assert!(matches!(
+        report,
+        Assertion::Violated { cycle: 0, start: 0, initial, cycles, .. }
+            if initial["first"] == "1'b1" && cycles[0]["rst_n"] == "1'b1"
+    ));
+    assert_eq!(
+        shape(&case.run("assert property (@(posedge clk) !r0);", Some(RESET), 0)),
+        Expected::Passed
+    );
 }
 
 #[test]

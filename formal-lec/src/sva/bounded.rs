@@ -60,10 +60,10 @@
 //!
 //! # Clock
 //!
-//! The clock and the edge a property names must be those of the netlist: the
-//! port its flip-flops are clocked by, and the edge they take. Another port,
-//! the other edge or a name that is no input port is a
-//! [`DiagnosticKind::PropertyClock`] diagnostic. A netlist with no flip-flop
+//! The clock and the edge a property names must match the one-bit primary
+//! input its flip-flops are clocked by and the edge they take.
+//! A disagreement is a [`DiagnosticKind::PropertyClock`] diagnostic.
+//! A netlist with no flip-flop
 //! has no clock of its own. On a combinational netlist, the first item
 //! defines the sampling clock and edge for all items. A name absent from
 //! the module denotes an external clock. A declared sampling clock must
@@ -72,10 +72,10 @@
 //!
 //! A property that names a net the module lacks, selects outside a net or
 //! compares operands of different widths is a [`DiagnosticKind::Property`]
-//! diagnostic. The diagnostics of [`crate::seq::safety`] are reported the
-//! same way, among them one for a property that reads the clock port as
-//! data. All of them go into one [`Report::Unknown`], and no verdict is
-//! given.
+//! diagnostic. An assertion with a binding diagnostic has an
+//! [`Assertion::Unknown`] result. The other assertions are still checked.
+//! A binding diagnostic in an assumption or a defect in the shared netlist,
+//! sampling clock or reset gives a [`Report::Unknown`] for the batch.
 //!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
@@ -202,11 +202,12 @@ pub enum Report {
         violated: usize,
         /// Whether the result limit omitted any assertions.
         truncated: bool,
-        /// The first results in item order. Assertions without an earlier
-        /// violation report the contradiction.
+        /// The first results in item order. Assertions that could be bound
+        /// and had no earlier violation report the contradiction.
         results: Vec<Assertion>,
     },
-    /// The properties could not be checked.
+    /// A shared input to the check, such as the netlist or an assumption,
+    /// could not be bound.
     Unknown {
         /// The number of diagnostics found.
         total: usize,
@@ -221,6 +222,19 @@ pub enum Report {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Assertion {
+    /// This assertion could not be bound to the shared netlist and clock.
+    Unknown {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The number of diagnostics found for this assertion.
+        total: usize,
+        /// Whether the diagnostic limit omitted any diagnostics.
+        truncated: bool,
+        /// The first diagnostics in sorted order.
+        diagnostics: Vec<Diagnostic>,
+    },
     /// No earlier attempt failed, and no trace reaches `cycle` under the assumptions.
     ContradictoryAssumptions {
         /// The index in the input items.
@@ -281,49 +295,60 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
         return unknown(diagnostics, options.limits);
     };
-    let plans: Vec<Plan<'_>> = items
-        .iter()
-        .map(|item| Plan::new(&item.property.body))
-        .collect();
-    let watched = watch(module, items, &mut diagnostics);
-    // The build stops at the first diagnostic it is given, so it is asked
-    // about the netlist alone.
-    let mut found = Vec::new();
     let first_clock = items.first().map(sampling_clock);
-    let unrolling = Unrolling::build(
-        netlist,
-        options.reset,
-        &watched.bits,
-        first_clock,
-        &mut found,
-    );
-    diagnostics.append(&mut found);
-    let Some(mut unrolling) = unrolling else {
+    let Some(mut unrolling) =
+        Unrolling::build(netlist, options.reset, &[], first_clock, &mut diagnostics)
+    else {
         return unknown(diagnostics, options.limits);
     };
-    if let Some(clock) = unrolling.clock().or(first_clock) {
-        for item in items {
-            check_clock(item, clock, &mut diagnostics);
+    let clock = unrolling.clock().or(first_clock);
+    let total = items
+        .iter()
+        .filter(|item| item.directive == Directive::Assert)
+        .count();
+    let mut results = vec![None; total.min(options.max_results)];
+    let mut watched = vec![None; module.bit_count() as usize];
+    let mut assumptions = Vec::new();
+    let mut assertions = Vec::new();
+    let mut index = 0;
+    for (property, item) in items.iter().enumerate() {
+        let plan = bind(
+            module,
+            &mut unrolling,
+            &mut watched,
+            item,
+            clock.expect("each item supplies a sampling clock"),
+        );
+        match (item.directive, plan) {
+            (Directive::Assume, Ok(plan)) => assumptions.push(plan),
+            (Directive::Assume, Err(found)) => diagnostics.extend(found),
+            (Directive::Assert, Ok(plan)) => assertions.push(Pending {
+                index,
+                property,
+                plan,
+                matched: Lit::ZERO,
+                failures: Vec::new(),
+            }),
+            (Directive::Assert, Err(mut diagnostics)) => {
+                if let Some(result) = results.get_mut(index) {
+                    let total = bound_diagnostics(&mut diagnostics, options.limits);
+                    *result = Some(Assertion::Unknown {
+                        property,
+                        label: item.label.clone(),
+                        total,
+                        truncated: total > diagnostics.len(),
+                        diagnostics,
+                    });
+                }
+            }
         }
+        index += usize::from(item.directive == Directive::Assert);
     }
     if !diagnostics.is_empty() {
         return unknown(diagnostics, options.limits);
     }
 
-    let mut assertions: Vec<_> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.directive == Directive::Assert)
-        .enumerate()
-        .map(|(index, (property, _))| Pending {
-            index,
-            property,
-            matched: Lit::ZERO,
-            failures: Vec::new(),
-        })
-        .collect();
-    let total = assertions.len();
-    let mut results = vec![None; total.min(options.max_results)];
+    let bound_assertions = assertions.len();
     let mut cache = BTreeMap::new();
     let mut contradiction = None;
     for cycle in 0..=options.depth {
@@ -332,18 +357,16 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             aig,
             frames,
             module,
-            watched: &watched.index,
+            watched: &watched,
             cache: &mut cache,
         };
-        let assumed: Vec<_> = items
+        let assumed: Vec<_> = assumptions
             .iter()
-            .zip(&plans)
-            .filter(|(item, _)| item.directive == Directive::Assume)
-            .flat_map(|(_, plan)| compiler.failures(plan, cycle))
+            .flat_map(|plan| compiler.failures(plan, cycle))
             .map(|(_, fail)| !fail)
             .collect();
         for assertion in &mut assertions {
-            let plan = &plans[assertion.property];
+            let plan = &assertion.plan;
             if let Some(start) = plan.antecedent_start(cycle as i64) {
                 let (sequence, offsets, _) = plan
                     .antecedent
@@ -387,7 +410,7 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
         });
     }
 
-    let violated = total - assertions.len();
+    let violated = bound_assertions - assertions.len();
     for assertion in assertions {
         let Some(result) = results.get_mut(assertion.index) else {
             continue;
@@ -404,7 +427,7 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
                 property,
                 label,
                 depth: options.depth,
-                antecedent: if plans[property].antecedent.is_none() {
+                antecedent: if assertion.plan.antecedent.is_none() {
                     Antecedent::None
                 } else if unrolling
                     .first_true(std::iter::once(assertion.matched))
@@ -441,25 +464,30 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
 
 /// An assertion still under search. Its match literal is the disjunction
 /// of all antecedent matches so far, queried only at the full depth.
-struct Pending {
+struct Pending<'p> {
     index: usize,
     property: usize,
+    plan: Plan<'p>,
     matched: Lit,
     failures: Vec<(usize, Lit)>,
 }
 
 /// The report of a check that could not be run.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Report {
-    // There is one netlist, so no diagnostic is about a side.
-    for diagnostic in &mut diagnostics {
-        diagnostic.side = None;
-    }
-    let total = bound(&mut diagnostics, limits.diagnostics);
+    let total = bound_diagnostics(&mut diagnostics, limits);
     Report::Unknown {
         total,
         truncated: total > diagnostics.len(),
         diagnostics,
     }
+}
+
+fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize {
+    // There is one netlist, so no diagnostic is about a side.
+    for diagnostic in diagnostics.iter_mut() {
+        diagnostic.side = None;
+    }
+    bound(diagnostics, limits.diagnostics)
 }
 
 /// A property body laid out for the compiler: its sequences, and the cycle
@@ -544,57 +572,65 @@ fn expressions(body: &Body) -> Vec<&Expr> {
         .collect()
 }
 
-/// The bits of the module that the properties read.
-struct Watched<'m> {
-    /// The bits as [`Unrolling::build`] names them, each at most once.
-    bits: Vec<(&'m str, Option<i32>)>,
-    /// Where each bit of the module is read in a [`Frame::watched`].
-    index: Vec<Option<usize>>,
-}
-
-/// Finds the bits of the module that the properties read. Every name, select
-/// and width is checked against the module first.
-fn watch<'m>(module: &'m Module, items: &[Item], diagnostics: &mut Vec<Diagnostic>) -> Watched<'m> {
-    let mut watched = Watched {
-        bits: Vec::new(),
-        index: vec![None; module.bit_count() as usize],
+/// Checks the clock, names, selects and widths of one item and registers
+/// the bits it reads. Each bit has one column shared by all valid items.
+fn bind<'p>(
+    module: &Module,
+    unrolling: &mut Unrolling<'_>,
+    watched: &mut [Option<usize>],
+    item: &'p Item,
+    clock: (&str, bool),
+) -> Result<Plan<'p>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    check_clock(item, clock, &mut diagnostics);
+    let mut report = |detail: String| {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::Property,
+            None,
+            name_of(item),
+            detail,
+        ))
     };
-    for item in items {
-        let mut report = |detail: String| {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::Property,
-                None,
-                name_of(item),
-                detail,
-            ))
-        };
-        for expr in expressions(&item.property.body) {
-            visit(expr, &mut |expr| {
-                let ExprKind::Net { name, select } = expr.kind() else {
-                    return;
-                };
+    let mut bits = Vec::new();
+    for expr in expressions(&item.property.body) {
+        visit(expr, &mut |expr| {
+            if let ExprKind::Net { name, select } = expr.kind() {
                 match select_bits(module, name, *select) {
-                    Ok(bits) => {
-                        for bit in bits {
-                            let index = bit.index() as usize;
-                            if watched.index[index].is_none() {
-                                let (net, position) = module
-                                    .location(bit)
-                                    .expect("a bit of the module lies in a net");
-                                watched.index[index] = Some(watched.bits.len());
-                                watched.bits.push((net.name(), position));
-                            }
-                        }
-                    }
+                    Ok(found) => bits.extend(found),
                     Err(detail) => report(detail),
                 }
-            });
-            if let Err(detail) = width(module, expr) {
-                report(detail);
             }
+        });
+        if let Err(detail) = width(module, expr) {
+            report(detail);
         }
     }
-    watched
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    bits.sort_unstable();
+    bits.dedup();
+    let new: Vec<_> = bits
+        .into_iter()
+        .filter(|bit| watched[bit.index() as usize].is_none())
+        .map(|bit| {
+            let (net, position) = module
+                .location(bit)
+                .expect("a bit of the module lies in a net");
+            let name = match position {
+                Some(index) => format!("{}[{index}]", net.name()),
+                None => net.name().to_owned(),
+            };
+            (name, bit)
+        })
+        .collect();
+    let Some(start) = unrolling.watch(&new, &mut diagnostics) else {
+        return Err(diagnostics);
+    };
+    for (index, (_, bit)) in new.into_iter().enumerate() {
+        watched[bit.index() as usize] = Some(start + index);
+    }
+    Ok(Plan::new(&item.property.body))
 }
 
 /// Calls `f` on every node of `expr`, the root first.

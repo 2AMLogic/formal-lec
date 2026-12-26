@@ -102,8 +102,10 @@ Plan step 4, sequential LEC: landed (#61, #62).
 - The scope of the slice is the section below. Latches, clock gating,
   retiming and more than one clock are outside it.
 
-Plan step 5, the SVA checker: landed (#81, #82, #83). No property is
-proved: the check is bounded, and a pass says so.
+Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
+the requested depth.
+The writer of the VCD counterexample traces has landed, over the witness of
+the sequential checker (#84).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -122,17 +124,24 @@ proved: the check is bounded, and a pass says so.
   rules: an attempt that the bound cuts short is pending, a net read before
   the first cycle is unknown, and `$rose` and `$fell` take the unknown value
   as a change. It returns `Checked` with a result per assertion, subject to
-  the report limit. Each result is a `BoundedPass` with antecedent reachability
-  or a `Violated` with the start of the failing attempt and a witness.
-  `ContradictoryAssumptions` gives the first unreachable cycle and retains
-  earlier violations. `Unknown` gives diagnostics for the whole check.
+  the report limit. A result can be a `BoundedPass` with antecedent reachability,
+  a `Violated` with the start of the failing attempt and a witness, or `Unknown`
+  with binding diagnostics. `ContradictoryAssumptions` gives the first
+  unreachable cycle and retains earlier violations and binding diagnostics.
   On three netlists every verdict at every
   depth up to 4 is compared with an exhaustive search judged by the trace
   evaluator, every witness is replayed on the cycle simulator and judged by
   the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
   verdicts with Yosys through hand-written observer circuits.
-- Not there: no proof of a property (unbounded, by induction), no delay
-  ranges or repetition, no VCD output and no command-line tool.
+- [`formal-lec/src/vcd.rs`](formal-lec/src/vcd.rs) and
+  [`formal-lec/src/seq/trace.rs`](formal-lec/src/seq/trace.rs): a writer for
+  VCD files (IEEE Std 1364), and `formal_lec::seq::trace::vcd`, which
+  replays the witness of a `NonEquivalent` report of `formal_lec::seq` on
+  both netlists and writes every named net and register of each, from the
+  first cycle to the one that differs, one cycle every 10 time units. The
+  replay is checked against the report before the file is returned; a
+  witness cut at its limit, or one that does not replay to the reported
+  difference, is refused with a typed error (#84).
 
 ## Sequential LEC scope
 
@@ -244,15 +253,16 @@ below.
   compiled logic carries the four-state tables of the evaluator, so `$past`
   is true in no trace in cycle 0, `$rose` is a rise there and `$fell` a
   fall, as the evaluator judges a trace.
-- **Clock.** The clock and edge a property names must be those of the
-  netlist. On a combinational netlist the first item supplies the sampling
+- **Clock.** On a sequential netlist, the property must name the one-bit
+  primary input and edge that clock the flip-flops. On a combinational
+  netlist the first item supplies the sampling
   clock and edge. All items must agree, and each cycle is one tick of that
   clock. A name absent from the module denotes an external clock. A declared
   sampling clock must be a one-bit primary input. Reading it as data or
   using it as reset gives the same diagnostic as for a flip-flop clock.
-- **Diagnostics.** Another clock or edge, an unknown net, a select outside
-  a net, operands of different widths, and every diagnostic of the bounded
-  search, in one report with no verdict.
+- **Diagnostics.** An invalid clock or expression in an assertion gives an
+  `Unknown` result for that assertion. An invalid assumption or an error
+  in the shared netlist, sampling clock or reset gives `Unknown` for the batch.
 
 **Accepted.**
 
