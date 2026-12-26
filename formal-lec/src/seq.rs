@@ -287,7 +287,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
 
 /// Sorts `diagnostics`, drops repeats and cuts the list at `limit`. Returns
 /// the number there were before the cut.
-fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
+pub(crate) fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
     diagnostics.sort();
     diagnostics.dedup();
     let total = diagnostics.len();

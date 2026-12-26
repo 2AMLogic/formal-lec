@@ -7,9 +7,8 @@ steps of [`README.md` §The plan](README.md#the-plan): a licence gate and
 differential oracle harness, an AIG with a clean-room CDCL SAT core and checked
 UNSAT proofs, a combinational LEC that compares structural Verilog netlists
 mapped onto Liberty cells, sequential LEC by `k`-induction and bounded model
-checking, and a bounded SVA safety checker that emits VCD counterexample
-traces. Every verdict is either a proof or a deterministic JSON counterexample
-that replays, and every module is tested on cases with known exact answers and
+checking, and a bounded SVA safety checker. Every verdict is either a proof
+or a deterministic JSON counterexample that replays, and every module is tested on cases with known exact answers and
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
@@ -21,10 +20,12 @@ generated snapshot of tracker labels, not direction.
 
 ## Where it stands
 
-The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with two
-crates, the `formal-lec` library and `formal-lec-harness`. Plan steps 1 to 3
-have landed. The library has a combinational equivalence checker,
-`formal_lec::lec`; there is no command-line binary.
+The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with three
+crates, the `formal-lec` library, `formal-lec-harness` and `formal-lec-wasm`.
+Plan steps 1 to 5 have landed. The library has a combinational equivalence
+checker, `formal_lec::lec`, a sequential one, `formal_lec::seq`, and a bounded
+checker of concurrent assertions, `formal_lec::sva`; there is no command-line
+binary.
 
 Plan step 1, licence gate and differential harness: landed.
 
@@ -101,9 +102,8 @@ Plan step 4, sequential LEC: landed (#61, #62).
 - The scope of the slice is the section below. Latches, clock gating,
   retiming and more than one clock are outside it.
 
-Plan step 5, the SVA checker: the property reader and the trace evaluator
-(#81) and the bounded search over one netlist (#82) have landed. No property
-is checked against a netlist yet: #83 compiles properties onto the search.
+Plan step 5, the SVA checker: landed (#81, #82, #83). No property is
+proved: the check is bounded, and a pass says so.
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -116,6 +116,22 @@ is checked against a netlist yet: #83 compiles properties onto the search.
   is no proof, `Violated` with a witness, `ContradictoryAssumptions`, or
   `Unknown` with diagnostics. `formal-lec-harness/tests/safety_oracle.rs`
   compares it with Yosys, and skips when Yosys is absent.
+- [`formal-lec/src/sva/bounded.rs`](formal-lec/src/sva/bounded.rs): the
+  compiler of properties onto that search, `formal_lec::sva::bounded::check`.
+  Each property becomes logic over the unrolled cycles, with the evaluator's
+  rules: an attempt that the bound cuts short is pending, a net read before
+  the first cycle is unknown, and `$rose` and `$fell` take the unknown value
+  as a change. It returns `Checked` with a result per assertion, subject to
+  the report limit. Each result is a `BoundedPass` with antecedent reachability
+  or a `Violated` with the start of the failing attempt and a witness.
+  `ContradictoryAssumptions` and `Unknown` with diagnostics apply to the
+  whole check. On three netlists every verdict at every
+  depth up to 4 is compared with an exhaustive search judged by the trace
+  evaluator, every witness is replayed on the cycle simulator and judged by
+  the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
+  verdicts with Yosys through hand-written observer circuits.
+- Not there: no proof of a property (unbounded, by induction), no delay
+  ranges or repetition, no VCD output and no command-line tool.
 
 ## Sequential LEC scope
 
@@ -202,9 +218,36 @@ halves.
 
 Step 5 is concurrent `assert property` / `assume property` checking. Its
 first part, the meaning of an accepted property (#81), is `formal_lec::sva`;
-the module documentation states each rule with its IEEE 1800 clause. A
-bounded search over one netlist (#82) has landed; the compilation of
-properties onto it (#83) follows.
+the module documentation states each rule with its IEEE 1800 clause. The
+compilation of properties onto the bounded search (#83) is
+`formal_lec::sva::bounded`, and its module documentation states the rules
+below.
+
+**What the checker answers** (#83, landed as `formal_lec::sva::bounded`).
+
+- **Verdicts.** If no trace meets the assumptions through a cycle, the
+  report gives the first such cycle. Otherwise each assertion has its own
+  first failing cycle, earliest failing start and replayable witness, or
+  a bounded pass. The checker evaluates all assertions and counts all
+  violations. `Options::max_results` limits the results in item order to
+  100 by default. The report includes the total and whether it was truncated.
+- **Assumptions.** An assumption removes the traces on which one of its
+  attempts has failed, in the cycle of the failure and every later one. An
+  attempt still pending removes no trace.
+- **Vacuity.** A bounded pass says, per assertion, whether some trace that
+  meets the assumptions through the full depth matched its antecedent
+  within that depth. A pass with an unreachable antecedent is vacuous.
+- **First cycle.** A net read before the first cycle is unknown. The
+  compiled logic carries the four-state tables of the evaluator, so `$past`
+  is true in no trace in cycle 0, `$rose` is a rise there and `$fell` a
+  fall, as the evaluator judges a trace.
+- **Clock.** The clock and edge a property names must be those of the
+  netlist. On a combinational netlist the first item supplies the sampling
+  clock and edge. All items must agree, and each cycle is one tick of that
+  clock.
+- **Diagnostics.** Another clock or edge, an unknown net, a select outside
+  a net, operands of different widths, and every diagnostic of the bounded
+  search, in one report with no verdict.
 
 **Accepted.**
 
@@ -223,17 +266,17 @@ properties onto it (#83) follows.
 `disable iff`, local variables, named sequences and properties, `cover` and
 `restrict`, liveness operators, the other sequence and property operators,
 action blocks and other system functions. VCD output and reading properties
-from inside a Verilog module are not part of #81.
+from inside a Verilog module are not part of #81 or of #83.
 
 ## Now
 
-#83, compiling SVA properties onto the bounded search, is the next issue of
-a plan step.
+Plan steps 1 to 5 have landed, and no issue of a plan step is open. The
+work that remains is under Later and under the open direction questions
+below.
 
 ## Next
 
-Plan steps 4 and 5, described below. Step 4 is landed; step 5 continues
-with #83.
+Nothing is scheduled. The candidates are under Later.
 
 ## Later
 
@@ -244,10 +287,12 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   clock-gated pipelines", by `k`-induction and bounded model checking. The
   scope of what has landed and of #62 is written above; latches, retiming and
   clock gating have neither an issue nor a scope.
-- **Bounded SVA safety property checker (step 5).** Concurrent
-  `assert property` / `assume property` sequence compilation (`|->`, `|=>`,
-  `##N`, `$past`, `$rose`, `$fell`), producing VCD counterexample traces
-  readable by [wavequery](https://github.com/2AMLogic/wavequery).
+- **Bounded SVA safety property checker (step 5), after #83.** The checker
+  is `formal_lec::sva::bounded`. Not started, and with neither an issue nor
+  a scope: VCD counterexample traces readable by
+  [wavequery](https://github.com/2AMLogic/wavequery), reading properties from
+  inside a Verilog module, delay ranges and repetition, a proof of a property
+  by induction, and a command-line tool.
 
 ## Blocked and waiting
 

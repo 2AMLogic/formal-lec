@@ -1,8 +1,8 @@
 //! A bounded subset of SystemVerilog concurrent assertions: a reader
 //! ([`parse`]) and an evaluator that judges a property on one finite trace
-//! ([`Property::evaluate`]). No solver and no netlist is involved: this is
-//! the meaning that a later compiler of properties into logic is tested
-//! against.
+//! ([`Property::evaluate`]). No solver and no netlist is involved here: this
+//! is the meaning that [`bounded`], which compiles the properties onto the
+//! bounded check of a netlist, is tested against.
 //!
 //! Written from IEEE Std 1800-2017. The clause numbers below say where each
 //! rule comes from.
@@ -106,7 +106,7 @@
 //!   weak (16.12.2).
 //!
 //! `assert` and `assume` items are judged alike; what an assumption restricts
-//! is for a checker that chooses traces.
+//! is for [`bounded`], which chooses the traces.
 //!
 //! # Limits
 //!
@@ -128,6 +128,7 @@
 //! );
 //! ```
 
+pub mod bounded;
 mod eval;
 mod parse;
 

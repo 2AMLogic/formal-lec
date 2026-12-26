@@ -238,14 +238,26 @@ impl<'a> Simulator<'a> {
     /// cycle under `inputs`. Nothing moves.
     #[allow(dead_code)]
     pub fn net(&self, inputs: &Values, net: &str, index: Option<i32>) -> bool {
+        self.bits(inputs, &[(net, index)])[0]
+    }
+
+    /// The values, in order, of the bits `wanted` names as [`net`] does, in
+    /// the cycle under `inputs`, settling the cycle once. Nothing moves.
+    #[allow(dead_code)]
+    pub fn bits(&self, inputs: &Values, wanted: &[(&str, Option<i32>)]) -> Vec<bool> {
         let (shown, _, _) = self.cycle(inputs);
         let bits = self.settle(inputs, &shown);
-        let net = self.module.net(net).expect("the net exists");
-        let bit = match index {
-            Some(index) => net.bit(index).expect("the bit is in range"),
-            None => net.bits().next().expect("a net has a bit"),
-        };
-        bits[bit.index() as usize].expect("the net settles")
+        wanted
+            .iter()
+            .map(|&(net, index)| {
+                let net = self.module.net(net).expect("the net exists");
+                let bit = match index {
+                    Some(index) => net.bit(index).expect("the bit is in range"),
+                    None => net.bits().next().expect("a net has a bit"),
+                };
+                bits[bit.index() as usize].expect("the net settles")
+            })
+            .collect()
     }
 
     /// Moves the registers through one cycle under `inputs` and returns the
