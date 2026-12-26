@@ -281,7 +281,7 @@ impl fmt::Display for Error {
                 f,
                 "the witness lists {listed} cycles from the first, and a difference in cycle \
                  {cycle} needs {}",
-                cycle + 1
+                cycle.saturating_add(1)
             ),
             Self::Missing { cycle: None, name } => {
                 write!(
@@ -367,7 +367,15 @@ pub fn vcd(
     else {
         return Err(Error::NoWitness);
     };
-    let (cycle, needed) = (*cycle, cycle + 1);
+    let cycle = *cycle;
+    // A report read back from JSON names any cycle it likes: one whose
+    // length does not exist is refused like one the witness does not reach.
+    let Some(needed) = cycle.checked_add(1) else {
+        return Err(Error::Cycles {
+            listed: cycles.len(),
+            cycle,
+        });
+    };
     if *truncated {
         return Err(Error::Truncated {
             limit: options.limits.cycles,

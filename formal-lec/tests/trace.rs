@@ -688,6 +688,22 @@ fn a_witness_that_does_not_replay_to_the_reported_difference_is_refused() {
             cycle: 2
         })
     );
+    let mut cycle = report.clone();
+    if let Report::NonEquivalent { cycle: at, .. } = &mut cycle {
+        *at = usize::MAX;
+    }
+    assert_eq!(
+        traced(&cycle),
+        Err(Error::Cycles {
+            listed: 4,
+            cycle: usize::MAX
+        })
+    );
+    // The message of that error is written for any cycle.
+    assert_eq!(
+        traced(&cycle).unwrap_err().to_string(),
+        "the witness lists 4 cycles from the first, and a difference in cycle 18446744073709551615 needs 18446744073709551615"
+    );
 
     // Other values for the output, the sides swapped, or another output of
     // the cycle.
