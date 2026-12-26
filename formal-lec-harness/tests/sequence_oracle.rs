@@ -18,6 +18,8 @@ use formal_lec_harness::oracle::{
     parse_sequence_outcome, parse_version, sequence_script, Discovery, SequenceOutcome, YosysOracle,
 };
 
+#[path = "support/run_dir.rs"]
+mod run_dir;
 #[path = "support/yosys_run.rs"]
 mod yosys_run;
 
@@ -133,8 +135,9 @@ fn yosys(
     let reset = reset.then_some(("rst_n", false, 1));
     let script = sequence_script(&design(pair.gold), &design(pair.gate), steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let log = yosys_run::run(
+    let (_, log) = yosys_run::run(
         program,
+        run_dir::RunDir::default().dir(),
         &[
             ("gold.lib", pair.gold_cells),
             ("gold.v", pair.gold),

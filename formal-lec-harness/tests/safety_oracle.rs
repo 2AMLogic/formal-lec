@@ -19,7 +19,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
@@ -30,6 +29,8 @@ use formal_lec_harness::oracle::{parse_sequence_outcome, Discovery, SequenceOutc
 
 #[path = "support/run_dir.rs"]
 mod run_dir;
+#[path = "support/yosys_run.rs"]
+mod yosys_run;
 use run_dir::RunDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
@@ -175,21 +176,14 @@ fn yosys(program: &Path, run: &RunDir, case: &Case, steps: usize, prove: bool) -
         }
     }
     script.push_str(&format!(" {top}\n"));
-    let dir = run.dir();
-    fs::write(dir.join("cells.lib"), CELLS).expect("run file");
-    fs::write(dir.join("net.v"), case.source).expect("run file");
-    fs::write(dir.join("run.ys"), &script).expect("run file");
-    let output = Command::new(program)
-        .args(["-s", "run.ys"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("yosys runs");
-    format!(
-        "{script}{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    let (_, log) = yosys_run::run(
+        program,
+        run.dir(),
+        &[("cells.lib", CELLS), ("net.v", case.source)],
+        &script,
+        &script,
+    );
+    format!("{script}{log}")
 }
 
 /// Whether a required condition can be false within `steps` cycles.
