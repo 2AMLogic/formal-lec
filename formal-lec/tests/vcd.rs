@@ -15,13 +15,13 @@ fn a_file_reads_back_with_its_scopes_ranges_and_values() {
     writer.scope("gold").unwrap();
     let count = writer.variable(Type::Reg, "count", Some((3, 0))).unwrap();
     let ascending = writer.variable(Type::Wire, "bus", Some((0, 3))).unwrap();
-    writer.upscope();
+    writer.upscope().unwrap();
     writer.scope("gate").unwrap();
-    writer.upscope();
-    writer.upscope();
+    writer.upscope().unwrap();
+    writer.upscope().unwrap();
     let mut dump = writer.end_definitions().unwrap();
     dump.time(0).unwrap();
-    dump.dumpvars();
+    dump.dumpvars().unwrap();
     dump.change(clock, &[Value::One]).unwrap();
     dump.change(count, &[Value::Unknown; 4]).unwrap();
     dump.change(
@@ -76,10 +76,10 @@ fn more_variables_than_one_character_numbers_read_back_under_distinct_codes() {
                 .unwrap()
         })
         .collect();
-    writer.upscope();
+    writer.upscope().unwrap();
     let mut dump = writer.end_definitions().unwrap();
     dump.time(0).unwrap();
-    dump.dumpvars();
+    dump.dumpvars().unwrap();
     // Each variable shows its own number as a bit pattern over time.
     for (time, bit) in (0..9).enumerate() {
         dump.time(time as u64).unwrap();
@@ -120,7 +120,7 @@ fn names_the_format_cannot_hold_are_refused_and_leave_nothing_behind() {
             writer.variable(Type::Wire, name, None).unwrap_err(),
             Error::Name(name.to_owned())
         );
-        writer.upscope();
+        writer.upscope().unwrap();
         let file = writer.end_definitions().unwrap().finish();
         assert_eq!(
             file.lines().skip(2).collect::<Vec<_>>(),
@@ -138,7 +138,7 @@ fn a_value_of_another_width_a_time_going_back_and_an_open_scope_are_errors() {
     let mut writer = Writer::new();
     writer.scope("top").unwrap();
     let word = writer.variable(Type::Wire, "w", Some((7, 0))).unwrap();
-    writer.upscope();
+    writer.upscope().unwrap();
     let mut dump = writer.end_definitions().unwrap();
     assert_eq!(
         dump.change(word, &[Value::One]).unwrap_err(),
@@ -167,9 +167,70 @@ fn a_value_of_another_width_a_time_going_back_and_an_open_scope_are_errors() {
     let mut open = Writer::new();
     open.scope("top").unwrap();
     assert_eq!(open.end_definitions().unwrap_err(), Error::OpenScope);
-    let mut closed = Writer::new();
-    closed.upscope();
-    assert!(closed.end_definitions().is_ok());
+}
+
+#[test]
+fn rejected_scope_and_dump_transitions_leave_a_readable_file() {
+    let mut writer = Writer::new();
+    assert_eq!(writer.upscope(), Err(Error::NoOpenScope));
+    writer.scope("top").unwrap();
+    let bit = writer.variable(Type::Wire, "bit", None).unwrap();
+    writer.upscope().unwrap();
+    assert_eq!(writer.upscope(), Err(Error::NoOpenScope));
+
+    let mut dump = writer.end_definitions().unwrap();
+    dump.time(0).unwrap();
+    dump.dumpvars().unwrap();
+    dump.change(bit, &[Value::Zero]).unwrap();
+    assert_eq!(dump.dumpvars(), Err(Error::OpenDumpvars));
+    dump.time(5).unwrap();
+    dump.change(bit, &[Value::One]).unwrap();
+    let file = Vcd::parse(&dump.finish());
+    assert_eq!(
+        file.changes(file.find("top.bit")),
+        [(0, "0".into()), (5, "1".into())]
+    );
+}
+
+#[test]
+fn a_handle_must_identify_a_declaration_in_the_dump() {
+    let mut writer = Writer::new();
+    writer.scope("top").unwrap();
+    let bit = writer.variable(Type::Wire, "bit", None).unwrap();
+    let mut fork = writer.clone();
+    let sibling = fork.variable(Type::Wire, "later", None).unwrap();
+    let later = writer.variable(Type::Wire, "later", None).unwrap();
+    writer.upscope().unwrap();
+    let mut dump = writer.end_definitions().unwrap();
+
+    let mut other = Writer::new();
+    other.scope("other").unwrap();
+    let foreign = other.variable(Type::Wire, "bit", None).unwrap();
+    other.variable(Type::Wire, "second", None).unwrap();
+    let outside = other.variable(Type::Wire, "third", None).unwrap();
+    dump.time(0).unwrap();
+    for handle in [foreign, outside, sibling] {
+        assert_eq!(
+            dump.change(handle, &[Value::Zero]),
+            Err(Error::ForeignVariable)
+        );
+    }
+    dump.change(bit, &[Value::One]).unwrap();
+    dump.change(later, &[Value::One]).unwrap();
+    let file = Vcd::parse(&dump.finish());
+    for name in ["top.bit", "top.later"] {
+        assert_eq!(file.changes(file.find(name)), [(0, "1".into())]);
+    }
+
+    // A clone keeps the declarations that already existed when it was made.
+    fork.upscope().unwrap();
+    let mut fork_dump = fork.end_definitions().unwrap();
+    fork_dump.change(bit, &[Value::Zero]).unwrap();
+    fork_dump.change(sibling, &[Value::One]).unwrap();
+    assert_eq!(
+        fork_dump.change(later, &[Value::Zero]),
+        Err(Error::ForeignVariable)
+    );
 }
 
 #[test]

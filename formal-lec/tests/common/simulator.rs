@@ -243,8 +243,7 @@ impl<'a> Simulator<'a> {
     }
 
     /// The value of the bit `index` of `net`, a scalar when `None`, in the
-    /// cycle under `inputs`, or `None` when nothing drives it or what it
-    /// reads. Nothing moves.
+    /// cycle under `inputs`, or `None` if the bit remains unknown. Nothing moves.
     #[allow(dead_code)]
     pub fn net_value(&self, inputs: &Values, net: &str, index: Option<i32>) -> Option<bool> {
         let (shown, _, _) = self.cycle(inputs);
@@ -309,22 +308,19 @@ impl<'a> Simulator<'a> {
                         inputs,
                         ..
                     } => {
-                        let read: Option<Vec<bool>> =
-                            inputs.iter().map(|&input| signal(&bits, input)).collect();
-                        let Some(read) = read else { continue };
-                        let ones = read.iter().filter(|&&value| value).count();
+                        let mut read = inputs.iter().map(|&input| signal(&bits, input));
                         let value = match gate {
-                            Gate::And => ones == read.len(),
-                            Gate::Nand => ones != read.len(),
-                            Gate::Or => ones != 0,
-                            Gate::Nor => ones == 0,
-                            Gate::Xor => ones % 2 == 1,
-                            Gate::Xnor => ones % 2 == 0,
-                            Gate::Buf => read[0],
-                            Gate::Not => !read[0],
+                            Gate::And | Gate::Nand => read.fold(Some(true), and),
+                            Gate::Or | Gate::Nor => read.fold(Some(false), or),
+                            Gate::Xor | Gate::Xnor => read.fold(Some(false), xor),
+                            Gate::Buf | Gate::Not => read.next().unwrap(),
                         };
-                        for output in outputs {
-                            bits[output.index() as usize] = Some(value);
+                        if let Some(bit) = value {
+                            let invert =
+                                matches!(gate, Gate::Nand | Gate::Nor | Gate::Xnor | Gate::Not);
+                            for output in outputs {
+                                bits[output.index() as usize] = Some(bit ^ invert);
+                            }
                         }
                     }
                     Connection::Assign { assignments } => {
@@ -358,9 +354,7 @@ impl<'a> Simulator<'a> {
         panic!("the module does not settle");
     }
 
-    /// A Liberty expression of the cell of the instance `instance`, once
-    /// every name it reads is known. A state symbol reads the value its
-    /// group shows.
+    /// A Liberty expression evaluated with the settled pin and state values.
     fn expression(
         &self,
         bits: &[Option<bool>],
@@ -369,11 +363,15 @@ impl<'a> Simulator<'a> {
         expr: &Expr,
         depth: usize,
     ) -> Option<bool> {
-        let mut values = BTreeMap::new();
-        for name in expr.supports() {
-            values.insert(name, self.reference(bits, instance, shown, name, depth)?);
+        let operand = |expr| self.expression(bits, instance, shown, expr, depth);
+        match expr {
+            Expr::Const(value) => Some(*value),
+            Expr::Ref(name) => self.reference(bits, instance, shown, name, depth),
+            Expr::Not(a) => operand(a).map(|bit| !bit),
+            Expr::And(a, b) => and(operand(a), operand(b)),
+            Expr::Or(a, b) => or(operand(a), operand(b)),
+            Expr::Xor(a, b) => xor(operand(a), operand(b)),
         }
-        Some(expr.evaluate(|name| values[name]))
     }
 
     /// What a name in an expression of the cell of the instance `instance`
@@ -438,12 +436,33 @@ fn signal(bits: &[Option<bool>], signal: Signal) -> Option<bool> {
 }
 
 fn bit_expr(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
-    Some(match expr {
-        BitExpr::Const(value) => *value,
-        BitExpr::Net(bit) => bits[bit.index() as usize]?,
-        BitExpr::Not(operand) => !bit_expr(bits, operand)?,
-        BitExpr::And(lhs, rhs) => bit_expr(bits, lhs)? & bit_expr(bits, rhs)?,
-        BitExpr::Or(lhs, rhs) => bit_expr(bits, lhs)? | bit_expr(bits, rhs)?,
-        BitExpr::Xor(lhs, rhs) => bit_expr(bits, lhs)? ^ bit_expr(bits, rhs)?,
-    })
+    let operand = |expr| bit_expr(bits, expr);
+    match expr {
+        BitExpr::Const(value) => Some(*value),
+        BitExpr::Net(bit) => bits[bit.index() as usize],
+        BitExpr::Not(a) => operand(a).map(|bit| !bit),
+        BitExpr::And(a, b) => and(operand(a), operand(b)),
+        BitExpr::Or(a, b) => or(operand(a), operand(b)),
+        BitExpr::Xor(a, b) => xor(operand(a), operand(b)),
+    }
+}
+
+fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == Some(false) || b == Some(false) {
+        Some(false)
+    } else {
+        Some(a? && b?)
+    }
+}
+
+fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == Some(true) || b == Some(true) {
+        Some(true)
+    } else {
+        Some(a? || b?)
+    }
+}
+
+fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    Some(a? ^ b?)
 }

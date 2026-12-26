@@ -142,7 +142,10 @@ impl Vcd {
                     times.push(time);
                 }
                 Some(b'$') => match token {
-                    "$dumpvars" | "$dumpon" => in_block = true,
+                    "$dumpvars" | "$dumpon" => {
+                        assert!(!in_block, "nested dump block");
+                        in_block = true;
+                    }
                     "$end" => {
                         assert!(in_block, "`$end` outside a dump block");
                         in_block = false;

@@ -33,9 +33,10 @@
 //!
 //! # What is `x`
 //!
-//! A net bit that nothing drives is `x`, and so is every net whose value
-//! depends on one. The checker reads such a bit as 0 where it withholds a
-//! verdict for it, so no output and no register of the file depends on one.
+//! A net bit that nothing drives is `x`. Nets derived from it follow
+//! three-valued logic at each timestamp. For example, `x & en` is `0`
+//! when `en` is low and `x` when it is high. The checker withholds a
+//! verdict if a compared output or register reads an undriven bit.
 //! A combinational loop that no compared function cuts is not `x`: the
 //! checker reports a loop, and [`Error::Unknown`] carries that diagnostic.
 //!
@@ -129,7 +130,7 @@ use std::fmt;
 
 use super::{bound, InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
-use crate::frontend::verilog::Bit;
+use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
 use crate::vcd::{Dump, Type, Value, Variable, Writer};
 
@@ -281,7 +282,7 @@ impl fmt::Display for Error {
                 f,
                 "the witness lists {listed} cycles from the first, and a difference in cycle \
                  {cycle} needs {}",
-                cycle.saturating_add(1)
+                *cycle as u128 + 1
             ),
             Self::Missing { cycle: None, name } => {
                 write!(
@@ -539,9 +540,8 @@ fn bits(value: &str, width: usize) -> Option<Vec<bool>> {
 /// cycle.
 struct Trace<'a> {
     product: Product<'a>,
-    /// Per side: every named net of the module, lowered over the cycle last
-    /// lowered into the product.
-    nets: [Nets<'a>; 2],
+    /// Per side, the combinational graph for sampling every named net.
+    nets: [Nets; 2],
     /// The value of each primary input of the graph, by node, for the cycles
     /// lowered so far.
     assignment: Vec<bool>,
@@ -549,8 +549,6 @@ struct Trace<'a> {
     /// Per side: the variable of each named net of the module, then of each
     /// register.
     variables: [Variables; 2],
-    /// How many diagnostics an error lists.
-    diagnostics_limit: usize,
 }
 
 /// The variables of one side of the file.
@@ -565,14 +563,26 @@ impl<'a> Trace<'a> {
     /// Prepares the replay of `witness` on both sides and writes the header
     /// of the file.
     fn new(
-        mut product: Product<'a>,
+        product: Product<'a>,
         netlists: [&Netlist<'a>; 2],
         witness: &Witness,
         diagnostics_limit: usize,
     ) -> Result<Self, Error> {
         let mut diagnostics = Vec::new();
-        let gold = Nets::new(netlists[0], Side::Gold, &mut product.aig, &mut diagnostics);
-        let gate = Nets::new(netlists[1], Side::Gate, &mut product.aig, &mut diagnostics);
+        let clock = product
+            .systems
+            .iter()
+            .find_map(|system| system.clock.as_ref());
+        let mut lower = |index: usize, side| {
+            Nets::new(
+                netlists[index],
+                side,
+                super::nets(&product.inputs, index),
+                clock.map(|clock| clock.name.as_str()),
+                &mut diagnostics,
+            )
+        };
+        let (gold, gate) = (lower(0, Side::Gold), lower(1, Side::Gate));
         let nets = match (gold, gate, diagnostics.is_empty()) {
             (Some(gold), Some(gate), true) => [gold, gate],
             _ => return Err(unknown(diagnostics, diagnostics_limit)),
@@ -603,7 +613,7 @@ impl<'a> Trace<'a> {
                 .iter()
                 .map(|register| writer.variable(Type::Reg, &register.name, None))
                 .collect::<Result<_, _>>()?;
-            writer.upscope();
+            writer.upscope()?;
             Ok(Variables { nets, registers })
         });
         let [gold_side, gate_side] = sides;
@@ -615,7 +625,6 @@ impl<'a> Trace<'a> {
             assignment,
             dump,
             variables,
-            diagnostics_limit,
         })
     }
 
@@ -644,39 +653,6 @@ impl<'a> Trace<'a> {
                 }
             }
         }
-        for side in 0..2 {
-            let Trace { product, nets, .. } = self;
-            let Product {
-                aig,
-                inputs,
-                systems,
-                frames,
-                ..
-            } = product;
-            let (system, frame) = (
-                &systems[side],
-                frames.last().expect("the cycle was lowered"),
-            );
-            let bits = system.lowering.module.bit_count() as usize;
-            let mut given = vec![None; bits];
-            for (port, lits) in inputs.iter().zip(&frame.inputs) {
-                let net = if side == 0 { port.0 } else { port.1 };
-                for (bit, &lit) in net.bits().zip(lits) {
-                    given[bit.index() as usize] = Some(lit);
-                }
-            }
-            nets[side].lower(
-                aig,
-                &given,
-                system.idle_clock,
-                &system.lowering.state_lits,
-                &mut diagnostics,
-            );
-        }
-        if !diagnostics.is_empty() {
-            return Err(unknown(diagnostics, self.diagnostics_limit));
-        }
-
         // The clock port of the product, which no function reads as data.
         let clock = self
             .product
@@ -685,65 +661,44 @@ impl<'a> Trace<'a> {
             .find_map(|system| system.clock.as_ref())
             .map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
-        let values = self.evaluate(clock);
+        let values = self
+            .product
+            .aig
+            .evaluate(|lit| self.assignment[lit.node_id()]);
         self.check(cycle, &values, expected)
             .map_err(Error::Replay)?;
         self.dump.time(start)?;
         if cycle == 0 {
-            self.dump.dumpvars();
+            self.dump.dumpvars()?;
         }
-        self.write(&values)?;
+        self.write(&witness.inputs[cycle], clock, &values)?;
         if let Some(active) = clock {
-            let values = self.evaluate(Some(!active));
             self.dump.time(start + CYCLE / 2)?;
-            self.write(&values)?;
+            self.write(&witness.inputs[cycle], Some(!active), &values)?;
         }
         Ok(())
     }
 
-    /// The value of every node of the graph under the inputs so far, with the
-    /// clock port of both sides at `clock`, when there is a clock.
-    fn evaluate(&mut self, clock: Option<bool>) -> Vec<bool> {
-        for system in &self.product.systems {
-            if let Some(clock) = clock {
-                self.assignment[system.idle_clock.node_id()] = clock;
-            }
-        }
-        let assignment = &self.assignment;
-        self.product
-            .aig
-            .evaluate(|input| assignment.get(input.node_id()).copied().unwrap_or(false))
-    }
-
-    /// The value of `lit`, or `x` when its function reads a bit that nothing
-    /// drives on the side `taint` belongs to.
-    fn value(lit: Lit, values: &[bool], taint: &[bool]) -> Value {
-        if taint.get(lit.node_id()).is_some_and(|&read| read) {
-            Value::Unknown
-        } else {
-            Value::from(lit.eval(values))
-        }
-    }
-
-    /// Writes the nets and the registers of both sides as they are under
-    /// `values`. What has not changed is left out.
-    fn write(&mut self, values: &[bool]) -> Result<(), Error> {
+    /// Sample the named nets with this clock level and the register values
+    /// the product shows for the cycle.
+    fn write(
+        &mut self,
+        inputs: &[Vec<bool>],
+        clock: Option<bool>,
+        values: &[bool],
+    ) -> Result<(), Error> {
         for side in 0..2 {
-            let (taint, lits) = (&self.nets[side].taint, &self.nets[side].lits);
-            for (variable, lits) in self.variables[side].nets.iter().zip(lits) {
-                let value: Vec<Value> = lits
-                    .iter()
-                    .map(|&lit| Self::value(lit, values, taint))
-                    .collect();
-                self.dump.change(*variable, &value)?;
+            let nets = &self.nets[side];
+            let variables = &self.variables[side];
+            let shown = &self.product.systems[side].lowering.state_lits;
+            let states = shown.iter().map(|lit| lit.eval(values));
+            let sample = nets.evaluate(inputs, clock, states);
+            for (variable, lits) in variables.nets.iter().zip(&nets.lits) {
+                let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, &sample)).collect();
+                self.dump.change(*variable, &bits)?;
             }
-            for (variable, &lit) in self.variables[side]
-                .registers
-                .iter()
-                .zip(&self.product.systems[side].lowering.state_lits)
-            {
-                self.dump
-                    .change(*variable, &[Self::value(lit, values, taint)])?;
+            for (variable, lit) in variables.registers.iter().zip(&nets.states) {
+                self.dump.change(*variable, &[sample[lit.node_id()]])?;
             }
         }
         Ok(())
@@ -782,93 +737,97 @@ impl<'a> Trace<'a> {
     }
 }
 
-/// Every named net of one side, lowered over the cycle the product lowered
-/// last.
-struct Nets<'a> {
-    lowering: Lowering<'a>,
-    /// A variable of the graph for each bit of the module that nothing
-    /// drives.
-    undriven: Vec<(Bit, Lit)>,
-    /// The literal of every bit of every named net, most significant first,
-    /// in the order of the declarations of the module.
+/// One combinational graph per side. Its inputs are the witness ports,
+/// clock, shown register values, and an unknown for all undriven bits.
+struct Nets {
+    aig: Aig,
+    /// Matched input ports in witness order, most significant bit first.
+    inputs: Vec<Lit>,
+    clock: Option<Lit>,
+    states: Vec<Lit>,
+    /// One word per named net in declaration order, most significant bit first.
     lits: Vec<Vec<Lit>>,
-    /// Whether the function of each node reads an undriven bit. Empty when
-    /// nothing is undriven.
-    taint: Vec<bool>,
 }
 
-impl<'a> Nets<'a> {
-    /// A lowering of the named nets of `netlist`, and a variable for each of
-    /// its bits that nothing drives. `None` leaves at least one diagnostic.
-    fn new(
+impl Nets {
+    fn new<'a>(
         netlist: &Netlist<'a>,
         side: Side,
-        aig: &mut Aig,
+        ports: impl Iterator<Item = &'a Net>,
+        clock: Option<&str>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let lowering = Lowering::new(netlist, side, diagnostics)?;
-        let undriven = lowering
+        let mut lowering = Lowering::new(netlist, side, diagnostics)?;
+        let mut aig = Aig::for_ternary_simulation();
+        let placeholders = super::placeholders(&mut lowering, &mut aig);
+        let port_bit =
+            |bit: Bit| placeholders[bit.index() as usize].expect("a port bit has a placeholder");
+        let inputs = ports.flat_map(Net::bits).map(port_bit).collect();
+        let clock = clock.map(|name| {
+            let net = lowering
+                .module
+                .net(name)
+                .expect("the clock is a matched input port");
+            port_bit(net.bits().next().expect("the clock is one bit"))
+        });
+        lowering.tie_undriven(aig.new_input());
+        for lit in &mut lowering.state_lits {
+            *lit = aig.new_input();
+        }
+        let lits = lowering
             .module
             .nets()
             .iter()
-            .flat_map(|net| net.bits())
-            .filter(|&bit| !lowering.is_driven(bit))
-            .map(|bit| (bit, aig.new_input()))
+            .map(|net| lowering.lower_net(&mut aig, diagnostics, net))
             .collect();
         Some(Self {
-            lowering,
-            undriven,
-            lits: Vec::new(),
-            taint: Vec::new(),
+            aig,
+            inputs,
+            clock,
+            states: lowering.state_lits,
+            lits,
         })
     }
 
-    /// Lowers every named net over the cycle the product lowered last.
-    /// `inputs` gives the literal of each input port bit by bit; `clock` is
-    /// the literal of the clock port, which the product leaves idle; `shown`
-    /// is the value each register shows in the cycle.
-    fn lower(
-        &mut self,
-        aig: &mut Aig,
-        inputs: &[Option<Lit>],
-        clock: Lit,
-        shown: &[Lit],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        self.lowering
-            .restart(|bit| inputs[bit.index() as usize].unwrap_or(clock));
-        for &(bit, lit) in &self.undriven {
-            self.lowering.tie(bit, lit);
+    /// Evaluate in node order. Undriven inputs keep their initial `x`.
+    fn evaluate(
+        &self,
+        inputs: &[Vec<bool>],
+        clock: Option<bool>,
+        states: impl Iterator<Item = bool>,
+    ) -> Vec<Value> {
+        let mut values = vec![Value::Unknown; self.aig.nodes().len()];
+        for (lit, &bit) in self.inputs.iter().zip(inputs.iter().flatten()) {
+            values[lit.node_id()] = Value::from(bit);
         }
-        self.lowering.state_lits = shown.to_vec();
-        self.lits = self
-            .lowering
-            .module
-            .nets()
-            .iter()
-            .map(|net| self.lowering.lower_net(aig, diagnostics, net))
-            .collect();
-        self.taint = if self.undriven.is_empty() {
-            Vec::new()
-        } else {
-            tainted(aig, self.undriven.iter().map(|&(_, lit)| lit))
-        };
+        if let Some((lit, level)) = self.clock.zip(clock) {
+            values[lit.node_id()] = Value::from(level);
+        }
+        for (lit, bit) in self.states.iter().zip(states) {
+            values[lit.node_id()] = Value::from(bit);
+        }
+        for (id, &node) in self.aig.nodes().iter().enumerate() {
+            values[id] = match node {
+                Node::Const0 => Value::Zero,
+                Node::Input => continue,
+                Node::And(lhs, rhs) => match (value(lhs, &values), value(rhs, &values)) {
+                    (Value::Zero, _) | (_, Value::Zero) => Value::Zero,
+                    (Value::One, Value::One) => Value::One,
+                    _ => Value::Unknown,
+                },
+            };
+        }
+        values
     }
 }
 
-/// Whether the function of each node of `aig` reads one of `sources`, in
-/// node order.
-fn tainted(aig: &Aig, sources: impl IntoIterator<Item = Lit>) -> Vec<bool> {
-    let mut taint = vec![false; aig.nodes().len()];
-    for lit in sources {
-        taint[lit.node_id()] = true;
+/// Read a possibly complemented edge of the sampled graph.
+fn value(lit: Lit, values: &[Value]) -> Value {
+    match (values[lit.node_id()], lit.is_complemented()) {
+        (Value::One, true) => Value::Zero,
+        (Value::Zero, true) => Value::One,
+        (value, _) => value,
     }
-    for (id, node) in aig.nodes().iter().enumerate() {
-        if let Node::And(lhs, rhs) = node {
-            taint[id] = taint[lhs.node_id()] || taint[rhs.node_id()];
-        }
-    }
-    taint
 }
 
 /// The error of diagnostics the trace found where the report gave none.

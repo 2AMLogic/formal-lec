@@ -240,14 +240,12 @@ fn digit(bit: Option<bool>) -> char {
 /// net and register of both scopes of `file` against it, in every cycle, at
 /// the time the cycle starts and at the time the clock returns to its idle
 /// level. `clock` names the clock port and says whether its edge is falling.
-/// The nets of `skip` are not compared.
 fn agrees_with_simulator(
     case: &Case,
     options: &Options<'_>,
     report: &Report,
     file: &Vcd,
     clock: Option<(&str, bool)>,
-    skip: &[&str],
 ) {
     let witness = witness_of(report);
     let reset = options
@@ -283,9 +281,6 @@ fn agrees_with_simulator(
                     given.insert(name.to_owned(), sized(&[level]));
                 }
                 for net in module.nets() {
-                    if skip.contains(&net.name()) {
-                        continue;
-                    }
                     let variable = file.find(&format!("{scope}.{}", net.name()));
                     let value = file.value(variable, time);
                     assert_eq!(value.len(), net.width(), "{scope}.{} at {time}", net.name());
@@ -417,7 +412,7 @@ fn the_counter_difference_is_at_its_cycle_in_the_file() {
         assert_ne!(file.value(gold, time), file.value(gate, time));
     }
 
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)), &[]);
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
 }
 
 #[test]
@@ -438,7 +433,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
         assert_eq!(file.value(file.find("gold.nclk"), start + CYCLE / 2), "0");
         assert_eq!(file.value(file.find("gate.nclk"), start + CYCLE / 2), "0");
     }
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", true)), &[]);
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", true)));
 
     // A register that starts free.
     let case = Case::gold_cells(FREE, FREE);
@@ -458,7 +453,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
     );
     // The register the reset clears shows the value of the reset, as the
     // simulator finds it without being told.
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)), &[]);
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
 
     // Buses declared `[3:0]` on one side and `[0:3]` on the other.
     let case = Case::gold_cells(BUS_GOLD, BUS_GATE);
@@ -488,7 +483,7 @@ fn every_net_and_register_equals_the_simulator_at_both_clock_levels() {
             .count(),
         1
     );
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)), &[]);
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
 }
 
 #[test]
@@ -500,38 +495,50 @@ fn a_bit_that_nothing_drives_is_x_and_does_not_stop_the_trace() {
     wire dangling;
     wire [3:0] half;
     assign half[3:1] = count[3:1];
-    wire reads, masked;
+    wire reads, masked, clock_or, inverted_and, opposites;
     assign reads = dangling & en;
     assign masked = dangling & 1'b0;
+    or (clock_or, dangling, clk);
+    NAND2 i (.A(en), .B(dangling), .Y(inverted_and));
+    assign opposites = dangling & ~dangling;
 ";
     let gold = COUNTER_GOLD.replace("endmodule", &format!("{extra}endmodule"));
     let case = Case::new(&gold, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
-    let (options, report) = case.witness(1, 20);
+    let (options, mut report) = case.witness(1, 20);
+    // Reset masks en in cycle 0, so we can exercise both values without
+    // depending on how the solver assigns an unconstrained input.
+    let Report::NonEquivalent { cycles, .. } = &mut report else {
+        unreachable!()
+    };
+    cycles[0].insert("en".to_owned(), "1'b0".to_owned());
+    assert_eq!(cycles[1]["en"], "1'b1");
     assert_eq!(witness_of(&report).cycle, 3);
     let file = case.trace(&options, &report);
 
     for time in file.times() {
-        assert_eq!(file.value(file.find("gold.dangling"), *time), "x");
-        assert_eq!(file.value(file.find("gold.reads"), *time), "x");
-        // A value that does not depend on the undriven bit is not `x`:
-        // `x & 0` is 0.
-        assert_eq!(file.value(file.find("gold.masked"), *time), "0");
+        let enabled = file.value(file.find("gold.en"), *time) == "1";
+        let clock_high = *time % CYCLE == 0;
+        for (net, expected) in [
+            ("dangling", "x"),
+            ("masked", "0"),
+            ("opposites", "x"),
+            ("reads", if enabled { "x" } else { "0" }),
+            ("inverted_and", if enabled { "x" } else { "1" }),
+            ("clock_or", if clock_high { "1" } else { "x" }),
+        ] {
+            assert_eq!(
+                file.value(file.find(&format!("gold.{net}")), *time),
+                expected,
+                "{net} at {time}"
+            );
+        }
         let count = file.value(file.find("gold.count"), *time);
         assert_eq!(
             file.value(file.find("gold.half"), *time),
             format!("{}x", &count[..3])
         );
     }
-    // Everything else is as the simulator gives it. The simulator gives `x`
-    // for `masked` too, as it has no value behind a mask.
-    agrees_with_simulator(
-        &case,
-        &options,
-        &report,
-        &file,
-        Some(("clk", false)),
-        &["masked"],
-    );
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
 
     // A loop that no compared function cuts is a diagnostic of the checker,
     // which the report did not hold as its compared cones do not read it.
@@ -580,7 +587,7 @@ fn names_with_a_dollar_and_a_dotted_register_name_are_written_as_they_are() {
     assert!(text.contains("$var wire 1 % data$in $end\n"));
     assert!(text.contains("$var reg 1 ) u.IQ $end\n"));
     assert!(text.contains("$var reg 1 * u.IQ2 $end\n"));
-    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)), &[]);
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", false)));
 }
 
 #[test]
@@ -699,10 +706,13 @@ fn a_witness_that_does_not_replay_to_the_reported_difference_is_refused() {
             cycle: usize::MAX
         })
     );
-    // The message of that error is written for any cycle.
+    let max = usize::MAX;
     assert_eq!(
         traced(&cycle).unwrap_err().to_string(),
-        "the witness lists 4 cycles from the first, and a difference in cycle 18446744073709551615 needs 18446744073709551615"
+        format!(
+            "the witness lists 4 cycles from the first, and a difference in cycle {max} needs {}",
+            max as u128 + 1
+        )
     );
 
     // Other values for the output, the sides swapped, or another output of
@@ -1023,5 +1033,5 @@ fn the_witness_of_a_pair_without_a_clock_has_one_time_in_its_cycle() {
     assert_eq!(witness_of(&report).cycle, 0);
     let file = case.trace(&options, &report);
     assert_eq!(file.times(), [0]);
-    agrees_with_simulator(&case, &options, &report, &file, None, &[]);
+    agrees_with_simulator(&case, &options, &report, &file, None);
 }

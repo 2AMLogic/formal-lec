@@ -35,10 +35,10 @@
 //! writer.scope("top").unwrap();
 //! let clock = writer.variable(Type::Wire, "clk", None).unwrap();
 //! let count = writer.variable(Type::Wire, "count", Some((3, 0))).unwrap();
-//! writer.upscope();
+//! writer.upscope().unwrap();
 //! let mut dump = writer.end_definitions().unwrap();
 //! dump.time(0).unwrap();
-//! dump.dumpvars();
+//! dump.dumpvars().unwrap();
 //! dump.change(clock, &[Value::One]).unwrap();
 //! dump.change(count, &[Value::Zero, Value::Zero, Value::One, Value::Zero]).unwrap();
 //! dump.time(10).unwrap();
@@ -79,6 +79,7 @@
 //! ```
 
 use std::fmt;
+use std::sync::Mutex;
 
 /// The first line of every file: this library and its version.
 const VERSION: &str = concat!("formal-lec ", env!("CARGO_PKG_VERSION"));
@@ -133,10 +134,23 @@ impl From<bool> for Value {
     }
 }
 
-/// A variable a [`Writer`] declared, to give its values to the [`Dump`].
+/// A handle to one declaration. Cloning a [`Writer`] or [`Dump`] preserves
+/// handles to its existing declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variable {
     index: usize,
+    id: u64,
+}
+
+/// The ID names a declaration even when cloned writers later declare
+/// different variables at the same index. Only the local code goes on disk.
+#[derive(Clone, Debug)]
+struct Declaration {
+    id: u64,
+    name: String,
+    width: usize,
+    code: String,
+    last: Option<String>,
 }
 
 /// Why a file cannot be written.
@@ -157,6 +171,14 @@ pub enum Error {
     Time { previous: u64, next: u64 },
     /// [`Writer::end_definitions`] was called with a scope still open.
     OpenScope,
+    /// [`Writer::upscope`] was called with no scope open.
+    NoOpenScope,
+    /// [`Dump::dumpvars`] was called inside an open dump block.
+    OpenDumpvars,
+    /// The handle does not name a declaration in this dump.
+    ForeignVariable,
+    /// The process has exhausted its supply of declaration IDs.
+    DeclarationLimit,
 }
 
 impl fmt::Display for Error {
@@ -178,6 +200,10 @@ impl fmt::Display for Error {
             Self::Time { previous, next } => {
                 write!(f, "time {next} precedes {previous}, the last time written")
             }
+            Self::NoOpenScope => write!(f, "no scope is open at `$upscope`"),
+            Self::OpenDumpvars => write!(f, "a `$dumpvars` block is already open"),
+            Self::ForeignVariable => write!(f, "the variable belongs to another VCD writer"),
+            Self::DeclarationLimit => write!(f, "the VCD declaration IDs have been exhausted"),
             Self::OpenScope => write!(f, "a scope is still open at `$enddefinitions`"),
         }
     }
@@ -218,8 +244,7 @@ fn writable(name: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Writer {
     text: String,
-    /// The name and width of each variable, in the order of declaration.
-    variables: Vec<(String, usize)>,
+    variables: Vec<Declaration>,
     /// The scopes open at this point of the header.
     depth: usize,
 }
@@ -253,10 +278,11 @@ impl Writer {
         Ok(())
     }
 
-    /// Closes the innermost scope open.
-    pub fn upscope(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+    /// Closes the innermost scope, or returns [`Error::NoOpenScope`].
+    pub fn upscope(&mut self) -> Result<(), Error> {
+        self.depth = self.depth.checked_sub(1).ok_or(Error::NoOpenScope)?;
         self.text.push_str("$upscope $end\n");
+        Ok(())
     }
 
     /// Declares a variable `name` in the innermost scope open: one bit, or
@@ -272,23 +298,34 @@ impl Writer {
             return Err(Error::Name(name.to_owned()));
         }
         let width = range.map_or(1, |(msb, lsb)| msb.abs_diff(lsb) as usize + 1);
-        let variable = Variable {
-            index: self.variables.len(),
+        static LAST_ID: Mutex<u64> = Mutex::new(0);
+        let id = {
+            let mut last = LAST_ID.lock().expect("VCD declaration ID lock");
+            *last = last.checked_add(1).ok_or(Error::DeclarationLimit)?;
+            *last
         };
+        let index = self.variables.len();
+        let code = code(index);
         self.text.push_str("$var ");
         self.text.push_str(type_.word());
         self.text.push(' ');
         self.text.push_str(&width.to_string());
         self.text.push(' ');
-        self.text.push_str(&code(variable.index));
+        self.text.push_str(&code);
         self.text.push(' ');
         self.text.push_str(name);
         if let Some((msb, lsb)) = range {
             self.text.push_str(&format!(" [{msb}:{lsb}]"));
         }
         self.text.push_str(" $end\n");
-        self.variables.push((name.to_owned(), width));
-        Ok(variable)
+        self.variables.push(Declaration {
+            id,
+            name: name.to_owned(),
+            width,
+            code,
+            last: None,
+        });
+        Ok(Variable { index, id })
     }
 
     /// Ends the header. Every scope must have been closed.
@@ -299,8 +336,6 @@ impl Writer {
         self.text.push_str("$enddefinitions $end\n");
         Ok(Dump {
             text: self.text,
-            codes: (0..self.variables.len()).map(code).collect(),
-            last: vec![None; self.variables.len()],
             variables: self.variables,
             time: None,
             block: false,
@@ -312,11 +347,7 @@ impl Writer {
 #[derive(Clone, Debug)]
 pub struct Dump {
     text: String,
-    codes: Vec<String>,
-    /// The value of each variable last written, as its digits.
-    last: Vec<Option<String>>,
-    /// The name and width of each variable, in the order of declaration.
-    variables: Vec<(String, usize)>,
+    variables: Vec<Declaration>,
     /// The last time written.
     time: Option<u64>,
     /// Whether a `$dumpvars` block is open.
@@ -342,37 +373,46 @@ impl Dump {
     }
 
     /// Opens a `$dumpvars` block, which the next time or [`Dump::finish`]
-    /// closes. The first values of a file stand in one.
-    pub fn dumpvars(&mut self) {
+    /// closes. Returns [`Error::OpenDumpvars`] if a block is already open.
+    pub fn dumpvars(&mut self) -> Result<(), Error> {
+        if self.block {
+            return Err(Error::OpenDumpvars);
+        }
         self.text.push_str("$dumpvars\n");
         self.block = true;
+        Ok(())
     }
 
     /// Gives `variable` the value `value`, one [`Value`] per bit, most
     /// significant first. A value equal to the last one written is left out.
+    /// A handle from a different declaration returns [`Error::ForeignVariable`].
     pub fn change(&mut self, variable: Variable, value: &[Value]) -> Result<(), Error> {
-        let (name, width) = &self.variables[variable.index];
-        if value.len() != *width {
+        let declaration = self
+            .variables
+            .get_mut(variable.index)
+            .filter(|declaration| declaration.id == variable.id)
+            .ok_or(Error::ForeignVariable)?;
+        if value.len() != declaration.width {
             return Err(Error::Width {
-                name: name.clone(),
-                expected: *width,
+                name: declaration.name.clone(),
+                expected: declaration.width,
                 found: value.len(),
             });
         }
         let digits: String = value.iter().map(|bit| bit.digit()).collect();
-        if self.last[variable.index].as_deref() == Some(digits.as_str()) {
+        if declaration.last.as_deref() == Some(digits.as_str()) {
             return Ok(());
         }
-        if *width == 1 {
+        if declaration.width == 1 {
             self.text.push_str(&digits);
         } else {
             self.text.push('b');
             self.text.push_str(&digits);
             self.text.push(' ');
         }
-        self.text.push_str(&self.codes[variable.index]);
+        self.text.push_str(&declaration.code);
         self.text.push('\n');
-        self.last[variable.index] = Some(digits);
+        declaration.last = Some(digits);
         Ok(())
     }
 
@@ -433,7 +473,7 @@ mod tests {
         writer.variable(Type::Wire, "data$in", None).unwrap();
         writer.variable(Type::Reg, "u.IQ", None).unwrap();
         writer.variable(Type::Wire, "bus", Some((0, 3))).unwrap();
-        writer.upscope();
+        writer.upscope().unwrap();
         let file = writer.end_definitions().unwrap().finish();
         assert!(file.ends_with(concat!(
             "$var wire 1 ! data$in $end\n",
@@ -456,7 +496,7 @@ mod tests {
         let mut writer = Writer::new();
         writer.scope("top").unwrap();
         let word = writer.variable(Type::Wire, "w", Some((7, 0))).unwrap();
-        writer.upscope();
+        writer.upscope().unwrap();
         let mut dump = writer.end_definitions().unwrap();
         assert_eq!(
             dump.change(word, &[Value::One; 7]).unwrap_err(),
