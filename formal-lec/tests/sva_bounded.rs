@@ -19,7 +19,7 @@ use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
-use formal_lec::sva::{parse, Directive, Expr, ExprKind, Item, Select, Verdict};
+use formal_lec::sva::{parse, Directive, Edge, Expr, ExprKind, Item, Select, Verdict};
 use simulator::{digits, sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -185,7 +185,7 @@ impl Case {
         let mut simulator = self.simulator().started(&start, reset);
         let mut recorder = Recorder::new(self.module(), items);
         for inputs in cycles {
-            recorder.step(&mut simulator, inputs);
+            recorder.step(&mut simulator, inputs.clone());
         }
         recorder.trace()
     }
@@ -276,14 +276,14 @@ impl Case {
             .collect();
         // These properties share a sampling event. An external clock has no
         // corresponding port, so every primary input then carries data.
-        let clock = items.first().map(|item| item.property.clock.as_str());
+        let empty_recorder = Recorder::new(module, items);
+        let clock = empty_recorder.clock.map(|(port, _)| port);
         let ports: Vec<(&str, usize)> = module
             .inputs()
             .filter(|net| Some(net.name()) != clock)
             .map(|net| (net.name(), net.width()))
             .collect();
         let width: usize = ports.iter().map(|(_, width)| width).sum();
-        let empty_recorder = Recorder::new(module, items);
         let free: Vec<usize> = registers
             .iter()
             .enumerate()
@@ -315,7 +315,7 @@ impl Case {
                         n * width,
                         reset.filter(|reset| n < reset.cycles),
                     );
-                    recorder.step(&mut simulator, &inputs);
+                    recorder.step(&mut simulator, inputs);
                 }
                 let trace = recorder.trace();
                 let fails = items
@@ -348,12 +348,21 @@ struct RecordedNet<'a> {
 
 #[derive(Clone)]
 struct Recorder<'a> {
+    /// A declared sampling input and its level immediately before the edge.
+    clock: Option<(&'a str, bool)>,
     columns: Vec<RecordedNet<'a>>,
     ticks: usize,
 }
 
 impl<'a> Recorder<'a> {
     fn new<'i>(module: &'a Module, items: impl IntoIterator<Item = &'i Item>) -> Self {
+        let mut items = items.into_iter().peekable();
+        let clock = items.peek().and_then(|item| {
+            let port = module
+                .inputs()
+                .find(|net| net.name() == item.property.clock)?;
+            Some((port.name(), item.property.edge == Edge::Negedge))
+        });
         let wanted = bits_read(module, items);
         let columns = module
             .nets()
@@ -371,12 +380,19 @@ impl<'a> Recorder<'a> {
                 })
             })
             .collect();
-        Self { columns, ticks: 0 }
+        Self {
+            clock,
+            columns,
+            ticks: 0,
+        }
     }
 
     /// Records the cycle under `inputs` and moves through it.
-    fn step(&mut self, simulator: &mut Simulator<'_>, inputs: &Values) {
-        let bits = simulator.sample(inputs);
+    fn step(&mut self, simulator: &mut Simulator<'_>, mut inputs: Values) {
+        if let Some((port, level)) = self.clock {
+            inputs.insert(port.to_owned(), sized(&[level]));
+        }
+        let bits = simulator.sample(&inputs);
         for column in &mut self.columns {
             // Trace takes a full binary word. Padding is outside every select
             // in these items. Every bit the evaluator can read must settle.
@@ -1495,6 +1511,33 @@ fn combinational_items_share_one_sampling_clock_and_edge() {
     let source = "assume property (@(negedge clk) d);
         assert property (@(negedge clk) q);";
     assert_eq!(shape(&case.run(source, None, 1)), Expected::Passed);
+}
+
+#[test]
+fn replay_and_enumeration_sample_a_declared_clock_at_both_edges() {
+    let case = Case::new(
+        "module m (input clk, input d, output q);
+            wire cancel;
+            xor (cancel, clk, clk);
+            xor (q, d, cancel);
+        endmodule",
+    );
+    for edge in ["posedge", "negedge"] {
+        let source = format!("assert property (@({edge} clk) q);");
+        // The clock cancels in the selected output. The concrete simulator
+        // still needs its value to compute q from either assignment of d.
+        assert_eq!(shape(&case.run(&source, None, 0)), Expected::Violated(0));
+        // Probe the clock itself in the simulator to distinguish the
+        // pre-edge level from the post-edge level.
+        let probes = items(&format!("{source} assert property (@({edge} clk) clk);"));
+        let judged = case.judge(&probes, None, 1);
+        assert_eq!(judged.len(), 2);
+        assert!(judged[0].fails[0][0]);
+        assert!(!judged[1].fails[0][0]);
+        assert!(judged
+            .iter()
+            .all(|trace| trace.fails[1][0] == (edge == "posedge")));
+    }
 }
 
 #[test]
