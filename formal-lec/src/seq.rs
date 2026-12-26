@@ -95,6 +95,13 @@
 //! [`Report::Unknown`] carries diagnostics, in the shape of [`crate::lec`],
 //! and no verdict.
 //!
+//! # Traces
+//!
+//! [`trace::vcd`] writes the witness of a `NonEquivalent` report as a VCD
+//! file ([`crate::vcd`]): both netlists replayed over the cycles of the
+//! witness, every named net and register of each, from the first cycle to
+//! the one that differs.
+//!
 //! # One netlist
 //!
 //! [`safety`] unrolls a single netlist by the same rules and asks whether a
@@ -141,6 +148,7 @@
 
 pub mod induction;
 pub mod safety;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 

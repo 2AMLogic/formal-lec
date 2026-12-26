@@ -234,10 +234,19 @@ impl<'a> Simulator<'a> {
         self.raw.clone()
     }
 
-    /// The value of the bit `index` of `net`, a scalar when `None`, in the
-    /// cycle under `inputs`. Nothing moves.
+    /// The value the registers show in the cycle under `inputs`, in the
+    /// order [`Simulator::registers`] names them, with the asynchronous
+    /// controls applied. Nothing moves.
     #[allow(dead_code)]
-    pub fn net(&self, inputs: &Values, net: &str, index: Option<i32>) -> bool {
+    pub fn shows(&self, inputs: &Values) -> Vec<bool> {
+        self.cycle(inputs).0
+    }
+
+    /// The value of the bit `index` of `net`, a scalar when `None`, in the
+    /// cycle under `inputs`, or `None` when nothing drives it or what it
+    /// reads. Nothing moves.
+    #[allow(dead_code)]
+    pub fn net_value(&self, inputs: &Values, net: &str, index: Option<i32>) -> Option<bool> {
         let (shown, _, _) = self.cycle(inputs);
         let bits = self.settle(inputs, &shown);
         let net = self.module.net(net).expect("the net exists");
@@ -245,7 +254,14 @@ impl<'a> Simulator<'a> {
             Some(index) => net.bit(index).expect("the bit is in range"),
             None => net.bits().next().expect("a net has a bit"),
         };
-        bits[bit.index() as usize].expect("the net settles")
+        bits[bit.index() as usize]
+    }
+
+    /// The value of the bit `index` of `net`, a scalar when `None`, in the
+    /// cycle under `inputs`. Nothing moves.
+    #[allow(dead_code)]
+    pub fn net(&self, inputs: &Values, net: &str, index: Option<i32>) -> bool {
+        self.net_value(inputs, net, index).expect("the net settles")
     }
 
     /// Moves the registers through one cycle under `inputs` and returns the

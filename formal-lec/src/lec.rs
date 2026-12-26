@@ -1647,6 +1647,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Whether an input port, a gate, an assignment or a cell output drives
+    /// `bit`.
+    pub(crate) fn is_driven(&self, bit: Bit) -> bool {
+        self.drivers[bit.index() as usize].is_some()
+    }
+
+    /// Gives `bit` the value `lit` for the cycle being lowered. The bit counts
+    /// as lowered: [`Lowering::lower_bit`] returns `lit` for it, and every
+    /// function that reads it reads `lit`, without a walk of its driver.
+    pub(crate) fn tie(&mut self, bit: Bit, lit: Lit) {
+        self.values[bit.index() as usize] = Some(lit);
+    }
+
     /// The function of every bit of `net`, most significant first.
     pub(crate) fn lower_net(
         &mut self,
