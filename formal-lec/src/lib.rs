@@ -23,7 +23,9 @@
 //! onto the bounded search and reports a bounded pass, a violation with
 //! a witness, or binding diagnostics for each assertion. If assumptions
 //! become contradictory, the report retains earlier results and gives the
-//! first unreachable cycle.
+//! first unreachable cycle. [`sva::bounded::trace`] writes the witness of a
+//! violated assertion as a VCD trace of the netlist, judged by
+//! [`sva::Property::evaluate`] before the file is given.
 
 pub mod aig;
 pub mod frontend;

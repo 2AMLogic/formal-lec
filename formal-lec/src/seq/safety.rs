@@ -277,6 +277,9 @@ pub(crate) struct Frame {
     pub(crate) inputs: Vec<Vec<Lit>>,
     /// The bits asked for in [`Unrolling::build`], in that order.
     pub(crate) watched: Vec<Lit>,
+    /// The value each register shows in the cycle, after its controls act,
+    /// in register order.
+    pub(crate) state: Vec<Lit>,
     /// The value each register takes at the edge that ends the cycle.
     next: Vec<Lit>,
 }
@@ -421,6 +424,32 @@ impl<'a> Unrolling<'a> {
             .map(|clock| (clock.port.name(), clock.falling))
     }
 
+    /// The port that clocks the flip-flops and the clocking bit, counted
+    /// from the port's left bound, when a port clocks them.
+    pub(crate) fn clock_port(&self) -> Option<(&'a str, usize)> {
+        let clock = self.system.clock?;
+        Some((clock.port.name(), clock.offset()))
+    }
+
+    /// The input ports but the clock, in port order.
+    pub(crate) fn inputs(&self) -> &[&'a Net] {
+        &self.inputs
+    }
+
+    /// The name of each register, in register order.
+    pub(crate) fn registers(&self) -> impl Iterator<Item = &str> + '_ {
+        self.system
+            .registers
+            .iter()
+            .map(|register| register.name.as_str())
+    }
+
+    /// The free literal of each register in cycle 0, in register order, and
+    /// `None` for one the reset sets.
+    pub(crate) fn initial(&self) -> &[Option<Lit>] {
+        &self.initial
+    }
+
     /// Registers a group of watched bits before the first frame. Returns
     /// the first column index if every bit can be read.
     pub(crate) fn watch(
@@ -496,6 +525,7 @@ impl<'a> Unrolling<'a> {
         self.frames.push(Frame {
             inputs,
             watched,
+            state: self.system.lowering.state_lits.clone(),
             next: cycle.next,
         });
         (&mut self.aig, &self.frames)

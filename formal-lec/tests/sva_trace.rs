@@ -1,0 +1,698 @@
+//! The VCD trace of a violated assertion.
+//!
+//! Every file is read by the VCD reader of `common/vcd.rs`, written from the
+//! standard, judged by the trace evaluator on the nets the file shows (the
+//! attempt the result names fails where it says, no attempt of the assertion
+//! fails earlier, and no assumption fails through that cycle), and compared,
+//! net by net and cycle by cycle, with the cycle simulator of
+//! `common/simulator.rs`, which shares no code with the replay.
+
+#[path = "common/simulator.rs"]
+mod simulator;
+#[path = "common/vcd.rs"]
+mod vcd;
+
+use formal_lec::frontend::liberty::Library;
+use formal_lec::frontend::verilog::{Design, Module};
+use formal_lec::lec::Netlist;
+use formal_lec::seq::trace::CYCLE;
+use formal_lec::seq::{Polarity, Reset};
+use formal_lec::sva::bounded::{check, trace, Assertion, Limits, Options, Report};
+use formal_lec::sva::{parse, Directive, Item, Verdict};
+use simulator::Simulator;
+use vcd::Vcd;
+
+const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
+const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+
+const RESET: Reset<'static> = Reset {
+    input: "rst_n",
+    polarity: Polarity::ActiveLow,
+    cycles: 1,
+};
+
+/// One netlist in the gate cells.
+struct Case {
+    design: Design,
+    cells: Library,
+}
+
+impl Case {
+    fn new(source: &str) -> Self {
+        Self {
+            design: Design::parse(source).expect("the netlist parses"),
+            cells: Library::parse(CELLS).expect("the library parses"),
+        }
+    }
+
+    fn module(&self) -> &Module {
+        &self.design.modules()[0]
+    }
+
+    fn netlist(&self) -> Netlist<'_> {
+        Netlist {
+            design: &self.design,
+            library: &self.cells,
+            top: None,
+        }
+    }
+}
+
+/// The one result of a check of one assertion.
+fn single(report: Report) -> Assertion {
+    let Report::Checked {
+        mut results,
+        total: 1,
+        ..
+    } = report
+    else {
+        panic!("expected one assertion: {report:?}");
+    };
+    results.pop().unwrap()
+}
+
+/// The items and the violated result of checking `source` on `case`.
+fn violated(case: &Case, source: &str, options: Options<'_>) -> (Vec<Item>, Assertion) {
+    let items = parse(source).expect("the properties parse");
+    let result = single(check(&case.netlist(), &items, &options));
+    assert!(matches!(result, Assertion::Violated { .. }), "{result:?}");
+    (items, result)
+}
+
+/// The digit a bit of the simulator gives: `x` when it does not settle.
+fn digit(bit: Option<bool>) -> char {
+    match bit {
+        Some(true) => '1',
+        Some(false) => '0',
+        None => 'x',
+    }
+}
+
+/// The nets of the scope of `module` in `file`, over `ticks` ticks, as the
+/// evaluator reads them: the value at the start of each cycle.
+fn judged(file: &Vcd, module: &Module, ticks: usize) -> formal_lec::sva::Trace {
+    let mut trace = formal_lec::sva::Trace::new(ticks);
+    for net in module.nets() {
+        let variable = file.find(&format!("{}.{}", module.name(), net.name()));
+        let column: Vec<Vec<bool>> = (0..ticks)
+            .map(|tick| {
+                let value = file.value(variable, CYCLE * tick as u64);
+                assert!(!value.contains('x'), "`{}` in cycle {tick}", net.name());
+                value.bytes().map(|byte| byte == b'1').collect()
+            })
+            .collect();
+        match net.range() {
+            Some(range) => trace
+                .add_bus_with_signed_bounds(net.name(), (range.msb(), range.lsb()), column)
+                .expect("the trace takes the net"),
+            None => {
+                let bits: Vec<bool> = column.iter().map(|value| value[0]).collect();
+                trace
+                    .add_bit(net.name(), &bits)
+                    .expect("the trace takes the net")
+            }
+        }
+    }
+    trace
+}
+
+/// Replays `file` in the evaluator: the attempt the result names fails at
+/// its cycle, no attempt of the assertion fails before it, and no assumption
+/// fails through that cycle.
+fn fails_as_reported(file: &Vcd, module: &Module, items: &[Item], result: &Assertion) {
+    let Assertion::Violated {
+        cycle,
+        property,
+        start,
+        ..
+    } = result
+    else {
+        panic!("{result:?} carries no witness");
+    };
+    let trace = judged(file, module, cycle + 1);
+    for (index, item) in items.iter().enumerate() {
+        for (attempt, verdict) in item.property.evaluate(&trace).unwrap().iter().enumerate() {
+            if let Verdict::Fails { tick } = verdict {
+                if item.directive == Directive::Assume || index != *property {
+                    assert!(
+                        tick > cycle,
+                        "{item} fails from {attempt} at {tick}, within the witness of {result:?}"
+                    );
+                } else {
+                    assert!(
+                        tick >= cycle,
+                        "{item} fails from {attempt} at {tick}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        items[*property].property.evaluate(&trace).unwrap()[*start],
+        Verdict::Fails { tick: *cycle },
+        "{result:?}"
+    );
+}
+
+/// Replays the witness of `result` on the cycle simulator and checks every
+/// net and register of the scope of the file against it, in every cycle, at
+/// the time the cycle starts and, when there is a clock, at the time the
+/// clock returns to its idle level. `clock` gives the port name, the bit
+/// position from the left bound, and whether the active edge is falling.
+fn agrees_with_simulator(
+    case: &Case,
+    options: &Options<'_>,
+    result: &Assertion,
+    file: &Vcd,
+    clock: Option<(&str, usize, bool)>,
+) {
+    let Assertion::Violated {
+        initial, cycles, ..
+    } = result
+    else {
+        panic!("{result:?} carries no witness");
+    };
+    let module = case.module();
+    let reset = options
+        .reset
+        .filter(|reset| reset.cycles > 0)
+        .map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh));
+    let mut simulator = Simulator::new(module, &case.cells).started(initial, reset);
+    let idle = CYCLE / 2;
+    for (cycle, inputs) in cycles.iter().enumerate() {
+        let start = CYCLE * cycle as u64;
+        let times = match clock {
+            Some((_, _, falling)) => vec![(!falling, start), (falling, start + idle)],
+            None => vec![(false, start)],
+        };
+        for (level, time) in times {
+            let mut given = inputs.clone();
+            if let Some((name, position, _)) = clock {
+                let width = module.net(name).unwrap().width();
+                let mut word = vec!['x'; width];
+                word[position] = digit(Some(level));
+                given.insert(
+                    name.to_owned(),
+                    format!("{width}'b{}", word.iter().collect::<String>()),
+                );
+            }
+            for net in module.nets() {
+                let variable = file.find(&format!("{}.{}", module.name(), net.name()));
+                let value = file.value(variable, time);
+                assert_eq!(value.len(), net.width(), "{} at {time}", net.name());
+                let digits: String = net
+                    .bits()
+                    .map(|bit| module.location(bit).expect("the bit is in the module").1)
+                    .map(|index| digit(simulator.net_value(&given, net.name(), index)))
+                    .collect();
+                assert_eq!(
+                    value,
+                    digits,
+                    "{} in cycle {cycle} at time {time}",
+                    net.name()
+                );
+            }
+            let shown = simulator.shows(&given);
+            for (name, value) in simulator.registers().iter().zip(&shown) {
+                let variable = file.find(&format!("{}.{}", module.name(), name));
+                assert_eq!(
+                    file.value(variable, time),
+                    digit(Some(*value)).to_string(),
+                    "{name} in cycle {cycle} at time {time}"
+                );
+            }
+        }
+        simulator.step(inputs);
+    }
+}
+
+#[test]
+fn the_trace_runs_to_the_failing_cycle_and_replays_in_the_evaluator() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &case,
+        "p_hold: assert property (@(posedge clk) rst_n |-> count == 4'b0000);",
+        options,
+    );
+    let Assertion::Violated {
+        cycle: 2,
+        start: 2,
+        truncated: false,
+        initial_truncated: false,
+        cycles,
+        ..
+    } = &result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(cycles.len(), 3);
+    let text = trace::vcd(&case.netlist(), &items, &options, &result).unwrap();
+    let file = Vcd::parse(&text);
+    // One scope, named as the module: every named net in declaration order
+    // as a `wire`, then every register as a `reg`. A bus keeps its range.
+    let declared: Vec<(&str, &str, &str)> = file
+        .variables()
+        .iter()
+        .map(|variable| {
+            (
+                variable.scope.as_str(),
+                variable.name.as_str(),
+                variable.kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            ("counter", "clk", "wire"),
+            ("counter", "rst_n", "wire"),
+            ("counter", "en", "wire"),
+            ("counter", "count", "wire"),
+            ("counter", "wrap", "wire"),
+            ("counter", "c1n", "wire"),
+            ("counter", "t2", "wire"),
+            ("counter", "c3n", "wire"),
+            ("counter", "qn", "wire"),
+            ("counter", "nxt", "wire"),
+            ("counter", "count_reg_0", "reg"),
+            ("counter", "count_reg_1", "reg"),
+            ("counter", "count_reg_2", "reg"),
+            ("counter", "count_reg_3", "reg"),
+        ]
+    );
+    assert_eq!(
+        file.variables()[file.find("counter.count")].range,
+        Some((3, 0))
+    );
+    let declarations: Vec<&str> = file
+        .declarations()
+        .iter()
+        .filter(|it| !matches!(it.as_str(), "$scope" | "$upscope" | "$var"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(declarations, ["$version", "$timescale", "$enddefinitions"]);
+    // The cycles from the first to the failing one, each with its second
+    // time where the clock is idle, and no date in the file.
+    assert_eq!(file.times(), [0, 5, 10, 15, 20, 25]);
+    assert_eq!(file.date(), None);
+    // The failing cycle is the last: the reset is released and the count,
+    // which the reset held at 0 for one cycle more, is 1.
+    assert_eq!(file.value(file.find("counter.rst_n"), 20), "1");
+    assert_eq!(file.value(file.find("counter.count"), 20), "0001");
+    assert_eq!(file.value(file.find("counter.count_reg_0"), 20), "1");
+    assert_eq!(file.value(file.find("counter.count"), 0), "0000");
+    assert_eq!(file.value(file.find("counter.clk"), 0), "1");
+    assert_eq!(file.value(file.find("counter.clk"), 5), "0");
+    fails_as_reported(&file, case.module(), &items, &result);
+    agrees_with_simulator(&case, &options, &result, &file, Some(("clk", 0, false)));
+}
+
+#[test]
+fn a_failure_past_the_cycles_limit_traces_after_a_rerun_with_the_limit_raised() {
+    let case = Case::new(COUNTER);
+    // Held for twelve cycles, the reset delays the count of 5 to cycle 17.
+    let options = Options {
+        depth: 20,
+        reset: Some(Reset {
+            cycles: 12,
+            ..RESET
+        }),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &case,
+        "q: assert property (@(posedge clk) count == 4'b0101 |-> wrap);",
+        options,
+    );
+    let Assertion::Violated {
+        cycle: 17,
+        start: 17,
+        truncated: true,
+        cycles,
+        ..
+    } = &result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(cycles.len(), 16);
+    // The printed witness does not reach the cycle, and the error names the
+    // limit to raise.
+    assert_eq!(
+        trace::vcd(&case.netlist(), &items, &options, &result),
+        Err(trace::Error::Truncated {
+            limit: 16,
+            listed: 16,
+            needed: 18,
+        })
+    );
+    // The search is the same at any limit: the same witness, whole, and a
+    // trace that reaches the cycle.
+    let full = Options {
+        limits: Limits {
+            cycles: 18,
+            ..Limits::default()
+        },
+        ..options
+    };
+    let whole = single(check(&case.netlist(), &items, &full));
+    let Assertion::Violated {
+        cycle: 17,
+        start: 17,
+        truncated: false,
+        cycles: whole_cycles,
+        ..
+    } = &whole
+    else {
+        panic!("{whole:?}");
+    };
+    assert_eq!(whole_cycles[..16], cycles[..]);
+    assert_eq!(whole_cycles.len(), 18);
+    let file = Vcd::parse(&trace::vcd(&case.netlist(), &items, &full, &whole).unwrap());
+    assert_eq!(file.times().len(), 36);
+    assert_eq!(file.times().last(), Some(&175));
+    assert_eq!(file.value(file.find("counter.rst_n"), 120), "1");
+    assert_eq!(file.value(file.find("counter.count"), 110), "0000");
+    assert_eq!(file.value(file.find("counter.count"), 170), "0101");
+    assert_eq!(file.value(file.find("counter.wrap"), 170), "0");
+    fails_as_reported(&file, case.module(), &items, &whole);
+    agrees_with_simulator(&case, &full, &whole, &file, Some(("clk", 0, false)));
+}
+
+#[test]
+fn a_witness_cut_at_the_registers_limit_is_refused_and_names_it() {
+    let case = Case::new(PAIR);
+    // Both registers start free, and the first holds 1 where the second
+    // holds 0 in cycle 0.
+    let items = parse("assert property (@(posedge clk) count[0] |-> count[1]);").unwrap();
+    let cut = Options {
+        depth: 1,
+        limits: Limits {
+            registers: 1,
+            ..Limits::default()
+        },
+        ..Options::default()
+    };
+    let result = single(check(&case.netlist(), &items, &cut));
+    let Assertion::Violated {
+        cycle: 0,
+        start: 0,
+        initial,
+        initial_truncated: true,
+        ..
+    } = &result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(initial.len(), 1);
+    assert_eq!(
+        trace::vcd(&case.netlist(), &items, &cut, &result),
+        Err(trace::Error::InitialTruncated {
+            limit: 1,
+            listed: 1,
+            needed: 2,
+        })
+    );
+    let full = Options {
+        limits: Limits {
+            registers: 2,
+            ..Limits::default()
+        },
+        ..cut
+    };
+    let whole = single(check(&case.netlist(), &items, &full));
+    let Assertion::Violated {
+        initial,
+        initial_truncated: false,
+        ..
+    } = &whole
+    else {
+        panic!("{whole:?}");
+    };
+    assert_eq!(initial.len(), 2);
+    let file = Vcd::parse(&trace::vcd(&case.netlist(), &items, &full, &whole).unwrap());
+    // The free registers as `reg`, the nets that feed no output and no
+    // flip-flop as `wire`, and one cycle.
+    assert_eq!(file.times(), [0, 5]);
+    assert_eq!(file.variables()[file.find("pair.low")].kind, "reg");
+    assert_eq!(file.variables()[file.find("pair.high")].kind, "reg");
+    assert_eq!(file.value(file.find("pair.low"), 0), "1");
+    assert_eq!(file.value(file.find("pair.high"), 0), "0");
+    assert_eq!(file.value(file.find("pair.count"), 0), "01");
+    assert_eq!(file.value(file.find("pair.full"), 0), "0");
+    fails_as_reported(&file, case.module(), &items, &whole);
+    agrees_with_simulator(&case, &full, &whole, &file, Some(("clk", 0, false)));
+}
+
+#[test]
+fn a_combinational_netlist_on_an_external_clock_has_one_time_per_cycle() {
+    let case = Case::new("module m (input r, output q); assign q = r; endmodule");
+    let items = parse("assert property (@(posedge clk_ext) r |-> ##1 q);").unwrap();
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let result = single(check(&case.netlist(), &items, &options));
+    let Assertion::Violated {
+        cycle: 1,
+        start: 0,
+        cycles,
+        ..
+    } = &result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(cycles.len(), 2);
+    assert_eq!(cycles[0].len(), 1);
+    let file = Vcd::parse(&trace::vcd(&case.netlist(), &items, &options, &result).unwrap());
+    let declared: Vec<(&str, &str, &str)> = file
+        .variables()
+        .iter()
+        .map(|variable| {
+            (
+                variable.scope.as_str(),
+                variable.name.as_str(),
+                variable.kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(declared, [("m", "r", "wire"), ("m", "q", "wire")]);
+    // No clock port: one time per cycle.
+    assert_eq!(file.times(), [0, 10]);
+    assert_eq!(file.value(file.find("m.r"), 0), "1");
+    assert_eq!(file.value(file.find("m.q"), 0), "1");
+    assert_eq!(file.value(file.find("m.r"), 10), "0");
+    assert_eq!(file.value(file.find("m.q"), 10), "0");
+    fails_as_reported(&file, case.module(), &items, &result);
+    agrees_with_simulator(&case, &options, &result, &file, None);
+}
+
+#[test]
+fn a_witness_that_does_not_replay_to_its_result_is_refused() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &case,
+        "p: assert property (@(posedge clk) rst_n |-> count == 4'b0000);",
+        options,
+    );
+    let netlist = case.netlist();
+    let trace_of = |items: &[Item], result: &Assertion| {
+        trace::vcd(&netlist, items, &options, result).map(|_| ())
+    };
+
+    // A result that carries no witness, and items without the one it names.
+    let passing = parse("assert property (@(posedge clk) !rst_n |-> count == 4'b0000);").unwrap();
+    let pass = single(check(&netlist, &passing, &options));
+    assert!(matches!(pass, Assertion::BoundedPass { .. }));
+    assert_eq!(trace_of(&passing, &pass), Err(trace::Error::NoWitness));
+    assert_eq!(
+        trace_of(&[], &result),
+        Err(trace::Error::Item { property: 0 })
+    );
+
+    // A cycle the witness does not reach.
+    let mut tampered = result.clone();
+    let Assertion::Violated { cycle, .. } = &mut tampered else {
+        unreachable!()
+    };
+    *cycle = 3;
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Cycles {
+            listed: 3,
+            cycle: 3,
+        })
+    );
+
+    // A start whose attempt holds where the result says it fails: the
+    // attempt of cycle 0 is vacuous, as the reset is asserted.
+    let mut tampered = result.clone();
+    let Assertion::Violated { start, .. } = &mut tampered else {
+        unreachable!()
+    };
+    *start = 0;
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Replay(trace::Replay::Attempt {
+            start: 0,
+            cycle: 2,
+        }))
+    );
+
+    // A cycle later than the first failure. The witness is lengthened by a
+    // copy of its last cycle, in which the attempt of that cycle fails.
+    let mut tampered = result.clone();
+    let Assertion::Violated {
+        cycle,
+        start,
+        cycles,
+        ..
+    } = &mut tampered
+    else {
+        unreachable!()
+    };
+    *cycle = 3;
+    *start = 3;
+    let last = cycles.last().unwrap().clone();
+    cycles.push(last);
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Replay(trace::Replay::Earlier {
+            start: 2,
+            tick: 2,
+        }))
+    );
+
+    // An input the witness does not give, a value of the wrong width, and a
+    // reset the options hold that the witness releases.
+    let mut tampered = result.clone();
+    let Assertion::Violated { cycles, .. } = &mut tampered else {
+        unreachable!()
+    };
+    cycles[0].remove("en");
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Missing {
+            cycle: Some(0),
+            name: "en".to_owned(),
+        })
+    );
+    let mut tampered = result.clone();
+    let Assertion::Violated { cycles, .. } = &mut tampered else {
+        unreachable!()
+    };
+    cycles[1].insert("en".to_owned(), "2'b01".to_owned());
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Value {
+            name: "en".to_owned(),
+            value: "2'b01".to_owned(),
+            width: 1,
+        })
+    );
+    let mut tampered = result.clone();
+    let Assertion::Violated { cycles, .. } = &mut tampered else {
+        unreachable!()
+    };
+    cycles[0].insert("rst_n".to_owned(), "1'b1".to_owned());
+    assert_eq!(
+        trace_of(&items, &tampered),
+        Err(trace::Error::Reset {
+            cycle: 0,
+            name: "rst_n".to_owned(),
+        })
+    );
+
+    // An assumption the witness does not meet: `en` is 1 in cycle 1.
+    let mut assumed = items.clone();
+    assumed.push(
+        parse("assume property (@(posedge clk) !en);")
+            .unwrap()
+            .remove(0),
+    );
+    assert_eq!(
+        trace_of(&assumed, &result),
+        Err(trace::Error::Replay(trace::Replay::Assumption {
+            property: 1,
+            start: 1,
+            tick: 1,
+        }))
+    );
+    // An assumption the witness meets changes nothing.
+    let mut met = items.clone();
+    met.push(
+        parse("assume property (@(posedge clk) ##1 en |-> rst_n);")
+            .unwrap()
+            .remove(0),
+    );
+    assert!(trace_of(&met, &result).is_ok());
+}
+
+#[test]
+fn a_netlist_the_options_cannot_unroll_is_refused() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &case,
+        "p: assert property (@(posedge clk) rst_n |-> count == 4'b0000);",
+        options,
+    );
+    let elsewhere = Options {
+        reset: Some(Reset {
+            input: "nope",
+            ..RESET
+        }),
+        ..options
+    };
+    let error = trace::vcd(&case.netlist(), &items, &elsewhere, &result).unwrap_err();
+    assert_eq!(
+        error,
+        trace::Error::Unknown {
+            total: 1,
+            truncated: false,
+            diagnostics: vec![formal_lec::lec::Diagnostic {
+                kind: formal_lec::lec::DiagnosticKind::ResetPort,
+                side: None,
+                name: "nope".to_owned(),
+                detail: "the reset input must be a one-bit input port of the netlist".to_owned(),
+            }],
+        }
+    );
+    let shown = error.to_string();
+    assert!(shown.starts_with("the netlist cannot be unrolled under the options, which leaves 1 diagnostics; the first is about `nope`: the reset input must be a one-bit input port of the netlist"), "{shown}");
+}
+
+#[test]
+fn two_traces_of_one_result_are_the_same_bytes_with_no_date_and_no_host() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &case,
+        "p: assert property (@(posedge clk) rst_n |-> count == 4'b0000);",
+        options,
+    );
+    let first = trace::vcd(&case.netlist(), &items, &options, &result).unwrap();
+    let second = trace::vcd(&case.netlist(), &items, &options, &result).unwrap();
+    assert_eq!(first, second);
+    assert!(first.starts_with("$version formal-lec "));
+    assert!(!first.contains("$date"));
+    assert_eq!(Vcd::parse(&first).date(), None);
+}

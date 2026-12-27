@@ -130,7 +130,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{Clock, InitialState, Options, Polarity, Product, Report, Start};
+use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
@@ -525,7 +525,7 @@ impl Witness {
 
 /// The bits of a sized binary constant of exactly `width` bits, most
 /// significant first, or `None` when `value` is not one.
-fn bits(value: &str, width: usize) -> Option<Vec<bool>> {
+pub(crate) fn bits(value: &str, width: usize) -> Option<Vec<bool>> {
     let (size, digits) = value.split_once("'b")?;
     (size.parse::<usize>().ok()? == width
         && digits.len() == width
@@ -571,7 +571,9 @@ impl<'a> Trace<'a> {
                 netlists[index],
                 side,
                 super::nets(&product.inputs, index),
-                product.clock,
+                product
+                    .clock
+                    .map(|clock| (clock.port.name(), clock.offset())),
                 &mut diagnostics,
             )
         };
@@ -727,22 +729,25 @@ impl<'a> Trace<'a> {
 
 /// One combinational graph per side. Its inputs are the witness ports,
 /// clock, shown register values, and an unknown for all undriven bits.
-struct Nets {
+pub(crate) struct Nets {
     aig: Aig,
     /// Matched input ports in witness order, most significant bit first.
-    inputs: Vec<Lit>,
-    clock: Option<Lit>,
-    states: Vec<Lit>,
+    pub(crate) inputs: Vec<Lit>,
+    pub(crate) clock: Option<Lit>,
+    pub(crate) states: Vec<Lit>,
     /// One word per named net in declaration order, most significant bit first.
-    lits: Vec<Vec<Lit>>,
+    pub(crate) lits: Vec<Vec<Lit>>,
 }
 
 impl Nets {
-    fn new<'a>(
+    /// Lowers `netlist` over placeholders for the bits of `ports`, in order,
+    /// the clock bit `clock` names, a `port` name and the bit's offset from
+    /// the port's left bound, and each state element.
+    pub(crate) fn new<'a>(
         netlist: &Netlist<'a>,
         side: Side,
         ports: impl Iterator<Item = &'a Net>,
-        clock: Option<Clock<'a>>,
+        clock: Option<(&str, usize)>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let mut lowering = Lowering::new(netlist, side, diagnostics)?;
@@ -751,11 +756,11 @@ impl Nets {
         let port_bit =
             |bit: Bit| placeholders[bit.index() as usize].expect("a port bit has a placeholder");
         let inputs = ports.flat_map(Net::bits).map(port_bit).collect();
-        let clock = clock.map(|clock| {
+        let clock = clock.map(|(name, offset)| {
             let bit = lowering
                 .module
-                .net(clock.port.name())
-                .and_then(|net| net.bits().nth(clock.offset()))
+                .net(name)
+                .and_then(|net| net.bits().nth(offset))
                 .expect("the clock bit is in a matched input port");
             port_bit(bit)
         });
@@ -779,7 +784,7 @@ impl Nets {
     }
 
     /// Evaluate in node order. Undriven inputs keep their initial `x`.
-    fn evaluate(
+    pub(crate) fn evaluate(
         &self,
         inputs: &[Vec<bool>],
         clock: Option<bool>,
@@ -811,7 +816,7 @@ impl Nets {
 }
 
 /// Read a possibly complemented edge of the sampled graph.
-fn value(lit: Lit, values: &[Value]) -> Value {
+pub(crate) fn value(lit: Lit, values: &[Value]) -> Value {
     match (values[lit.node_id()], lit.is_complemented()) {
         (Value::One, true) => Value::Zero,
         (Value::Zero, true) => Value::One,

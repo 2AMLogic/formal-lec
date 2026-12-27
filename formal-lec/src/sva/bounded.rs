@@ -77,6 +77,17 @@
 //! [`Limits::cycles`] cycles and [`Limits::registers`] free registers, and
 //! the report says when it was cut.
 //!
+//! # Traces
+//!
+//! [`trace::vcd`] writes the witness of a `Violated` result as a VCD file
+//! ([`crate::vcd`]): the netlist replayed over the cycles of the witness,
+//! every named net and register of it, from the first cycle to the one in
+//! which the attempt fails. The replay is judged by
+//! [`super::Property::evaluate`] before the file is given. A trace needs the
+//! whole witness, so a cut one is refused with the limit to raise; the
+//! search is the same at any limit, and a second [`check`] with the limit
+//! raised gives a full witness.
+//!
 //! # Clock
 //!
 //! The clock and the edge a property names must match the one-bit primary
@@ -139,6 +150,8 @@
 //!     depth: 3, antecedent: Antecedent::Matches, ..
 //! }));
 //! ```
+
+pub mod trace;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;

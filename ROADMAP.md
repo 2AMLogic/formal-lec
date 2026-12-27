@@ -24,8 +24,10 @@ The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with three
 crates, the `formal-lec` library, `formal-lec-harness` and `formal-lec-wasm`.
 Plan steps 1 to 5 have landed. The library has a combinational equivalence
 checker, `formal_lec::lec`, a sequential one, `formal_lec::seq`, and a bounded
-checker of concurrent assertions, `formal_lec::sva`; there is no command-line
-binary.
+checker of concurrent assertions, `formal_lec::sva`. The `formal-lec`
+program ([`formal-lec/src/bin/formal-lec.rs`](formal-lec/src/bin/formal-lec.rs))
+reaches all three from the command line: `comb`, `seq` and `sva`, each
+printing one JSON object.
 
 Plan step 1, licence gate and differential harness: landed.
 
@@ -103,9 +105,10 @@ Plan step 4, sequential LEC: landed (#61, #62).
   retiming and more than one clock are outside it.
 
 Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
-the requested depth.
-The writer of the VCD counterexample traces has landed, over the witness of
-the sequential checker (#84).
+the requested depth. The writer of the VCD counterexample traces has landed,
+over the witness of the sequential checker (#84), and the `sva` command
+checks properties from the command line and traces a violated assertion
+(#114).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -142,6 +145,19 @@ the sequential checker (#84).
   replay is checked against the report before the file is returned; a
   witness cut at its limit, or one that does not replay to the reported
   difference, is refused with a typed error (#84).
+- [`formal-lec/src/sva/bounded/trace.rs`](formal-lec/src/sva/bounded/trace.rs)
+  and the `sva` command of the program
+  ([`formal-lec/src/bin/formal-lec.rs`](formal-lec/src/bin/formal-lec.rs)):
+  `formal_lec::sva::bounded::trace::vcd` replays the witness of a violated
+  assertion on its netlist and writes every named net and register, from the
+  first cycle to the failing one, as the sequential trace does; the replay
+  is judged by the trace evaluator before the file is given. `formal-lec sva
+  --netlist F --lib L --properties P --depth N` checks the properties with
+  the reset options of `seq`, prints the report of the library with the
+  depth, the assumptions and the assertions that never triggered, and
+  writes the trace of the first violated assertion with `--vcd`. Its exit
+  codes are those of `seq`, and 4 when every assertion holds up to the depth
+  but one is vacuous (#114).
 
 ## Sequential LEC scope
 
@@ -281,7 +297,8 @@ below.
 `disable iff`, local variables, named sequences and properties, `cover` and
 `restrict`, liveness operators, the other sequence and property operators,
 action blocks and other system functions. VCD output and reading properties
-from inside a Verilog module are not part of #81 or of #83.
+from inside a Verilog module are not part of #81 or of #83; VCD output
+landed separately (#114).
 
 ## Now
 
@@ -303,11 +320,12 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   scope of what has landed and of #62 is written above; latches, retiming and
   clock gating have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
-  is `formal_lec::sva::bounded`. Not started, and with neither an issue nor
-  a scope: VCD counterexample traces readable by
+  is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
+  a command-line tool, the `sva` command (#114). Not started, and with
+  neither an issue nor a scope: the counterexample traces being read by
   [wavequery](https://github.com/2AMLogic/wavequery), reading properties from
-  inside a Verilog module, delay ranges and repetition, a proof of a property
-  by induction, and a command-line tool.
+  inside a Verilog module, delay ranges and repetition, and a proof of a
+  property by induction.
 
 ## Blocked and waiting
 
@@ -347,9 +365,10 @@ Only what the repository already rules out.
    the Verilog front end is structural (#9 rejects behavioural constructs). Is
    behavioural RTL ingestion in scope for this repository, and if so at which
    plan step?
-2. `CLAUDE.md` sets rules for CLI surfaces, but the checker has landed as a
-   library only and no issue plans a binary. Is a `formal-lec` command-line
-   tool wanted, and at which milestone?
+2. The `formal-lec` program has `comb`, `seq` and `sva`. `CLAUDE.md` sets
+   rules for CLI surfaces: which of the library's other checks, such as the
+   induction proof of `formal_lec::seq::induction`, should the program
+   expose, and in which order?
 3. `CLAUDE.md` says to coordinate shared interchange formats with the sibling
    tools. `formal_lec::lec` defines its own JSON report (#11). Is there an
    existing sibling schema it should follow instead?
