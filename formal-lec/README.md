@@ -6,11 +6,11 @@ The combinational checker (`formal_lec::lec::check`) compares mapped netlists us
 
 The bounded sequential checker (`formal_lec::seq::check`) unrolls two netlists from a reset, cycle by cycle up to a depth, and searches for an input sequence on which a primary output differs. It matches inputs and outputs by name and no registers, so designs with different registers can be compared. It reports `bounded_equivalent` with the depth (not a proof), a replayable witness naming the first cycle and output that differ, or diagnostics. The proof by `k`-induction (`formal_lec::seq::induction::check`) proves the same equivalence for all time, or reports the same witness, or `unknown` with how far its base case holds and which registers it could not prove equal. Only single-clock flip-flop netlists are supported; latches, gated or multiple clocks, and flip-flops whose clear and preset can be active together are diagnostics.
 
-A reader and a trace evaluator for a subset of SystemVerilog concurrent assertions (`formal_lec::sva`) judge an `assert property` or `assume property` on one finite trace of net values. The bounded property checker (`formal_lec::sva::bounded::check`) compiles the same properties onto the bounded search over one netlist. It returns `checked` with a result for each assertion in item order. A `bounded_pass` gives the depth and whether the antecedent could match under the full assumptions. A `violated` gives the first failing cycle, the start of that attempt and a replayable witness. An assertion that cannot be bound has an `unknown` result with its diagnostics. An invalid assumption or a shared netlist error gives `unknown` for the batch. The report includes up to `Options::max_results` results (100 by default). Its `total`, `violated` and `unknown` counts include assertions outside that limit. If assumptions become contradictory, the report keeps earlier violations and binding diagnostics and gives the first unreachable cycle for the other assertions. The accepted subset is listed in [`ROADMAP.md`](../ROADMAP.md) §SVA checker scope.
+A reader and a trace evaluator for a subset of SystemVerilog concurrent assertions (`formal_lec::sva`) judge an `assert property` or `assume property` on one finite trace of net values. The bounded property checker (`formal_lec::sva::bounded::check`) compiles the same properties onto the bounded search over one netlist. It returns `checked` with a result for each assertion in item order. A `bounded_pass` gives the depth and whether the antecedent could match under the full assumptions. A `violated` gives the first failing cycle, the start of that attempt and a replayable witness. An assertion that cannot be bound has an `unknown` result with its diagnostics. An invalid assumption or a shared netlist error gives `unknown` for the batch. The report includes up to `Options::max_results` results (100 by default). Its `total`, `violated` and `unknown` counts include assertions outside that limit. If assumptions become contradictory, the report keeps earlier violations and binding diagnostics and gives the first unreachable cycle for the other assertions. The witness of a violated assertion is written as a VCD trace of the netlist by `formal_lec::sva::bounded::trace::vcd`, which judges the replay with the trace evaluator before it gives the file. The accepted subset is listed in [`ROADMAP.md`](../ROADMAP.md) §SVA checker scope.
 
 ## The command-line program
 
-The `formal-lec` program compares two structural Verilog netlists and prints one JSON object with the verdict, so a flow script or an agent needs no Rust. It is built with the crate (`cargo run -p formal-lec -- …`, or `cargo install --path formal-lec`) and adds no dependency to the library.
+The `formal-lec` program compares two structural Verilog netlists, or checks SystemVerilog assertions on one, and prints one JSON object with the verdict, so a flow script or an agent needs no Rust. It is built with the crate (`cargo run -p formal-lec -- …`, or `cargo install --path formal-lec`) and adds no dependency to the library.
 
 ```text
 formal-lec comb --gold adder8_gold.v --gate adder8_gate.v --gold-lib gold_cells.lib --gate-lib gate_cells.lib
@@ -18,30 +18,37 @@ formal-lec seq --gold counter_gold.v --gate counter_bug.v --gold-lib gold_cells.
          --depth 20 --reset rst_n --reset-polarity active-low --vcd counter.vcd
 formal-lec seq --gold counter_gold.v --gate counter_gate.v --gold-lib gold_cells.lib --gate-lib gate_cells.lib \
          --induction 16 --reset rst_n --reset-polarity active-low --drat proof.drat --dimacs miter.cnf
+formal-lec sva --netlist counter_gate.v --lib gate_cells.lib --properties counter.sva \
+         --depth 20 --reset rst_n --reset-polarity active-low --vcd counter.vcd
 ```
 
 - **`comb`** is the combinational checker, `formal_lec::lec::certify`. Every output, and the next state of every register, is compared under all inputs and register values. An `equivalent` verdict comes with a certificate that `formal_lec::rup` checked before it was printed.
 - **`seq`** is the sequential checker. With `--depth <n>` it is the bounded checker, `formal_lec::seq::check`: the outputs are compared on every trace from reset, up to and including cycle `--depth`, and a pass is `bounded_equivalent` with its depth, never `equivalent`: a longer trace may still differ. With `--induction <k>` it is the proof by `k`-induction, `formal_lec::seq::induction::check`: `k` runs from 1 up to `--induction`, and a pass is `equivalent`, a proof for all time whose certificate `formal_lec::rup` checked before it was printed.
+- **`sva`** is the bounded property checker, `formal_lec::sva::bounded::check`. Every `assert property` of `--properties` is checked on every trace of `--netlist` from reset that meets its `assume property` items, up to and including cycle `--depth`. Each assertion gets its own result; a pass is `bounded_pass` with its depth, never a proof: a longer trace may still fail an attempt.
 
-Each option takes its value as the next argument. Both commands take `--gold`, `--gate`, `--gold-lib` and `--gate-lib`: the reference netlist, the netlist under test, and the Liberty library of the cells each one instantiates. A netlist takes one library. `--top <module>` names the module to compare on both sides; without it, each design's one module that no other module instantiates is compared, and a design that does not single one out is `unknown`.
+Each option takes its value as the next argument. `comb` and `seq` take `--gold`, `--gate`, `--gold-lib` and `--gate-lib`: the reference netlist, the netlist under test, and the Liberty library of the cells each one instantiates. A netlist takes one library. `sva` takes `--netlist`, `--lib` and `--properties`: the netlist to check, the Liberty library of its cells, and a file of `assert property` and `assume property` statements in the accepted subset. `--top <module>` names the module to check or compare; without it, each design's one module that no other module instantiates is used, and a design that does not single one out is `unknown`.
 
 | Option | Command | Meaning |
 |---|---|---|
-| `--depth <n>` | `seq` | The last cycle whose outputs are compared, in the bounded check. Required without `--induction`, and not with it. |
+| `--netlist <file>` | `sva` | The netlist to check, structural Verilog. Required. |
+| `--lib <file>` | `sva` | The Liberty library of the cells the netlist instantiates. Required. |
+| `--properties <file>` | `sva` | The properties to check. Required, and not empty. |
+| `--depth <n>` | `seq`, `sva` | The last cycle of the bounded check. Required for `sva`. For `seq`, give either `--depth` or `--induction`. |
 | `--induction <k>` | `seq` | Prove the pair by `k`-induction instead of the bounded check, trying `k = 1` up to `<k>`. `0` tries no depth. Not with `--depth`. |
-| `--reset <port>` | `seq` | The one-bit input that resets both netlists. Without it every register starts free. |
-| `--reset-polarity <level>` | `seq` | The level that asserts the reset: `active-high`, the default, or `active-low`. |
-| `--reset-cycles <n>` | `seq` | The cycles from the first in which the reset is held. The default is 1. |
+| `--reset <port>` | `seq`, `sva` | The one-bit input that resets the netlists. Without it every register starts free. |
+| `--reset-polarity <level>` | `seq`, `sva` | The level that asserts the reset: `active-high`, the default, or `active-low`. |
+| `--reset-cycles <n>` | `seq`, `sva` | The cycles from the first in which the reset is held. The default is 1. |
 | `--max-witnesses <n>` | `comb` | The most witnesses printed. The default is 8. |
-| `--max-cycles <n>` | `seq` | The most cycles of input values a printed witness lists. The default is 16. |
-| `--max-diagnostics <n>` | `both` | The most diagnostics printed. The default is 32. |
+| `--max-cycles <n>` | `seq`, `sva` | The most cycles of input values a printed witness lists. The default is 16. |
+| `--max-results <n>` | `sva` | Maximum entries in each of `results`, `assumptions` and `never_triggered`, in item order. The default is 100. |
+| `--max-diagnostics <n>` | `comb`, `seq`, `sva` | The most diagnostics printed. The default is 32. |
 | `--drat <file>` | `comb`, `seq --induction` | The DRAT refutation behind an `equivalent` verdict. With `--induction`, one file per refutation of the certificate. |
 | `--dimacs <file>` | `comb`, `seq --induction` | The formula it refutes, in DIMACS: the miter, or with `--induction` one file per refutation. |
-| `--vcd <file>` | `seq` | The witness of a `non_equivalent` verdict, as a VCD trace of both netlists. |
+| `--vcd <file>` | `seq`, `sva` | The witness of a `non_equivalent` verdict, as a VCD trace of both netlists; or of a `violated` result, as a VCD trace of the netlist. |
 
 ### Output
 
-Standard output holds exactly one JSON object. It starts with the report of the library, unchanged, so `verdict` comes first with the bound, the witness or the diagnostics behind it. `compared` follows with the files and the top module. Then come `certificate`, for `equivalent` only, with what the proof rests on (`basis`, `structural_hashing` or `solver`, for `comb`) and the sizes of its formulas and refutations, and `files`, with one entry per requested file: its `path`, whether it was `written`, and the `reason` when it was not.
+Standard output holds exactly one JSON object. It starts with the report of the library, unchanged, so `verdict` comes first with the bound, the witness or the diagnostics behind it. For `comb` and `seq`, `compared` follows with the files and the top module. Then come `certificate`, for `equivalent` only, with what the proof rests on (`basis`, `structural_hashing` or `solver`, for `comb`) and the sizes of its formulas and refutations, and `files`, with one entry per requested file: its `path`, whether it was `written`, and the `reason` when it was not.
 
 ```text
 $ formal-lec comb --gold adder8_gold.v --gate adder8_gate.v --gold-lib gold_cells.lib --gate-lib gate_cells.lib --drat proof.drat --dimacs miter.cnf
@@ -58,23 +65,39 @@ A proof by induction names its depth `k` and lists the register `equalities` it 
 
 Every list the check finds is bounded and says when it was cut: the `witnesses` of a `comb` report at `--max-witnesses`, the `cycles` of a `seq` witness at `--max-cycles`, the `diagnostics` of an `unknown` report at `--max-diagnostics`, and the `equalities` of a proof and the `unproved` registers of an inconclusive one at 64. The report's `truncated` (or `unproved_truncated`) says the list leaves some out, and `differing` or `total` gives the full count. The `inputs`, `state` and `initial_gold`/`initial_gate` objects of a witness hold one entry per port or register of the netlists, like the netlists themselves, and are not cut.
 
+For `sva`, the library verdict is `checked`, `contradictory_assumptions` or `unknown`. The command adds the requested `depth` and a `checked` object naming the files and top module. Each entry in `assumptions` gives the item index (`property`), line, label and source. Each entry in `never_triggered` gives the index and label of a vacuous pass and its reason (`never_matches` or `disabled`). With `--vcd`, `files` reports the file status and `trace` identifies the selected violation, if any.
+
+```text
+$ formal-lec sva --netlist counter_gate.v --lib gate_cells.lib --properties counter.sva --depth 3 --reset rst_n --reset-polarity active-low --vcd counter.vcd
+{"verdict":"checked","total":2,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":2,"property":0,"label":"p_hold","start":2,"initial":{},"initial_truncated":false,"cycles":[{"en":"1'b0","rst_n":"1'b0"},{"en":"1'b1","rst_n":"1'b1"},{"en":"1'b0","rst_n":"1'b1"}],"truncated":false},{"verdict":"bounded_pass","property":1,"label":"h","depth":3,"antecedent":"matches"}],"depth":3,"assumptions_total":0,"assumptions_truncated":false,"assumptions":[],"never_triggered_total":0,"never_triggered_truncated":false,"never_triggered":[],"checked":{"netlist":"counter_gate.v","library":"gate_cells.lib","properties":"counter.sva","top":null},"trace":{"property":0,"label":"p_hold","cycle":2,"start":2},"files":{"vcd":{"path":"counter.vcd","written":true}}}
+```
+
+`--max-results` bounds each list independently. For `results`, `total` counts all assertions and `truncated` indicates omitted entries. For `assumptions` and `never_triggered`, the corresponding fields are `assumptions_total`, `assumptions_truncated`, `never_triggered_total` and `never_triggered_truncated`. The checker determines the exit code and the first violation across all items, even at a limit of zero.
+
 ### Files
 
-A requested file is written only when the verdict gives it: `--drat` and `--dimacs` need `equivalent`, and `--vcd` needs `non_equivalent`. Otherwise nothing is written and a file of that name is left as it is; the verdict and its exit code stand, and the entry under `files` says `written: false` with the `reason`. When a file cannot be written, the JSON is printed with the reason and the exit code is 3.
+A requested file is written only when the verdict gives it: `--drat` and `--dimacs` need `equivalent`, and `--vcd` needs `non_equivalent` for `seq` or a `violated` result for `sva`. Otherwise nothing is written and a file of that name is left as it is; the verdict and its exit code stand, and the entry under `files` says `written: false` with the `reason`. When a file cannot be written, the JSON is printed with the reason and the exit code is 3.
 
-The DRAT file is the refutation of the DIMACS formula, and an independent DRAT checker reads the two together. With `--induction` the certificate holds a formula and a refutation for the base case and one for the step, of the outputs and of each proved equality, so `--drat` and `--dimacs` write one file per refutation: the part is inserted before the extension of the path asked for, so `--drat proof.drat` writes `proof.base.drat`, `proof.step.drat`, `proof.equality-0.base.drat`, `proof.equality-0.step.drat`, and so on, where `equality-<i>` is the `i`-th equality of the report. The entry under `files` lists them as `parts`, each with its `part`, `path` and `written`; the list stops at the equalities the report lists and its `truncated` says so, while every file is written; its `total` counts every file, so the parts to check are `base`, `step` and the `equality-<i>` pairs for `i` below `(total - 2) / 2`, and any later file of the same name is left from an earlier run. When a file of `--drat` and one of `--dimacs` would be the same file, neither family is written, each entry says why and the exit code is 3. Each DIMACS file ends with the negation of what its DRAT file refutes, and its unit clauses are what the step assumes. The VCD trace holds every cycle from the first to the one that differs. When the printed witness was cut at `--max-cycles` before that cycle, the program checks the pair again with enough cycles to reach it and traces that witness: the printed witness stays cut, and its `truncated` says so. Raise `--max-cycles` to print the whole witness as well.
+The DRAT file is the refutation of the DIMACS formula, and an independent DRAT checker reads the two together. With `--induction` the certificate holds a formula and a refutation for the base case and one for the step, of the outputs and of each proved equality, so `--drat` and `--dimacs` write one file per refutation: the part is inserted before the extension of the path asked for, so `--drat proof.drat` writes `proof.base.drat`, `proof.step.drat`, `proof.equality-0.base.drat`, `proof.equality-0.step.drat`, and so on, where `equality-<i>` is the `i`-th equality of the report. The entry under `files` lists them as `parts`, each with its `part`, `path` and `written`; the list stops at the equalities the report lists and its `truncated` says so, while every file is written; its `total` counts every file, so the parts to check are `base`, `step` and the `equality-<i>` pairs for `i` below `(total - 2) / 2`, and any later file of the same name is left from an earlier run. When a file of `--drat` and one of `--dimacs` would be the same file, neither family is written, each entry says why and the exit code is 3. Each DIMACS file ends with the negation of what its DRAT file refutes, and its unit clauses are what the step assumes.
+
+The VCD trace of `seq` holds every cycle from the first to the one that differs. When the printed witness was cut at `--max-cycles` before that cycle, the program checks the pair again with enough cycles to reach it and traces that witness: the printed witness stays cut, and its `truncated` says so. Raise `--max-cycles` to print the whole witness as well.
+
+For `sva`, the VCD follows the first violated assertion in item order. The `trace` object gives its index, label, failing cycle and attempt start. The file shows each named net and register from cycle 0 through the failure. Replay binds that assertion and all assumptions to the netlist and sampling clock, then checks the sampled values with the trace evaluator. The selected attempt must fail at the reported cycle, with no earlier failure of the assertion and no assumption failure through that cycle. The checker retains the selected witness in full even when `--max-results` omits the assertion or the printed witness reaches its cycle or register limit.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | No difference: `equivalent`, or `bounded_equivalent` up to the depth. |
-| 1 | `non_equivalent`. |
-| 2 | `unknown`: the netlists could not be compared, or the induction found no proof within `--induction`. |
+| 0 | No difference: `equivalent`, or `bounded_equivalent` up to the depth; for `sva`, every assertion holds up to the depth and none is vacuous. |
+| 1 | `non_equivalent`, or a `violated` assertion. |
+| 2 | `unknown`, including an inconclusive induction check or an assertion that could not be bound. Contradictory assumptions also give 2. |
 | 3 | A usage error, a file that could not be read, or an output file that could not be written. |
+| 4 | (`sva`) Every assertion holds up to the depth, and at least one is vacuous: its antecedent never matched within the depth, or every attempt of it was disabled. |
 
-A bounded pass exits with 0, like a proof: the check found no difference up to the depth it was asked for, and the exit code does not say whether the verdict is a proof. The `verdict` in the JSON does; read it where the difference matters.
+For `seq`, a bounded pass exits with 0, like a proof: the check found no difference up to the depth it was asked for, and the exit code does not say whether the verdict is a proof. The `verdict` in the JSON does; read it where the difference matters.
 
-For a usage or read error, standard output holds a JSON object whose `error` is `usage` or `read`, with the `message`; for a usage error, the usage follows on standard error. `--help`, `-h` and `help` print the usage and exit with 0. Two runs on the same inputs give byte-identical standard output and output files: neither names the time, the host or the run.
+A property file that mixes outcomes exits with the first that applies of: 1, any assertion is violated; 2, anything could not be decided, which is an `unknown` result, a `contradictory_assumptions` result or report, or an `unknown` report; 4, an assertion is vacuous; 0. A vacuous assertion counts toward exit code 4 even when omitted from the printed lists.
+
+For a usage or read error, standard output holds a JSON object whose `error` is `usage` or `read`, with the `message`; for a property file outside the accepted subset, `line` is the line of the first statement the reader refuses; for a usage error, the usage follows on standard error. `--help`, `-h` and `help` print the usage and exit with 0. Two runs on the same inputs give byte-identical standard output and output files: neither names the time, the host or the run.
 
 See the [workspace README](../README.md) for the architecture and plan.

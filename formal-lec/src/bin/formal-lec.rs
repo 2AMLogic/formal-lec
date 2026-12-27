@@ -1,5 +1,6 @@
 //! `formal-lec`, the command-line program of the library. It compares two
-//! structural Verilog netlists and prints one JSON object with the verdict.
+//! structural Verilog netlists, or checks SystemVerilog assertions on one,
+//! and prints one JSON object with the verdict.
 //!
 //! ```text
 //! formal-lec comb --gold adder8_gold.v --gate adder8_gate.v
@@ -8,6 +9,9 @@
 //!                --gold-lib gold_cells.lib --gate-lib gate_cells.lib
 //!                --depth 20 --reset rst_n --reset-polarity active-low
 //!                --vcd counter.vcd
+//! formal-lec sva --netlist counter_gate.v --lib gate_cells.lib
+//!                --properties counter.sva --depth 20
+//!                --reset rst_n --reset-polarity active-low --vcd counter.vcd
 //! ```
 //!
 //! `comb` is the combinational checker, `formal_lec::lec::certify`: an
@@ -19,15 +23,21 @@
 //! it is the proof by `k`-induction, `formal_lec::seq::induction::check`: a
 //! pass is `equivalent` for all time, with the checked DRAT refutations of
 //! its certificate that `--drat` and `--dimacs` write, one file per
-//! formula. `--vcd` writes the trace of a difference. The JSON is the
-//! report of the library, at the top level, with what was compared and the
-//! requested files after it. Every list the library bounds says in the
-//! JSON when it was cut.
+//! formula. `--vcd` writes the trace of a difference.
 //!
-//! The exit code is 0 when no difference was found, 1 for `non_equivalent`,
-//! 2 for `unknown` and 3 for a usage error, a file that could not be read,
-//! or an output file that could not be written. The README of the crate
-//! documents both commands, the JSON and the exit codes.
+//! `sva` checks each assertion up to the requested depth. A pass is
+//! `bounded_pass`. With `--vcd`, the checker writes the trace of the
+//! first violated assertion in file order. Each command prints the library
+//! report as JSON, followed by the inputs and requested files. Bounded
+//! lists indicate when they were cut.
+//!
+//! The exit code is 0 when no difference was found, 1 for `non_equivalent`
+//! or a `violated` assertion, 2 for `unknown` and 3 for a usage error, a
+//! file that could not be read, or an output file that could not be
+//! written. For `sva` it is 2 as well when an assertion could not be bound
+//! or the assumptions are contradictory, and 4 when every assertion holds
+//! up to the depth but one is vacuous. The README of the crate documents
+//! the commands, the JSON and the exit codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -41,20 +51,31 @@ use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{self, Basis, Netlist};
 use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
+use formal_lec::sva::{
+    self,
+    bounded::{self, Antecedent, Assertion, Limits as PropertyLimits},
+    Directive,
+};
 use serde::Serialize;
 
-/// No difference: `equivalent`, or `bounded_equivalent` up to the depth.
+/// No difference: `equivalent`, or `bounded_equivalent` up to the depth;
+/// for `sva`, no assertion violated, undecided or vacuous up to the depth.
 const NO_DIFFERENCE: u8 = 0;
 const DIFFERENT: u8 = 1;
 const UNKNOWN: u8 = 2;
 /// A usage error, a file that could not be read, or one that could not be
 /// written.
 const ERROR: u8 = 3;
+/// Every assertion holds up to the depth, and one is vacuous: its
+/// antecedent never matched, or every attempt of it was disabled.
+const VACUOUS: u8 = 4;
 
 /// Why a requested certificate was not written.
 const NO_CERTIFICATE: &str = "only an `equivalent` verdict has a certificate";
 /// Why a requested trace was not written.
 const NO_TRACE: &str = "only a `non_equivalent` verdict has a trace";
+/// Why a requested trace of a violated assertion was not written.
+const NO_ASSERTION_TRACE: &str = "only a `violated` result has a trace";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -66,15 +87,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let run = match arguments.first().map(String::as_str) {
-        None => Err(Error::usage("a command is required: `comb` or `seq`")),
+        None => Err(Error::usage(
+            "a command is required: `comb`, `seq` or `sva`",
+        )),
         Some("help") => {
             print(&usage());
             return ExitCode::SUCCESS;
         }
         Some("comb") => comb(&arguments[1..]),
         Some("seq") => sequence(&arguments[1..]),
+        Some("sva") => assertions(&arguments[1..]),
         Some(other) => Err(Error::usage(format!(
-            "unknown command `{other}`: `comb` or `seq`"
+            "unknown command `{other}`: `comb`, `seq` or `sva`"
         ))),
     };
     match run {
@@ -82,6 +106,7 @@ fn main() -> ExitCode {
         Err(error) => {
             let failure = serde_json::to_string(&Failure {
                 error: error.kind,
+                line: error.line,
                 message: &error.message,
             })
             .expect("a failure always serializes");
@@ -101,6 +126,8 @@ struct Error {
     message: String,
     /// Whether the usage is printed too.
     usage: bool,
+    /// The line of the file the message is about, when it names one.
+    line: Option<usize>,
 }
 
 impl Error {
@@ -109,6 +136,7 @@ impl Error {
             kind: "usage",
             message: message.into(),
             usage: true,
+            line: None,
         }
     }
 
@@ -117,14 +145,24 @@ impl Error {
             kind: "read",
             message: message.into(),
             usage: false,
+            line: None,
         }
+    }
+
+    /// The same error, about line `line` of its file.
+    fn at_line(mut self, line: usize) -> Self {
+        self.line = Some(line);
+        self
     }
 }
 
-/// The JSON of an [`Error`]: its kind and message.
+/// The JSON of an [`Error`]: its kind, the line of the file it is about
+/// when it names one, and its message.
 #[derive(Serialize)]
 struct Failure<'a> {
     error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
     message: &'a str,
 }
 
@@ -552,8 +590,143 @@ fn witness_trace(
     trace::vcd(gold, gate, &bounded, &report)
 }
 
-/// The reset of `seq`: `--reset` with the level and the cycles of its two
-/// options, which describe a reset and need one.
+/// The bounded property check, `formal_lec::sva::bounded::check`.
+fn assertions(arguments: &[String]) -> Result<Run, Error> {
+    const TAKEN: &[&str] = &[
+        "--netlist",
+        "--lib",
+        "--properties",
+        "--depth",
+        "--reset",
+        "--reset-polarity",
+        "--reset-cycles",
+        "--top",
+        "--max-results",
+        "--max-cycles",
+        "--max-diagnostics",
+        "--vcd",
+    ];
+    let options = Options::parse(arguments, "sva", TAKEN)?;
+    let checked = Checked::read(&options)?;
+    let depth = options.number("--depth", "n", "sva")?;
+    let defaults = PropertyLimits::default();
+    let settings = bounded::Options {
+        depth,
+        max_results: options.count("--max-results", bounded::Options::default().max_results)?,
+        limits: PropertyLimits {
+            cycles: options.count("--max-cycles", defaults.cycles)?,
+            registers: defaults.registers,
+            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+        },
+        reset: reset(&options)?,
+    };
+    let design = parsed(checked.netlist, Design::parse)?;
+    let library = parsed(checked.library, Library::parse)?;
+    let items = text(checked.properties).and_then(|text| {
+        sva::parse(&text).map_err(|error| {
+            Error::read(format!("cannot read `{}`: {error}", checked.properties))
+                .at_line(error.line)
+        })
+    })?;
+    if items.is_empty() {
+        return Err(Error::read(format!(
+            "`{}` holds no property",
+            checked.properties
+        )));
+    }
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: checked.top,
+    };
+    let path = options.get("--vcd");
+    let summary = bounded::check_with_summary(&netlist, &items, &settings, path.is_some());
+    let assumptions = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.directive == Directive::Assume);
+    let assumptions_total = assumptions.clone().count();
+    let assumptions: Vec<_> = assumptions
+        .take(settings.max_results)
+        .map(|(property, item)| Assumption {
+            property,
+            line: item.line,
+            label: item.label.as_deref(),
+            source: item.to_string(),
+        })
+        .collect();
+    let never_triggered: Vec<_> = summary
+        .vacuity
+        .passes
+        .iter()
+        .map(|&(property, antecedent)| NeverTriggered {
+            property,
+            label: items[property].label.as_deref(),
+            antecedent,
+        })
+        .collect();
+
+    let mut trace = None;
+    let vcd = path.map(|path| {
+        let Some(
+            witness @ Assertion::Violated {
+                cycle,
+                property,
+                label,
+                start,
+                ..
+            },
+        ) = &summary.first_violation
+        else {
+            return (File::missing(path, NO_ASSERTION_TRACE), false);
+        };
+        trace = Some(Traced {
+            property: *property,
+            label: label.as_deref(),
+            cycle: *cycle,
+            start: *start,
+        });
+        match bounded::trace::vcd(&netlist, &items, &settings, witness) {
+            Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
+            Err(error) => (
+                File::missing(path, format!("the witness has no trace: {error}")),
+                true,
+            ),
+        }
+    });
+
+    let code = match summary.outcome() {
+        bounded::Outcome::Violated => DIFFERENT,
+        bounded::Outcome::Undecided => UNKNOWN,
+        bounded::Outcome::Vacuous => VACUOUS,
+        bounded::Outcome::BoundedPass => NO_DIFFERENCE,
+    };
+    let failed = failed(&[&vcd]);
+    Ok(Run::new(
+        &Sva {
+            report: &summary.report,
+            depth,
+            assumptions_total,
+            assumptions_truncated: assumptions_total > assumptions.len(),
+            assumptions,
+            never_triggered_total: summary.vacuity.total,
+            never_triggered_truncated: summary.vacuity.total > never_triggered.len(),
+            never_triggered,
+            checked,
+            trace,
+            files: Files {
+                drat: None,
+                dimacs: None,
+                vcd: vcd.map(|(file, _)| file),
+            },
+        },
+        code,
+        failed,
+    ))
+}
+
+/// The reset of `seq` and `sva`: `--reset` with the level and the cycles of
+/// its two options, which describe a reset and need one.
 fn reset<'a>(options: &Options<'a>) -> Result<Option<Reset<'a>>, Error> {
     let Some(input) = options.get("--reset") else {
         for flag in ["--reset-polarity", "--reset-cycles"] {
@@ -592,6 +765,16 @@ fn text(path: &str) -> Result<String, Error> {
     fs::read_to_string(path).map_err(|error| Error::read(format!("cannot read `{path}`: {error}")))
 }
 
+/// The file at `path`, read by `parse`, or a `read` error that names it.
+fn parsed<T, E: std::fmt::Display>(
+    path: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, Error> {
+    text(path).and_then(|text| {
+        parse(&text).map_err(|error| Error::read(format!("cannot read `{path}`: {error}")))
+    })
+}
+
 /// What was compared: the four files, and the top module when it is named.
 #[derive(Serialize)]
 struct Compared<'a> {
@@ -627,23 +810,11 @@ impl Sides {
     /// Reads both netlists and both libraries, in that order: the first
     /// one that fails stops the read.
     fn read(compared: &Compared<'_>) -> Result<Self, Error> {
-        let verilog = |path| {
-            text(path).and_then(|text| {
-                Design::parse(&text)
-                    .map_err(|error| Error::read(format!("cannot read `{path}`: {error}")))
-            })
-        };
-        let liberty = |path| {
-            text(path).and_then(|text| {
-                Library::parse(&text)
-                    .map_err(|error| Error::read(format!("cannot read `{path}`: {error}")))
-            })
-        };
         Ok(Self {
-            gold: verilog(compared.gold)?,
-            gate: verilog(compared.gate)?,
-            gold_library: liberty(compared.gold_library)?,
-            gate_library: liberty(compared.gate_library)?,
+            gold: parsed(compared.gold, Design::parse)?,
+            gate: parsed(compared.gate, Design::parse)?,
+            gold_library: parsed(compared.gold_library, Library::parse)?,
+            gate_library: parsed(compared.gate_library, Library::parse)?,
         })
     }
 
@@ -850,6 +1021,85 @@ struct Induction<'a> {
     files: Files<'a>,
 }
 
+/// What was checked: the netlist, its library, the properties, and the top
+/// module when it is named.
+#[derive(Serialize)]
+struct Checked<'a> {
+    netlist: &'a str,
+    library: &'a str,
+    properties: &'a str,
+    top: Option<&'a str>,
+}
+
+impl<'a> Checked<'a> {
+    /// The three files of `sva`, and the top module when it is named.
+    fn read(options: &Options<'a>) -> Result<Self, Error> {
+        Ok(Self {
+            netlist: options.required("--netlist", "file", "sva")?,
+            library: options.required("--lib", "file", "sva")?,
+            properties: options.required("--properties", "file", "sva")?,
+            top: options.get("--top"),
+        })
+    }
+}
+
+/// An `assume` item of the property file, as it was read.
+#[derive(Serialize)]
+struct Assumption<'a> {
+    /// The index of the item in the property file.
+    property: usize,
+    /// The one-based line the item starts on.
+    line: usize,
+    label: Option<&'a str>,
+    source: String,
+}
+
+/// An assertion that holds up to the depth without its antecedent ever
+/// matching, or with every attempt of it disabled.
+#[derive(Serialize)]
+struct NeverTriggered<'a> {
+    /// The index of the item in the property file.
+    property: usize,
+    label: Option<&'a str>,
+    antecedent: Antecedent,
+}
+
+/// The violated assertion a trace is of.
+#[derive(Serialize)]
+struct Traced<'a> {
+    /// The index of the item in the property file.
+    property: usize,
+    label: Option<&'a str>,
+    /// The cycle in which the attempt fails.
+    cycle: usize,
+    /// The cycle the failing attempt starts at.
+    start: usize,
+}
+
+/// The JSON of `sva`.
+#[derive(Serialize)]
+struct Sva<'a> {
+    #[serde(flatten)]
+    report: &'a bounded::Report,
+    /// The last cycle checked, as asked for.
+    depth: usize,
+    assumptions_total: usize,
+    assumptions_truncated: bool,
+    /// The first assumptions in item order.
+    assumptions: Vec<Assumption<'a>>,
+    never_triggered_total: usize,
+    never_triggered_truncated: bool,
+    /// The first vacuous passes in item order.
+    never_triggered: Vec<NeverTriggered<'a>>,
+    checked: Checked<'a>,
+    /// The assertion the trace is of, when one was asked for and an
+    /// assertion is violated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<Traced<'a>>,
+    #[serde(skip_serializing_if = "Files::is_empty")]
+    files: Files<'a>,
+}
+
 /// The outcome for a requested file. `text` is its content when the verdict
 /// gives one, and `None` when it does not: then the file is not written,
 /// for `why`. The second element says whether the file could not be
@@ -998,9 +1248,11 @@ fn named(path: &str, part: &str) -> String {
 fn usage() -> String {
     let combinational = lec::Limits::default();
     let sequential = Limits::default();
+    let properties = bounded::Options::default();
     format!(
         "\
-formal-lec compares two structural Verilog netlists and prints one JSON object.
+formal-lec compares two structural Verilog netlists, or checks SystemVerilog
+assertions on one, and prints one JSON object.
 
 Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
@@ -1011,6 +1263,10 @@ Usage:
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
+  formal-lec sva --netlist <file> --lib <file> --properties <file> --depth <n>
+                  [--reset <port> [--reset-polarity <level>]
+                  [--reset-cycles <n>]] [--top <module>] [--max-results <n>]
+                  [--max-cycles <n>] [--max-diagnostics <n>] [--vcd <file>]
   formal-lec --help
 
 Commands:
@@ -1019,6 +1275,9 @@ Commands:
   seq   The sequential checker: the outputs of every trace from reset. With
         --depth, up to and including cycle <n>: a pass is no proof. With
         --induction, for all time: a pass is a proof with a certificate.
+  sva   The bounded property checker: every assert property of the file, under
+        the assume properties, on every trace from reset up to and including
+        cycle <n>. A pass is no proof.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -1027,24 +1286,31 @@ Options:
                             instantiates.
   --gate-lib <file>         The Liberty library of the cells the gate netlist
                             instantiates.
-  --top <module>            The module to compare on both sides. Without it, the
-                            one module that no other module of its design
+  --netlist <file>          (sva) The netlist to check, structural Verilog.
+  --lib <file>              (sva) The Liberty library of its cells.
+  --properties <file>       (sva) The assert and assume properties, one per
+                            statement.
+  --top <module>            The module to check or compare. Without it, the one
+                            module that no other module of its design
                             instantiates.
-  --depth <n>               (seq) The last cycle whose outputs are compared, in
-                            the bounded check. Not with --induction.
+  --depth <n>               (seq, sva) The last cycle of the bounded check.
   --induction <k>           (seq) Prove the pair by k-induction instead of the
                             bounded check, trying k = 1 up to <k>. An `equivalent`
                             verdict holds for all time; an `unknown` one says how
                             far the base case holds. Not with --depth.
-  --reset <port>            (seq) The one-bit input that resets both netlists.
-  --reset-polarity <level>  (seq) The level that asserts the reset: active-high,
-                            the default, or active-low.
-  --reset-cycles <n>        (seq) The cycles from the first in which the reset is
-                            held. The default is 1.
+  --reset <port>            (seq, sva) The one-bit input that resets the netlist
+                            or netlists.
+  --reset-polarity <level>  (seq, sva) The level that asserts the reset:
+                            active-high, the default, or active-low.
+  --reset-cycles <n>        (seq, sva) The cycles from the first in which the
+                            reset is held. The default is 1.
   --max-witnesses <n>       (comb) The most witnesses printed. The default is {}.
-  --max-cycles <n>          (seq) The most cycles of input values a printed witness
-                            lists. The default is {}.
+  --max-cycles <n>          (seq, sva) The most cycles of input values a printed
+                            witness lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
+  --max-results <n>         (sva) The most entries in each of results, assumptions
+                            and never_triggered, in item order. Default {}.
+                            Totals and trace selection cover all items.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
                             (seq --induction) One DRAT file per refutation of the
                             certificate, each named <stem>.<part>.<ext> after it.
@@ -1052,15 +1318,23 @@ Options:
                             (seq --induction) The formulas the refutations refute,
                             named like the DRAT files.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD
-                            trace of both netlists.
+                            trace of both netlists. (sva) The witness of the first
+                            violated assertion, as a VCD trace of the netlist.
 
 Exit codes:
-  0  No difference: equivalent, or bounded_equivalent up to the depth.
-  1  non_equivalent.
-  2  unknown.
+  0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
+     no assertion violated, undecided or vacuous up to the depth.
+  1  non_equivalent, or a violated assertion.
+  2  unknown, including an inconclusive induction check, an assertion that
+     could not be bound, or contradictory assumptions.
   3  A usage error, a file that could not be read, or an output file that could
      not be written.
+  4  (sva) Every assertion holds up to the depth, and at least one is vacuous: its
+     antecedent never matched, or every attempt of it was disabled.
 ",
-        combinational.witnesses, sequential.cycles, combinational.diagnostics
+        combinational.witnesses,
+        sequential.cycles,
+        combinational.diagnostics,
+        properties.max_results
     )
 }

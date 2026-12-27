@@ -70,12 +70,25 @@
 //!
 //! All assertions are checked. The report includes the first
 //! [`Options::max_results`] results in item order. The counts of violated and
-//! unknown assertions include results beyond that limit.
+//! unknown assertions include results beyond that limit. [`check_with_summary`]
+//! also counts every vacuous pass and can return the complete witness of the
+//! first violated assertion in item order, even if its result was omitted.
 //!
 //! A bounded pass is no proof: a longer trace may still fail an attempt, or
 //! show that the assumptions cannot be met. The witness lists at most
 //! [`Limits::cycles`] cycles and [`Limits::registers`] free registers, and
 //! the report says when it was cut.
+//!
+//! # Traces
+//!
+//! [`trace::vcd`] writes the witness of a `Violated` result as a VCD file
+//! ([`crate::vcd`]): the netlist replayed over the cycles of the witness,
+//! every named net and register of it, from the first cycle to the one in
+//! which the attempt fails. The replay is judged by
+//! [`super::Property::evaluate`] before the file is given. A trace needs the
+//! whole witness, so a cut one is refused with the limit to raise; the
+//! search is the same at any limit, and a second [`check`] with the limit
+//! raised gives a full witness.
 //!
 //! # Clock
 //!
@@ -139,6 +152,8 @@
 //!     depth: 3, antecedent: Antecedent::Matches, ..
 //! }));
 //! ```
+
+pub mod trace;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -324,6 +339,92 @@ impl Report {
 /// Checks the `assert` properties of `items` on `netlist`, under its `assume`
 /// properties, up to the depth of `options`.
 pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Report {
+    run(netlist, items, options, Detail::Results).report
+}
+
+/// The [`Report`] and the item-order summaries from a single bounded check.
+pub struct Summary {
+    /// The report, subject to the same limits as [`check`].
+    pub report: Report,
+    /// Vacuous passes across all assertions.
+    pub vacuity: Vacuity,
+    /// Complete witness of the first violated assertion in item order,
+    /// when requested and a violation was found.
+    pub first_violation: Option<Assertion>,
+}
+
+/// Vacuous passes through the requested depth.
+#[derive(Default)]
+pub struct Vacuity {
+    /// Number of passes whose antecedent never matched or whose attempts were all disabled.
+    pub total: usize,
+    /// Item index and reason for the first [`Options::max_results`] such passes.
+    pub passes: Vec<(usize, Antecedent)>,
+}
+
+impl Vacuity {
+    fn record(&mut self, property: usize, antecedent: Antecedent, limit: usize) {
+        if matches!(antecedent, Antecedent::NeverMatches | Antecedent::Disabled) {
+            self.total += 1;
+            if self.passes.len() < limit {
+                self.passes.push((property, antecedent));
+            }
+        }
+    }
+}
+
+/// Aggregate outcome over all items through the requested depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// At least one assertion failed on a reachable prefix.
+    Violated,
+    /// The batch or an assertion is unknown, or the assumptions are contradictory.
+    Undecided,
+    /// Every assertion passed and at least one pass is vacuous.
+    Vacuous,
+    /// Every assertion passed and every pass is nonvacuous.
+    BoundedPass,
+}
+
+impl Summary {
+    /// Classifies the whole batch, independent of the number of details requested.
+    pub fn outcome(&self) -> Outcome {
+        match &self.report {
+            Report::Checked { violated: 1.., .. }
+            | Report::ContradictoryAssumptions { violated: 1.., .. } => Outcome::Violated,
+            Report::Checked { unknown: 0, .. } if self.vacuity.total > 0 => Outcome::Vacuous,
+            Report::Checked { unknown: 0, .. } => Outcome::BoundedPass,
+            _ => Outcome::Undecided,
+        }
+    }
+}
+
+/// Checks the same properties as [`check`], also summarizing vacuous passes
+/// across all items. With `include_witness`, keeps a full witness for the
+/// first violated assertion. The printed result and witness limits still
+/// apply to the returned [`Report`].
+pub fn check_with_summary(
+    netlist: &Netlist<'_>,
+    items: &[Item],
+    options: &Options<'_>,
+    include_witness: bool,
+) -> Summary {
+    let detail = if include_witness {
+        Detail::SummaryAndWitness
+    } else {
+        Detail::Summary
+    };
+    run(netlist, items, options, detail)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Results,
+    Summary,
+    SummaryAndWitness,
+}
+
+fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
     let mut diagnostics = Vec::new();
     let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
         return unknown(diagnostics, options.limits);
@@ -351,7 +452,8 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             &mut watched,
             item,
             clock.expect("each item supplies a sampling clock"),
-        );
+        )
+        .map(|()| Plan::new(&item.property));
         match (item.directive, plan) {
             (Directive::Assume, Ok(plan)) => assumptions.push(plan),
             (Directive::Assume, Err(found)) => diagnostics.extend(found),
@@ -387,6 +489,9 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     let mut cache = BTreeMap::new();
     let mut disables = BTreeMap::new();
     let mut contradiction = None;
+    // Failures arrive in cycle order. Keep the model for the lowest item
+    // index seen, then expand only the final selection into a full witness.
+    let mut first_violation: Option<Failure> = None;
     for cycle in 0..=options.depth {
         let tick = i64::try_from(cycle).expect("a cycle number fits in an i64");
         let (aig, frames) = unrolling.advance();
@@ -406,7 +511,9 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
         for assertion in &mut assertions {
             let plan = &mut assertion.plan;
             assertion.failures = compiler.failures(plan, tick);
-            if cycle == options.depth && assertion.index < results.len() {
+            if cycle == options.depth
+                && (detail != Detail::Results || assertion.index < results.len())
+            {
                 if let Some((antecedent, _)) = &plan.antecedent {
                     let matches = compiler.matches_by_start(antecedent, plan.disable, tick);
                     assertion.matched = matches
@@ -429,71 +536,71 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
                 return true;
             };
             let property = assertion.property;
+            let failure = Failure {
+                cycle,
+                property,
+                start: failures[first].0,
+                model,
+            };
             if let Some(result) = results.get_mut(assertion.index) {
-                let Trace {
-                    initial,
-                    initial_truncated,
-                    cycles,
-                    truncated,
-                } = unrolling.trace(cycle, &model, options.limits);
-                *result = Some(Assertion::Violated {
-                    cycle,
-                    property,
-                    label: items[property].label.clone(),
-                    start: failures[first].0,
-                    initial,
-                    initial_truncated,
-                    cycles,
-                    truncated,
-                });
+                *result = Some(failure.witness(&unrolling, items, options.limits));
+            }
+            if detail == Detail::SummaryAndWitness
+                && first_violation
+                    .as_ref()
+                    .is_none_or(|found| property < found.property)
+            {
+                first_violation = Some(failure);
             }
             false
         });
     }
 
+    let mut vacuity = Vacuity::default();
     let violated = bound_assertions - assertions.len();
     for assertion in assertions {
-        let Some(result) = results.get_mut(assertion.index) else {
-            continue;
-        };
+        let result = results.get_mut(assertion.index);
         let property = assertion.property;
-        let label = items[property].label.clone();
-        *result = Some(match contradiction {
-            Some(cycle) => Assertion::ContradictoryAssumptions {
-                property,
-                label,
-                cycle,
-            },
-            None => Assertion::BoundedPass {
-                property,
-                label,
-                depth: options.depth,
-                antecedent: if assertion
-                    .not_disabled
-                    .is_some_and(|any| unrolling.first_true(std::iter::once(any)).is_none())
-                {
-                    // Every attempt is disabled in every trace: vacuous,
-                    // whatever the antecedent does.
-                    Antecedent::Disabled
-                } else if assertion.plan.antecedent.is_none() {
-                    Antecedent::None
-                } else if unrolling
-                    .first_true(std::iter::once(assertion.matched))
-                    .is_some()
-                {
-                    Antecedent::Matches
-                } else {
-                    Antecedent::NeverMatches
-                },
-            },
-        });
+        if let Some(cycle) = contradiction {
+            if let Some(result) = result {
+                *result = Some(Assertion::ContradictoryAssumptions {
+                    property,
+                    label: items[property].label.clone(),
+                    cycle,
+                });
+            }
+        } else if detail != Detail::Results || result.is_some() {
+            let antecedent = assertion.antecedent(&mut unrolling);
+            if detail != Detail::Results {
+                vacuity.record(property, antecedent, options.max_results);
+            }
+            if let Some(result) = result {
+                *result = Some(Assertion::BoundedPass {
+                    property,
+                    label: items[property].label.clone(),
+                    depth: options.depth,
+                    antecedent,
+                });
+            }
+        }
     }
+    let first_violation = first_violation.map(|failure| {
+        failure.witness(
+            &unrolling,
+            items,
+            Limits {
+                cycles: failure.cycle + 1,
+                registers: usize::MAX,
+                ..options.limits
+            },
+        )
+    });
     let truncated = results.len() < total;
     let results = results
         .into_iter()
         .map(|result| result.expect("each assertion has a result"))
         .collect();
-    match contradiction {
+    let report = match contradiction {
         Some(cycle) => Report::ContradictoryAssumptions {
             cycle,
             total,
@@ -509,6 +616,40 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             truncated,
             results,
         },
+    };
+    Summary {
+        report,
+        vacuity,
+        first_violation,
+    }
+}
+
+/// A model at the first failing start and cycle of one assertion.
+struct Failure {
+    cycle: usize,
+    property: usize,
+    start: usize,
+    model: crate::sat::Model,
+}
+
+impl Failure {
+    fn witness(&self, unrolling: &Unrolling<'_>, items: &[Item], limits: Limits) -> Assertion {
+        let Trace {
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = unrolling.trace(self.cycle, &self.model, limits);
+        Assertion::Violated {
+            cycle: self.cycle,
+            property: self.property,
+            label: items[self.property].label.clone(),
+            start: self.start,
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        }
     }
 }
 
@@ -525,13 +666,40 @@ struct Pending<'p> {
     failures: Vec<(usize, Lit)>,
 }
 
+impl Pending<'_> {
+    /// Judge vacuity under all assumptions through the bound.
+    fn antecedent(&self, unrolling: &mut Unrolling<'_>) -> Antecedent {
+        if self
+            .not_disabled
+            .is_some_and(|any| unrolling.first_true(std::iter::once(any)).is_none())
+        {
+            // Every attempt is disabled in every trace: vacuous,
+            // whatever the antecedent does.
+            Antecedent::Disabled
+        } else if self.plan.antecedent.is_none() {
+            Antecedent::None
+        } else if unrolling
+            .first_true(std::iter::once(self.matched))
+            .is_some()
+        {
+            Antecedent::Matches
+        } else {
+            Antecedent::NeverMatches
+        }
+    }
+}
+
 /// The report of a check that could not be run.
-fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Report {
+fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     let total = bound_diagnostics(&mut diagnostics, limits);
-    Report::Unknown {
-        total,
-        truncated: total > diagnostics.len(),
-        diagnostics,
+    Summary {
+        report: Report::Unknown {
+            total,
+            truncated: total > diagnostics.len(),
+            diagnostics,
+        },
+        vacuity: Vacuity::default(),
+        first_violation: None,
     }
 }
 
@@ -704,13 +872,13 @@ fn expressions(property: &Property) -> Vec<&Expr> {
 
 /// Checks the clock, names, selects and widths of one item and registers
 /// the bits it reads. Each bit has one column shared by all valid items.
-fn bind<'p>(
+fn bind(
     module: &Module,
     unrolling: &mut Unrolling<'_>,
     watched: &mut [Option<usize>],
-    item: &'p Item,
+    item: &Item,
     clock: (&str, bool),
-) -> Result<Plan<'p>, Vec<Diagnostic>> {
+) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     check_clock(item, clock, &mut diagnostics);
     let mut report = |detail: String| {
@@ -764,7 +932,7 @@ fn bind<'p>(
     for (index, (_, bit)) in new.into_iter().enumerate() {
         watched[bit.index() as usize] = Some(start + index);
     }
-    Ok(Plan::new(&item.property))
+    Ok(())
 }
 
 /// Calls `f` on every node of `expr`, the root first.
