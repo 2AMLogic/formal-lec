@@ -146,7 +146,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinaryOp, Body, Directive, Edge, Expr, ExprKind, Item, Property, Select, Sequence, Term,
+    BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Select, Sequence,
 };
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
@@ -548,7 +548,7 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
 struct Plan<'p> {
     /// The condition of `disable iff`.
     disable: Option<&'p Expr>,
-    /// The antecedent of an implication, and whether it is `|->`.
+    /// The antecedent and whether its match starts the consequent in the same tick.
     antecedent: Option<(Seq<'p>, bool)>,
     /// The consequent, or the whole of a sequence property.
     consequent: Seq<'p>,
@@ -567,6 +567,9 @@ impl<'p> Plan<'p> {
                 overlapping,
                 consequent,
             } => {
+                // An empty consequent reads no sample, even for `|=>`.
+                // Its obligation is discharged as soon as the antecedent matches.
+                let overlapping = *overlapping || consequent.terms.is_empty();
                 let antecedent = Seq::new(antecedent, 0);
                 let first_start = antecedent
                     .last_term()
@@ -574,7 +577,7 @@ impl<'p> Plan<'p> {
                     .saturating_add(i64::from(!overlapping));
                 Self {
                     disable: property.disable.as_ref(),
-                    antecedent: Some((antecedent, *overlapping)),
+                    antecedent: Some((antecedent, overlapping)),
                     consequent: Seq::new(consequent, first_start),
                 }
             }
@@ -590,36 +593,45 @@ struct Seq<'p> {
 impl<'p> Seq<'p> {
     fn new(sequence: &'p Sequence, first_start: i64) -> Self {
         let (mut first, mut last) = (0i64, 0i64);
-        let terms = sequence
-            .terms
-            .iter()
-            .map(|term| {
-                first = first.saturating_add(i64::from(term.delay.min));
-                last = last.saturating_add(i64::from(term.delay.max));
-                let prefixes = if first == last {
-                    Prefixes::Fixed(Vec::new())
-                } else {
-                    Prefixes::Ranged(Vec::new())
-                };
-                TermColumn {
-                    term,
-                    first_start,
-                    first,
-                    last,
-                    prefixes,
-                }
-            })
-            .collect();
+        let mut column = |delay: Delay, expr| {
+            first = first.saturating_add(i64::from(delay.min));
+            last = last.saturating_add(i64::from(delay.max));
+            let prefixes = if first == last {
+                Prefixes::Fixed(Vec::new())
+            } else {
+                Prefixes::Ranged(Vec::new())
+            };
+            TermColumn {
+                delay,
+                expr,
+                first_start,
+                first,
+                last,
+                prefixes,
+            }
+        };
+        let terms = match sequence.terms.as_slice() {
+            // The empty prefix is already a complete match at the start tick.
+            [] => vec![column(Delay::fixed(0), None)],
+            terms => terms
+                .iter()
+                .map(|term| column(term.delay, Some(&term.expr)))
+                .collect(),
+        };
         Self { terms }
     }
 
     fn last_term(&self) -> &TermColumn<'p> {
-        self.terms.last().expect("a sequence has a term")
+        self.terms
+            .last()
+            .expect("every compiled sequence has a column")
     }
 }
 
 struct TermColumn<'p> {
-    term: &'p Term,
+    delay: Delay,
+    /// An empty sequence has a single unconditional column.
+    expr: Option<&'p Expr>,
     /// Earliest possible sequence start, also the origin of the prefix rows.
     first_start: i64,
     /// Inclusive offsets from the start at which this term can be read.
@@ -953,8 +965,10 @@ impl Compiler<'_> {
             if starts.is_empty() {
                 break; // later terms have at least this lower bound
             }
-            let holds = self.holds_at(&column.term.expr, tick);
-            let delay = column.term.delay;
+            let holds = column
+                .expr
+                .map_or(Lit::ONE, |expr| self.holds_at(expr, tick));
+            let delay = column.delay;
             for start in starts {
                 let due = previous.map_or(Lit::ONE, |prev| {
                     prev.any_prefix(
@@ -1034,7 +1048,7 @@ impl Compiler<'_> {
         }
         let mut alive = seq.last_term().any_prefix(self.aig, start, start, tick);
         for pair in seq.terms.windows(2) {
-            let from = tick - i64::from(pair[1].term.delay.max) + 1;
+            let from = tick - i64::from(pair[1].delay.max) + 1;
             let waiting = pair[0].any_prefix(self.aig, start, from, tick);
             alive = self.aig.or(alive, waiting);
         }
@@ -1085,7 +1099,7 @@ impl Compiler<'_> {
             // holding prefix must also get through its longest possible wait
             // before disable or the bound. A complete prefix must instead
             // reach a successful consequent.
-            let first_wait = antecedent.terms[0].term.delay.max;
+            let first_wait = antecedent.terms[0].delay.max;
             finished = (0..=depth)
                 .map(|start| self.enabled_through_delay(disable, start, first_wait, depth))
                 .collect();
@@ -1093,7 +1107,7 @@ impl Compiler<'_> {
                 for end in column.first..=depth {
                     let required = match antecedent.terms.get(j + 1) {
                         Some(next) => {
-                            self.enabled_through_delay(disable, end, next.term.delay.max, depth)
+                            self.enabled_through_delay(disable, end, next.delay.max, depth)
                         }
                         None => consequents
                             .get(end as usize + usize::from(!overlapping))
@@ -1347,7 +1361,7 @@ mod tests {
             ))
             .unwrap();
             let mut plan = Plan::new(&items[0].property);
-            let expr = &plan.consequent.terms[0].term.expr as *const Expr;
+            let expr = plan.consequent.terms[0].expr.unwrap() as *const Expr;
             let mut compiler = Compiler {
                 aig: &mut Aig::new(),
                 frames: &[],

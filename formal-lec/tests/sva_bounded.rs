@@ -58,6 +58,73 @@ fn one(body: &str) -> Vec<Item> {
 }
 
 #[test]
+fn empty_public_sequences_match_without_reading_a_sample() {
+    let case = Case::new("module m (input r, output q); assign q = r; endmodule");
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let mut trace = Trace::new(2);
+    trace.add_bit("r", &[false, true]).unwrap();
+
+    for (body, clear_antecedent, first_verdict, expected) in [
+        ("1'b0", false, Verdict::Holds, Antecedent::None),
+        ("1'b0 |-> 1'b1", true, Verdict::Holds, Antecedent::Matches),
+        ("1'b1 |-> 1'b0", false, Verdict::Holds, Antecedent::Matches),
+        ("1'b1 |=> 1'b0", false, Verdict::Holds, Antecedent::Matches),
+        (
+            "1'b0 |=> 1'b1",
+            true,
+            Verdict::Vacuous,
+            Antecedent::Disabled,
+        ),
+    ] {
+        let mut items = items(&format!(
+            "assume property (@(posedge clk) ##1 r);
+             assert property (@(posedge clk) disable iff (r) {body});"
+        ));
+        let property = &mut items[1].property;
+        let empty = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { antecedent, .. } if clear_antecedent => antecedent,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        empty.terms.clear();
+        assert_eq!(
+            property.evaluate(&trace).unwrap(),
+            [first_verdict, Verdict::Vacuous],
+            "{body}"
+        );
+        let result = single(check(&case.netlist(), &items, &options));
+        assert!(
+            matches!(result, Assertion::BoundedPass { antecedent, .. } if antecedent == expected),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
+    let case = Case::new(PAIR);
+    for (arrow, cycle) in [("|->", 0), ("|=>", 1)] {
+        let mut items = one(&format!("1'b0 {arrow} 1'b0"));
+        let Body::Implication { antecedent, .. } = &mut items[0].property.body else {
+            unreachable!()
+        };
+        antecedent.terms.clear();
+        let options = Options {
+            depth: cycle,
+            ..Options::default()
+        };
+        let result = single(check(&case.netlist(), &items, &options));
+        assert!(
+            matches!(result, Assertion::Violated { start: 0, cycle: tick, .. } if tick == cycle)
+        );
+        case.replay(&result, &items, &options);
+    }
+}
+
+#[test]
 fn both_checkers_reject_invalid_delays_in_public_properties() {
     let case = Case::new(PAIR);
     let options = Options {

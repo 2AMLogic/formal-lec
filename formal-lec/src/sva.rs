@@ -183,16 +183,15 @@
 //! use formal_lec::sva::{parse, Trace, Verdict};
 //!
 //! // `ack` within two ticks of `req`, while `rst` is not set.
-//! let items = parse("assert property (@(posedge clk) disable iff (rst) req |=> ack ##[0:1] ack);").unwrap();
-//! let mut trace = Trace::new(3);
-//! trace.add_bit("rst", &[false, false, true]).unwrap();
-//! trace.add_bit("req", &[true, false, false]).unwrap();
-//! trace.add_bit("ack", &[false, true, true]).unwrap();
-//! // From tick 0: ack in 1 and 2. From tick 1: nothing to do. From tick 2:
-//! // disabled.
+//! let items = parse("assert property (@(posedge clk) disable iff (rst) req |-> ##[1:2] ack);").unwrap();
+//! let mut trace = Trace::new(4);
+//! trace.add_bit("rst", &[false, false, false, true]).unwrap();
+//! trace.add_bit("req", &[true, false, false, true]).unwrap();
+//! trace.add_bit("ack", &[false, false, true, false]).unwrap();
+//! // Tick 2 acknowledges the request at tick 0. Reset disables the request at tick 3.
 //! assert_eq!(
 //!     items[0].property.evaluate(&trace).unwrap(),
-//!     [Verdict::Holds, Verdict::Vacuous, Verdict::Vacuous],
+//!     [Verdict::Holds, Verdict::Vacuous, Verdict::Vacuous, Verdict::Vacuous],
 //! );
 //! ```
 
@@ -222,7 +221,7 @@ pub enum Edge {
 /// One `assert property` or `assume property` statement.
 ///
 /// Two items are equal when they say the same thing; their lines are not
-/// compared. Printing an item and reading it again gives an equal one.
+/// compared. Printing a parsed item and reading it again gives an equal one.
 #[derive(Clone, Debug)]
 pub struct Item {
     /// The one-based line the item starts on.
@@ -288,7 +287,10 @@ impl Body {
     }
 }
 
-/// Boolean terms joined by constant delays or ranges. A parsed sequence has a term.
+/// Boolean terms joined by constant delays or ranges. A parsed sequence has
+/// at least one term. An empty sequence built in Rust matches immediately
+/// without reading a sample. As a consequent it imposes no further obligation,
+/// including after a non-overlapping implication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub terms: Vec<Term>,
