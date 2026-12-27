@@ -286,7 +286,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     match Product::build(gold, gate, options, Start::FromReset, &mut diagnostics) {
         Some(product) => product.search(options),
         None => {
-            let total = bound(&mut diagnostics, options.limits.diagnostics);
+            let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
             Report::Unknown {
                 total,
                 truncated: total > diagnostics.len(),
@@ -294,16 +294,6 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             }
         }
     }
-}
-
-/// Sorts `diagnostics`, drops repeats and cuts the list at `limit`. Returns
-/// the number there were before the cut.
-pub(crate) fn bound(diagnostics: &mut Vec<Diagnostic>, limit: usize) -> usize {
-    diagnostics.sort();
-    diagnostics.dedup();
-    let total = diagnostics.len();
-    diagnostics.truncate(limit);
-    total
 }
 
 /// A matched port: its net on the reference side and on the side under test.

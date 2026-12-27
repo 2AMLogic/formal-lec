@@ -75,7 +75,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{bound, cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
+use super::{cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Direction, Module, Net};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
@@ -227,7 +227,7 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
         for diagnostic in &mut diagnostics {
             diagnostic.side = None;
         }
-        let total = bound(&mut diagnostics, options.limits.diagnostics);
+        let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
         return Report::Unknown {
             total,
             truncated: total > diagnostics.len(),

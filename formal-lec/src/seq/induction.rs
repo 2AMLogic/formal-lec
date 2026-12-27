@@ -159,7 +159,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{bound, Formula, InitialState, Product, Reset, Start};
+use super::{Formula, InitialState, Product, Reset, Start};
 use crate::aig::{Aig, Lit};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist};
 use crate::rup::{self, Rejection};
@@ -493,7 +493,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     let mut diagnostics = Vec::new();
     let Some(from_reset) = Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
     else {
-        let total = bound(&mut diagnostics, options.limits.diagnostics);
+        let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
         return Report::Unknown {
             k: 0,
             total,
