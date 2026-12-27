@@ -152,7 +152,7 @@ use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
 use crate::seq::safety::{Frame, Trace, Unrolling};
-use crate::seq::{bound, InitialState, Reset};
+use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
 
@@ -540,7 +540,7 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
     for diagnostic in diagnostics.iter_mut() {
         diagnostic.side = None;
     }
-    bound(diagnostics, limits.diagnostics)
+    Diagnostic::bound(diagnostics, limits.diagnostics)
 }
 
 /// A property laid out for the compiler: its disable condition, and its

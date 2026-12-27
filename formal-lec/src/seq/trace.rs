@@ -130,7 +130,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bound, Clock, InitialState, Options, Polarity, Product, Report, Start};
+use super::{Clock, InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
@@ -396,12 +396,7 @@ pub fn vcd(
     let mut diagnostics = Vec::new();
     let Some(product) = Product::build(gold, gate, options, Start::FromReset, &mut diagnostics)
     else {
-        let total = bound(&mut diagnostics, options.limits.diagnostics);
-        return Err(Error::Unknown {
-            total,
-            truncated: total > diagnostics.len(),
-            diagnostics,
-        });
+        return Err(unknown(diagnostics, options.limits.diagnostics));
     };
     let index = product
         .outputs
@@ -826,7 +821,7 @@ fn value(lit: Lit, values: &[Value]) -> Value {
 
 /// The error of diagnostics the trace found where the report gave none.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limit: usize) -> Error {
-    let total = bound(&mut diagnostics, limit);
+    let total = Diagnostic::bound(&mut diagnostics, limit);
     Error::Unknown {
         total,
         truncated: total > diagnostics.len(),

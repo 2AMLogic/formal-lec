@@ -459,6 +459,16 @@ impl Diagnostic {
             detail: detail.into(),
         }
     }
+
+    /// Sorts `diagnostics`, drops repeats and cuts the list at `limit`.
+    /// Returns the number there were before the cut.
+    pub(crate) fn bound(diagnostics: &mut Vec<Self>, limit: usize) -> usize {
+        diagnostics.sort();
+        diagnostics.dedup();
+        let total = diagnostics.len();
+        diagnostics.truncate(limit);
+        total
+    }
 }
 
 /// The outcome of [`check`].
@@ -586,10 +596,7 @@ fn checked(certificate: Certificate, limits: &Limits) -> Result<Certificate, Rep
 /// The report of a comparison that could not be made: its diagnostics,
 /// sorted, without repeats and cut at the limit.
 fn no_verdict(mut diagnostics: Vec<Diagnostic>, limits: &Limits) -> Report {
-    diagnostics.sort();
-    diagnostics.dedup();
-    let total = diagnostics.len();
-    diagnostics.truncate(limits.diagnostics);
+    let total = Diagnostic::bound(&mut diagnostics, limits.diagnostics);
     Report::Unknown {
         total,
         truncated: total > diagnostics.len(),
