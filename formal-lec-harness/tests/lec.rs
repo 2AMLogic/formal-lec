@@ -21,6 +21,13 @@ mod support;
 #[cfg(unix)]
 use support::StubDir;
 
+#[cfg(unix)]
+#[path = "support/yosys_log.rs"]
+mod yosys_log;
+
+#[cfg(unix)]
+use yosys_log::{model_found, under_banner, VERSION};
+
 /// The log of a `yosys` run that proves every `$equiv` cell.
 #[cfg(unix)]
 const PROVEN: &str = "\
@@ -38,36 +45,6 @@ Found 18 $equiv cells in equiv:
   Of those cells 12 are proven and 6 are unproven.
 Found a total of 6 unproven $equiv cells.
 ";
-
-#[cfg(unix)]
-const VERSION: &str = "Yosys 0.71 (git sha1 b4c586fd3, Release)";
-
-/// `log` under the start of a Yosys log: a banner rule and the version line.
-#[cfg(unix)]
-fn under_banner(log: &str) -> String {
-    format!("\n \\{}/\n {VERSION}\n\n{log}", "-".repeat(76))
-}
-
-/// The log of a `sat` run whose model names `rows`: each a signal and its
-/// binary digits, most significant first.
-#[cfg(unix)]
-fn model_found(rows: &[(&str, &str)]) -> String {
-    let mut log = String::from(
-        "14. Executing SAT pass (solving SAT problems in the circuit).\n\
-         Solving problem with 277 variables and 706 clauses..\n\
-         SAT proof finished - model found: FAIL!\n\n",
-    );
-    log.push_str("  Signal Name             Dec       Hex           Bin\n");
-    log.push_str("  --------------- ----------- --------- -------------\n");
-    for (signal, digits) in rows {
-        let value = u64::from_str_radix(digits, 2).expect("binary digits");
-        log.push_str(&format!(
-            "  \\{signal:<14} {value:>11} {value:>9x} {digits:>13}\n"
-        ));
-    }
-    log.push_str("\nEnd of script. Logfile hash: 9f8e7d, time: 0.01s\n");
-    log
-}
 
 /// The model Yosys finds for the faulty adder: on these inputs `sum`
 /// differs, and the evaluator confirms it.
@@ -110,8 +87,8 @@ fn stub(
            value=$(grep \"^$show \" \"$values\" | awk '{{print $2}}')\n  \
            [ -n \"$value\" ] || value=\"1'0\"\n  \
            printf 'Eval result: \\\\%s = %s.\\n' \"$show\" \"$value\"\ndone\nexit 0\n",
-        prove = under_banner(prove).trim_end(),
-        witness = under_banner(witness).trim_end(),
+        prove = under_banner(VERSION, prove).trim_end(),
+        witness = under_banner(VERSION, witness).trim_end(),
         record = record.unwrap_or(""),
         gold = gold.display(),
         gate = gate.display()
@@ -774,8 +751,8 @@ fn yosys_like(stubs: &StubDir) -> YosysOracle {
          *witness.ys) cat <<'FORMAL_LEC_STUB_LOG'\n{}\nFORMAL_LEC_STUB_LOG\n    exit 0 ;;\n  \
          *replay_gold.ys) echo \"Eval result: \\\\sum = 8'00110000.\"; exit 0 ;;\n  \
          *replay_gate.ys) echo \"Eval result: \\\\sum = 8'01110000.\"; exit 0 ;;\nesac\n",
-        under_banner(UNPROVEN).trim_end(),
-        under_banner(PROVEN).trim_end(),
+        under_banner(VERSION, UNPROVEN).trim_end(),
+        under_banner(VERSION, PROVEN).trim_end(),
         model_found(&[
             ("in_a", "00000000"),
             ("in_b", "00101111"),
