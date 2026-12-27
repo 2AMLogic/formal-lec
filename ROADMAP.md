@@ -24,10 +24,11 @@ The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with three
 crates, the `formal-lec` library, `formal-lec-harness` and `formal-lec-wasm`.
 Plan steps 1 to 5 have landed. The library has a combinational equivalence
 checker, `formal_lec::lec`, a sequential one, `formal_lec::seq`, and a bounded
-checker of concurrent assertions, `formal_lec::sva`. The `formal-lec`
-program ([`formal-lec/src/bin/formal-lec.rs`](formal-lec/src/bin/formal-lec.rs))
-reaches all three from the command line: `comb`, `seq` and `sva`, each
-printing one JSON object.
+checker of concurrent assertions, `formal_lec::sva`. The
+[`formal-lec` program](formal-lec/README.md) runs combinational comparisons
+with `comb`, bounded sequential comparisons with `seq --depth`, sequential
+proofs with `seq --induction`, and bounded assertion checks with `sva`.
+Each command prints one JSON object with the verdict and requested files.
 
 Plan step 1, licence gate and differential harness: landed.
 
@@ -100,7 +101,11 @@ Plan step 4, sequential LEC: landed (#61, #62).
 - [`formal-lec/src/seq/induction.rs`](formal-lec/src/seq/induction.rs): the
   unbounded proof by `k`-induction, `formal_lec::seq::induction`. It returns
   `Equivalent { k, equalities }` with a certificate, `NonEquivalent` with the
-  witness of the bounded check, or `Unknown { k }` at the limit.
+  witness of the bounded check, or `Unknown { k, base_cycles, unproved }` at
+  the limit: the cycles from reset the base case covered, and the registers
+  no equality at `k` was proved for. `formal-lec seq --induction <k>` runs it
+  from the command line, and writes its certificate with `--drat` and
+  `--dimacs`, one file per refutation.
 - The scope of the slice is the section below. Latches, clock gating,
   retiming and more than one clock are outside it.
 
@@ -365,10 +370,8 @@ Only what the repository already rules out.
    the Verilog front end is structural (#9 rejects behavioural constructs). Is
    behavioural RTL ingestion in scope for this repository, and if so at which
    plan step?
-2. The `formal-lec` program has `comb`, `seq` and `sva`. `CLAUDE.md` sets
-   rules for CLI surfaces: which of the library's other checks, such as the
-   induction proof of `formal_lec::seq::induction`, should the program
-   expose, and in which order?
+2. The `formal-lec` program has `comb`, `seq` (bounded and induction), and
+   `sva`. Which other library checks should it expose, and in which order?
 3. `CLAUDE.md` says to coordinate shared interchange formats with the sibling
    tools. `formal_lec::lec` defines its own JSON report (#11). Is there an
    existing sibling schema it should follow instead?
