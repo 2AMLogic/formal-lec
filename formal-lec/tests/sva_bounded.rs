@@ -19,7 +19,9 @@ use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
-use formal_lec::sva::{parse, Directive, Edge, Expr, ExprKind, Item, Select, Verdict};
+use formal_lec::sva::{
+    parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
+};
 use simulator::{digits, sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -53,6 +55,47 @@ fn items(source: &str) -> Vec<Item> {
 
 fn one(body: &str) -> Vec<Item> {
     items(&format!("assert property (@(posedge clk) {body});"))
+}
+
+#[test]
+fn both_checkers_reject_invalid_delays_in_public_properties() {
+    let case = Case::new(PAIR);
+    let options = Options {
+        depth: 2,
+        ..Options::default()
+    };
+    for (body, delay, kind) in [
+        ("1'b0", Delay { min: 2, max: 1 }, ErrorKind::Syntax),
+        ("1'b0", Delay { min: 0, max: 1024 }, ErrorKind::Limit),
+        (
+            "##[0:31] 1'b1 |-> 1'b0",
+            Delay { min: 0, max: 32 },
+            ErrorKind::Limit,
+        ),
+    ] {
+        let mut items = one(body);
+        let property = &mut items[0].property;
+        let sequence = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        sequence.terms[0].delay = delay;
+        let error = property.evaluate(&Trace::new(3)).unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(property.evaluate(&Trace::new(0)).unwrap_err(), error);
+        assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
+        let report = check(&case.netlist(), &items, &options);
+        let Assertion::Unknown { diagnostics, .. } = single(report) else {
+            panic!("invalid delay accepted: {delay:?}");
+        };
+        assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+        assert_eq!(diagnostics[0].detail, error.to_string());
+
+        items[0].directive = Directive::Assume;
+        let report = check(&case.netlist(), &items, &options);
+        assert!(matches!(report, Report::Unknown { diagnostics, .. }
+            if diagnostics[0].detail == error.to_string()));
+    }
 }
 
 /// A verdict without its witness.

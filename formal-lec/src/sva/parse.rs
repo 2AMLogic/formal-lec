@@ -460,27 +460,9 @@ impl<'a> Parser<'a> {
         }
         let max = self.count("a constant delay")?;
         self.expect("]")?;
-        if min > max {
-            return Err(error(
-                line,
-                ErrorKind::Syntax,
-                format!(
-                    "the delay range [{min}:{max}] is empty: the first bound exceeds the second"
-                ),
-            ));
-        }
-        // Checked before anything is built in proportion to the range.
-        self.expansion = self.expansion.saturating_mul(u64::from(max - min) + 1);
-        if self.expansion > MAX_EXPANSION as u64 {
-            return Err(error(
-                line,
-                ErrorKind::Limit,
-                format!(
-                    "the delay ranges of the property have more than {MAX_EXPANSION} alternatives"
-                ),
-            ));
-        }
-        Ok(Delay { min, max })
+        let delay = Delay { min, max };
+        delay.include_in(&mut self.expansion, line)?;
+        Ok(delay)
     }
 
     fn count(&mut self, wanted: &str) -> Result<u32, SvaError> {

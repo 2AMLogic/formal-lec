@@ -385,9 +385,13 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
 impl Property {
     /// The verdict on the attempt that starts at each tick of `trace`.
     ///
-    /// Every name, select and width is checked against the nets of the trace
-    /// first, however short the trace is. The clock need not be one of them.
+    /// Delay ranges and their combined expansion are checked first, even
+    /// for properties built or edited in Rust. A delay error uses the line
+    /// of its term's expression. Every name, select and width is checked
+    /// against the nets of the trace, however short it is. The clock need
+    /// not be one of them.
     pub fn evaluate(&self, trace: &Trace) -> Result<Vec<Verdict>, SvaError> {
+        self.body.validate_delays()?;
         let ticks = trace.ticks;
         // Whether the disable condition is true at each tick.
         let disable: Vec<bool> = match &self.disable {

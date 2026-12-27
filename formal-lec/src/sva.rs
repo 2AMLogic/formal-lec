@@ -264,7 +264,31 @@ pub enum Body {
     },
 }
 
-/// Boolean terms joined by constant delays. A parsed sequence has a term.
+impl Body {
+    fn sequences(&self) -> impl Iterator<Item = &Sequence> {
+        let (antecedent, consequent) = match self {
+            Self::Sequence(sequence) => (None, sequence),
+            Self::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => (Some(antecedent), consequent),
+        };
+        antecedent.into_iter().chain(std::iter::once(consequent))
+    }
+
+    fn validate_delays(&self) -> Result<(), SvaError> {
+        let mut expansion = 1;
+        for sequence in self.sequences() {
+            for term in &sequence.terms {
+                term.delay.include_in(&mut expansion, term.expr.line())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Boolean terms joined by constant delays or ranges. A parsed sequence has a term.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub terms: Vec<Term>,
@@ -300,9 +324,38 @@ impl Delay {
         }
     }
 
-    /// How many delays the range counts from `min` to `max`.
+    /// How many delays the range counts from `min` to `max`, or zero for
+    /// an empty range.
     pub fn width(self) -> u64 {
-        u64::from(self.max - self.min) + 1
+        self.max
+            .checked_sub(self.min)
+            .map_or(0, |span| u64::from(span) + 1)
+    }
+
+    /// Count this range against the limit shared by both sequences.
+    fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
+        let width = self.width();
+        if width == 0 {
+            return Err(error(
+                line,
+                ErrorKind::Syntax,
+                format!(
+                    "the delay range [{}:{}] is empty: the first bound exceeds the second",
+                    self.min, self.max
+                ),
+            ));
+        }
+        *expansion = expansion.saturating_mul(width);
+        if *expansion > MAX_EXPANSION as u64 {
+            return Err(error(
+                line,
+                ErrorKind::Limit,
+                format!(
+                    "the delay ranges of the property have more than {MAX_EXPANSION} alternatives"
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 

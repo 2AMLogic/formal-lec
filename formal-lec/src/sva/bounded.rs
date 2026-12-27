@@ -19,7 +19,9 @@
 //! - A path through a sequence is one choice of a delay for each of its
 //!   ranges. A prefix of a path holds when each of its terms is true where
 //!   it is read. The compiler fills prefixes in term order at each tick,
-//!   visiting only the starts for which that term is due.
+//!   visiting only the starts for which that term is due. It schedules no
+//!   consequent before the earliest possible end of the antecedent, plus
+//!   one cycle for `|=>`.
 //! - An attempt of a sequence fails at cycle `n` when some path reads a term
 //!   false at `n` after a holding prefix, and no path can still match: none
 //!   has completed, and none has a holding prefix whose next term can lie
@@ -558,17 +560,24 @@ impl<'p> Plan<'p> {
             Body::Sequence(sequence) => Self {
                 disable: property.disable.as_ref(),
                 antecedent: None,
-                consequent: Seq::new(sequence),
+                consequent: Seq::new(sequence, 0),
             },
             Body::Implication {
                 antecedent,
                 overlapping,
                 consequent,
-            } => Self {
-                disable: property.disable.as_ref(),
-                antecedent: Some((Seq::new(antecedent), *overlapping)),
-                consequent: Seq::new(consequent),
-            },
+            } => {
+                let antecedent = Seq::new(antecedent, 0);
+                let first_start = antecedent
+                    .last_term()
+                    .first
+                    .saturating_add(i64::from(!overlapping));
+                Self {
+                    disable: property.disable.as_ref(),
+                    antecedent: Some((antecedent, *overlapping)),
+                    consequent: Seq::new(consequent, first_start),
+                }
+            }
         }
     }
 }
@@ -579,7 +588,7 @@ struct Seq<'p> {
 }
 
 impl<'p> Seq<'p> {
-    fn new(sequence: &'p Sequence) -> Self {
+    fn new(sequence: &'p Sequence, first_start: i64) -> Self {
         let (mut first, mut last) = (0i64, 0i64);
         let terms = sequence
             .terms
@@ -594,6 +603,7 @@ impl<'p> Seq<'p> {
                 };
                 TermColumn {
                     term,
+                    first_start,
                     first,
                     last,
                     prefixes,
@@ -610,6 +620,8 @@ impl<'p> Seq<'p> {
 
 struct TermColumn<'p> {
     term: &'p Term,
+    /// Earliest possible sequence start, also the origin of the prefix rows.
+    first_start: i64,
     /// Inclusive offsets from the start at which this term can be read.
     first: i64,
     last: i64,
@@ -626,11 +638,11 @@ enum Prefixes {
 impl TermColumn<'_> {
     /// Attempt starts whose term span includes this tick.
     fn due_starts(&self, tick: i64) -> std::ops::RangeInclusive<i64> {
-        (tick - self.last).max(0)..=tick - self.first
+        (tick - self.last).max(self.first_start)..=tick - self.first
     }
 
     fn push(&mut self, aig: &mut Aig, start: i64, lit: Lit) {
-        let start = start as usize;
+        let start = (start - self.first_start) as usize;
         match &mut self.prefixes {
             Prefixes::Fixed(prefixes) => {
                 debug_assert_eq!(start, prefixes.len());
@@ -650,13 +662,14 @@ impl TermColumn<'_> {
         let first = start.saturating_add(self.first);
         let from = from.max(first);
         let to = to.min(start.saturating_add(self.last));
-        if from > to {
+        if start < self.first_start || from > to {
             return Lit::ZERO;
         }
+        let row = (start - self.first_start) as usize;
         match &self.prefixes {
-            Prefixes::Fixed(prefixes) => prefixes[start as usize],
+            Prefixes::Fixed(prefixes) => prefixes[row],
             Prefixes::Ranged(rows) => {
-                rows[start as usize].range(aig, (from - first) as usize, (to - first) as usize)
+                rows[row].range(aig, (from - first) as usize, (to - first) as usize)
             }
         }
     }
@@ -664,20 +677,13 @@ impl TermColumn<'_> {
 
 /// The disable condition and the terms of the sequences of a property.
 fn expressions(property: &Property) -> Vec<&Expr> {
-    let sequences: Vec<&Sequence> = match &property.body {
-        Body::Sequence(sequence) => vec![sequence],
-        Body::Implication {
-            antecedent,
-            consequent,
-            ..
-        } => vec![antecedent, consequent],
-    };
     property
         .disable
         .iter()
         .chain(
-            sequences
-                .into_iter()
+            property
+                .body
+                .sequences()
                 .flat_map(|sequence| &sequence.terms)
                 .map(|term| &term.expr),
         )
@@ -703,6 +709,10 @@ fn bind<'p>(
             detail,
         ))
     };
+    if let Err(error) = item.property.body.validate_delays() {
+        report(error.to_string());
+        return Err(diagnostics);
+    }
     let mut bits = Vec::new();
     for expr in expressions(&item.property) {
         visit(expr, &mut |expr| {
@@ -1036,6 +1046,9 @@ impl Compiler<'_> {
         let last = seq.last_term();
         (0..=depth)
             .map(|start| {
+                if start < last.first_start {
+                    return Lit::ZERO;
+                }
                 let Some(expr) = disable else {
                     return last.any_prefix(self.aig, start, start, depth);
                 };
@@ -1319,26 +1332,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consequent_compilation_starts_at_the_earliest_obligation() {
+        let design = crate::frontend::verilog::Design::parse(
+            "module m(input wire a, output wire q); assign q = a; endmodule",
+        )
+        .unwrap();
+        for (antecedent, arrow, first) in [
+            ("##512 1'b1", "|->", 512),
+            ("##[512:514] 1'b1", "|=>", 513),
+            ("##500 1'b1 ##[12:14] 1'b1", "|->", 512),
+        ] {
+            let items = crate::sva::parse(&format!(
+                "assert property (@(posedge clk) {antecedent} {arrow} 1'b0 == $past(1'b0));"
+            ))
+            .unwrap();
+            let mut plan = Plan::new(&items[0].property);
+            let expr = &plan.consequent.terms[0].term.expr as *const Expr;
+            let mut compiler = Compiler {
+                aig: &mut Aig::new(),
+                frames: &[],
+                module: &design.modules()[0],
+                watched: &[],
+                cache: &mut BTreeMap::new(),
+                disables: &mut BTreeMap::new(),
+            };
+            for tick in 0..=first {
+                compiler.failures(&mut plan, tick);
+                assert_eq!(compiler.cache.contains_key(&(expr, tick)), tick == first);
+            }
+        }
+    }
+
+    #[test]
     fn only_due_terms_schedule_work_across_fixed_delay_gaps() {
         let items = crate::sva::parse(
             "assert property (@(posedge clk) 1'b1 ##[4096:4098] 1'b1 |-> 1'b1 ##4096 1'b1);",
         )
         .unwrap();
         let plan = Plan::new(&items[0].property);
-        let matched = plan.antecedent.as_ref().unwrap().0.last_term();
+        let antecedent = &plan.antecedent.as_ref().unwrap().0;
         let visits: usize = (0..=2047)
-            .map(|tick| {
-                let terms: usize = plan
-                    .consequent
+            .flat_map(|tick| {
+                antecedent
                     .terms
                     .iter()
-                    .map(|term| term.due_starts(tick).count())
-                    .sum();
-                terms + matched.due_starts(tick).count()
+                    .chain(&plan.consequent.terms)
+                    .map(move |term| term.due_starts(tick).count())
             })
             .sum();
         assert_eq!(visits, 2048);
-        assert_eq!(matched.due_starts(4099), 1..=3);
-        assert_eq!(plan.consequent.last_term().due_starts(4099), 3..=3);
+        assert_eq!(antecedent.last_term().due_starts(4099), 1..=3);
+        assert!(plan.consequent.last_term().due_starts(4099).is_empty());
+        assert_eq!(plan.consequent.last_term().due_starts(8192), 4096..=4096);
     }
 }
