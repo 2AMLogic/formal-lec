@@ -19,7 +19,9 @@ use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
-use formal_lec::sva::{parse, Directive, Edge, Expr, ExprKind, Item, Select, Verdict};
+use formal_lec::sva::{
+    parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
+};
 use simulator::{digits, sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -53,6 +55,114 @@ fn items(source: &str) -> Vec<Item> {
 
 fn one(body: &str) -> Vec<Item> {
     items(&format!("assert property (@(posedge clk) {body});"))
+}
+
+#[test]
+fn empty_public_sequences_match_without_reading_a_sample() {
+    let case = Case::new("module m (input r, output q); assign q = r; endmodule");
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let mut trace = Trace::new(2);
+    trace.add_bit("r", &[false, true]).unwrap();
+
+    for (body, clear_antecedent, first_verdict, expected) in [
+        ("1'b0", false, Verdict::Holds, Antecedent::None),
+        ("1'b0 |-> 1'b1", true, Verdict::Holds, Antecedent::Matches),
+        ("1'b1 |-> 1'b0", false, Verdict::Holds, Antecedent::Matches),
+        ("1'b1 |=> 1'b0", false, Verdict::Holds, Antecedent::Matches),
+        (
+            "1'b0 |=> 1'b1",
+            true,
+            Verdict::Vacuous,
+            Antecedent::Disabled,
+        ),
+    ] {
+        let mut items = items(&format!(
+            "assume property (@(posedge clk) ##1 r);
+             assert property (@(posedge clk) disable iff (r) {body});"
+        ));
+        let property = &mut items[1].property;
+        let empty = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { antecedent, .. } if clear_antecedent => antecedent,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        empty.terms.clear();
+        assert_eq!(
+            property.evaluate(&trace).unwrap(),
+            [first_verdict, Verdict::Vacuous],
+            "{body}"
+        );
+        let result = single(check(&case.netlist(), &items, &options));
+        assert!(
+            matches!(result, Assertion::BoundedPass { antecedent, .. } if antecedent == expected),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
+    let case = Case::new(PAIR);
+    for (arrow, cycle) in [("|->", 0), ("|=>", 1)] {
+        let mut items = one(&format!("1'b0 {arrow} 1'b0"));
+        let Body::Implication { antecedent, .. } = &mut items[0].property.body else {
+            unreachable!()
+        };
+        antecedent.terms.clear();
+        let options = Options {
+            depth: cycle,
+            ..Options::default()
+        };
+        let result = single(check(&case.netlist(), &items, &options));
+        assert!(
+            matches!(result, Assertion::Violated { start: 0, cycle: tick, .. } if tick == cycle)
+        );
+        case.replay(&result, &items, &options);
+    }
+}
+
+#[test]
+fn both_checkers_reject_invalid_delays_in_public_properties() {
+    let case = Case::new(PAIR);
+    let options = Options {
+        depth: 2,
+        ..Options::default()
+    };
+    for (body, delay, kind) in [
+        ("1'b0", Delay { min: 2, max: 1 }, ErrorKind::Syntax),
+        ("1'b0", Delay { min: 0, max: 1024 }, ErrorKind::Limit),
+        (
+            "##[0:31] 1'b1 |-> 1'b0",
+            Delay { min: 0, max: 32 },
+            ErrorKind::Limit,
+        ),
+    ] {
+        let mut items = one(body);
+        let property = &mut items[0].property;
+        let sequence = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        sequence.terms[0].delay = delay;
+        let error = property.evaluate(&Trace::new(3)).unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(property.evaluate(&Trace::new(0)).unwrap_err(), error);
+        assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
+        let report = check(&case.netlist(), &items, &options);
+        let Assertion::Unknown { diagnostics, .. } = single(report) else {
+            panic!("invalid delay accepted: {delay:?}");
+        };
+        assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+        assert_eq!(diagnostics[0].detail, error.to_string());
+
+        items[0].directive = Directive::Assume;
+        let report = check(&case.netlist(), &items, &options);
+        assert!(matches!(report, Report::Unknown { diagnostics, .. }
+            if diagnostics[0].detail == error.to_string()));
+    }
 }
 
 /// A verdict without its witness.
@@ -478,7 +588,7 @@ fn expected(judged: &[Judged], assertion: usize, assumes: &[usize], depth: usize
         .collect()
 }
 
-/// The terms of the sequences of a body.
+/// The disable condition and the terms of the sequences of a property.
 fn expressions(item: &Item) -> Vec<&Expr> {
     let sequences: Vec<&formal_lec::sva::Sequence> = match &item.property.body {
         formal_lec::sva::Body::Sequence(sequence) => vec![sequence],
@@ -488,9 +598,15 @@ fn expressions(item: &Item) -> Vec<&Expr> {
             ..
         } => vec![antecedent, consequent],
     };
-    sequences
-        .into_iter()
-        .flat_map(|sequence| sequence.terms.iter().map(|term| &term.expr))
+    item.property
+        .disable
+        .iter()
+        .chain(
+            sequences
+                .into_iter()
+                .flat_map(|sequence| &sequence.terms)
+                .map(|term| &term.expr),
+        )
         .collect()
 }
 
@@ -688,6 +804,193 @@ fn every_operator_on_the_pipe_and_the_pair_matches_an_exhaustive_search() {
         "$rose(en) |-> count[0] == $past(count[0])",
     ];
     against_exhaustive(&Case::new(PAIR), None, &bodies, 4);
+}
+
+#[test]
+fn delay_ranges_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "##[1:2] en",
+            "##[0:2] !en",
+            "en ##[1:1] !en",
+            "en ##[1:3] !en",
+            "en ##[1:2] !en ##[1:2] en",
+            "en ##[0:1] en ##[0:1] !en",
+            "en ##[2:3] wrap ##[0:2] en",
+            "en |-> ##[1:3] !en",
+            "en |=> ##[0:2] en",
+            "en ##[1:3] !en |-> count == $past(count)",
+            "en ##[1:2] !en |=> count == $past(count)",
+            "count == 4'd3 |-> ##[1:2] count == 4'd5",
+            "count == 4'd3 |-> ##[1:2] count == 4'd4",
+            "count == 4'd3 |-> ##[2:2] count == 4'd5",
+            "count == 4'd2 |-> ##[1:2] count == 4'd4",
+            "en ##[1:2] en |-> count == $past(count, 2)",
+            "$rose(en) |=> ##[0:1] !en",
+            "wrap |-> ##[0:2] !wrap",
+            "##[1:2] en ##[0:2] !en |=> count == $past(count)",
+            "en |-> ##[1:2] !wrap",
+            "en ##[1:2] wrap |-> 1'b0",
+            "$past(en) |-> ##[0:1] en",
+            "1'b1 ##[0:2] 1'b1 ##[0:2] 1'b0",
+            "1'b1 ##[0:5] 1'b1 ##[0:5] 1'b0",
+            "1'b1 ##[0:5] 1'b1 ##[0:5] 1'b1",
+            "1'b1 ##[0:7] 1'b0",
+            "1'b1 ##[1:4] 1'b0",
+            "1'b1 ##[2:4] 1'b0",
+            "en ##[0:5] !en ##[0:5] !en",
+            "##[3:3] 1'b0 ##[0:1] 1'b0",
+            "##[0:5] !en ##[0:5] en ##[0:5] 1'b0",
+        ],
+        4,
+    );
+    let bodies = [
+        "d ##[1:2] r0",
+        "d ##[0:1] r0 |-> q",
+        "d |-> ##[1:2] q",
+        "d |-> ##[2:3] q",
+        "d |=> ##[1:2] q",
+        "d ##[1:2] d |=> r0",
+        "r0 ##[0:2] r1 |-> q",
+        "$fell(d) |=> ##[0:1] r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en ##[1:2] !en",
+            "en ##[1:3] !en",
+            "count == 2'b11 |-> ##[1:2] count == 2'b01",
+            "count == 2'b11 |-> ##[1:2] count == 2'b11",
+            "count == 2'b11 |=> ##[1:3] count == 2'b00",
+            "en ##[1:2] !en |-> count == $past(count)",
+            "en ##[0:2] !en |=> count == $past(count, 2)",
+            "full |-> ##[0:1] step",
+            "$rose(en) |-> ##[1:2] count[0]",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn a_disable_condition_matches_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "disable iff (!rst_n) en |-> !wrap",
+            "disable iff (rst_n) en |-> !wrap",
+            "disable iff (!rst_n) en |=> count == $past(count)",
+            "disable iff (en) en |-> 1'b0",
+            "disable iff (en) en |=> 1'b0",
+            "disable iff (en) !en ##1 en",
+            "disable iff (!en) en ##1 !en",
+            "disable iff ($past(en)) en |-> !wrap",
+            "disable iff ($past(en, 4294967295)) en |-> 1'b0",
+            "disable iff ($rose(en)) en ##1 !en",
+            "disable iff ($fell(en)) en ##1 !en",
+            "disable iff (count == 4'd2) en ##2 !en",
+            "disable iff (count == 4'd2) en ##2 !en ##1 en",
+            "disable iff (count[1]) 1'b1 ##2 1'b0",
+            "disable iff (1'b1) !wrap",
+            "disable iff (1'b1) wrap & count == 4'd14 |-> 1'b0",
+            "disable iff (1'b0) !wrap",
+            "disable iff (1'b0) en |-> 1'b0",
+            "disable iff (count == 4'd15) wrap |-> 1'b0",
+            "disable iff (count == 4'd15) en |-> 1'b0",
+            "disable iff (wrap) en ##[1:2] !wrap",
+            "disable iff (en) en |-> ##[1:2] 1'b0",
+            "disable iff (!en) en ##[1:3] !en ##[1:3] !en",
+            "disable iff (count == 4'd0) count == 4'd0 |-> ##[0:1] 1'b0",
+        ],
+        4,
+    );
+    let bodies = [
+        "disable iff (d) d |=> r0",
+        "disable iff (!rst_n) d |=> r0",
+        "disable iff (d) d ##1 d |=> r0",
+        "disable iff (q) r0 |-> q",
+        "disable iff (1'b1) 1'b0",
+        "disable iff ($rose(d)) d ##[1:2] r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "disable iff (en) en |-> count == $past(count)",
+            "disable iff (keep) keep |-> step",
+            "disable iff (count == 2'b11) count == 2'b11 |=> count == 2'b11",
+            "disable iff ($past(en)) en |-> count == $past(count)",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() {
+    let case = Case::new(COUNTER);
+    let all = items(
+        "assume property (@(posedge clk) en ##[1:2] !en);
+        assume property (@(posedge clk) en |-> ##[1:2] !en);
+        assume property (@(posedge clk) disable iff (!rst_n) en |=> !wrap);
+        assume property (@(posedge clk) disable iff (1'b1) 1'b0);
+        assume property (@(posedge clk) disable iff (en) 1'b0);
+        assert property (@(posedge clk) en |-> !wrap);
+        assert property (@(posedge clk) !wrap);
+        assert property (@(posedge clk) en ##2 !en);
+        assert property (@(posedge clk) en |-> ##[1:2] !en);
+        assert property (@(posedge clk) 1'b0);",
+    );
+    let judged = case.judge(&all, Some(RESET), 5);
+    for assumes in [
+        &[][..],
+        &[0],
+        &[1],
+        &[2],
+        &[3],
+        &[4],
+        &[0, 2],
+        &[1, 3, 4],
+        &[2, 4],
+    ] {
+        let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
+        chosen.extend_from_slice(&all[5..]);
+        let verdicts: Vec<_> = (5..all.len())
+            .map(|index| expected(&judged, index, assumes, 4))
+            .collect();
+        for depth in 0..=4 {
+            let options = Options {
+                depth,
+                reset: Some(RESET),
+                limits: limits(),
+                ..Options::default()
+            };
+            let report = check(&case.netlist(), &chosen, &options);
+            let results = match report {
+                Report::Checked { results, .. }
+                | Report::ContradictoryAssumptions { results, .. } => results,
+                Report::Unknown { .. } => panic!("{report:?}"),
+            };
+            assert_eq!(results.len(), verdicts.len());
+            for (index, (result, expected)) in results.iter().zip(&verdicts).enumerate() {
+                if let Assertion::Violated { property, .. } = result {
+                    assert_eq!(*property, assumes.len() + index, "{result:?}");
+                    case.replay(result, &chosen, &options);
+                }
+                assert_eq!(
+                    shape(result),
+                    expected[depth],
+                    "assumes {assumes:?}, item {index} at {depth}: {result:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -934,6 +1237,365 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
         Assertion::BoundedPass {
             property: 1,
             antecedent: Antecedent::NeverMatches,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_disabled_assumption_removes_no_trace() {
+    let case = Case::new(COUNTER);
+    // An assumption whose every attempt is disabled leaves every trace.
+    let source = "assume property (@(posedge clk) disable iff (1'b1) 1'b0); assert property (@(posedge clk) 1'b0);";
+    assert_eq!(
+        shape(&case.run(source, Some(RESET), 4)),
+        Expected::Violated(0)
+    );
+    // Negative control: without the condition it leaves no trace.
+    let source = "assume property (@(posedge clk) 1'b0); assert property (@(posedge clk) 1'b0);";
+    assert!(matches!(
+        case.batch(source, Some(RESET), 4),
+        Report::ContradictoryAssumptions { cycle: 0, .. }
+    ));
+    // The reset is low in cycle 0 and free after. The attempt of cycle 0 is
+    // disabled, and the attempt of cycle 1 is too when `rst_n` stays low:
+    // `en` may be high in cycle 1, where the assertion fails.
+    let source = "assume property (@(posedge clk) disable iff (!rst_n) en |-> 1'b0); assert property (@(posedge clk) ##1 !en);";
+    assert_eq!(
+        shape(&case.run(source, Some(RESET), 1)),
+        Expected::Violated(1)
+    );
+    // Negative control: without the condition `en` must stay low in cycle
+    // 1, and no trace fails the assertion.
+    let source =
+        "assume property (@(posedge clk) en |-> 1'b0); assert property (@(posedge clk) ##1 !en);";
+    assert_eq!(shape(&case.run(source, Some(RESET), 1)), Expected::Passed);
+    // Held high in cycle 1, `rst_n` lets the assumption rule `en` high out:
+    // nothing is disabled, and the assertion passes again.
+    let source = "assume property (@(posedge clk) disable iff (!rst_n) en |-> 1'b0); assume property (@(posedge clk) ##1 rst_n); assert property (@(posedge clk) ##1 !en);";
+    assert_eq!(shape(&case.run(source, Some(RESET), 1)), Expected::Passed);
+}
+
+#[test]
+fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
+    let case = Case::new(COUNTER);
+    let pass = |depth, antecedent| Assertion::BoundedPass {
+        property: 0,
+        label: None,
+        depth,
+        antecedent,
+    };
+    // A sequence and an implication that can only be disabled.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (1'b1) !wrap);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::Disabled)
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (1'b1) wrap & count == 4'd14 |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::Disabled)
+    );
+    // The reset is held in cycle 0 only: the other attempts are judged, and
+    // the sequence passes on its body. Under an assumption that holds the
+    // reset, every attempt is disabled.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (!rst_n) !wrap);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::None)
+    );
+    assert!(matches!(
+        case.run(
+            "assume property (@(posedge clk) !rst_n); assert property (@(posedge clk) disable iff (!rst_n) !wrap);",
+            Some(RESET),
+            4
+        ),
+        Assertion::BoundedPass {
+            property: 1,
+            antecedent: Antecedent::Disabled,
+            ..
+        }
+    ));
+    // Not every attempt is disabled, but each one whose antecedent can
+    // match is: no attempt is judged, which is vacuous through the
+    // antecedent.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (en) en |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::NeverMatches)
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (count == 4'd15) wrap |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::NeverMatches)
+    );
+    // Negative controls: the same bodies under a condition that disables
+    // nothing are judged, and say so.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (1'b0) !wrap);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::None)
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (1'b0) wrap & count == 4'd14 |-> 1'b0);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::NeverMatches)
+    );
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (1'b0) en |-> !wrap);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::Matches)
+    );
+    // A condition that disables some attempts and not others leaves a match
+    // that counts.
+    assert_eq!(
+        case.run(
+            "assert property (@(posedge clk) disable iff (count == 4'd15) en |-> !wrap);",
+            Some(RESET),
+            4
+        ),
+        pass(4, Antecedent::Matches)
+    );
+    // The JSON names the vacuous pass.
+    let items = one("disable iff (1'b1) en |-> !wrap");
+    let options = Options {
+        max_results: 100,
+        depth: 1,
+        reset: Some(RESET),
+        limits: limits(),
+    };
+    assert_eq!(
+        check(&case.netlist(), &items, &options).to_json(),
+        r#"{"verdict":"checked","total":1,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"bounded_pass","property":0,"label":null,"depth":1,"antecedent":"disabled"}]}"#
+    );
+}
+
+#[test]
+fn a_final_disable_preserves_only_attempts_decided_while_enabled() {
+    use Antecedent::{Disabled, Matches, NeverMatches};
+
+    let case = Case::new("module m (input r, output q); assign q = r; endmodule");
+    for (body, expected) in [
+        ("1'b1", Antecedent::None),
+        ("##[0:2] 1'b1", Antecedent::None),
+        ("##1 1'b1", Disabled),
+        ("1'b1 |-> 1'b1", Matches),
+        ("1'b1 |=> 1'b1", Disabled),
+        ("##[0:2] 1'b1 |-> 1'b1", Disabled),
+        ("1'b0 ##2 1'b1 |=> 1'b0", NeverMatches),
+        ("1'b1 |-> ##[0:2] 1'b1", Matches),
+    ] {
+        let source = format!(
+            "assume property (@(posedge clk) ##1 r);
+             assert property (@(posedge clk) disable iff (r) {body});"
+        );
+        assert!(
+            matches!(
+                case.run(&source, None, 1),
+                Assertion::BoundedPass { antecedent, .. } if antecedent == expected
+            ),
+            "{body}: expected {expected:?}"
+        );
+    }
+    // A later assumption also rules out an otherwise possible early completion.
+    let source = "assume property (@(posedge clk) ##1 (r && $past(r)));
+                  assert property (@(posedge clk) disable iff (r) 1'b1);";
+    assert!(matches!(
+        case.run(source, None, 1),
+        Assertion::BoundedPass {
+            antecedent: Disabled,
+            ..
+        }
+    ));
+}
+
+/// Classify a pass on one concrete trace. A disable can only abort work
+/// that was still pending on the prefix immediately before it.
+fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool]) -> Antecedent {
+    let mut body = item.property.clone();
+    body.disable = None;
+    let enabled = (0..reset.len()).any(|start| match reset[start..].iter().position(|&r| r) {
+        None => true,
+        Some(0) => false,
+        Some(offset) => {
+            body.evaluate(&prefixes[start + offset - 1]).unwrap()[start] != Verdict::Pending
+        }
+    });
+    if !enabled {
+        return Antecedent::Disabled;
+    }
+    let formal_lec::sva::Body::Implication { antecedent, .. } = body.body else {
+        return Antecedent::None;
+    };
+    let mut trigger = item.property.clone();
+    trigger.body = formal_lec::sva::Body::Sequence(antecedent);
+    if trigger
+        .evaluate(prefixes.last().unwrap())
+        .unwrap()
+        .contains(&Verdict::Holds)
+    {
+        Antecedent::Matches
+    } else {
+        Antecedent::NeverMatches
+    }
+}
+
+#[test]
+fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
+    let case = Case::new("module m (input r, input a, output q); assign q = a; endmodule");
+    let assertions: Vec<Item> = [
+        "##[0:3] a",
+        "##2 1'b1",
+        "##[0:2] a |-> 1'b1",
+        "##[0:1] a ##1 !a |=> ##[0:3] a",
+        "a |-> ##[0:3] !a",
+        "a ##[0:1] 1'b1 |=> ##1 1'b1",
+        "##2 a |-> a",
+    ]
+    .iter()
+    .flat_map(|body| one(&format!("disable iff (r) {body}")))
+    .collect();
+    for mask in 0..64 {
+        let r = [0, 1, 2].map(|tick| mask & (1 << tick) != 0);
+        let a = [3, 4, 5].map(|tick| mask & (1 << tick) != 0);
+        let prefixes: Vec<_> = (1..=3)
+            .map(|len| {
+                let mut trace = formal_lec::sva::Trace::new(len);
+                trace.add_bit("r", &r[..len]).unwrap();
+                trace.add_bit("a", &a[..len]).unwrap();
+                trace
+            })
+            .collect();
+        // Pin exactly this trace with an assumption first due at tick 2.
+        // Each body above passes on every earlier prefix.
+        let mut conditions = Vec::new();
+        for (name, values) in [("r", r), ("a", a)] {
+            for (read, value) in [
+                format!("$past({name}, 2)"),
+                format!("$past({name})"),
+                name.to_owned(),
+            ]
+            .into_iter()
+            .zip(values)
+            {
+                conditions.push(if value { read } else { format!("!{read}") });
+            }
+        }
+        let mut pinned = items(&format!(
+            "assume property (@(posedge clk) ##2 ({}));",
+            conditions.join(" && ")
+        ));
+        pinned.extend_from_slice(&assertions);
+        let Report::Checked { results, .. } = check(
+            &case.netlist(),
+            &pinned,
+            &Options {
+                depth: 2,
+                ..Options::default()
+            },
+        ) else {
+            panic!("the pinned trace is reachable");
+        };
+        assert_eq!(results.len(), assertions.len());
+        for (item, result) in assertions.iter().zip(results) {
+            let expected = trace_vacuity(item, &prefixes, &r);
+            assert!(
+                matches!(result, Assertion::BoundedPass { antecedent, .. } if antecedent == expected),
+                "{item} on r={r:?}, a={a:?}: expected {expected:?}, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_flat_antecedent_reports_its_first_violation() {
+    let case = Case::new("module m (input a, output q); assign q = a; endmodule");
+    let terms = " ##0 a".repeat(12_000);
+    let source = format!("assert property (@(posedge clk) a{terms} |-> 1'b0);");
+    assert!(matches!(
+        case.run(&source, None, 0),
+        Assertion::Violated {
+            start: 0,
+            cycle: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_disable_condition_is_judged_over_the_whole_attempt() {
+    let case = Case::new(COUNTER);
+    // The attempt from s reads 1'b0 in s + 9, unless `rst_n` is true
+    // somewhere from s through there. The reset is low in cycle 0 and free
+    // after, so the first attempt can fail in cycle 9, and no earlier.
+    let source = "assert property (@(posedge clk) disable iff (rst_n) 1'b1 |=> ##8 1'b0);";
+    assert!(matches!(
+        case.run(source, Some(RESET), 8),
+        Assertion::BoundedPass {
+            antecedent: Antecedent::Matches,
+            ..
+        }
+    ));
+    let report = case.run(source, Some(RESET), 9);
+    let Assertion::Violated {
+        cycle,
+        start,
+        cycles,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!((cycle, start), (&9, &0));
+    // The witness keeps the reset low through the cycle of the failure.
+    assert!(
+        cycles.iter().all(|inputs| inputs["rst_n"] == "1'b0"),
+        "{report:?}"
+    );
+    // A reset held from cycle 1 on disables every attempt within the depth,
+    // wherever its condition is read: the pass is vacuous.
+    let source = "assume property (@(posedge clk) ##1 rst_n); assert property (@(posedge clk) disable iff (rst_n) 1'b1 |=> ##8 1'b0);";
+    assert!(matches!(
+        case.run(source, Some(RESET), 20),
+        Assertion::BoundedPass {
+            property: 1,
+            antecedent: Antecedent::Disabled,
+            ..
+        }
+    ));
+    // One cycle of reset far after an attempt has failed leaves it failed:
+    // the attempt from 0 fails in 9, and a reset pulse in cycle 12 cannot
+    // reach it.
+    let source = "assume property (@(posedge clk) ##12 rst_n); assert property (@(posedge clk) disable iff (rst_n) 1'b1 |=> ##8 1'b0);";
+    assert!(matches!(
+        case.run(source, Some(RESET), 12),
+        Assertion::Violated {
+            cycle: 9,
+            start: 0,
             ..
         }
     ));
@@ -2163,6 +2825,7 @@ fn the_json_is_deterministic_and_round_trips() {
         ("assert property (@(posedge clk) nope);", 15),
         ("assume property (@(posedge clk) en); assume property (@(posedge clk) !en);", 15),
         ("assume property (@(posedge clk) ##1 1'b0); assert property (@(posedge clk) 1'b0); assert property (@(posedge clk) !wrap);", 1),
+        ("assume property (@(posedge clk) disable iff (!rst_n) en ##[1:2] !en); assert property (@(posedge clk) disable iff (en) count == 4'd3 |-> ##[1:2] count == 4'd5); assert property (@(posedge clk) en ##[0:1] !wrap);", 5),
     ] {
         let items = items(source);
         let options = Options {

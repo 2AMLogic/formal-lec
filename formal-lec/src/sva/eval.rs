@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    error, BinaryOp, Body, ErrorKind, Expr, ExprKind, Property, Select, Sequence, SvaError,
+    error, BinaryOp, Body, Delay, ErrorKind, Expr, ExprKind, Property, Select, Sequence, SvaError,
 };
 
 /// The verdict on the attempt that starts at one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Holds,
-    /// The antecedent did not match.
+    /// The antecedent did not match, or the attempt is disabled.
     Vacuous,
     /// A required term was false at `tick`.
     Fails {
@@ -316,7 +316,7 @@ fn net(line: usize, name: &str, select: Option<Select>, trace: &Trace) -> Result
 }
 
 /// The delay of each term and whether it is true at each tick.
-type Terms = Vec<(u32, Vec<bool>)>;
+type Terms = Vec<(Delay, Vec<bool>)>;
 
 fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
     sequence
@@ -330,35 +330,78 @@ fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
         .collect()
 }
 
+/// How the attempt of a sequence that starts at one tick ends. An
+/// alternative is one choice of a delay for each range of the sequence.
 enum Outcome {
-    /// Matched, ending at this tick.
-    Matched(usize),
+    /// Some alternatives matched, the earliest ending at `ends[0]`; `cut`
+    /// says another lies past the end of the trace.
+    Matched { ends: Vec<usize>, cut: bool },
+    /// Every alternative has a false term, the last one read at `tick`.
     Failed(usize),
-    /// The trace ended first.
+    /// No alternative matched and one lies past the end of the trace.
     Cut,
 }
 
 fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
-    let mut tick = start;
+    // The ticks at which the alternatives that still can match read the
+    // term before, in order.
+    let mut ends = vec![start];
+    let (mut cut, mut died) = (false, 0);
     for (delay, holds) in terms {
-        tick = tick.saturating_add(*delay as usize);
-        if tick >= ticks {
-            return Outcome::Cut;
+        let mut next = Vec::new();
+        for from in ends {
+            for later in delay.min..=delay.max {
+                // A tick past the end of the trace, or of the numbers,
+                // cannot be read: nor can any later one.
+                match from.checked_add(later as usize) {
+                    Some(tick) if tick < ticks => {
+                        if holds[tick] {
+                            next.push(tick);
+                        } else if tick > died {
+                            died = tick;
+                        }
+                    }
+                    _ => {
+                        cut = true;
+                        break;
+                    }
+                }
+            }
         }
-        if !holds[tick] {
-            return Outcome::Failed(tick);
+        if next.is_empty() {
+            return if cut {
+                Outcome::Cut
+            } else {
+                Outcome::Failed(died)
+            };
         }
+        next.sort_unstable();
+        next.dedup();
+        ends = next;
     }
-    Outcome::Matched(tick)
+    Outcome::Matched { ends, cut }
 }
 
 impl Property {
     /// The verdict on the attempt that starts at each tick of `trace`.
     ///
-    /// Every name, select and width is checked against the nets of the trace
-    /// first, however short the trace is. The clock need not be one of them.
+    /// Delay ranges and their combined expansion are checked first, even
+    /// for properties built or edited in Rust. A delay error uses the line
+    /// of its term's expression. Every name, select and width is checked
+    /// against the nets of the trace, however short it is. The clock need
+    /// not be one of them.
     pub fn evaluate(&self, trace: &Trace) -> Result<Vec<Verdict>, SvaError> {
+        self.body.validate_delays()?;
         let ticks = trace.ticks;
+        // Whether the disable condition is true at each tick.
+        let disable: Vec<bool> = match &self.disable {
+            Some(expr) => column(expr, trace)?
+                .ticks
+                .iter()
+                .map(|v| truth(v) == Some(true))
+                .collect(),
+            None => Vec::new(),
+        };
         let (antecedent, consequent) = match &self.body {
             Body::Sequence(sequence) => (None, terms(sequence, trace)?),
             Body::Implication {
@@ -370,21 +413,51 @@ impl Property {
                 terms(consequent, trace)?,
             ),
         };
-        let verdict = |start| {
-            let start = match &antecedent {
-                None => start,
-                Some((antecedent, overlapping)) => match attempt(antecedent, start, ticks) {
-                    Outcome::Matched(end) => end + usize::from(!overlapping),
-                    Outcome::Failed(_) => return Verdict::Vacuous,
-                    Outcome::Cut => return Verdict::Pending,
+        // At each start, judge exactly the prefix before its next disable.
+        // Decisions on that prefix stand. Only unfinished work is aborted.
+        let mut end = ticks;
+        let mut verdicts = vec![Verdict::Vacuous; ticks];
+        for start in (0..ticks).rev() {
+            if disable.get(start) == Some(&true) {
+                end = start;
+                continue;
+            }
+            let unfinished = if end == ticks {
+                Verdict::Pending
+            } else {
+                Verdict::Vacuous
+            };
+            verdicts[start] = match &antecedent {
+                None => match attempt(&consequent, start, end) {
+                    Outcome::Matched { .. } => Verdict::Holds,
+                    Outcome::Failed(tick) => Verdict::Fails { tick },
+                    Outcome::Cut => unfinished,
+                },
+                Some((antecedent, overlapping)) => match attempt(antecedent, start, end) {
+                    Outcome::Failed(_) => Verdict::Vacuous,
+                    Outcome::Cut => unfinished,
+                    Outcome::Matched { ends, cut } => {
+                        let mut pending = cut;
+                        let mut fail = None::<usize>;
+                        for matched in ends {
+                            let from = matched + usize::from(!*overlapping);
+                            match attempt(&consequent, from, end) {
+                                Outcome::Failed(tick) => {
+                                    fail = Some(fail.map_or(tick, |first| first.min(tick)))
+                                }
+                                Outcome::Cut => pending = true,
+                                Outcome::Matched { .. } => {}
+                            }
+                        }
+                        match fail {
+                            Some(tick) => Verdict::Fails { tick },
+                            None if pending => unfinished,
+                            None => Verdict::Holds,
+                        }
+                    }
                 },
             };
-            match attempt(&consequent, start, ticks) {
-                Outcome::Matched(_) => Verdict::Holds,
-                Outcome::Failed(tick) => Verdict::Fails { tick },
-                Outcome::Cut => Verdict::Pending,
-            }
-        };
-        Ok((0..ticks).map(verdict).collect())
+        }
+        Ok(verdicts)
     }
 }

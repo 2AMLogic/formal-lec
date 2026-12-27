@@ -6,7 +6,7 @@
 
 use formal_lec::sva::{
     parse, Construct, ErrorKind, Item, SvaError, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
-    MAX_TOKENS,
+    MAX_EXPANSION, MAX_TOKENS,
 };
 
 fn source(body: &str) -> String {
@@ -287,23 +287,7 @@ fn an_antecedent_that_never_matches_is_vacuous() {
 
 #[test]
 fn non_overlapping_equals_a_delay_of_one() {
-    let (next, delayed) = (item("a |=> b"), item("a |-> ##1 b"));
-    for length in 0..=6 {
-        for pattern in 0..1u32 << (2 * length) {
-            let mut trace = Trace::new(length);
-            for (net, name) in ["a", "b"].into_iter().enumerate() {
-                let values: Vec<bool> = (0..length)
-                    .map(|tick| pattern >> (net * length + tick) & 1 == 1)
-                    .collect();
-                trace.add_bit(name, &values).unwrap();
-            }
-            assert_eq!(
-                next.property.evaluate(&trace),
-                delayed.property.evaluate(&trace),
-                "length {length}, pattern {pattern}"
-            );
-        }
-    }
+    alike("a |=> b", "a |-> ##1 b");
 }
 
 #[test]
@@ -348,15 +332,19 @@ fn rejects(text: &str, kind: ErrorKind, line: usize) {
 fn unsupported_constructs_are_typed_errors_at_their_line() {
     use Construct::*;
     let bodies = [
-        ("a ##[1:2] b", DelayRange),
+        ("a ##[1:$] b", DelayRange),
         ("a ##[*] b", DelayRange),
+        ("a ##[+] b", DelayRange),
+        ("a ##[0:$] b", DelayRange),
         ("a[*2]", Repetition),
         ("a [+]", Repetition),
         ("a[->1] |-> b", Repetition),
         ("a[=2]", Repetition),
         ("(a)[*2]", Repetition),
         ("$rose(a)[*2]", Repetition),
-        ("disable iff (r) a", DisableIff),
+        ("disable iff (r) disable iff (q) a", DisableIff),
+        ("a |-> disable iff (r) b", DisableIff),
+        ("a disable iff (r)", DisableIff),
         ("(a, x = b) |-> c", LocalVariable),
         ("(a && b, x++) |-> c", LocalVariable),
         ("s1(a) |-> b", NamedSequence),
@@ -390,14 +378,301 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("property p; a; endproperty", NamedSequence),
         ("int x;", LocalVariable),
         ("restrict property (@(posedge clk) a);", Other),
+        ("default disable iff (r);", Other),
+        (
+            "a: assert property (@(posedge clk) disable iff (r) a) else $error;",
+            Other,
+        ),
     ];
     for (statement, construct) in statements {
         let text = format!("assert property (@(posedge clk) a);\n{statement}");
         rejects(&text, ErrorKind::Unsupported(construct), 2);
     }
+    // The condition stands after the clock only, and needs `iff`.
+    for text in [
+        "assert property (disable iff (r) @(posedge clk) a);",
+        "assert property (@(posedge clk) disable (r) a);",
+    ] {
+        let kind = if text.contains("@(posedge clk) disable") {
+            ErrorKind::Syntax
+        } else {
+            ErrorKind::Unsupported(DisableIff)
+        };
+        rejects(text, kind, 1);
+    }
     // An action block stands where the `;` is expected.
     let action = "\nassert property (@(posedge clk) a) else $error;";
     rejects(action, ErrorKind::Unsupported(Other), 2);
+}
+
+#[test]
+fn delay_ranges_are_written_with_both_bounds_in_order() {
+    for body in [
+        "a ##[2:1] b",
+        "a ##[1:1:2] b",
+        "a ##[1:] b",
+        "a ##[:] b",
+        "a ##[] b",
+        "a ##[1 b",
+        "a ##[1:2] ] b",
+        "a ##[b:2] c",
+        "a ##[1:2'b01] b",
+    ] {
+        rejects(&source(body), ErrorKind::Syntax, 1);
+    }
+    // `iff` is a word of the grammar now, and names no net.
+    rejects(&source("iff"), ErrorKind::Unsupported(Construct::Other), 1);
+    // The error of a range names the line the range is on.
+    rejects(
+        "assert property (@(posedge clk) a\n##[3:2] b);",
+        ErrorKind::Syntax,
+        2,
+    );
+    rejects(
+        "assert property (@(posedge clk) a\n##[1:$] b);",
+        ErrorKind::Unsupported(Construct::DelayRange),
+        2,
+    );
+}
+
+#[test]
+fn delay_ranges_are_bounded_in_how_they_expand() {
+    let bound = u32::try_from(MAX_EXPANSION).unwrap();
+    // The product of the widths counts, over the antecedent and the
+    // consequent together, and the error is at the range that crosses it.
+    for (body, line) in [
+        (format!("a ##[0:{}] b", bound), 1),
+        (format!("a ##[1:{}] b", bound + 1), 1),
+        ("a ##[0:31] b ##[0:32] c".to_string(), 1),
+        ("a ##[0:9] b ##[0:9] c ##[0:9] d\n##[0:1] e".to_string(), 2),
+        ("a ##[0:100] b |-> c\n##[0:100] d".to_string(), 2),
+        ("a ##[0:4294967295] b".to_string(), 1),
+        (
+            "a ##[4294967294:4294967295] b ##[0:4294967295] c".to_string(),
+            1,
+        ),
+    ] {
+        rejects(&source(&body), ErrorKind::Limit, line);
+    }
+    for body in [
+        format!("a ##[1:{}] b", bound),
+        "a ##[0:31] b ##[0:31] c".to_string(),
+        "a ##[0:9] b ##[0:9] c ##[0:9] d".to_string(),
+        "a ##[0:31] b |-> c ##[0:31] d".to_string(),
+        "a ##[4294967294:4294967295] b".to_string(),
+    ] {
+        let items = parse(&source(&body)).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let trace = scalars(&[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1"), ("e", "1")]);
+        items[0].property.evaluate(&trace).unwrap();
+    }
+}
+
+#[test]
+fn delay_ranges_in_a_sequence() {
+    // tick         0 1 2 3 4
+    // a at s, then b at s+1 or s+2.
+    let ab: &[(&str, &str)] = &[("a", "11111"), ("b", "01100")];
+    // s=0: b1=0, b2=1: one alternative false and a later one true holds.
+    // s=2: b3=0 and b4=0: all false fails at the last one's tick.
+    // s=3: b4=0 and b5 past the end: cut, with none matched: pending.
+    check("a ##[1:2] b", ab, "H H F4 P P");
+    // A leading range.
+    let b: &[(&str, &str)] = &[("b", "0010")];
+    check("##[1:2] b", b, "H H P P");
+    // The range starts at the tick before it: `a ##[0:1] b`.
+    let ab: &[(&str, &str)] = &[("a", "1011"), ("b", "0101")];
+    check("a ##[0:1] b", ab, "H F1 H H");
+    // Two ranges: the death of the last alternative decides the tick.
+    // tick         0 1 2 3 4
+    let abc: &[(&str, &str)] = &[("a", "11111"), ("b", "00100"), ("c", "11100")];
+    // s=0: b1=0; b2=1 then c3=0. The last alternative dies in 3.
+    check("a ##[1:2] b ##1 c", abc, "F3 F3 F4 P P");
+    // A false term before the range ends every alternative at once, but an
+    // alternative past the end still keeps the attempt pending.
+    let abc: &[(&str, &str)] = &[("a", "11011"), ("b", "11111"), ("c", "11111")];
+    check("a ##[1:2] b ##[1:2] c", abc, "H H F2 P P");
+    // `##[m:m]` is `##m`, on every trace.
+    alike("a ##[2:2] b", "a ##2 b");
+    alike("##[0:0] a", "a");
+    alike("a ##[1:1] b ##[0:0] b", "a ##1 b ##0 b");
+}
+
+#[test]
+fn delay_ranges_in_an_antecedent() {
+    // tick         0 1 2 3 4
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11011")];
+    // From 0 the antecedent matches at 1 and at 2: two obligations, and
+    // the second one fails in 2.
+    check("a ##[1:2] b |-> c", abc, "F2 V V V V");
+    // One cycle later for `|=>`, with the obligation of the first match
+    // holding and the one of the second failing.
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11101")];
+    check("a ##[1:2] b |=> c", abc, "F3 V V V V");
+    // No match is vacuous.
+    let abc: &[(&str, &str)] = &[("a", "1000"), ("b", "0000"), ("c", "1111")];
+    check("a ##[1:2] b |-> c", abc, "V V V V");
+    check("a ##[1:2] b |=> c", abc, "V V V V");
+    // A failed early alternative with a later one past the end of the
+    // trace is pending, not vacuous: from 2 and from 3 here.
+    let abc: &[(&str, &str)] = &[("a", "1111"), ("b", "0000"), ("c", "1111")];
+    check("a ##[1:2] b |-> c", abc, "V V P P");
+    check("a ##[1:2] b |=> c", abc, "V V P P");
+    // One match, whose obligation holds.
+    let abc: &[(&str, &str)] = &[("a", "1000"), ("b", "0100"), ("c", "1111")];
+    check("a ##[1:2] b |-> c", abc, "H V V V");
+    // A matched obligation does not decide an attempt with a later
+    // alternative past the end either.
+    let abc: &[(&str, &str)] = &[("a", "10"), ("b", "01"), ("c", "11")];
+    check("a ##[1:2] b |-> c", abc, "P V");
+    // tick         0 1 2 3
+    let abc: &[(&str, &str)] = &[("a", "1000"), ("b", "0110"), ("c", "1101")];
+    // Obligations at 1 (c1=1) and 2 (c2=0): fails in 2.
+    check("a ##[1:2] b |-> c", abc, "F2 V V V");
+    // The earliest failure of the obligations is the failure: c1=0.
+    let abc: &[(&str, &str)] = &[("a", "1000"), ("b", "0110"), ("c", "1011")];
+    check("a ##[1:2] b |-> c", abc, "F1 V V V");
+    // A range in the consequent: c at the match or one tick later.
+    // tick         0 1 2 3 4
+    let abc: &[(&str, &str)] = &[("a", "11111"), ("b", "11100"), ("c", "00100")];
+    // s=0: c0=0 and c1=0: fails at the last one's tick. s=1: c1=0, c2=1:
+    // holds. s=3, s=4: b is false.
+    check("a |-> b ##[0:1] c", abc, "F1 H H F3 F4");
+    // An obligation past the end keeps the attempt pending; a failing one
+    // fails it.
+    let abc: &[(&str, &str)] = &[("a", "100"), ("c", "010")];
+    check("a |=> c ##[1:2] c", abc, "P V V");
+    let abc: &[(&str, &str)] = &[("a", "1000"), ("c", "0100")];
+    check("a |=> c ##[1:2] c", abc, "F3 V V V");
+}
+
+#[test]
+fn disable_iff_disables_an_attempt_that_is_still_pending() {
+    // a |=> b ##1 c: the attempt from 0 reads b in 1 and c in 2.
+    let case = |b: &str, c: &str, r: &str| {
+        let trace = scalars(&[("a", "10000"), ("b", b), ("c", c), ("r", r)]);
+        judge("disable iff (r) a |=> b ##1 c", &trace)
+    };
+    // Nothing is disabled while the condition is false.
+    assert_eq!(case("01111", "11111", "00000"), "H V V V V");
+    // The condition true at the start tick, while the attempt is pending,
+    // and at the tick it would have completed: disabled, and vacuous.
+    assert_eq!(case("01111", "11111", "10000"), "V V V V V");
+    assert_eq!(case("01111", "11111", "01000"), "V V V V V");
+    assert_eq!(case("01111", "11111", "00100"), "V V V V V");
+    // True only after the attempt is decided: it holds as before.
+    assert_eq!(case("01111", "11111", "00010"), "H V V V V");
+    // c false in 2: the attempt fails there.
+    assert_eq!(case("01111", "11011", "00000"), "F2 V V V V");
+    // The condition true at that very tick, or while pending, rescues it.
+    assert_eq!(case("01111", "11011", "00100"), "V V V V V");
+    assert_eq!(case("01111", "11011", "01000"), "V V V V V");
+    assert_eq!(case("01111", "11011", "10000"), "V V V V V");
+    // True only after the failure: the attempt stays failed.
+    assert_eq!(case("01111", "11011", "00010"), "F2 V V V V");
+    assert_eq!(case("01111", "11011", "00001"), "F2 V V V V");
+    // A pending attempt, cut by the end of the trace, is disabled too.
+    let trace = scalars(&[("a", "10"), ("b", "01"), ("c", "00"), ("r", "01")]);
+    assert_eq!(judge("disable iff (r) a |=> b ##1 c", &trace), "V V");
+    let trace = scalars(&[("a", "10"), ("b", "01"), ("c", "00"), ("r", "00")]);
+    assert_eq!(judge("disable iff (r) a |=> b ##1 c", &trace), "P V");
+    // A sequence property is disabled the same way: b ##1 c.
+    let trace = scalars(&[("b", "0110"), ("c", "0010"), ("r", "0100")]);
+    // s=0: b0=0 fails in 0. s=1: would hold in 2, but r1=1. s=2: c3=0
+    // fails in 3. s=3: b3=0 fails in 3.
+    assert_eq!(judge("disable iff (r) b ##1 c", &trace), "F0 V F3 F3");
+    // An antecedent that cannot match is vacuous, disabled or not, and a
+    // condition true at the start disables only that attempt.
+    let trace = scalars(&[("a", "0111"), ("b", "0000"), ("r", "1000")]);
+    assert_eq!(judge("disable iff (r) a |-> b", &trace), "V F1 F2 F3");
+    // `assert` and `assume` are disabled alike.
+    let trace = scalars(&[("a", "1111"), ("b", "0000"), ("r", "0110")]);
+    let assert = item("disable iff (r) a |-> b");
+    let assume = parse("assume property (@(posedge clk) disable iff (r) a |-> b);")
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        show(&assert.property.evaluate(&trace).unwrap()),
+        "F0 V V F3"
+    );
+    assert_eq!(
+        show(&assume.property.evaluate(&trace).unwrap()),
+        show(&assert.property.evaluate(&trace).unwrap())
+    );
+}
+
+#[test]
+fn extending_a_trace_cannot_revive_an_aborted_antecedent() {
+    let body = "disable iff (r) ##[0:2] a |-> b";
+    check(body, &[("a", "1"), ("b", "1"), ("r", "0")], "P");
+    check(body, &[("a", "10"), ("b", "10"), ("r", "01")], "V V");
+    check(body, &[("a", "100"), ("b", "100"), ("r", "010")], "V V P");
+    // The last alternative is ruled out at tick 2. A disable at 3 is too late.
+    check(
+        body,
+        &[("a", "1000"), ("b", "1000"), ("r", "0001")],
+        "H V V V",
+    );
+}
+
+#[test]
+fn the_disable_condition_is_read_like_any_other_expression() {
+    // An x is not true: at tick 0, $past(r) disables nothing.
+    let trace = scalars(&[("a", "11"), ("b", "00"), ("r", "10")]);
+    assert_eq!(judge("disable iff ($past(r)) a |-> b", &trace), "F0 V");
+    assert_eq!(
+        judge("disable iff ($past(r) == 1'b1) a |-> b", &trace),
+        "F0 V"
+    );
+    assert_eq!(
+        judge("disable iff ($past(r) == 1'b0) a |-> b", &trace),
+        "F0 F1"
+    );
+    // Any Boolean expression, and a multi-bit one is true when a bit is.
+    let trace = scalars(&[("a", "1111"), ("b", "0000"), ("r", "0111")]);
+    assert_eq!(judge("disable iff (!r) a |-> b", &trace), "V F1 F2 F3");
+    assert_eq!(
+        judge("disable iff ((r) || 1'b0) a |-> b", &trace),
+        "F0 V V V"
+    );
+    let trace = buses();
+    let first = |body: &str| item(body).property.evaluate(&trace).unwrap()[0];
+    // v is 0000 at tick 0 and 0001 at tick 1: a vector disables from 1 on.
+    assert_eq!(first("disable iff (v) 1'b0"), Verdict::Fails { tick: 0 });
+    assert_eq!(first("disable iff (v[0]) 1'b0"), Verdict::Fails { tick: 0 });
+    // A name the trace lacks is an error at its line, whatever the trace.
+    let error = item("disable iff (nothing)\na |-> b")
+        .property
+        .evaluate(&Trace::new(0))
+        .unwrap_err();
+    assert_eq!((error.kind, error.line), (ErrorKind::UnknownNet, 1));
+    // The condition is bound before the trace length matters, like the body.
+    let error = item("disable iff (v == 3'b0)\na |-> b")
+        .property
+        .evaluate(&trace)
+        .unwrap_err();
+    assert_eq!((error.kind, error.line), (ErrorKind::WidthMismatch, 1));
+}
+
+/// Two bodies give the same verdicts on every trace of up to six ticks
+/// over two nets.
+fn alike(first: &str, second: &str) {
+    let (first, second) = (item(first), item(second));
+    for length in 0..=6 {
+        for pattern in 0..1u32 << (2 * length) {
+            let mut trace = Trace::new(length);
+            for (net, name) in ["a", "b"].into_iter().enumerate() {
+                let values: Vec<bool> = (0..length)
+                    .map(|tick| pattern >> (net * length + tick) & 1 == 1)
+                    .collect();
+                trace.add_bit(name, &values).unwrap();
+            }
+            assert_eq!(
+                first.property.evaluate(&trace),
+                second.property.evaluate(&trace),
+                "{first} and {second}, length {length}, pattern {pattern}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -517,6 +792,9 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "v[3] == w[7:4] && v[0:0] != 8'd200",
         "v == 70'h3f_0000_0000_0000_0001 || v == 3'o5 || v == 5'b0",
         "$past(a) && $past(a ^ b, 7) && $rose(!a) && $fell($past(b, 1))",
+        "disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c",
+        "disable iff ($past(r, 2) || !q[1] && v[3:2] == 2'b01) a ##[1:1] b",
+        "disable iff ((r)) a ##[4294967294:4294967295] b",
     ];
     for body in bodies {
         for text in [
@@ -528,7 +806,26 @@ fn printing_and_reading_again_gives_the_same_tree() {
             assert_eq!(parse(&printed).unwrap(), first, "{printed}");
         }
     }
-    // The comparison is not blind to grouping or to the operator.
+    // A range of one delay prints as that delay, and the first term keeps a
+    // range that starts at 0.
+    assert_eq!(
+        item("disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c").to_string(),
+        "assert property (@(posedge clk) disable iff (r) ##[1:3] a ##[0:2] b |=> ##2 c);"
+    );
+    assert_eq!(
+        item("##[0:0] a ##[0:0] b").to_string(),
+        "assert property (@(posedge clk) a ##0 b);"
+    );
+    assert_eq!(
+        item("##[0:1] a").to_string(),
+        "assert property (@(posedge clk) ##[0:1] a);"
+    );
+    // The comparison is not blind to grouping, to the operator, to a bound
+    // of a range, or to the disable condition.
     assert_ne!(item("a & (b & c)"), item("(a & b) & c"));
     assert_ne!(item("a |-> b"), item("a |=> b"));
+    assert_ne!(item("a ##[1:2] b"), item("a ##[1:3] b"));
+    assert_ne!(item("a ##[1:2] b"), item("a ##[2:2] b"));
+    assert_ne!(item("disable iff (r) a"), item("a"));
+    assert_ne!(item("disable iff (r) a"), item("disable iff (!r) a"));
 }
