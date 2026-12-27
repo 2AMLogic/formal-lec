@@ -10,8 +10,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #116**: feat: offer k-induction from the command line
+- **PR #112**: refactor: share diagnostic ordering and truncation across checker reports
+- **PR #111**: test: share the Yosys stand-in log formatters between the two equivalence suites
+- **PR #108**: feat: accept disable iff and constant delay ranges in the SVA checker
+- **PR #107**: feat: add the formal-lec command-line program
+- **Issue #115** (closed): Offer k-induction from the command line for sequential equivalence
+- **Issue #110** (closed): Share diagnostic ordering and truncation across checker reports
+- **Issue #109** (closed): Share Yosys stand-in log formatters across the two equivalence suites
+- **Issue #105** (closed): Accept `disable iff` and constant delay ranges in the SVA checker
+- **Issue #106** (closed): Add a command-line program that compares two netlists and prints a JSON verdict
+
 ### 2026-12-26
 
+- **PR #104**: test: share the bounded Yosys runner with safety and SVA
+- **PR #102**: test: share one Yosys runner between the sequence and induction suites
+- **Issue #103** (closed): Reuse the Yosys runner in the safety and SVA oracle suites
+- **Issue #101** (closed): Share the Yosys subprocess runner for sequence and induction tests
 - **PR #99**: fix: create live Yosys scratch directories exclusively
 - **PR #97**: feat: compile SVA properties onto the bounded check of one netlist
 - **PR #96**: Write a sequential counterexample as a VCD trace of both netlists
