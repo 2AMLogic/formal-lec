@@ -24,8 +24,11 @@ The workspace is at version `0.0.0` ([`Cargo.toml`](Cargo.toml)) with three
 crates, the `formal-lec` library, `formal-lec-harness` and `formal-lec-wasm`.
 Plan steps 1 to 5 have landed. The library has a combinational equivalence
 checker, `formal_lec::lec`, a sequential one, `formal_lec::seq`, and a bounded
-checker of concurrent assertions, `formal_lec::sva`; there is no command-line
-binary.
+checker of concurrent assertions, `formal_lec::sva`. The `formal-lec` program
+([`formal-lec/README.md`](formal-lec/README.md)) runs the combinational
+checker as `comb`, the bounded sequential check as `seq --depth` and the proof
+by induction as `seq --induction`, and prints the report of the library as
+one JSON object with the files it was asked to write.
 
 Plan step 1, licence gate and differential harness: landed.
 
@@ -98,7 +101,11 @@ Plan step 4, sequential LEC: landed (#61, #62).
 - [`formal-lec/src/seq/induction.rs`](formal-lec/src/seq/induction.rs): the
   unbounded proof by `k`-induction, `formal_lec::seq::induction`. It returns
   `Equivalent { k, equalities }` with a certificate, `NonEquivalent` with the
-  witness of the bounded check, or `Unknown { k }` at the limit.
+  witness of the bounded check, or `Unknown { k, base_cycles, unproved }` at
+  the limit: the cycles from reset the base case covered, and the registers
+  no equality at `k` was proved for. `formal-lec seq --induction <k>` runs it
+  from the command line, and writes its certificate with `--drat` and
+  `--dimacs`, one file per refutation.
 - The scope of the slice is the section below. Latches, clock gating,
   retiming and more than one clock are outside it.
 

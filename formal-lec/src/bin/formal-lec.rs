@@ -13,27 +13,33 @@
 //! `comb` is the combinational checker, `formal_lec::lec::certify`: an
 //! `equivalent` verdict comes with a DRAT refutation that
 //! `formal_lec::rup` checked before it was printed, and `--drat` and
-//! `--dimacs` write it. `seq` is the bounded sequential checker,
-//! `formal_lec::seq::check`: a pass is `bounded_equivalent` with its depth,
-//! never a proof, and `--vcd` writes the trace of a difference. The JSON
-//! is the report of the library, at the top level, with what was compared
-//! and the requested files after it. Every list the library bounds says in
-//! the JSON when it was cut.
+//! `--dimacs` write it. `seq` is the sequential checker. With `--depth`, it
+//! is the bounded check, `formal_lec::seq::check`: a pass is
+//! `bounded_equivalent` with its depth, never a proof. With `--induction`,
+//! it is the proof by `k`-induction, `formal_lec::seq::induction::check`: a
+//! pass is `equivalent` for all time, with the checked DRAT refutations of
+//! its certificate that `--drat` and `--dimacs` write, one file per
+//! formula. `--vcd` writes the trace of a difference. The JSON is the
+//! report of the library, at the top level, with what was compared and the
+//! requested files after it. Every list the library bounds says in the
+//! JSON when it was cut.
 //!
 //! The exit code is 0 when no difference was found, 1 for `non_equivalent`,
 //! 2 for `unknown` and 3 for a usage error, a file that could not be read,
 //! or an output file that could not be written. The README of the crate
 //! documents both commands, the JSON and the exit codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{self, Basis, Netlist};
+use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
 use serde::Serialize;
 
@@ -283,9 +289,11 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
             compared,
             certificate: proof.as_ref().map(|proof| Certificate {
                 basis: proof.basis(),
-                variables: proof.cnf().num_vars(),
-                clauses: proof.cnf().clauses().len(),
-                steps: proof.proof().steps().len(),
+                count: Count {
+                    variables: proof.cnf().num_vars(),
+                    clauses: proof.cnf().clauses().len(),
+                    steps: proof.proof().steps().len(),
+                },
             }),
             files: Files {
                 drat: drat.map(|(file, _)| file),
@@ -298,7 +306,8 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
     ))
 }
 
-/// The bounded sequential comparison, `formal_lec::seq::check`.
+/// The sequential comparison: the bounded check without `--induction`, and
+/// the proof by induction with it.
 fn sequence(arguments: &[String]) -> Result<Run, Error> {
     const TAKEN: &[&str] = &[
         "--gold",
@@ -307,15 +316,50 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         "--gate-lib",
         "--top",
         "--depth",
+        "--induction",
         "--reset",
         "--reset-polarity",
         "--reset-cycles",
         "--max-cycles",
         "--max-diagnostics",
         "--vcd",
+        "--drat",
+        "--dimacs",
     ];
     let options = Options::parse(arguments, "seq", TAKEN)?;
+    // The options settle the check before any file is read.
+    let mode = mode(&options)?;
     let compared = Compared::read(&options, "seq")?;
+    match mode {
+        None => bounded(&options, compared),
+        Some(max_k) => induction(&options, compared, max_k),
+    }
+}
+
+/// Which sequential check the options of `seq` ask for: `None` for the
+/// bounded check, and the largest `k` for the proof by induction. The
+/// proof takes no `--depth`, and a certificate belongs to a proof.
+fn mode(options: &Options<'_>) -> Result<Option<usize>, Error> {
+    let Some(limit) = options.get("--induction") else {
+        for flag in ["--drat", "--dimacs"] {
+            if options.get(flag).is_some() {
+                return Err(Error::usage(format!(
+                    "`{flag}` writes the certificate of a proof, and needs `--induction <k>`"
+                )));
+            }
+        }
+        return Ok(None);
+    };
+    if options.get("--depth").is_some() {
+        return Err(Error::usage(
+            "`--depth <n>` bounds a check and `--induction <k>` proves the pair: give one or the other",
+        ));
+    }
+    Ok(Some(Options::whole("--induction", limit)?))
+}
+
+/// The bounded sequential comparison, `formal_lec::seq::check`.
+fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Error> {
     let defaults = Limits::default();
     let settings = seq::Options {
         depth: options.number("--depth", "n", "seq")?,
@@ -323,7 +367,7 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
             cycles: options.count("--max-cycles", defaults.cycles)?,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
-        reset: reset(&options)?,
+        reset: reset(options)?,
     };
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
@@ -380,6 +424,132 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         verdict,
         failed,
     ))
+}
+
+/// The proof by `k`-induction, `formal_lec::seq::induction::check`, with
+/// `k` up to the value of `--induction`.
+fn induction<'a>(
+    options: &Options<'a>,
+    compared: Compared<'a>,
+    max_k: usize,
+) -> Result<Run, Error> {
+    let defaults = induction::Limits::default();
+    let settings = induction::Options {
+        reset: reset(options)?,
+        max_k,
+        limits: induction::Limits {
+            cycles: options.count("--max-cycles", defaults.cycles)?,
+            equalities: defaults.equalities,
+            unproved: defaults.unproved,
+            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+        },
+        ..induction::Options::default()
+    };
+    let sides = Sides::read(&compared)?;
+    let (gold, gate) = sides.netlists(compared.top);
+    let report = induction::check(&gold, &gate, &settings);
+    let proof = match &report {
+        induction::Report::Equivalent { certificate, .. } => Some(certificate),
+        _ => None,
+    };
+    // Both families are named before either is written: a file that two
+    // parts name would hold only the second.
+    let clash = proof.and_then(|proof| {
+        clash(
+            proof,
+            [options.get("--drat"), options.get("--dimacs")]
+                .into_iter()
+                .flatten(),
+        )
+    });
+    let save_family = |flag, text| {
+        options.get(flag).map(|path| match &clash {
+            Some(why) => (File::missing(path, why.as_str()), true),
+            None => save_certificate(
+                proof,
+                path,
+                text,
+                settings.limits.equalities,
+                NO_CERTIFICATE,
+            ),
+        })
+    };
+    let drat = save_family("--drat", Text::Drat);
+    let dimacs = save_family("--dimacs", Text::Dimacs);
+    let vcd = options.get("--vcd").map(|path| {
+        let witness = match &report {
+            induction::Report::NonEquivalent(witness) => Some(witness),
+            _ => None,
+        };
+        let Some(witness) = witness else {
+            return (File::missing(path, NO_TRACE), false);
+        };
+        match witness_trace(&gold, &gate, &settings, witness) {
+            Ok(text) => save(path, Some(text), NO_TRACE),
+            Err(error) => (
+                File::missing(path, format!("the witness has no trace: {error}")),
+                true,
+            ),
+        }
+    });
+    let verdict = match &report {
+        induction::Report::Equivalent { .. } => NO_DIFFERENCE,
+        induction::Report::NonEquivalent(_) => DIFFERENT,
+        induction::Report::Unknown { .. } => UNKNOWN,
+    };
+    let failed = failed(&[&drat, &dimacs, &vcd]);
+    Ok(Run::new(
+        &Induction {
+            report: &report,
+            compared,
+            certificate: proof
+                .map(|proof| InductionCertificate::new(proof, settings.limits.equalities)),
+            files: Files {
+                drat: drat.map(|(file, _)| file),
+                dimacs: dimacs.map(|(file, _)| file),
+                vcd: vcd.map(|(file, _)| file),
+            },
+        },
+        verdict,
+        failed,
+    ))
+}
+
+/// The VCD trace of the witness of a difference that the induction run
+/// found. A witness cut at the cycles limit does not reach its cycle, so
+/// the check runs again with enough cycles to reach it: the search is the
+/// same at any limit. The trace is that of the bounded check on the same
+/// reset, up to the cycle that differs.
+fn witness_trace(
+    gold: &Netlist<'_>,
+    gate: &Netlist<'_>,
+    settings: &induction::Options<'_>,
+    witness: &induction::Witness,
+) -> Result<String, trace::Error> {
+    let full = induction::Options {
+        limits: induction::Limits {
+            cycles: witness.cycle.saturating_add(1),
+            ..settings.limits
+        },
+        ..*settings
+    };
+    let report = if witness.truncated {
+        let induction::Report::NonEquivalent(full) = induction::check(gold, gate, &full) else {
+            unreachable!("the same search finds the same difference")
+        };
+        full.report()
+    } else {
+        witness.report()
+    };
+    let bounded = seq::Options {
+        depth: witness.cycle,
+        limits: Limits {
+            cycles: full.limits.cycles,
+            diagnostics: settings.limits.diagnostics,
+        },
+        reset: settings.reset,
+    };
+    trace::vcd(gold, gate, &bounded, &report)
 }
 
 /// The reset of `seq`: `--reset` with the level and the cycles of its two
@@ -494,23 +664,87 @@ impl Sides {
     }
 }
 
-/// The proof behind an `equivalent` verdict: what it rests on, and the
-/// sizes of its formula and of its refutation.
+/// The sizes of a formula and of its refutation.
 #[derive(Serialize)]
-struct Certificate {
-    basis: Basis,
+struct Count {
     variables: usize,
     clauses: usize,
     steps: usize,
 }
 
-/// A requested output file: whether it was written, and why not.
+impl Count {
+    fn of(refutation: &Refutation) -> Self {
+        Self {
+            variables: refutation.cnf().num_vars(),
+            clauses: refutation.cnf().clauses().len(),
+            steps: refutation.proof().steps().len(),
+        }
+    }
+}
+
+/// The proof behind an `equivalent` verdict of `comb`: what it rests on,
+/// and the sizes of its formula and of its refutation.
+#[derive(Serialize)]
+struct Certificate {
+    basis: Basis,
+    #[serde(flatten)]
+    count: Count,
+}
+
+/// The proof behind an `equivalent` verdict of `seq --induction`: the
+/// cycles of its base case and, for the outputs and each reported
+/// equality, the sizes of its two formulas and of their refutations.
+#[derive(Serialize)]
+struct InductionCertificate<'a> {
+    base_cycles: usize,
+    base: Count,
+    step: Count,
+    equalities: Vec<Proved<'a>>,
+}
+
+impl<'a> InductionCertificate<'a> {
+    /// The sizes of `proof`, for the outputs and its first `listed`
+    /// equalities.
+    fn new(proof: &'a induction::Certificate, listed: usize) -> Self {
+        Self {
+            base_cycles: proof.base_cycles(),
+            base: Count::of(proof.base()),
+            step: Count::of(proof.step()),
+            equalities: proof.equalities()[..listed.min(proof.equalities().len())]
+                .iter()
+                .map(|proved| Proved {
+                    equality: &proved.equality,
+                    base: Count::of(&proved.base),
+                    step: Count::of(&proved.step),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Proved<'a> {
+    equality: &'a Equality,
+    base: Count,
+    step: Count,
+}
+
+/// A requested output file: whether it was written, and why not. A file
+/// that stands for several, the certificate of `seq --induction`, lists
+/// them under `parts`, which is cut at a limit when `truncated` is set;
+/// `total` counts every one of them, listed or not.
 #[derive(Serialize)]
 struct File<'a> {
     path: &'a str,
     written: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Part>,
+    #[serde(skip_serializing_if = "is_false")]
+    truncated: bool,
 }
 
 impl<'a> File<'a> {
@@ -519,6 +753,9 @@ impl<'a> File<'a> {
             path,
             written: true,
             reason: None,
+            total: None,
+            parts: Vec::new(),
+            truncated: false,
         }
     }
 
@@ -527,8 +764,39 @@ impl<'a> File<'a> {
             path,
             written: false,
             reason: Some(reason.into()),
+            total: None,
+            parts: Vec::new(),
+            truncated: false,
         }
     }
+
+    /// The entry of a family of `total` files written from `path`, of which
+    /// `files` are listed: written when every one was, and otherwise with the `failure` of the first that
+    /// was not.
+    fn family(path: &'a str, files: Vec<Part>, failure: Option<String>, total: usize) -> Self {
+        let truncated = total > files.len();
+        Self {
+            path,
+            written: failure.is_none(),
+            reason: failure,
+            total: Some(total),
+            parts: files,
+            truncated,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One file of a family: the part of the proof it holds, and whether it
+/// was written.
+#[derive(Serialize)]
+struct Part {
+    part: String,
+    path: String,
+    written: bool,
 }
 
 /// The requested output files, each when it was asked for.
@@ -560,12 +828,24 @@ struct Comb<'a> {
     files: Files<'a>,
 }
 
-/// The JSON of `seq`.
+/// The JSON of `seq` without `--induction`.
 #[derive(Serialize)]
 struct Seq<'a> {
     #[serde(flatten)]
     report: &'a SequentialReport,
     compared: Compared<'a>,
+    #[serde(skip_serializing_if = "Files::is_empty")]
+    files: Files<'a>,
+}
+
+/// The JSON of `seq --induction`.
+#[derive(Serialize)]
+struct Induction<'a> {
+    #[serde(flatten)]
+    report: &'a induction::Report,
+    compared: Compared<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate: Option<InductionCertificate<'a>>,
     #[serde(skip_serializing_if = "Files::is_empty")]
     files: Files<'a>,
 }
@@ -587,6 +867,133 @@ fn save<'a>(path: &'a str, text: Option<String>, why: &str) -> (File<'a>, bool) 
     }
 }
 
+/// Which of the two texts of a refutation a family of files holds.
+#[derive(Clone, Copy)]
+enum Text {
+    Dimacs,
+    Drat,
+}
+
+/// Why the families of `proof` named after `paths` cannot all be written:
+/// two of their files are the same one.
+fn clash<'a>(
+    proof: &induction::Certificate,
+    paths: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let parts = refutations(proof);
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        for (part, _) in &parts {
+            let target = named(path, part);
+            if !seen.insert(identity(Path::new(&target))) {
+                return Some(format!(
+                    "`{target}` would be written twice: give `--drat` and `--dimacs` names \
+                     whose files differ"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The file that a write to `path` reaches: its symbolic links followed and
+/// its directory resolved, whether or not it exists yet.
+fn identity(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // Bounded, so that a cycle of links ends.
+    for _ in 0..40 {
+        let Ok(link) = fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(link);
+    }
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (fs::canonicalize(directory), path.file_name()) {
+        (Ok(directory), Some(name)) => directory.join(name),
+        _ => path,
+    }
+}
+
+/// The outcome for a family of files that holds the certificate of `proof`
+/// in `text`: one file per refutation, named for its part after `path`.
+/// The JSON names the files of the outputs and of the first `equalities`
+/// equalities, the bound of the report, and says when it leaves some out.
+/// Without a proof nothing is written, for `why`. The second element says
+/// whether a file could not be written, which is an error of the run.
+fn save_certificate<'a>(
+    proof: Option<&induction::Certificate>,
+    path: &'a str,
+    text: Text,
+    equalities: usize,
+    why: &str,
+) -> (File<'a>, bool) {
+    let Some(proof) = proof else {
+        return (File::missing(path, why), false);
+    };
+    let refutations = refutations(proof);
+    let listed = 2 + 2 * equalities.min(proof.equalities().len());
+    let mut files = Vec::new();
+    let mut failure = None;
+    for (index, (part, refutation)) in refutations.iter().enumerate() {
+        let target = named(path, part);
+        let content = match text {
+            Text::Dimacs => refutation.dimacs(),
+            Text::Drat => refutation.drat(),
+        };
+        let written = match fs::write(&target, content) {
+            Ok(()) => true,
+            Err(error) => {
+                failure.get_or_insert(format!("cannot write `{target}`: {error}"));
+                false
+            }
+        };
+        if index < listed {
+            files.push(Part {
+                part: part.clone(),
+                path: target,
+                written,
+            });
+        }
+    }
+    let failed = failure.is_some();
+    (
+        File::family(path, files, failure, refutations.len()),
+        failed,
+    )
+}
+
+/// The refutations of `proof`, each with the part of the proof it
+/// certifies: the base and the step of the outputs, then those of every
+/// equality, in the order of the certificate.
+fn refutations(proof: &induction::Certificate) -> Vec<(String, &Refutation)> {
+    let mut parts = vec![
+        ("base".to_owned(), proof.base()),
+        ("step".to_owned(), proof.step()),
+    ];
+    for (index, proved) in proof.equalities().iter().enumerate() {
+        parts.push((format!("equality-{index}.base"), &proved.base));
+        parts.push((format!("equality-{index}.step"), &proved.step));
+    }
+    parts
+}
+
+/// `path` with `part` before its extension: `proof.drat` and `base` give
+/// `proof.base.drat`.
+fn named(path: &str, part: &str) -> String {
+    let path = Path::new(path);
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return format!("{}.{part}", path.display());
+    };
+    let name = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}.{part}.{extension}"),
+        _ => format!("{name}.{part}"),
+    };
+    path.with_file_name(name).display().to_string()
+}
+
 /// The usage, with the defaults of the library.
 fn usage() -> String {
     let combinational = lec::Limits::default();
@@ -600,16 +1007,18 @@ Usage:
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
                   [--drat <file>] [--dimacs <file>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
-                  --depth <n> [--reset <port> [--reset-polarity <level>]
-                  [--reset-cycles <n>]] [--top <module>] [--max-cycles <n>]
-                  [--max-diagnostics <n>] [--vcd <file>]
+                  (--depth <n> | --induction <k>)
+                  [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
+                  [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
+                  [--vcd <file>] [--drat <file>] [--dimacs <file>]
   formal-lec --help
 
 Commands:
   comb  The combinational checker: every output, and the next state of every
         register, under all inputs and register values.
-  seq   The bounded sequential checker: the outputs of every trace from reset,
-        up to and including cycle <n>. A pass is no proof.
+  seq   The sequential checker: the outputs of every trace from reset. With
+        --depth, up to and including cycle <n>: a pass is no proof. With
+        --induction, for all time: a pass is a proof with a certificate.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -621,7 +1030,12 @@ Options:
   --top <module>            The module to compare on both sides. Without it, the
                             one module that no other module of its design
                             instantiates.
-  --depth <n>               (seq) The last cycle whose outputs are compared.
+  --depth <n>               (seq) The last cycle whose outputs are compared, in
+                            the bounded check. Not with --induction.
+  --induction <k>           (seq) Prove the pair by k-induction instead of the
+                            bounded check, trying k = 1 up to <k>. An `equivalent`
+                            verdict holds for all time; an `unknown` one says how
+                            far the base case holds. Not with --depth.
   --reset <port>            (seq) The one-bit input that resets both netlists.
   --reset-polarity <level>  (seq) The level that asserts the reset: active-high,
                             the default, or active-low.
@@ -632,7 +1046,11 @@ Options:
                             lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
+                            (seq --induction) One DRAT file per refutation of the
+                            certificate, each named <stem>.<part>.<ext> after it.
   --dimacs <file>           (comb) The formula it refutes, the miter, in DIMACS.
+                            (seq --induction) The formulas the refutations refute,
+                            named like the DRAT files.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD
                             trace of both netlists.
 
