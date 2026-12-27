@@ -39,12 +39,12 @@
 //!
 //! # The replay is checked
 //!
-//! Before the file is returned, the nets of every cycle are read into a
-//! trace for the evaluator, and the items are judged on it: the attempt the
-//! result names fails at the reported cycle, no attempt of that assertion
-//! fails before it, and no assumption fails through that cycle. Otherwise no
-//! file is given, but [`Error::Replay`]. The evaluator reads two-valued
-//! nets: an `x` of the file is 0 to it.
+//! The selected assertion and all assumptions are bound to the netlist and
+//! sampling clock using the same rules as [`super::check`]. The evaluator
+//! checks their sampled nets. The selected attempt must fail at the reported
+//! cycle, with no earlier failure of the assertion and no assumption failure
+//! through that cycle. A discrepancy gives [`Error::Replay`]. Only bits read
+//! by these properties must be known. Other bits may appear as `x` in the file.
 //!
 //! # Errors
 //!
@@ -147,7 +147,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{sampling_clock, Assertion, Options};
+use super::{bind, sampling_clock, Assertion, Options};
 use crate::aig::{Aig, Lit};
 use crate::lec::{self, Diagnostic, Netlist, Side};
 use crate::seq::safety::{Frame, Unrolling};
@@ -191,8 +191,7 @@ pub enum Error {
         /// The cycle the result names.
         cycle: usize,
     },
-    /// The result names `property`, and the items hold no item of that
-    /// index.
+    /// The result names `property`, and that index identifies no assertion.
     Item {
         /// The index in the items.
         property: usize,
@@ -224,9 +223,9 @@ pub enum Error {
         /// The reset input port.
         name: String,
     },
-    /// The netlist cannot be unrolled under the options, as [`super::check`]
-    /// would report. The diagnostics are sorted, without repeats and cut at
-    /// the diagnostics limit of the options.
+    /// The netlist cannot be unrolled, or the selected assertion or an
+    /// assumption cannot be bound, as [`super::check`] would report.
+    /// Diagnostics are sorted, deduplicated and subject to the diagnostic limit.
     Unknown {
         /// The number of diagnostics found.
         total: usize,
@@ -253,6 +252,13 @@ impl From<crate::vcd::Error> for Error {
 /// How a replay contradicts its result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Replay {
+    /// A bit read by a bound property is unknown in the VCD sample.
+    UnknownSample {
+        /// Name of the sampled net.
+        net: String,
+        /// Cycle of the unknown value.
+        cycle: usize,
+    },
     /// The attempt that starts at `start` does not fail at `cycle`.
     Attempt {
         /// The start of the attempt the result names.
@@ -317,7 +323,7 @@ impl fmt::Display for Error {
             Self::Item { property } => {
                 write!(
                     f,
-                    "the result names property {property}, and the items hold no such one"
+                    "the result names property {property}, which does not identify an assertion"
                 )
             }
             Self::Missing { cycle: None, name } => {
@@ -349,7 +355,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "the netlist cannot be unrolled under the options, which leaves {total} \
+                    "the netlist or properties could not be bound, with {total} \
                      diagnostics"
                 )?;
                 if let Some(first) = diagnostics.first() {
@@ -374,6 +380,9 @@ impl fmt::Display for Error {
 impl fmt::Display for Replay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnknownSample { net, cycle } => {
+                write!(f, "a sampled bit of `{net}` is unknown in cycle {cycle}")
+            }
             Self::Attempt { start, cycle } => write!(
                 f,
                 "the attempt that starts at cycle {start} does not fail in cycle {cycle}"
@@ -443,16 +452,40 @@ pub fn vcd(
         });
     }
 
+    let item = items
+        .get(*property)
+        .filter(|item| item.directive == Directive::Assert)
+        .ok_or(Error::Item {
+            property: *property,
+        })?;
     let mut diagnostics = Vec::new();
+    let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
+        return Err(unknown(diagnostics, options.limits.diagnostics));
+    };
+    // On a combinational netlist the first item supplies the clock for the batch,
+    // even if a different assertion is being replayed.
+    let first_clock = sampling_clock(&items[0]);
     let Some(mut unrolling) = Unrolling::build(
         netlist,
         options.reset,
         &[],
-        items.first().map(sampling_clock),
+        Some(first_clock),
         &mut diagnostics,
     ) else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
+    let clock = unrolling.clock().unwrap_or(first_clock);
+    let mut watched = vec![None; module.bit_count() as usize];
+    for (index, candidate) in items.iter().enumerate() {
+        if index == *property || candidate.directive == Directive::Assume {
+            if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock) {
+                diagnostics.extend(found);
+            }
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err(unknown(diagnostics, options.limits.diagnostics));
+    }
     let free = unrolling.initial().to_vec();
     if *initial_truncated {
         let registers = free.iter().filter(|lit| lit.is_some()).count();
@@ -464,10 +497,6 @@ pub fn vcd(
     }
     let witness = Witness::read(&unrolling, options.reset, initial, cycles)?;
 
-    let module = match lec::top_module(netlist, Side::Gold, &mut diagnostics) {
-        Some(module) if diagnostics.is_empty() => module,
-        _ => return Err(unknown(diagnostics, options.limits.diagnostics)),
-    };
     let nets = Nets::new(
         netlist,
         Side::Gold,
@@ -533,14 +562,31 @@ pub fn vcd(
 
     let mut trace = Trace::new(needed);
     for (net, lits) in module.nets().iter().zip(&nets.lits) {
-        let column: Vec<Vec<bool>> = sampled
-            .iter()
-            .map(|sample| {
-                lits.iter()
-                    .map(|&lit| value(lit, sample) == Value::One)
-                    .collect()
-            })
-            .collect();
+        if !net
+            .bits()
+            .any(|bit| watched[bit.index() as usize].is_some())
+        {
+            continue;
+        }
+        let mut column = Vec::with_capacity(needed);
+        for (cycle, sample) in sampled.iter().enumerate() {
+            let mut word = Vec::with_capacity(lits.len());
+            for (bit, &lit) in net.bits().zip(lits) {
+                word.push(match value(lit, sample) {
+                    Value::One => true,
+                    Value::Zero => false,
+                    // Preserve the declared range of a partially read bus.
+                    Value::Unknown if watched[bit.index() as usize].is_none() => false,
+                    Value::Unknown => {
+                        return Err(Error::Replay(Replay::UnknownSample {
+                            net: net.name().to_owned(),
+                            cycle,
+                        }))
+                    }
+                });
+            }
+            column.push(word);
+        }
         // The reader refuses a net declared twice, so the trace takes each.
         match net.range() {
             Some(range) => trace
@@ -554,7 +600,7 @@ pub fn vcd(
             }
         }
     }
-    check(items, *property, start, cycle, &trace)?;
+    check(items, item, start, cycle, &trace)?;
     Ok(dump.finish())
 }
 
@@ -608,18 +654,15 @@ fn write(
 }
 
 /// Whether the replayed trace is one the result describes: the attempt that
-/// starts at `start` of the assertion at `property` fails at `cycle` and no
+/// starts at `start` of the selected assertion fails at `cycle` and no
 /// attempt of it earlier, and no assumption fails through `cycle`.
 fn check(
     items: &[Item],
-    property: usize,
+    item: &Item,
     start: usize,
     cycle: usize,
     trace: &Trace,
 ) -> Result<(), Error> {
-    let Some(item) = items.get(property) else {
-        return Err(Error::Item { property });
-    };
     let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
     if !matches!(
         verdicts.get(start),

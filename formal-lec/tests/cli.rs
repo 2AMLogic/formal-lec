@@ -110,7 +110,11 @@ fn checked_report_of(json: &Value) -> Value {
         "files",
         "depth",
         "assumptions",
+        "assumptions_total",
+        "assumptions_truncated",
         "never_triggered",
+        "never_triggered_total",
+        "never_triggered_truncated",
         "trace",
     ] {
         report.as_object_mut().unwrap().remove(key);
@@ -1367,27 +1371,105 @@ fn a_vacuous_assertion_past_the_result_limit_still_exits_with_4_and_the_cut_is_s
         json["never_triggered"],
         serde_json::json!([{"property": 100, "label": "v", "antecedent": "never_matches"}])
     );
+}
 
-    // A violation past the limit is counted, so it gives the exit code too;
-    // as no listed result is violated, there is no trace to write.
-    let fails = "f: assert property (@(posedge clk) rst_n |-> count == 4'b0000);\n";
-    let source = format!("{}{}{fails}", holding(0), holding(1));
+#[test]
+fn a_hidden_violation_writes_the_full_trace_of_the_first_failure_in_item_order() {
+    // Both failures are omitted. The later item fails in cycle 0, while the
+    // first needs more than the default sixteen witness cycles.
+    let source = format!(
+        "{}late: assert property (@(posedge clk) ##17 1'b0);\n\
+        early: assert property (@(posedge clk) 1'b0);",
+        holding(0)
+    );
     let dir = scratch("sva-cut-trace");
     let path = dir.join("counter.vcd");
     let run = launch(
-        &counter("cut-violation", &source, "3", "1", &["--max-results", "2"]),
+        &counter("cut-violation", &source, "17", "1", &["--max-results", "1"]),
         &["--vcd", path.to_str().unwrap()],
     );
     assert_eq!(run.code, 1);
     let json = run.json();
-    assert_eq!(json["violated"], 1);
+    assert_eq!(json["violated"], 2);
+    assert_eq!(json["results"].as_array().unwrap().len(), 1);
     assert_eq!(json["truncated"], true);
-    assert!(json.get("trace").is_none());
     assert_eq!(
-        json["files"],
-        serde_json::json!({"vcd": {"path": path.to_str().unwrap(), "written": false, "reason": "only a `violated` result has a trace"}})
+        json["trace"],
+        serde_json::json!({"property":1,"label":"late","cycle":17,"start":0})
     );
-    assert!(!path.exists());
+    assert_eq!(json["files"]["vcd"]["written"], true);
+    let (design, _) = read_side("counter_gate.v", "gate_cells.lib");
+    replays(
+        &fs::read_to_string(path).unwrap(),
+        &design,
+        &source,
+        &json["trace"],
+    );
+}
+
+#[test]
+fn a_hidden_violation_keeps_its_model_when_later_assumptions_contradict() {
+    let source = "p: assert property (@(posedge clk) en);\n\
+                  assume property (@(posedge clk) ##2 en);\n\
+                  assume property (@(posedge clk) ##2 !en);";
+    let dir = scratch("sva-prefix-trace");
+    let path = dir.join("prefix.vcd");
+    let run = launch(
+        &counter(
+            "prefix-contradiction",
+            source,
+            "3",
+            "1",
+            &["--max-results", "0", "--max-cycles", "0"],
+        ),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "contradictory_assumptions");
+    assert_eq!(json["cycle"], 2);
+    assert_eq!(json["results"], serde_json::json!([]));
+    assert_eq!(json["assumptions_total"], 2);
+    assert_eq!(json["trace"]["property"], 0);
+    assert_eq!(json["trace"]["cycle"], 0);
+    let (design, _) = read_side("counter_gate.v", "gate_cells.lib");
+    replays(
+        &fs::read_to_string(path).unwrap(),
+        &design,
+        source,
+        &json["trace"],
+    );
+}
+
+#[test]
+fn the_supplementary_lists_have_independent_limits_and_totals() {
+    let source = "assume property (@(posedge clk) 1'b1);\n\
+                  v: assert property (@(posedge clk) 1'b0 |-> en);\n\
+                  assume property (@(posedge clk) 1'b1);\n\
+                  d: assert property (@(posedge clk) disable iff (1'b1) en);";
+    for limit in [0, 1, 2] {
+        let run = launch(
+            &counter(
+                "cut-lists",
+                source,
+                "0",
+                "1",
+                &["--max-results", &limit.to_string()],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 4);
+        let json = run.json();
+        for list in ["assumptions", "never_triggered"] {
+            assert_eq!(json[list].as_array().unwrap().len(), limit);
+            assert_eq!(json[format!("{list}_total")], 2);
+            assert_eq!(json[format!("{list}_truncated")], limit < 2);
+        }
+        if limit > 0 {
+            assert_eq!(json["assumptions"][0]["property"], 0);
+            assert_eq!(json["never_triggered"][0]["property"], 1);
+        }
+    }
 }
 
 #[test]
@@ -1660,8 +1742,7 @@ fn a_violated_assertion_writes_the_trace_of_its_witness() {
 fn a_trace_reaches_a_failure_past_the_printed_cycles() {
     // Held for twelve cycles, the reset delays the count of 5 to cycle 17.
     // The printed witness lists the default sixteen cycles and says it was
-    // cut; asked for a trace, the program checks again with enough cycles
-    // and traces that witness. The printed one stays cut.
+    // cut. The full VCD reaches cycle 17 even with that display limit.
     let source = "q: assert property (@(posedge clk) count == 4'b0101 |-> wrap);\n";
     let plain = launch(&counter("late", source, "20", "12", &[]), &[]);
     assert_eq!(plain.code, 1);
@@ -1692,8 +1773,7 @@ fn a_trace_reaches_a_failure_past_the_printed_cycles() {
     assert_eq!(trace.value(trace.find("counter.count"), 170), "0101");
     let (design, _) = read_side("counter_gate.v", "gate_cells.lib");
     replays(&text, &design, source, &json["trace"]);
-    // A longer printed witness needs no second run: it reaches the cycle,
-    // is not cut, and starts with the same cycles.
+    // Raising the display limit includes every cycle and keeps the same prefix.
     let run = launch(
         &counter("late", source, "20", "12", &["--max-cycles", "20"]),
         &[],

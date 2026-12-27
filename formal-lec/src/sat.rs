@@ -319,7 +319,13 @@ impl Model {
 
     /// Evaluate a literal. Panics if the variable was unknown at solve time.
     pub fn value(&self, lit: Lit) -> bool {
-        self.0[lit.var()] == (lit.0 > 0)
+        self.assigned_value(lit)
+            .expect("variable was unknown at solve time")
+    }
+
+    /// The value of a literal that existed when this model was produced.
+    pub(crate) fn assigned_value(&self, lit: Lit) -> Option<bool> {
+        self.0.get(lit.var()).map(|&value| value == (lit.0 > 0))
     }
 }
 

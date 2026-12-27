@@ -469,108 +469,54 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         library: &library,
         top: checked.top,
     };
-    let report = bounded::check(&netlist, &items, &settings);
-    // The antecedent of a pass is evaluated for the listed results only,
-    // and a vacuous one has no count of its own. So that the exit code and
-    // the list of never-triggered assertions miss nothing past the result
-    // limit, a cut report is judged on a second check that lists every
-    // result. The search is the same at any limit.
-    let full = match &report {
-        bounded::Report::Checked {
-            truncated: true,
-            total,
-            ..
-        }
-        | bounded::Report::ContradictoryAssumptions {
-            truncated: true,
-            total,
-            ..
-        } => Some(bounded::check(
-            &netlist,
-            &items,
-            &bounded::Options {
-                max_results: *total,
-                ..settings
-            },
-        )),
-        _ => None,
-    };
-    let judged = full.as_ref().unwrap_or(&report);
-    let never_triggered: Vec<NeverTriggered<'_>> = results(judged)
+    let path = options.get("--vcd");
+    let summary = bounded::check_with_summary(&netlist, &items, &settings, path.is_some());
+    let assumptions = items
         .iter()
-        .filter_map(|result| match result {
-            Assertion::BoundedPass {
-                property,
-                label,
-                antecedent: antecedent @ (Antecedent::NeverMatches | Antecedent::Disabled),
-                ..
-            } => Some(NeverTriggered {
-                property: *property,
-                label: label.as_deref(),
-                antecedent: *antecedent,
-            }),
-            _ => None,
+        .enumerate()
+        .filter(|(_, item)| item.directive == Directive::Assume);
+    let assumptions_total = assumptions.clone().count();
+    let assumptions: Vec<_> = assumptions
+        .take(settings.max_results)
+        .map(|(property, item)| Assumption {
+            property,
+            line: item.line,
+            label: item.label.as_deref(),
+            source: item.to_string(),
+        })
+        .collect();
+    let never_triggered: Vec<_> = summary
+        .vacuity
+        .passes
+        .iter()
+        .map(|&(property, antecedent)| NeverTriggered {
+            property,
+            label: items[property].label.as_deref(),
+            antecedent,
         })
         .collect();
 
-    // The trace is of the first violated assertion in item order among the
-    // listed results, which the JSON names.
-    let traced = results(&report).iter().find_map(|result| match result {
-        Assertion::Violated {
-            cycle,
-            property,
-            label,
-            start,
-            ..
-        } => Some((
-            result,
-            Traced {
-                property: *property,
-                label: label.as_deref(),
-                cycle: *cycle,
-                start: *start,
+    let mut trace = None;
+    let vcd = path.map(|path| {
+        let Some(
+            witness @ Assertion::Violated {
+                cycle,
+                property,
+                label,
+                start,
+                ..
             },
-        )),
-        _ => None,
-    });
-    let vcd = options.get("--vcd").map(|path| {
-        let Some((violated, traced)) = &traced else {
-            return (File::missing(path, NO_ASSERTION_TRACE), false);
-        };
-        let Assertion::Violated {
-            cycle,
-            truncated,
-            initial_truncated,
-            ..
-        } = violated
+        ) = &summary.first_violation
         else {
-            unreachable!("a traced result is violated")
-        };
-        // The printed witness may be cut before the cycle that fails, or
-        // leave out registers that start free, and a trace needs both. The
-        // search is the same at any limit, so the check runs again with
-        // limits that reach the cycle and list every register.
-        let enough = bounded::Options {
-            limits: PropertyLimits {
-                cycles: cycle + 1,
-                registers: usize::MAX,
-                ..settings.limits
-            },
-            ..settings
-        };
-        let rerun;
-        let witness = if *truncated || *initial_truncated {
-            rerun = bounded::check(&netlist, &items, &enough);
-            results(&rerun).iter().find(|result| {
-                matches!(result, Assertion::Violated { property, .. } if property == &traced.property)
-            })
-        } else {
-            Some(*violated)
-        };
-        let Some(witness) = witness else {
             return (File::missing(path, NO_ASSERTION_TRACE), false);
         };
-        match bounded::trace::vcd(&netlist, &items, &enough, witness) {
+        trace = Some(Traced {
+            property: *property,
+            label: label.as_deref(),
+            cycle: *cycle,
+            start: *start,
+        });
+        match bounded::trace::vcd(&netlist, &items, &settings, witness) {
             Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
@@ -579,45 +525,25 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         }
     });
 
-    let violated = match &report {
-        bounded::Report::Checked { violated, .. }
-        | bounded::Report::ContradictoryAssumptions { violated, .. } => *violated > 0,
-        bounded::Report::Unknown { .. } => false,
-    };
-    let undecided = match &report {
-        bounded::Report::Unknown { .. } | bounded::Report::ContradictoryAssumptions { .. } => true,
-        bounded::Report::Checked { unknown, .. } => *unknown > 0,
-    };
-    // A violation first, then what could not be decided, then a vacuous
-    // pass, then a pass.
-    let code = if violated {
-        DIFFERENT
-    } else if undecided {
-        UNKNOWN
-    } else if !never_triggered.is_empty() {
-        VACUOUS
-    } else {
-        NO_DIFFERENCE
+    let code = match summary.outcome() {
+        bounded::Outcome::Violated => DIFFERENT,
+        bounded::Outcome::Undecided => UNKNOWN,
+        bounded::Outcome::Vacuous => VACUOUS,
+        bounded::Outcome::BoundedPass => NO_DIFFERENCE,
     };
     let failed = failed(&[&vcd]);
     Ok(Run::new(
         &Sva {
-            report: &report,
+            report: &summary.report,
             depth,
-            assumptions: items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.directive == Directive::Assume)
-                .map(|(property, item)| Assumption {
-                    property,
-                    line: item.line,
-                    label: item.label.as_deref(),
-                    source: item.to_string(),
-                })
-                .collect(),
+            assumptions_total,
+            assumptions_truncated: assumptions_total > assumptions.len(),
+            assumptions,
+            never_triggered_total: summary.vacuity.total,
+            never_triggered_truncated: summary.vacuity.total > never_triggered.len(),
             never_triggered,
             checked,
-            trace: options.get("--vcd").and(traced.map(|(_, traced)| traced)),
+            trace,
             files: Files {
                 drat: None,
                 dimacs: None,
@@ -627,15 +553,6 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         code,
         failed,
     ))
-}
-
-/// The results a report lists.
-fn results(report: &bounded::Report) -> &[Assertion] {
-    match report {
-        bounded::Report::Checked { results, .. }
-        | bounded::Report::ContradictoryAssumptions { results, .. } => results,
-        bounded::Report::Unknown { .. } => &[],
-    }
 }
 
 /// The reset of `seq` and `sva`: `--reset` with the level and the cycles of
@@ -886,14 +803,17 @@ struct Sva<'a> {
     report: &'a bounded::Report,
     /// The last cycle checked, as asked for.
     depth: usize,
-    /// Every `assume` item, in item order. Not cut.
+    assumptions_total: usize,
+    assumptions_truncated: bool,
+    /// The first assumptions in item order.
     assumptions: Vec<Assumption<'a>>,
-    /// Every assertion whose pass is vacuous, in item order, including
-    /// those past the result limit. Not cut.
+    never_triggered_total: usize,
+    never_triggered_truncated: bool,
+    /// The first vacuous passes in item order.
     never_triggered: Vec<NeverTriggered<'a>>,
     checked: Checked<'a>,
-    /// The assertion the trace is of, when one was asked for and a listed
-    /// result is violated.
+    /// The assertion the trace is of, when one was asked for and an
+    /// assertion is violated.
     #[serde(skip_serializing_if = "Option::is_none")]
     trace: Option<Traced<'a>>,
     #[serde(skip_serializing_if = "Files::is_empty")]
@@ -975,9 +895,9 @@ Options:
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
-  --max-results <n>         (sva) The most assertion results printed, in item
-                            order. The default is {}. The exit code and the
-                            never_triggered list cover every assertion.
+  --max-results <n>         (sva) The most entries in each of results, assumptions
+                            and never_triggered, in item order. Default {}.
+                            Totals and trace selection cover all items.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
   --dimacs <file>           (comb) The formula it refutes, the miter, in DIMACS.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD

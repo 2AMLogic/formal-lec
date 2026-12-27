@@ -600,11 +600,15 @@ impl<'a> Unrolling<'a> {
 
     /// The cycles `0` to `cycle` of the trace that `model` describes.
     pub(crate) fn trace(&self, cycle: usize, model: &sat::Model, limits: Limits) -> Trace {
+        // A saved counterexample can predate later frames and SAT queries.
+        // Use the same default for inputs first encoded after this solve as
+        // for inputs that were never encoded.
         let values = self.aig.evaluate(|input| {
             self.formula
                 .encoder
                 .lit(input)
-                .is_some_and(|variable| model.value(variable))
+                .and_then(|variable| model.assigned_value(variable))
+                .unwrap_or(false)
         });
         let word = |lits: &[Lit]| lec::constant(lits, &values);
         let mut initial: InitialState = self

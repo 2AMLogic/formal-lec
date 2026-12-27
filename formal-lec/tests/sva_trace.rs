@@ -639,6 +639,51 @@ fn a_witness_that_does_not_replay_to_its_result_is_refused() {
 }
 
 #[test]
+fn replay_binds_the_assertion_and_assumptions_and_allows_unrelated_floating_bits() {
+    use formal_lec::lec::DiagnosticKind::{PropertyClock, UndrivenNet};
+    let driven = Case::new("module m(input clk, input a, output q); wire [1:0] w; assign w[0] = a; assign q = a; endmodule");
+    let floating =
+        Case::new("module m(input clk, input a, output q); wire [1:0] w; assign q = a; endmodule");
+    let options = Options::default();
+    let (items, result) = violated(&driven, "assert property (@(posedge clk) w[0]);", options);
+    let file = trace::vcd(&driven.netlist(), &items, &options, &result).unwrap();
+    let file = Vcd::parse(&file);
+    assert_eq!(file.value(file.find("m.w"), 0), "x0");
+
+    // On a combinational netlist the first item supplies the sampling clock.
+    for (case, source, selected_index, expected) in [
+        (
+            &floating,
+            "assert property (@(posedge clk) w[0]);",
+            0,
+            UndrivenNet,
+        ),
+        (
+            &driven,
+            "assert property (@(posedge clk) w[0]); assume property (@(posedge clk) !w[1]);",
+            0,
+            UndrivenNet,
+        ),
+        (
+            &driven,
+            "assert property (@(posedge clk) 1'b1); assert property (@(negedge clk) w[0]);",
+            1,
+            PropertyClock,
+        ),
+    ] {
+        let items = parse(source).unwrap();
+        let mut selected = result.clone();
+        let Assertion::Violated { property, .. } = &mut selected else {
+            unreachable!()
+        };
+        *property = selected_index;
+        let error = trace::vcd(&case.netlist(), &items, &options, &selected).unwrap_err();
+        assert!(matches!(error, trace::Error::Unknown { diagnostics, .. }
+            if diagnostics.iter().any(|d| d.kind == expected)));
+    }
+}
+
+#[test]
 fn a_netlist_the_options_cannot_unroll_is_refused() {
     let case = Case::new(COUNTER);
     let options = Options {
@@ -673,7 +718,7 @@ fn a_netlist_the_options_cannot_unroll_is_refused() {
         }
     );
     let shown = error.to_string();
-    assert!(shown.starts_with("the netlist cannot be unrolled under the options, which leaves 1 diagnostics; the first is about `nope`: the reset input must be a one-bit input port of the netlist"), "{shown}");
+    assert!(shown.starts_with("the netlist or properties could not be bound, with 1 diagnostics; the first is about `nope`: the reset input must be a one-bit input port of the netlist"), "{shown}");
 }
 
 #[test]
