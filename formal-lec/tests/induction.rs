@@ -10,9 +10,9 @@ mod simulator;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::Netlist;
+use formal_lec::lec::{Netlist, Side};
 use formal_lec::rup;
-use formal_lec::seq::induction::{check, Equality, Limits, Options, Refutation, Report};
+use formal_lec::seq::induction::{check, Equality, Limits, Options, Refutation, Report, Unproved};
 use formal_lec::seq::{Polarity, Reset};
 use simulator::{sized, Simulator, Values};
 
@@ -283,6 +283,22 @@ fn equality(gold: &str, gate: &str, complemented: bool) -> Equality {
     }
 }
 
+/// The register `name` of `side`, with no proved equality.
+fn unproved(side: Side, name: &str) -> Unproved {
+    Unproved {
+        side,
+        name: name.to_owned(),
+    }
+}
+
+/// Every register of both sides, in the order the reports list them.
+fn every_register(names: &[&str]) -> Vec<Unproved> {
+    [Side::Gold, Side::Gate]
+        .into_iter()
+        .flat_map(|side| names.iter().map(move |name| unproved(side, name)))
+        .collect()
+}
+
 #[test]
 fn proves_the_counter_and_reports_k() {
     let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
@@ -368,18 +384,53 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
     // fifteen distinct states.
     let case = Case::with_set_cell(TOGGLE_GOLD, TOGGLE_GATE);
     let plain = case.prove_with(10, false);
+    // Plain induction proves no register either: every one is unproved.
+    // Its base case is `k` cycles, with no reset hold added.
+    let unproved = every_register(&[
+        "phase_reg_0",
+        "phase_reg_1",
+        "phase_reg_2",
+        "phase_reg_3",
+        "toggle_reg",
+    ]);
+    let unknown = Report::Unknown {
+        k: 10,
+        base_cycles: 10,
+        unproved: unproved.clone(),
+        unproved_truncated: false,
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+    };
+    assert_eq!(plain, unknown);
     assert_eq!(
-        plain,
+        plain.to_json(),
+        r#"{"verdict":"unknown","k":10,"base_cycles":10,"unproved":[{"side":"gold","name":"phase_reg_0"},{"side":"gold","name":"phase_reg_1"},{"side":"gold","name":"phase_reg_2"},{"side":"gold","name":"phase_reg_3"},{"side":"gold","name":"toggle_reg"},{"side":"gate","name":"phase_reg_0"},{"side":"gate","name":"phase_reg_1"},{"side":"gate","name":"phase_reg_2"},{"side":"gate","name":"phase_reg_3"},{"side":"gate","name":"toggle_reg"}],"unproved_truncated":false,"total":0,"truncated":false,"diagnostics":[]}"#
+    );
+
+    // The unproved registers are cut at their limit, which says so.
+    let cut = case.check_with(
+        "rst_n",
+        false,
+        1,
+        10,
+        false,
+        Limits {
+            unproved: 3,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        cut,
         Report::Unknown {
             k: 10,
+            base_cycles: 10,
+            unproved: unproved[..3].to_vec(),
+            unproved_truncated: true,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
         }
-    );
-    assert_eq!(
-        plain.to_json(),
-        r#"{"verdict":"unknown","k":10,"total":0,"truncated":false,"diagnostics":[]}"#
     );
 
     // With strengthening, the complemented toggles are found and proved,
@@ -449,10 +500,19 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
             .replace("flag, fnext, marked;", "flag, fnext;")
     };
     let case = Case::gold_cells(&output(MARK_GOLD), &output(MARK_GATE));
+    // The counters are proved; the flags are not, since they differ at
+    // cycle 17 and the base case stops at cycle 16.
     assert_eq!(
         case.check_with("rst_n", false, 1, 16, true, Limits::default()),
         Report::Unknown {
             k: 16,
+            base_cycles: 17,
+            unproved: [
+                unproved(Side::Gold, "flag_reg"),
+                unproved(Side::Gate, "flag_reg")
+            ]
+            .to_vec(),
+            unproved_truncated: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -482,12 +542,22 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
     let case = Case::gold_cells(COUNTER_GOLD, COUNTER_LATE);
     // The fault shows at cycle 5. While the base case stops short of it the
     // step fails: no proof, and no difference reported before its cycle. The
-    // strengthened base case is one cycle (the reset hold) longer.
+    // strengthened base case is one cycle (the reset hold) longer, and it
+    // leaves the register the fault reaches unproved; plain induction,
+    // whose base case is `k` cycles, proves no register either.
+    let counters = ["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"];
     for (strengthen, below) in [(true, 4), (false, 5)] {
         assert_eq!(
             case.prove_with(below, strengthen),
             Report::Unknown {
                 k: below,
+                base_cycles: below + usize::from(strengthen),
+                unproved: if strengthen {
+                    [unproved(Side::Gold, "count_reg_2")].to_vec()
+                } else {
+                    every_register(&counters)
+                },
+                unproved_truncated: false,
                 total: 0,
                 truncated: false,
                 diagnostics: Vec::new(),
@@ -563,23 +633,31 @@ fn gives_no_verdict_for_a_pair_it_cannot_compare_and_for_no_depth() {
     let case = Case::gold_cells(COUNTER_GOLD, FSM_ONEHOT);
     let Report::Unknown {
         k,
+        base_cycles,
+        unproved,
         total,
         truncated,
         diagnostics,
+        ..
     } = case.prove()
     else {
         panic!("the ports do not match")
     };
-    assert_eq!((k, truncated), (0, false));
+    assert_eq!((k, base_cycles, truncated), (0, 0, false));
+    assert!(unproved.is_empty(), "no register was reached");
     assert_eq!(total, diagnostics.len());
     assert!(!diagnostics.is_empty());
 
-    // A limit of 0 tries no depth.
+    // A limit of 0 tries no depth: the base case covers no cycle, and no
+    // register has a proved equality.
     let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
     assert_eq!(
         case.prove_with(0, true),
         Report::Unknown {
             k: 0,
+            base_cycles: 0,
+            unproved: every_register(&["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"]),
+            unproved_truncated: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -673,4 +751,37 @@ fn the_base_case_of_a_proof_covers_the_reset_hold() {
             Ok(())
         );
     }
+}
+
+#[test]
+fn the_base_case_of_an_unknown_covers_the_reset_hold() {
+    // With the flags as outputs the mark pair has no proof at `k = 1`: the
+    // flags differ in a state no trace reaches. The base case is still as
+    // long as the step needs, reset hold included, and the counters, which
+    // the step proves, are not among the unproved registers.
+    let output = |source: &str| {
+        source
+            .replace(
+                "output wire [3:0] count",
+                "output wire [3:0] count, output wire marked",
+            )
+            .replace("flag, fnext, marked;", "flag, fnext;")
+    };
+    let case = Case::gold_cells(&output(MARK_GOLD), &output(MARK_GATE));
+    assert_eq!(
+        case.check_with("rst_n", false, 3, 1, true, Limits::default()),
+        Report::Unknown {
+            k: 1,
+            base_cycles: 4,
+            unproved: [
+                unproved(Side::Gold, "flag_reg"),
+                unproved(Side::Gate, "flag_reg")
+            ]
+            .to_vec(),
+            unproved_truncated: false,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+        }
+    );
 }
