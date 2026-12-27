@@ -13,9 +13,11 @@
 //!
 //! ```text
 //! item     = [ label ":" ] ("assert" | "assume") "property"
-//!            "(" "@" "(" ("posedge" | "negedge") clock ")" body ")" ";"
+//!            "(" "@" "(" ("posedge" | "negedge") clock ")"
+//!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
 //! body     = sequence [ ("|->" | "|=>") sequence ]
-//! sequence = [ "##" N ] boolean { "##" N boolean }
+//! sequence = [ delay ] boolean { delay boolean }
+//! delay    = "##" N | "##" "[" N ":" N "]"
 //! ```
 //!
 //! A `boolean` is built from net names, constant bit and part selects
@@ -24,13 +26,15 @@
 //! parentheses, `$past(e)`, `$past(e, n)`, `$rose(e)` and `$fell(e)`. The
 //! binary operators bind in the order written here, `==` and `!=` tightest
 //! (11.3.2). `N` and `n` are unsigned decimal numbers below 2^32, and `n` is
-//! at least 1 (16.9.3).
+//! at least 1 (16.9.3). A range `##[m:n]` has `m <= n`.
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
-//! delay ranges, repetition, `disable iff`, local variables, named sequences
-//! and properties, `cover` and `restrict`, liveness operators, the other
-//! sequence and property operators, parenthesized sequences, action blocks
-//! and every other system function. Labels must be distinct.
+//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`),
+//! repetition, `disable iff` anywhere but right after the clock and
+//! `default disable iff`, local variables, named sequences and properties,
+//! `cover` and `restrict`, liveness operators, the other sequence and
+//! property operators, parenthesized sequences, action blocks and every
+//! other system function. Labels must be distinct.
 //!
 //! # Booleans and widths
 //!
@@ -82,28 +86,72 @@
 //! - `r ##N s`: `s` is read `N` ticks after the tick at which `r` ended, so
 //!   `##0` reads both at one tick (16.7, 16.9.2). A leading `##N b` reads `b`
 //!   `N` ticks after the tick at which the sequence starts.
-//! - Every delay is constant, so a sequence has at most one match, and it
-//!   fails at the tick of its first false term.
+//! - `##[m:n]` is the same with every delay from `m` to `n` (16.9.2): the
+//!   attempt has one alternative per choice of a delay for each range of
+//!   the sequence, and `##[m:m]` is `##m`.
+//! - An attempt of a sequence holds as soon as one alternative has matched
+//!   every term, and fails only when no alternative can match any more: at
+//!   the tick at which its last alternative reads a false term (16.12.2). So
+//!   `a ##[1:3] b`, with `b` false at the first two ticks and true at the
+//!   third, holds, and fails at the third tick when `b` is false there too.
+//!   An alternative that would read past the end of the trace keeps the
+//!   attempt pending, unless another has matched.
 //! - `r |-> s` starts `s` at the tick at which the match of `r` ends;
 //!   `r |=> s` starts it at the next tick (16.12.7). So `a |=> b` and
 //!   `a |-> ##1 b` mean the same.
+//! - Every match of `r` starts its own attempt of `s`, and each must hold
+//!   (16.12.7): the attempt of the property fails at the earliest tick at
+//!   which one of them fails, is pending while one of them is, and holds
+//!   when all of them do. So an antecedent with a range is vacuous only
+//!   when none of its alternatives can match; one whose last alternative
+//!   lies past the end of the trace keeps the attempt pending.
+//!
+//! # Disable condition
+//!
+//! `disable iff (d)` stands right after the clock, on `assert` and `assume`
+//! alike (16.12.12). One attempt of the body starts at every tick as
+//! before; the condition decides whether its verdict counts:
+//!
+//! - `d` true at the tick an attempt starts at: the attempt is disabled,
+//!   and vacuous.
+//! - `d` true at a later tick while the attempt is still pending: the
+//!   attempt is aborted, and vacuous, whether it would have held or failed
+//!   from there on. This includes the tick at which a term would have
+//!   failed: the condition is judged first, and nothing is reported.
+//! - `d` true only once the attempt is decided, or never: the verdict
+//!   stands. An attempt that has failed stays failed.
+//!
+//! So every attempt of a property can be disabled, and the property is then
+//! vacuous; [`bounded`] reports that. A disabled attempt of an `assume`
+//! property removes no trace.
+//!
+//! The condition is read like every other expression: a trace has one value
+//! per tick, the sampled value, and `d` reads it at the tick. **This departs
+//! from the standard**, which gives `d` its current value, the one after
+//! the edge of the tick (16.12.12): for a net that changes at that edge, the
+//! standard sees the new value one tick before this evaluator does. A trace
+//! cannot show such a change. A sampled-value function in `d` reads as it
+//! does in the body, so `disable iff ($past(r))` sees `r` as it was one tick
+//! before. An `x` is not true, so it does not disable (16.6, 12.4).
 //!
 //! # Verdicts
 //!
 //! One attempt starts at every tick (16.14). Its [`Verdict`] is:
 //!
-//! - [`Verdict::Holds`]: the sequence matched, or the antecedent and then the
-//!   consequent did;
-//! - [`Verdict::Vacuous`]: a term of the antecedent is false, so there is no
-//!   match of it and the implication is true (16.12.7, 16.14.8), even if
-//!   later terms would lie past the end of the trace;
+//! - [`Verdict::Holds`]: the sequence matched, or the antecedent and then
+//!   every consequent it started did;
+//! - [`Verdict::Vacuous`]: every alternative of the antecedent has a false
+//!   term, so there is no match of it and the implication is true (16.12.7,
+//!   16.14.8), even if later terms would lie past the end of the trace; or
+//!   the attempt is disabled;
 //! - [`Verdict::Fails`]: a term of the sequence, or of the consequent after a
-//!   match of the antecedent, is false at that tick;
-//! - [`Verdict::Pending`]: the trace ended before a term that was needed, with
-//!   no term false before it. This includes an antecedent not yet decided,
-//!   which is therefore not vacuous. A pending attempt is neither a failure
-//!   nor a pass: a sequence used as a property of `assert` or `assume` is
-//!   weak (16.12.2).
+//!   match of the antecedent, is false at that tick and no alternative is
+//!   left;
+//! - [`Verdict::Pending`]: the trace ended before a term that was needed,
+//!   with no alternative matched and none with a false term in each. This
+//!   includes an antecedent not yet decided, which is therefore not
+//!   vacuous. A pending attempt is neither a failure nor a pass: a sequence
+//!   used as a property of `assert` or `assume` is weak (16.12.2).
 //!
 //! `assert` and `assume` items are judged alike; what an assumption restricts
 //! is for [`bounded`], which chooses the traces.
@@ -111,9 +159,10 @@
 //! # Limits
 //!
 //! Source of more than [`MAX_TOKENS`] tokens, constants of more than
-//! [`MAX_CONSTANT_BITS`] bits together, and parentheses, unary operators,
-//! calls or an expression tree nested more than [`MAX_DEPTH`] deep are errors
-//! of the kind [`ErrorKind::Limit`].
+//! [`MAX_CONSTANT_BITS`] bits together, parentheses, unary operators, calls
+//! or an expression tree nested more than [`MAX_DEPTH`] deep, and delay
+//! ranges with more than [`MAX_EXPANSION`] alternatives in one property are
+//! errors of the kind [`ErrorKind::Limit`].
 //!
 //! ```
 //! use formal_lec::sva::{parse, Trace, Verdict};
@@ -127,6 +176,25 @@
 //!     [Verdict::Holds, Verdict::Vacuous, Verdict::Pending],
 //! );
 //! ```
+//!
+//! A range and a disable condition:
+//!
+//! ```
+//! use formal_lec::sva::{parse, Trace, Verdict};
+//!
+//! // `ack` within two ticks of `req`, while `rst` is not set.
+//! let items = parse("assert property (@(posedge clk) disable iff (rst) req |=> ack ##[0:1] ack);").unwrap();
+//! let mut trace = Trace::new(3);
+//! trace.add_bit("rst", &[false, false, true]).unwrap();
+//! trace.add_bit("req", &[true, false, false]).unwrap();
+//! trace.add_bit("ack", &[false, true, true]).unwrap();
+//! // From tick 0: ack in 1 and 2. From tick 1: nothing to do. From tick 2:
+//! // disabled.
+//! assert_eq!(
+//!     items[0].property.evaluate(&trace).unwrap(),
+//!     [Verdict::Holds, Verdict::Vacuous, Verdict::Vacuous],
+//! );
+//! ```
 
 pub mod bounded;
 mod eval;
@@ -135,7 +203,7 @@ mod parse;
 use std::fmt;
 
 pub use eval::{Trace, TraceError, Verdict};
-pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_TOKENS};
+pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
 
 /// Whether an item states a property to check or one to take as given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +247,8 @@ pub struct Property {
     pub edge: Edge,
     /// The name of the clock net.
     pub clock: String,
+    /// The condition of `disable iff`, when one is written.
+    pub disable: Option<Expr>,
     pub body: Body,
 }
 
@@ -203,11 +273,37 @@ pub struct Sequence {
 /// One term of a sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Term {
-    /// The `##N` before the term: ticks after the term before it, or after
+    /// The delay before the term: ticks after the term before it, or after
     /// the start of the sequence for the first term, where it is 0 when
     /// nothing is written.
-    pub delay: u32,
+    pub delay: Delay,
     pub expr: Expr,
+}
+
+/// The ticks before a term: `##N`, or every number of ticks from `min` to
+/// `max` for `##[min:max]`. A parsed delay has `min <= max`, and `##[N:N]`
+/// is `##N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delay {
+    /// The fewest ticks.
+    pub min: u32,
+    /// The most ticks.
+    pub max: u32,
+}
+
+impl Delay {
+    /// The delay of exactly `ticks` ticks.
+    pub fn fixed(ticks: u32) -> Self {
+        Self {
+            min: ticks,
+            max: ticks,
+        }
+    }
+
+    /// How many delays the range counts from `min` to `max`.
+    pub fn width(self) -> u64 {
+        u64::from(self.max - self.min) + 1
+    }
 }
 
 /// A Boolean expression. Lines are not compared.
@@ -336,8 +432,10 @@ pub enum ErrorKind {
 /// A construct that is recognized and not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Construct {
+    /// A delay range without an upper bound: `##[*]`, `##[+]` or `##[m:$]`.
     DelayRange,
     Repetition,
+    /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
     LocalVariable,
     /// A named sequence or property, declared or instantiated.
@@ -393,6 +491,9 @@ impl fmt::Display for Property {
             Edge::Negedge => "negedge",
         };
         write!(f, "@({edge} {}) ", self.clock)?;
+        if let Some(disable) = &self.disable {
+            write!(f, "disable iff ({disable}) ")?;
+        }
         match &self.body {
             Body::Sequence(sequence) => write!(f, "{sequence}"),
             Body::Implication {
@@ -411,13 +512,23 @@ impl fmt::Display for Sequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (position, term) in self.terms.iter().enumerate() {
             if position > 0 {
-                write!(f, " ##{} ", term.delay)?;
-            } else if term.delay > 0 {
-                write!(f, "##{} ", term.delay)?;
+                write!(f, " {} ", term.delay)?;
+            } else if term.delay.max > 0 {
+                write!(f, "{} ", term.delay)?;
             }
             write!(f, "{}", term.expr)?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for Delay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.min == self.max {
+            write!(f, "##{}", self.min)
+        } else {
+            write!(f, "##[{}:{}]", self.min, self.max)
+        }
     }
 }
 

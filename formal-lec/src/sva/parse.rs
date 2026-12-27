@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    error, BinaryOp, Body, Construct, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Property,
-    Select, Sequence, SvaError, Term,
+    error, BinaryOp, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
+    Property, Select, Sequence, SvaError, Term,
 };
 use crate::frontend::verilog::constant_bits;
 
@@ -18,6 +18,11 @@ pub const MAX_CONSTANT_BITS: usize = 1 << 20;
 /// The deepest nesting of parentheses, unary operators and calls, and the
 /// greatest height of an expression tree.
 pub const MAX_DEPTH: usize = 256;
+
+/// The most ways the delay ranges of one property can choose their delays:
+/// the product of `n - m + 1` over every `##[m:n]` of its antecedent and
+/// its consequent, which is the number of obligations an attempt can have.
+pub const MAX_EXPANSION: usize = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -105,7 +110,9 @@ const RESERVED: &[(Construct, &[&str])] = &[
 ];
 
 /// The words of the accepted grammar, which cannot name a net either.
-const GRAMMAR_WORDS: &[&str] = &["assert", "assume", "property", "posedge", "negedge", "edge"];
+const GRAMMAR_WORDS: &[&str] = &[
+    "assert", "assume", "property", "posedge", "negedge", "edge", "iff",
+];
 
 fn reserved(word: &str) -> Option<Construct> {
     RESERVED
@@ -214,6 +221,7 @@ pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
         tokens: lex(source.strip_prefix('\u{feff}').unwrap_or(source))?,
         pos: 0,
         constant_bits: 0,
+        expansion: 1,
     };
     let mut items = Vec::new();
     let mut labels = BTreeSet::new();
@@ -238,6 +246,9 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     constant_bits: usize,
+    /// The ways the delay ranges of the item being read can choose their
+    /// delays so far.
+    expansion: u64,
 }
 
 impl<'a> Parser<'a> {
@@ -294,6 +305,10 @@ impl<'a> Parser<'a> {
             "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<="
             | ">=" | "<<" | ">>" | "^~" | "~^" | "~&" | "~|" | "<" | ">" | "+" | "-" | "*"
             | "/" | "%" | "?" | "{" | "." | "[" => Some((Construct::Other, "this operator")),
+            "disable" => Some((
+                Construct::DisableIff,
+                "`disable iff` anywhere but right after the clocking event",
+            )),
             word => reserved(word).map(|construct| (construct, "this keyword")),
         };
         let found = if token.kind == Kind::Eof {
@@ -331,6 +346,7 @@ impl<'a> Parser<'a> {
 
     fn item(&mut self) -> Result<Item, SvaError> {
         let line = self.peek().line;
+        self.expansion = 1;
         let label = if self.text_at(1) == ":" {
             let label = self.name("a label")?.to_string();
             self.expect(":")?;
@@ -353,9 +369,6 @@ impl<'a> Parser<'a> {
         };
         self.expect("property")?;
         self.expect("(")?;
-        if self.peek().text == "disable" {
-            return Err(self.unexpected("`@`"));
-        }
         self.expect("@")?;
         self.expect("(")?;
         let edge = if self.eat("posedge") {
@@ -367,6 +380,15 @@ impl<'a> Parser<'a> {
         };
         let clock = self.name("the clock name")?.to_string();
         self.expect(")")?;
+        let disable = if self.eat("disable") {
+            self.expect("iff")?;
+            self.expect("(")?;
+            let condition = self.expression(0, 0)?;
+            self.expect(")")?;
+            Some(condition)
+        } else {
+            None
+        };
         let antecedent = self.sequence()?;
         let body = match self.peek().text {
             arrow @ ("|->" | "|=>") => {
@@ -385,7 +407,12 @@ impl<'a> Parser<'a> {
             line,
             label,
             directive,
-            property: Property { edge, clock, body },
+            property: Property {
+                edge,
+                clock,
+                disable,
+                body,
+            },
         })
     }
 
@@ -393,7 +420,7 @@ impl<'a> Parser<'a> {
         let first = if self.peek().text == "##" {
             self.delay()?
         } else {
-            0
+            Delay::fixed(0)
         };
         let mut terms = vec![Term {
             delay: first,
@@ -408,16 +435,52 @@ impl<'a> Parser<'a> {
         Ok(Sequence { terms })
     }
 
-    fn delay(&mut self) -> Result<u32, SvaError> {
+    /// The `##` before a term: a constant delay or a range of constants.
+    fn delay(&mut self) -> Result<Delay, SvaError> {
         self.expect("##")?;
-        if self.peek().text == "[" {
-            return Err(error(
-                self.peek().line,
+        let Some(line) = self.eat("[").then(|| self.tokens[self.pos - 1].line) else {
+            return Ok(Delay::fixed(self.count("a constant delay")?));
+        };
+        let unbounded = |found: &str| {
+            error(
+                line,
                 ErrorKind::Unsupported(Construct::DelayRange),
-                "a delay range is not supported",
+                format!(
+                    "a delay range without a constant upper bound is not supported: found `{found}`"
+                ),
+            )
+        };
+        if matches!(self.peek().text, "*" | "+" | "$") {
+            return Err(unbounded(self.peek().text));
+        }
+        let min = self.count("a constant delay")?;
+        self.expect(":")?;
+        if self.peek().text == "$" {
+            return Err(unbounded("$"));
+        }
+        let max = self.count("a constant delay")?;
+        self.expect("]")?;
+        if min > max {
+            return Err(error(
+                line,
+                ErrorKind::Syntax,
+                format!(
+                    "the delay range [{min}:{max}] is empty: the first bound exceeds the second"
+                ),
             ));
         }
-        self.count("a constant delay")
+        // Checked before anything is built in proportion to the range.
+        self.expansion = self.expansion.saturating_mul(u64::from(max - min) + 1);
+        if self.expansion > MAX_EXPANSION as u64 {
+            return Err(error(
+                line,
+                ErrorKind::Limit,
+                format!(
+                    "the delay ranges of the property have more than {MAX_EXPANSION} alternatives"
+                ),
+            ));
+        }
+        Ok(Delay { min, max })
     }
 
     fn count(&mut self, wanted: &str) -> Result<u32, SvaError> {
