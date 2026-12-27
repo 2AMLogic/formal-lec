@@ -18,7 +18,8 @@
 //!
 //! - A path through a sequence is one choice of a delay for each of its
 //!   ranges. A prefix of a path holds when each of its terms is true where
-//!   it is read.
+//!   it is read. The compiler fills prefixes in term order at each tick,
+//!   visiting only the starts for which that term is due.
 //! - An attempt of a sequence fails at cycle `n` when some path reads a term
 //!   false at `n` after a holding prefix, and no path can still match: none
 //!   has completed, and none has a holding prefix whose next term can lie
@@ -34,7 +35,10 @@
 //!   true in any cycle from the start of the attempt through `n`: a disabled
 //!   attempt fails nowhere, so a disabled assumption removes no trace, and
 //!   an assertion whose every attempt is disabled in every trace passes
-//!   vacuously.
+//!   vacuously. An attempt that finishes while enabled keeps its verdict
+//!   through any later disable. For an implication to finish successfully,
+//!   all antecedent alternatives and all the consequents they started must
+//!   be decided.
 //!
 //! A net read before the first cycle is unknown, as it is for the trace
 //! evaluator (16.5.1), and the compiled expressions carry that: each bit is
@@ -379,8 +383,6 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
     let bound_assertions = assertions.len();
     let unknown = total - bound_assertions;
     let mut cache = BTreeMap::new();
-    let mut prefixes = BTreeMap::new();
-    let mut rows = BTreeMap::new();
     let mut disables = BTreeMap::new();
     let mut contradiction = None;
     for cycle in 0..=options.depth {
@@ -392,45 +394,26 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
             module,
             watched: &watched,
             cache: &mut cache,
-            prefixes: &mut prefixes,
-            rows: &mut rows,
             disables: &mut disables,
         };
         let assumed: Vec<_> = assumptions
-            .iter()
-            .flat_map(|plan| compiler.failures(plan, cycle))
+            .iter_mut()
+            .flat_map(|plan| compiler.failures(plan, tick))
             .map(|(_, fail)| !fail)
             .collect();
         for assertion in &mut assertions {
-            let plan = &assertion.plan;
-            if let Some((antecedent, _)) = &plan.antecedent {
-                // Every match of the antecedent that ends in this cycle,
-                // from an attempt that is not disabled by then.
-                let last = antecedent.terms().len() - 1;
-                for start in (tick - antecedent.last[last]).max(0)..=tick - antecedent.first[0] {
-                    let Some(matched) = compiler.prefix(antecedent, start, last, tick) else {
-                        continue;
-                    };
-                    let matched = match plan.disable {
-                        Some(expr) => {
-                            let free = compiler.not_disabled(expr, start, tick);
-                            compiler.aig.and(matched, free)
-                        }
-                        None => matched,
-                    };
-                    assertion.matched = compiler.aig.or(assertion.matched, matched);
+            let plan = &mut assertion.plan;
+            assertion.failures = compiler.failures(plan, tick);
+            if cycle == options.depth && assertion.index < results.len() {
+                if let Some((antecedent, _)) = &plan.antecedent {
+                    let matches = compiler.matches_by_start(antecedent, plan.disable, tick);
+                    assertion.matched = matches
+                        .into_iter()
+                        .fold(Lit::ZERO, |any, matched| compiler.aig.or(any, matched));
                 }
-            }
-            assertion.failures = compiler.failures(plan, cycle);
-            // Set in the last cycle, and queried only then: whether some
-            // attempt within the depth is not disabled through it.
-            if cycle == options.depth {
-                assertion.not_disabled = plan.disable.map(|expr| {
-                    (0..=tick).fold(Lit::ZERO, |any, start| {
-                        let free = compiler.not_disabled(expr, start, tick);
-                        compiler.aig.or(any, free)
-                    })
-                });
+                assertion.not_disabled = plan
+                    .disable
+                    .map(|expr| compiler.some_enabled(plan, expr, tick));
             }
         }
         if !unrolling.assume(&assumed) {
@@ -528,16 +511,14 @@ pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Re
 }
 
 /// An assertion still under search. Its match literal is the disjunction
-/// of all antecedent matches so far that no disable condition has cut off,
-/// queried only at the full depth.
+/// of all enabled antecedent matches, queried under the full-depth assumptions.
 struct Pending<'p> {
     index: usize,
     property: usize,
     plan: Plan<'p>,
     matched: Lit,
     /// For a property with a disable condition: a literal that is 1 when
-    /// some attempt within the depth is not disabled through it, set in
-    /// the last cycle.
+    /// some attempt survives until its decision or the end of the trace.
     not_disabled: Option<Lit>,
     failures: Vec<(usize, Lit)>,
 }
@@ -592,41 +573,92 @@ impl<'p> Plan<'p> {
     }
 }
 
-/// A sequence laid out for the compiler: its terms, and the earliest and
-/// the latest cycle each of them can be read at, counted from the start of
-/// an attempt.
+/// The term columns in dependency order.
 struct Seq<'p> {
-    sequence: &'p Sequence,
-    first: Vec<i64>,
-    last: Vec<i64>,
+    terms: Vec<TermColumn<'p>>,
 }
 
 impl<'p> Seq<'p> {
     fn new(sequence: &'p Sequence) -> Self {
         let (mut first, mut last) = (0i64, 0i64);
-        let spans: Vec<(i64, i64)> = sequence
+        let terms = sequence
             .terms
             .iter()
             .map(|term| {
                 first = first.saturating_add(i64::from(term.delay.min));
                 last = last.saturating_add(i64::from(term.delay.max));
-                (first, last)
+                let prefixes = if first == last {
+                    Prefixes::Fixed(Vec::new())
+                } else {
+                    Prefixes::Ranged(Vec::new())
+                };
+                TermColumn {
+                    term,
+                    first,
+                    last,
+                    prefixes,
+                }
             })
             .collect();
-        Self {
-            sequence,
-            first: spans.iter().map(|&(first, _)| first).collect(),
-            last: spans.iter().map(|&(_, last)| last).collect(),
+        Self { terms }
+    }
+
+    fn last_term(&self) -> &TermColumn<'p> {
+        self.terms.last().expect("a sequence has a term")
+    }
+}
+
+struct TermColumn<'p> {
+    term: &'p Term,
+    /// Inclusive offsets from the start at which this term can be read.
+    first: i64,
+    last: i64,
+    prefixes: Prefixes,
+}
+
+/// Indexed by attempt start. A fixed offset has just one possible prefix
+/// endpoint per start. A ranged column also supports disjunctions of endpoints.
+enum Prefixes {
+    Fixed(Vec<Lit>),
+    Ranged(Vec<Disjunctions>),
+}
+
+impl TermColumn<'_> {
+    /// Attempt starts whose term span includes this tick.
+    fn due_starts(&self, tick: i64) -> std::ops::RangeInclusive<i64> {
+        (tick - self.last).max(0)..=tick - self.first
+    }
+
+    fn push(&mut self, aig: &mut Aig, start: i64, lit: Lit) {
+        let start = start as usize;
+        match &mut self.prefixes {
+            Prefixes::Fixed(prefixes) => {
+                debug_assert_eq!(start, prefixes.len());
+                prefixes.push(lit);
+            }
+            Prefixes::Ranged(rows) => {
+                if start == rows.len() {
+                    rows.push(Disjunctions::default());
+                }
+                rows[start].push(aig, lit);
+            }
         }
     }
 
-    fn terms(&self) -> &'p [Term] {
-        &self.sequence.terms
-    }
-
-    /// The cycles term `j` is read at by the attempt that starts at `start`.
-    fn span(&self, start: i64, j: usize) -> std::ops::RangeInclusive<i64> {
-        start.saturating_add(self.first[j])..=start.saturating_add(self.last[j])
+    /// Whether any prefix of this attempt ends at this term within the window.
+    fn any_prefix(&self, aig: &mut Aig, start: i64, from: i64, to: i64) -> Lit {
+        let first = start.saturating_add(self.first);
+        let from = from.max(first);
+        let to = to.min(start.saturating_add(self.last));
+        if from > to {
+            return Lit::ZERO;
+        }
+        match &self.prefixes {
+            Prefixes::Fixed(prefixes) => prefixes[start as usize],
+            Prefixes::Ranged(rows) => {
+                rows[start as usize].range(aig, (from - first) as usize, (to - first) as usize)
+            }
+        }
     }
 }
 
@@ -862,7 +894,6 @@ impl Disjunctions {
             if self.levels.len() <= k {
                 self.levels.push(Vec::new());
             }
-            self.levels[k].resize(len - (1 << k), Lit::ZERO);
             let (a, b) = (
                 self.levels[k - 1][len - (1 << k)],
                 self.levels[k - 1][len - (1 << (k - 1))],
@@ -874,7 +905,7 @@ impl Disjunctions {
 
     /// The disjunction of the entries from `from` through `to`, which are
     /// all read.
-    fn range(&mut self, aig: &mut Aig, from: usize, to: usize) -> Lit {
+    fn range(&self, aig: &mut Aig, from: usize, to: usize) -> Lit {
         let k = usize::try_from((to - from + 1).ilog2()).expect("a level fits in a usize");
         let a = self.levels[k][from];
         let b = self.levels[k][to + 1 - (1 << k)];
@@ -885,14 +916,8 @@ impl Disjunctions {
 /// Compiles the terms of the properties over the cycles lowered so far.
 struct Compiler<'a> {
     cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
-    /// The holding prefixes, by sequence, start, term and tick.
-    prefixes: &'a mut BTreeMap<(*const Sequence, i64, usize, i64), Lit>,
-    /// For each sequence, start and term, the sparse table of disjunctions
-    /// over the row of its holding prefixes.
-    rows: &'a mut BTreeMap<(*const Sequence, i64, usize), Disjunctions>,
-    /// For each disable condition, its sparse table of windows in which it
-    /// is not true: entry `t` of level `k` covers the `2^k` cycles from `t`.
-    disables: &'a mut BTreeMap<*const Expr, Vec<Vec<Lit>>>,
+    /// Disjunctions of each disable condition over windows of lowered ticks.
+    disables: &'a mut BTreeMap<*const Expr, Disjunctions>,
     aig: &'a mut Aig,
     frames: &'a [Frame],
     module: &'a Module,
@@ -902,257 +927,207 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
-    /// The failing attempts due at this tick, in start order.
-    fn failures(&mut self, plan: &Plan<'_>, tick: usize) -> Vec<(usize, Lit)> {
-        let tick = i64::try_from(tick).expect("a cycle number fits in an i64");
-        let consequent = &plan.consequent;
-        let mut found: Vec<(i64, Lit)> = Vec::new();
-        let Some((antecedent, overlapping)) = &plan.antecedent else {
-            // A sequence: the attempt that fails here starts early enough
-            // to read some term at this tick.
-            for start in (tick - consequent.last[consequent.terms().len() - 1]).max(0)
-                ..=tick - consequent.first[0]
-            {
-                found.push((start, self.fails(consequent, start, tick)));
+    /// Fill only the prefixes whose terms are due at this tick. Previous
+    /// terms, including those at zero delay, are ready when read. For a
+    /// consequent, also collect the starts whose alternatives can die here.
+    fn advance(
+        &mut self,
+        seq: &mut Seq<'_>,
+        tick: i64,
+        collect_deaths: bool,
+    ) -> BTreeMap<i64, Lit> {
+        let mut deaths = BTreeMap::new();
+        let mut previous: Option<&TermColumn<'_>> = None;
+        for column in &mut seq.terms {
+            let starts = column.due_starts(tick);
+            if starts.is_empty() {
+                break; // later terms have at least this lower bound
             }
-            return self.disabled(plan, found, tick);
-        };
-        // An implication: a match of the antecedent ends at `end`, and the
-        // consequent that starts there, one cycle later for `|=>`, fails
-        // here.
-        let skip = i64::from(!*overlapping);
-        for end in (tick - skip - consequent.last[consequent.terms().len() - 1]).max(0)
-            ..=tick - skip - consequent.first[0]
-        {
-            let fails = self.fails(consequent, end + skip, tick);
-            if fails == Lit::ZERO {
-                continue;
-            }
-            let last = antecedent.terms().len() - 1;
-            for start in (end - antecedent.last[last]).max(0)..=end - antecedent.first[0] {
-                if let Some(matched) = self.prefix(antecedent, start, last, end) {
-                    found.push((start, self.aig.and(fails, matched)));
+            let holds = self.holds_at(&column.term.expr, tick);
+            let delay = column.term.delay;
+            for start in starts {
+                let due = previous.map_or(Lit::ONE, |prev| {
+                    prev.any_prefix(
+                        self.aig,
+                        start,
+                        tick - i64::from(delay.max),
+                        tick - i64::from(delay.min),
+                    )
+                });
+                let prefix = self.aig.and(due, holds);
+                column.push(self.aig, start, prefix);
+                if collect_deaths {
+                    let died = self.aig.and(due, !holds);
+                    if died != Lit::ZERO {
+                        let entry = deaths.entry(start).or_insert(Lit::ZERO);
+                        *entry = self.aig.or(*entry, died);
+                    }
                 }
             }
+            previous = Some(column);
         }
-        self.disabled(plan, found, tick)
+        deaths
     }
 
-    /// Merges the failures by start, in start order, and keeps those of the
-    /// attempts the disable condition of `plan` has not cut off by `tick`.
-    fn disabled(
-        &mut self,
-        plan: &Plan<'_>,
-        mut found: Vec<(i64, Lit)>,
-        tick: i64,
-    ) -> Vec<(usize, Lit)> {
-        found.retain(|(_, fails)| *fails != Lit::ZERO);
-        found.sort_by_key(|&(start, _)| start);
-        let mut failures: Vec<(i64, Lit)> = Vec::new();
-        for (start, fails) in found {
-            match failures.last_mut().filter(|entry| entry.0 == start) {
-                Some((_, all)) => *all = self.aig.or(*all, fails),
-                None => failures.push((start, fails)),
-            }
+    /// The failing attempts due at this tick, in start order.
+    fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+        if let Some((antecedent, _)) = &mut plan.antecedent {
+            self.advance(antecedent, tick, false);
         }
-        if let Some(expr) = plan.disable {
-            for (start, fails) in &mut failures {
-                let free = self.not_disabled(expr, *start, tick);
-                *fails = self.aig.and(*fails, free);
+        let deaths = self.advance(&mut plan.consequent, tick, true);
+        let mut failures = BTreeMap::new();
+        let last = plan.consequent.last_term();
+        for (from, mut fails) in deaths {
+            // A fixed-delay sequence has only one path. Its death decides
+            // the failure immediately. With ranges, every path must be dead.
+            if last.first != last.last {
+                let alive = self.alive(&plan.consequent, from, tick);
+                fails = self.aig.and(fails, !alive);
+                if fails == Lit::ZERO {
+                    continue;
+                }
+            }
+            if let Some((antecedent, overlapping)) = &plan.antecedent {
+                let end = from - i64::from(!*overlapping);
+                let last = antecedent.last_term();
+                for start in last.due_starts(end) {
+                    let matched = last.any_prefix(self.aig, start, end, end);
+                    let failure = self.aig.and(matched, fails);
+                    if failure != Lit::ZERO {
+                        let entry = failures.entry(start).or_insert(Lit::ZERO);
+                        *entry = self.aig.or(*entry, failure);
+                    }
+                }
+            } else {
+                failures.insert(from, fails);
             }
         }
         failures
             .into_iter()
-            .map(|(start, fails)| (start as usize, fails))
+            .filter_map(|(start, fails)| {
+                let fails = match plan.disable {
+                    Some(expr) => {
+                        let free = self.not_disabled(expr, start, tick);
+                        self.aig.and(fails, free)
+                    }
+                    None => fails,
+                };
+                (fails != Lit::ZERO).then_some((start as usize, fails))
+            })
             .collect()
     }
 
-    /// A literal that is 1 when the attempt of `seq` that starts at `start`
-    /// fails at `tick`: a path whose terms before `j` hold reads term `j`
-    /// false there, for some `j` the attempt reads at `tick`, and no path
-    /// can still match.
-    fn fails(&mut self, seq: &Seq<'_>, start: i64, tick: i64) -> Lit {
-        let mut dies = Lit::ZERO;
-        for j in 0..seq.terms().len() {
-            if !seq.span(start, j).contains(&tick) {
-                continue;
-            }
-            let due = self.due(seq, start, j, tick);
-            if due != Lit::ZERO {
-                let false_here = !self.holds_at(&seq.terms()[j].expr, tick);
-                let one = self.aig.and(false_here, due);
-                dies = self.aig.or(dies, one);
-            }
-        }
-        if dies == Lit::ZERO {
-            return Lit::ZERO;
-        }
-        // The attempt fails only when its last alternative dies: some path
-        // still can match otherwise.
-        let alive = self.alive(seq, start, tick);
-        self.aig.and(dies, !alive)
-    }
-
-    /// A literal that is 1 when some path of the attempt of `seq` that
-    /// starts at `start` has read no false term through `tick`: it has
-    /// matched, or it has a holding prefix whose next term can lie past
-    /// `tick`.
+    /// A completed path, or one that can still wait for its next term.
     fn alive(&mut self, seq: &Seq<'_>, start: i64, tick: i64) -> Lit {
-        // A path that has read nothing yet.
-        let mut alive = if tick < start.saturating_add(seq.last[0]) {
-            Lit::ONE
-        } else {
-            Lit::ZERO
-        };
-        let last = seq.terms().len() - 1;
-        for j in 0..=last {
-            // The last term completes a match wherever it is read. Another
-            // term `j` lets its path wait when it is read less than the
-            // greatest delay before term `j + 1` ahead of `tick`.
-            let from = if j == last {
-                i64::MIN
-            } else {
-                tick - i64::from(seq.terms()[j + 1].delay.max) + 1
-            };
-            let (first, last) = (
-                start.saturating_add(seq.first[j]),
-                start.saturating_add(seq.last[j]),
-            );
-            let (from, to) = (from.max(first), tick.min(last));
-            if from <= to {
-                let any = self.any_prefix(seq, start, j, from, to);
-                alive = self.aig.or(alive, any);
-            }
+        if tick - start < seq.terms[0].last {
+            return Lit::ONE; // the first term itself can still wait
+        }
+        let mut alive = seq.last_term().any_prefix(self.aig, start, start, tick);
+        for pair in seq.terms.windows(2) {
+            let from = tick - i64::from(pair[1].term.delay.max) + 1;
+            let waiting = pair[0].any_prefix(self.aig, start, from, tick);
+            alive = self.aig.or(alive, waiting);
         }
         alive
     }
 
-    /// A literal that is 1 when some path of the attempt of `seq` that
-    /// starts at `start` holds through term `j` and reads it at a cycle
-    /// from `from` through `to`, which lie in the span of the term.
-    fn any_prefix(&mut self, seq: &Seq<'_>, start: i64, j: usize, from: i64, to: i64) -> Lit {
-        if from == to {
-            return self.prefix(seq, start, j, from).unwrap_or(Lit::ZERO);
-        }
-        debug_assert!(from < to, "an empty range is not asked");
-        // The row of the term's holding prefixes, read so far, as a sparse
-        // table of disjunctions.
-        let key = (seq.sequence as *const Sequence, start, j);
-        let mut row = self.rows.remove(&key).unwrap_or_default();
-        let first = start.saturating_add(seq.first[j]);
-        // The cycles lowered so far, within the span of the term.
-        let now = (self.frames.len() as i64 - 1).min(start.saturating_add(seq.last[j]));
-        while first + row.len() as i64 <= now {
-            let tick = first + row.len() as i64;
-            let prefix = self.prefix(seq, start, j, tick).unwrap_or(Lit::ZERO);
-            row.push(self.aig, prefix);
-        }
-        debug_assert!(
-            to < first + row.len() as i64,
-            "the row covers what is asked of it"
-        );
-        let (from, to) = ((from - first) as usize, (to - first) as usize);
-        let any = row.range(self.aig, from, to);
-        self.rows.insert(key, row);
-        any
-    }
-
-    /// A literal that is 1 when the terms before `j` hold along a path of
-    /// the attempt of `seq` that starts at `start` and reads term `j` at
-    /// `tick`. `None` when the attempt cannot read it there.
-    fn due(&mut self, seq: &Seq<'_>, start: i64, j: usize, tick: i64) -> Lit {
-        let Some(before) = j.checked_sub(1) else {
-            return if seq.span(start, 0).contains(&tick) {
-                Lit::ONE
-            } else {
-                Lit::ZERO
-            };
-        };
-        // The term before ended `delay` ticks earlier: one of its range
-        // that leaves it at a cycle it can be read at.
-        let (min, max) = (
-            (tick - start - seq.last[before]).max(i64::from(seq.terms()[j].delay.min)),
-            (tick - start - seq.first[before]).min(i64::from(seq.terms()[j].delay.max)),
-        );
-        let mut any = Lit::ZERO;
-        for delay in min..=max {
-            if let Some(prefix) = self.prefix(seq, start, before, tick - delay) {
-                any = self.aig.or(any, prefix);
-            }
-        }
-        any
-    }
-
-    /// A literal that is 1 when terms `0..=j` of `seq` hold along a path of
-    /// the attempt that starts at `start` and reads term `j` at `tick`, or
-    /// `None` when the attempt cannot read it there.
-    fn prefix(&mut self, seq: &Seq<'_>, start: i64, j: usize, tick: i64) -> Option<Lit> {
-        if !seq.span(start, j).contains(&tick) {
-            return None;
-        }
-        let key = (seq.sequence as *const Sequence, start, j, tick);
-        if let Some(&prefix) = self.prefixes.get(&key) {
-            return Some(prefix);
-        }
-        let due = self.due(seq, start, j, tick);
-        let holds = self.holds_at(&seq.terms()[j].expr, tick);
-        let prefix = self.aig.and(holds, due);
-        self.prefixes.insert(key, prefix);
-        Some(prefix)
-    }
-
-    /// A literal that is 1 when the disable condition `expr` is not true in
-    /// any cycle from `start` through `tick`.
-    fn not_disabled(&mut self, expr: &Expr, start: i64, tick: i64) -> Lit {
-        self.extend_disable(expr, tick);
-        let length = tick - start + 1;
-        // Two windows of the greatest number of cycles that is a power of
-        // two and fits cover the whole range.
-        let level = (length as u64).ilog2() as usize;
-        let half = 1i64 << level;
-        let from = if length == half {
-            vec![start]
-        } else {
-            vec![start, tick - half + 1]
-        };
-        let windows: Vec<Lit> = from
-            .iter()
-            .map(|&from| self.disables[&(expr as *const Expr)][level][from as usize])
-            .collect();
-        windows
-            .into_iter()
-            .reduce(|a, b| self.aig.and(a, b))
-            .expect("a range has a window")
-    }
-
-    /// Lowers the disable condition `expr` into its table up to `tick`.
-    fn extend_disable(&mut self, expr: &Expr, tick: i64) {
-        let key = expr as *const Expr;
-        let mut table = self.disables.remove(&key).unwrap_or_default();
-        while table.first().is_none_or(|level| level.len() as i64 <= tick) {
-            if table.is_empty() {
-                table.push(Vec::new());
-            }
-            let t = table[0].len() as i64;
-            table[0].push(!self.holds_at(expr, t));
-            // The window of `2^level` cycles that ends at `t` is the
-            // conjunction of the two of half its size that end at `t` and
-            // at the cycle before it starts.
-            let mut level = 1;
-            while 1i64 << level <= t + 1 {
-                if table.len() <= level {
-                    table.push(Vec::new());
+    /// One literal per start: some final prefix matched before disable.
+    fn matches_by_start(&mut self, seq: &Seq<'_>, disable: Option<&Expr>, depth: i64) -> Vec<Lit> {
+        let last = seq.last_term();
+        (0..=depth)
+            .map(|start| {
+                let Some(expr) = disable else {
+                    return last.any_prefix(self.aig, start, start, depth);
+                };
+                let first = start.saturating_add(last.first);
+                let end = start.saturating_add(last.last).min(depth);
+                let mut any = Lit::ZERO;
+                for tick in first..=end {
+                    let matched = last.any_prefix(self.aig, start, tick, tick);
+                    if matched != Lit::ZERO {
+                        let free = self.not_disabled(expr, start, tick);
+                        let enabled = self.aig.and(matched, free);
+                        any = self.aig.or(any, enabled);
+                    }
                 }
-                let (from, mid) = (t + 1 - (1i64 << level), t + 1 - (1i64 << (level - 1)));
-                let (a, b) = (
-                    table[level - 1][from as usize],
-                    table[level - 1][mid as usize],
-                );
-                table[level].push(self.aig.and(a, b));
-                level += 1;
+                any
+            })
+            .collect()
+    }
+
+    /// On a passing trace an attempt escapes disable if it completes while
+    /// enabled, or is still enabled at the bound. In the latter case the
+    /// attempt starting at the bound is itself enabled. Keep this evidence
+    /// symbolic until the assumptions for the whole trace have been applied.
+    fn some_enabled(&mut self, plan: &Plan<'_>, disable: &Expr, depth: i64) -> Lit {
+        let at_bound = !self.holds_at(disable, depth);
+        if at_bound == Lit::ONE {
+            return at_bound;
+        }
+        // A sequence completes on its first enabled match.
+        let mut finished = self.matches_by_start(&plan.consequent, Some(disable), depth);
+        if let Some((antecedent, overlapping)) = &plan.antecedent {
+            let consequents = finished;
+            // The empty prefix always reaches the first delay. Every later
+            // holding prefix must also get through its longest possible wait
+            // before disable or the bound. A complete prefix must instead
+            // reach a successful consequent.
+            let first_wait = antecedent.terms[0].term.delay.max;
+            finished = (0..=depth)
+                .map(|start| self.enabled_through_delay(disable, start, first_wait, depth))
+                .collect();
+            for (j, column) in antecedent.terms.iter().enumerate() {
+                for end in column.first..=depth {
+                    let required = match antecedent.terms.get(j + 1) {
+                        Some(next) => {
+                            self.enabled_through_delay(disable, end, next.term.delay.max, depth)
+                        }
+                        None => consequents
+                            .get(end as usize + usize::from(!overlapping))
+                            .copied()
+                            .unwrap_or(Lit::ZERO),
+                    };
+                    if required == Lit::ONE {
+                        continue;
+                    }
+                    for start in column.due_starts(end) {
+                        let prefix = column.any_prefix(self.aig, start, end, end);
+                        let satisfied = self.aig.or(!prefix, required);
+                        let entry = &mut finished[start as usize];
+                        *entry = self.aig.and(*entry, satisfied);
+                    }
+                }
             }
         }
-        self.disables.insert(key, table);
+        finished
+            .into_iter()
+            .fold(at_bound, |any, lit| self.aig.or(any, lit))
+    }
+
+    /// The endpoint of an antecedent delay is in the trace and the wait
+    /// through that endpoint stays enabled.
+    fn enabled_through_delay(&mut self, expr: &Expr, start: i64, delay: u32, depth: i64) -> Lit {
+        let delay = i64::from(delay);
+        if delay > depth - start {
+            Lit::ZERO
+        } else {
+            self.not_disabled(expr, start, start + delay)
+        }
+    }
+
+    /// A literal that is 1 when the disable condition is never true from
+    /// `start` through `tick`, inclusive.
+    fn not_disabled(&mut self, expr: &Expr, start: i64, tick: i64) -> Lit {
+        let key = expr as *const Expr;
+        let len = self.disables.get(&key).map_or(0, Disjunctions::len);
+        for t in len..=tick as usize {
+            let disabled = self.holds_at(expr, t as i64);
+            self.disables
+                .entry(key)
+                .or_default()
+                .push(self.aig, disabled);
+        }
+        !self.disables[&key].range(self.aig, start as usize, tick as usize)
     }
 
     /// A literal that is 1 when `expr` is true at `tick`: a value that is
@@ -1336,5 +1311,34 @@ fn differs(aig: &mut Aig, a: Sample, b: Sample) -> Sample {
     Sample {
         known: aig.and(a.known, b.known),
         value: aig.xor(a.value, b.value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_due_terms_schedule_work_across_fixed_delay_gaps() {
+        let items = crate::sva::parse(
+            "assert property (@(posedge clk) 1'b1 ##[4096:4098] 1'b1 |-> 1'b1 ##4096 1'b1);",
+        )
+        .unwrap();
+        let plan = Plan::new(&items[0].property);
+        let matched = plan.antecedent.as_ref().unwrap().0.last_term();
+        let visits: usize = (0..=2047)
+            .map(|tick| {
+                let terms: usize = plan
+                    .consequent
+                    .terms
+                    .iter()
+                    .map(|term| term.due_starts(tick).count())
+                    .sum();
+                terms + matched.due_starts(tick).count()
+            })
+            .sum();
+        assert_eq!(visits, 2048);
+        assert_eq!(matched.due_starts(4099), 1..=3);
+        assert_eq!(plan.consequent.last_term().due_starts(4099), 3..=3);
     }
 }

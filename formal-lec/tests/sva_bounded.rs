@@ -1285,6 +1285,158 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
 }
 
 #[test]
+fn a_final_disable_preserves_only_attempts_decided_while_enabled() {
+    use Antecedent::{Disabled, Matches, NeverMatches};
+
+    let case = Case::new("module m (input r, output q); assign q = r; endmodule");
+    for (body, expected) in [
+        ("1'b1", Antecedent::None),
+        ("##[0:2] 1'b1", Antecedent::None),
+        ("##1 1'b1", Disabled),
+        ("1'b1 |-> 1'b1", Matches),
+        ("1'b1 |=> 1'b1", Disabled),
+        ("##[0:2] 1'b1 |-> 1'b1", Disabled),
+        ("1'b0 ##2 1'b1 |=> 1'b0", NeverMatches),
+        ("1'b1 |-> ##[0:2] 1'b1", Matches),
+    ] {
+        let source = format!(
+            "assume property (@(posedge clk) ##1 r);
+             assert property (@(posedge clk) disable iff (r) {body});"
+        );
+        assert!(
+            matches!(
+                case.run(&source, None, 1),
+                Assertion::BoundedPass { antecedent, .. } if antecedent == expected
+            ),
+            "{body}: expected {expected:?}"
+        );
+    }
+    // A later assumption also rules out an otherwise possible early completion.
+    let source = "assume property (@(posedge clk) ##1 (r && $past(r)));
+                  assert property (@(posedge clk) disable iff (r) 1'b1);";
+    assert!(matches!(
+        case.run(source, None, 1),
+        Assertion::BoundedPass {
+            antecedent: Disabled,
+            ..
+        }
+    ));
+}
+
+/// Classify a pass on one concrete trace. A disable can only abort work
+/// that was still pending on the prefix immediately before it.
+fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool]) -> Antecedent {
+    let mut body = item.property.clone();
+    body.disable = None;
+    let enabled = (0..reset.len()).any(|start| match reset[start..].iter().position(|&r| r) {
+        None => true,
+        Some(0) => false,
+        Some(offset) => {
+            body.evaluate(&prefixes[start + offset - 1]).unwrap()[start] != Verdict::Pending
+        }
+    });
+    if !enabled {
+        return Antecedent::Disabled;
+    }
+    let formal_lec::sva::Body::Implication { antecedent, .. } = body.body else {
+        return Antecedent::None;
+    };
+    let mut trigger = item.property.clone();
+    trigger.body = formal_lec::sva::Body::Sequence(antecedent);
+    if trigger
+        .evaluate(prefixes.last().unwrap())
+        .unwrap()
+        .contains(&Verdict::Holds)
+    {
+        Antecedent::Matches
+    } else {
+        Antecedent::NeverMatches
+    }
+}
+
+#[test]
+fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
+    let case = Case::new("module m (input r, input a, output q); assign q = a; endmodule");
+    let assertions: Vec<Item> = [
+        "##[0:3] a",
+        "##2 1'b1",
+        "##[0:2] a |-> 1'b1",
+        "##[0:1] a ##1 !a |=> ##[0:3] a",
+        "a |-> ##[0:3] !a",
+        "a ##[0:1] 1'b1 |=> ##1 1'b1",
+        "##2 a |-> a",
+    ]
+    .iter()
+    .flat_map(|body| one(&format!("disable iff (r) {body}")))
+    .collect();
+    for mask in 0..64 {
+        let r = [0, 1, 2].map(|tick| mask & (1 << tick) != 0);
+        let a = [3, 4, 5].map(|tick| mask & (1 << tick) != 0);
+        let prefixes: Vec<_> = (1..=3)
+            .map(|len| {
+                let mut trace = formal_lec::sva::Trace::new(len);
+                trace.add_bit("r", &r[..len]).unwrap();
+                trace.add_bit("a", &a[..len]).unwrap();
+                trace
+            })
+            .collect();
+        // Pin exactly this trace with an assumption first due at tick 2.
+        // Each body above passes on every earlier prefix.
+        let mut conditions = Vec::new();
+        for (name, values) in [("r", r), ("a", a)] {
+            for (read, value) in [
+                format!("$past({name}, 2)"),
+                format!("$past({name})"),
+                name.to_owned(),
+            ]
+            .into_iter()
+            .zip(values)
+            {
+                conditions.push(if value { read } else { format!("!{read}") });
+            }
+        }
+        let mut pinned = items(&format!(
+            "assume property (@(posedge clk) ##2 ({}));",
+            conditions.join(" && ")
+        ));
+        pinned.extend_from_slice(&assertions);
+        let Report::Checked { results, .. } = check(
+            &case.netlist(),
+            &pinned,
+            &Options {
+                depth: 2,
+                ..Options::default()
+            },
+        ) else {
+            panic!("the pinned trace is reachable");
+        };
+        assert_eq!(results.len(), assertions.len());
+        for (item, result) in assertions.iter().zip(results) {
+            let expected = trace_vacuity(item, &prefixes, &r);
+            assert!(
+                matches!(result, Assertion::BoundedPass { antecedent, .. } if antecedent == expected),
+                "{item} on r={r:?}, a={a:?}: expected {expected:?}, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_flat_antecedent_reports_its_first_violation() {
+    let case = Case::new("module m (input a, output q); assign q = a; endmodule");
+    let terms = " ##0 a".repeat(12_000);
+    let source = format!("assert property (@(posedge clk) a{terms} |-> 1'b0);");
+    assert!(matches!(
+        case.run(&source, None, 0),
+        Assertion::Violated {
+            start: 0,
+            cycle: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn a_disable_condition_is_judged_over_the_whole_attempt() {
     let case = Case::new(COUNTER);
     // The attempt from s reads 1'b0 in s + 9, unless `rst_n` is true

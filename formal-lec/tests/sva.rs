@@ -601,6 +601,20 @@ fn disable_iff_disables_an_attempt_that_is_still_pending() {
 }
 
 #[test]
+fn extending_a_trace_cannot_revive_an_aborted_antecedent() {
+    let body = "disable iff (r) ##[0:2] a |-> b";
+    check(body, &[("a", "1"), ("b", "1"), ("r", "0")], "P");
+    check(body, &[("a", "10"), ("b", "10"), ("r", "01")], "V V");
+    check(body, &[("a", "100"), ("b", "100"), ("r", "010")], "V V P");
+    // The last alternative is ruled out at tick 2. A disable at 3 is too late.
+    check(
+        body,
+        &[("a", "1000"), ("b", "1000"), ("r", "0001")],
+        "H V V V",
+    );
+}
+
+#[test]
 fn the_disable_condition_is_read_like_any_other_expression() {
     // An x is not true: at tick 0, $past(r) disables nothing.
     let trace = scalars(&[("a", "11"), ("b", "00"), ("r", "10")]);

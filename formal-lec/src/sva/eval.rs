@@ -409,48 +409,51 @@ impl Property {
                 terms(consequent, trace)?,
             ),
         };
-        let verdict = |start: usize| {
-            // Whether the condition is true from the start through `last`,
-            // the tick the attempt is decided at, or the last tick of the
-            // trace while it is pending. The attempt is then disabled.
-            let disabled =
-                |last: usize| !disable.is_empty() && disable[start..=last].iter().any(|&d| d);
-            let decided = |fail: Option<usize>, pending: bool, done: usize| match fail {
-                Some(tick) if disabled(tick) => Verdict::Vacuous,
-                Some(tick) => Verdict::Fails { tick },
-                None if pending && disabled(ticks - 1) => Verdict::Vacuous,
-                None if pending => Verdict::Pending,
-                None if disabled(done) => Verdict::Vacuous,
-                None => Verdict::Holds,
+        // At each start, judge exactly the prefix before its next disable.
+        // Decisions on that prefix stand. Only unfinished work is aborted.
+        let mut end = ticks;
+        let mut verdicts = vec![Verdict::Vacuous; ticks];
+        for start in (0..ticks).rev() {
+            if disable.get(start) == Some(&true) {
+                end = start;
+                continue;
+            }
+            let unfinished = if end == ticks {
+                Verdict::Pending
+            } else {
+                Verdict::Vacuous
             };
-            match &antecedent {
-                None => match attempt(&consequent, start, ticks) {
-                    Outcome::Matched { ends, .. } => decided(None, false, ends[0]),
-                    Outcome::Failed(tick) => decided(Some(tick), false, tick),
-                    Outcome::Cut => decided(None, true, start),
+            verdicts[start] = match &antecedent {
+                None => match attempt(&consequent, start, end) {
+                    Outcome::Matched { .. } => Verdict::Holds,
+                    Outcome::Failed(tick) => Verdict::Fails { tick },
+                    Outcome::Cut => unfinished,
                 },
-                Some((antecedent, overlapping)) => match attempt(antecedent, start, ticks) {
-                    // Nothing is reported of an antecedent that cannot match.
+                Some((antecedent, overlapping)) => match attempt(antecedent, start, end) {
                     Outcome::Failed(_) => Verdict::Vacuous,
-                    Outcome::Cut => decided(None, true, start),
+                    Outcome::Cut => unfinished,
                     Outcome::Matched { ends, cut } => {
-                        // Every match starts a consequent, which must hold.
-                        let (mut fail, mut pending, mut done) = (None::<usize>, cut, start);
-                        for end in ends {
-                            let from = end + usize::from(!*overlapping);
-                            match attempt(&consequent, from, ticks) {
+                        let mut pending = cut;
+                        let mut fail = None::<usize>;
+                        for matched in ends {
+                            let from = matched + usize::from(!*overlapping);
+                            match attempt(&consequent, from, end) {
                                 Outcome::Failed(tick) => {
                                     fail = Some(fail.map_or(tick, |first| first.min(tick)))
                                 }
                                 Outcome::Cut => pending = true,
-                                Outcome::Matched { ends, .. } => done = done.max(ends[0]),
+                                Outcome::Matched { .. } => {}
                             }
                         }
-                        decided(fail, pending, done)
+                        match fail {
+                            Some(tick) => Verdict::Fails { tick },
+                            None if pending => unfinished,
+                            None => Verdict::Holds,
+                        }
                     }
                 },
-            }
-        };
-        Ok((0..ticks).map(verdict).collect())
+            };
+        }
+        Ok(verdicts)
     }
 }
