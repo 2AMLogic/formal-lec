@@ -29,11 +29,11 @@
 //! or an output file that could not be written. The README of the crate
 //! documents both commands, the JSON and the exit codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use formal_lec::frontend::liberty::Library;
@@ -452,24 +452,30 @@ fn induction<'a>(
         induction::Report::Equivalent { certificate, .. } => Some(certificate),
         _ => None,
     };
-    let drat = options.get("--drat").map(|path| {
-        save_certificate(
+    // Both families are named before either is written: a file that two
+    // parts name would hold only the second.
+    let clash = proof.and_then(|proof| {
+        clash(
             proof,
-            path,
-            Text::Drat,
-            settings.limits.equalities,
-            NO_CERTIFICATE,
+            [options.get("--drat"), options.get("--dimacs")]
+                .into_iter()
+                .flatten(),
         )
     });
-    let dimacs = options.get("--dimacs").map(|path| {
-        save_certificate(
-            proof,
-            path,
-            Text::Dimacs,
-            settings.limits.equalities,
-            NO_CERTIFICATE,
-        )
-    });
+    let save_family = |flag, text| {
+        options.get(flag).map(|path| match &clash {
+            Some(why) => (File::missing(path, why.as_str()), true),
+            None => save_certificate(
+                proof,
+                path,
+                text,
+                settings.limits.equalities,
+                NO_CERTIFICATE,
+            ),
+        })
+    };
+    let drat = save_family("--drat", Text::Drat);
+    let dimacs = save_family("--dimacs", Text::Dimacs);
     let vcd = options.get("--vcd").map(|path| {
         let witness = match &report {
             induction::Report::NonEquivalent(witness) => Some(witness),
@@ -725,13 +731,16 @@ struct Proved<'a> {
 
 /// A requested output file: whether it was written, and why not. A file
 /// that stands for several, the certificate of `seq --induction`, lists
-/// them under `parts`, which is cut at a limit when `truncated` is set.
+/// them under `parts`, which is cut at a limit when `truncated` is set;
+/// `total` counts every one of them, listed or not.
 #[derive(Serialize)]
 struct File<'a> {
     path: &'a str,
     written: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parts: Vec<Part>,
     #[serde(skip_serializing_if = "is_false")]
@@ -744,6 +753,7 @@ impl<'a> File<'a> {
             path,
             written: true,
             reason: None,
+            total: None,
             parts: Vec::new(),
             truncated: false,
         }
@@ -754,19 +764,22 @@ impl<'a> File<'a> {
             path,
             written: false,
             reason: Some(reason.into()),
+            total: None,
             parts: Vec::new(),
             truncated: false,
         }
     }
 
-    /// The entry of a family of `files` written from `path`: written when
-    /// every one was, and otherwise with the `failure` of the first that
+    /// The entry of a family of `total` files written from `path`, of which
+    /// `files` are listed: written when every one was, and otherwise with the `failure` of the first that
     /// was not.
-    fn family(path: &'a str, files: Vec<Part>, failure: Option<String>, truncated: bool) -> Self {
+    fn family(path: &'a str, files: Vec<Part>, failure: Option<String>, total: usize) -> Self {
+        let truncated = total > files.len();
         Self {
             path,
             written: failure.is_none(),
             reason: failure,
+            total: Some(total),
             parts: files,
             truncated,
         }
@@ -861,6 +874,49 @@ enum Text {
     Drat,
 }
 
+/// Why the families of `proof` named after `paths` cannot all be written:
+/// two of their files are the same one.
+fn clash<'a>(
+    proof: &induction::Certificate,
+    paths: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let parts = refutations(proof);
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        for (part, _) in &parts {
+            let target = named(path, part);
+            if !seen.insert(identity(Path::new(&target))) {
+                return Some(format!(
+                    "`{target}` would be written twice: give `--drat` and `--dimacs` names \
+                     whose files differ"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The file that a write to `path` reaches: its symbolic links followed and
+/// its directory resolved, whether or not it exists yet.
+fn identity(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // Bounded, so that a cycle of links ends.
+    for _ in 0..40 {
+        let Ok(link) = fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(link);
+    }
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (fs::canonicalize(directory), path.file_name()) {
+        (Ok(directory), Some(name)) => directory.join(name),
+        _ => path,
+    }
+}
+
 /// The outcome for a family of files that holds the certificate of `proof`
 /// in `text`: one file per refutation, named for its part after `path`.
 /// The JSON names the files of the outputs and of the first `equalities`
@@ -904,7 +960,7 @@ fn save_certificate<'a>(
     }
     let failed = failure.is_some();
     (
-        File::family(path, files, failure, refutations.len() > listed),
+        File::family(path, files, failure, refutations.len()),
         failed,
     )
 }
@@ -1003,7 +1059,7 @@ Exit codes:
   1  non_equivalent.
   2  unknown.
   3  A usage error, a file that could not be read, or an output file that could
-      not be written.
+     not be written.
 ",
         combinational.witnesses, sequential.cycles, combinational.diagnostics
     )

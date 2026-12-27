@@ -84,7 +84,9 @@
 //! compared, and without any when [`Options::max_k`] is 0. When the step
 //! failed, the outputs agree from reset in every cycle before
 //! `base_cycles`, and `unproved` lists the registers of either side that no
-//! equality of the last step was proved for, cut at [`Limits::unproved`].
+//! equality was proved for at that `k`, cut at [`Limits::unproved`]. The
+//! equalities behind this list are proved without assuming that the outputs
+//! agree, since the step did not show that they do.
 //!
 //! # Certificate
 //!
@@ -331,14 +333,20 @@ pub enum Report {
         k: usize,
         /// How many cycles from reset the base case covered: the outputs
         /// agree in cycles `0` to `base_cycles - 1`. It is 0 when no `k`
-        /// was tried.
+        /// was tried, and in a report read from JSON that lacks it.
+        #[serde(default)]
         base_cycles: usize,
-        /// The registers of either side that no equality of the step at `k`
-        /// was proved for, in side order then by name: every register when
-        /// no `k` was tried, and none when the netlists could not be
-        /// compared. The list is cut at [`Limits::unproved`].
+        /// The registers of either side that no equality was proved for at
+        /// `k` without assuming that the outputs agree, in side order then
+        /// by name: every register when no `k` was tried, and none when the
+        /// netlists could not be compared. The list is cut at
+        /// [`Limits::unproved`].
+        #[serde(default)]
         unproved: Vec<Unproved>,
-        /// Whether `unproved` leaves out some registers.
+        /// Whether `unproved` leaves out some registers. It is true in a
+        /// report read from JSON that lacks it: the empty list then does not
+        /// say that every register was proved.
+        #[serde(default = "omitted")]
         unproved_truncated: bool,
         /// The number of diagnostics found.
         total: usize,
@@ -347,6 +355,11 @@ pub enum Report {
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
     },
+}
+
+/// The `unproved_truncated` of JSON that has no list of unproved registers.
+fn omitted() -> bool {
+    true
 }
 
 impl Report {
@@ -587,26 +600,17 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         while step.cycles() < k + 1 {
             step.lower();
         }
-        // What the whole set proves: a candidate goes when its own step
-        // fails under the set, until no step fails.
-        proved = kept.clone();
-        loop {
-            let assumptions = step.assumptions(k, &proved);
-            let mut failing = Vec::new();
-            for &index in &proved {
-                if let SolveResult::Sat(_) = step.query(&assumptions, !step.holds[index][k]) {
-                    failing.push(index);
-                }
-            }
-            if failing.is_empty() {
-                break;
-            }
-            proved.retain(|index| !failing.contains(index));
-        }
+        // What the whole set proves together with the outputs.
+        proved = step.inductive(k, &kept, true);
         let assumptions = step.assumptions(k, &proved);
         if let SolveResult::Unsat = step.query(&assumptions, step.any[k]) {
             return equivalent((k, checked), &proved, base, step, options.limits);
         }
+    }
+    // The set above assumed that the outputs agree, which the failed step
+    // did not show: the diagnostic names only what holds without it.
+    if options.max_k > 0 {
+        proved = step.inductive(options.max_k, &kept, false);
     }
     let (unproved, unproved_truncated) = unproved(&step, &proved, options.limits.unproved);
     Report::Unknown {
@@ -1011,6 +1015,33 @@ impl<'a> Unrolling<'a> {
             }
         }
         assumptions
+    }
+
+    /// The largest subset of `candidates` whose step of depth `k` holds
+    /// under the assumptions of the whole subset: a candidate goes when its
+    /// own step fails, until no step fails. With `outputs`, the step also
+    /// assumes that the outputs agree, and the subset is proved only if the
+    /// step of the outputs holds too. Without it, the subset is proved on
+    /// its own.
+    fn inductive(&mut self, k: usize, candidates: &[usize], outputs: bool) -> Vec<usize> {
+        let mut proved = candidates.to_vec();
+        loop {
+            let mut assumptions = self.assumptions(k, &proved);
+            if !outputs {
+                // The first `k` assumptions are the agreement of the outputs.
+                assumptions.drain(..k);
+            }
+            let mut failing = Vec::new();
+            for &index in &proved {
+                if let SolveResult::Sat(_) = self.query(&assumptions, !self.holds[index][k]) {
+                    failing.push(index);
+                }
+            }
+            if failing.is_empty() {
+                return proved;
+            }
+            proved.retain(|index| !failing.contains(index));
+        }
     }
 
     /// Defines the literals in the formula and asks whether any

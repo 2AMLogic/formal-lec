@@ -1046,7 +1046,7 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
 fn induction_never_proves_a_pair_with_a_difference() {
     // The fault shows at cycle 5. Below the depth whose base case reaches
     // it the step fails: `unknown`, with the base case holding up to cycle
-    // 4 and the register the fault reaches unproved. Once it reaches it the
+    // 4 and the registers the fault reaches unproved. Once it reaches it the
     // difference is reported, whatever the limit.
     let arguments = comparison("seq", "counter_gold.v", "counter_late.v", "gold_cells.lib");
     let run = proving_run(&arguments, 4, 1, &[]);
@@ -1057,7 +1057,12 @@ fn induction_never_proves_a_pair_with_a_difference() {
     assert_eq!(json["base_cycles"], 5);
     assert_eq!(
         json["unproved"],
-        serde_json::json!([{"side": "gold", "name": "count_reg_2"}])
+        serde_json::json!([
+            {"side": "gold", "name": "count_reg_2"},
+            {"side": "gold", "name": "count_reg_3"},
+            {"side": "gate", "name": "count_reg_2"},
+            {"side": "gate", "name": "count_reg_3"},
+        ])
     );
     for max_k in [5, 6, 12] {
         let run = proving_run(&arguments, max_k, 1, &[]);
@@ -1158,6 +1163,7 @@ fn an_induction_certificate_is_written_as_one_file_per_formula_and_checks() {
         serde_json::json!({
             "path": path.to_str().unwrap(),
             "written": true,
+            "total": parts.len(),
             "parts": parts
                 .iter()
                 .map(|part| serde_json::json!({
@@ -1257,6 +1263,8 @@ fn the_file_list_of_a_certificate_is_cut_but_every_file_is_written() {
     // The list of files is cut the same way, and says so.
     assert_eq!(json["files"]["drat"]["written"], true);
     assert_eq!(json["files"]["drat"]["truncated"], true);
+    // The count of every file, listed or not.
+    assert_eq!(json["files"]["drat"]["total"], 2 + 2 * 70);
     let parts = json["files"]["drat"]["parts"].as_array().unwrap();
     assert_eq!(parts.len(), 2 + 2 * 64);
     assert_eq!(parts[2]["part"], "equality-0.base");
@@ -1321,6 +1329,41 @@ fn a_requested_induction_certificate_that_the_verdict_does_not_give_is_not_writt
         assert_eq!(fs::read_to_string(&drat).unwrap(), "an older proof");
         assert!(!dimacs.exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn induction_certificate_names_that_share_a_file_write_nothing() {
+    let dir = fresh("induction-clash");
+    let arguments = comparison("seq", "counter_gold.v", "counter_gate.v", "gate_cells.lib");
+    let drat = dir.join("proof.txt");
+    // The same name, the same name by another spelling, and a name that is
+    // one of the parts of the other.
+    for dimacs in [
+        drat.clone(),
+        dir.join(".").join("proof.txt"),
+        dir.join("proof.equality-0.txt"),
+    ] {
+        let run = proving_run(
+            &arguments,
+            2,
+            1,
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(run.code, 3, "{}", dimacs.display());
+        let json = run.json();
+        assert_eq!(json["verdict"], "equivalent");
+        for key in ["drat", "dimacs"] {
+            assert_eq!(json["files"][key]["written"], false);
+            let reason = json["files"][key]["reason"].as_str().unwrap();
+            assert!(reason.contains("would be written twice"), "{reason}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 }
 

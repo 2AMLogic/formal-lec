@@ -543,7 +543,7 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
     // The fault shows at cycle 5. While the base case stops short of it the
     // step fails: no proof, and no difference reported before its cycle. The
     // strengthened base case is one cycle (the reset hold) longer, and it
-    // leaves the register the fault reaches unproved; plain induction,
+    // leaves the registers the fault reaches unproved; plain induction,
     // whose base case is `k` cycles, proves no register either.
     let counters = ["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"];
     for (strengthen, below) in [(true, 4), (false, 5)] {
@@ -553,7 +553,12 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
                 k: below,
                 base_cycles: below + usize::from(strengthen),
                 unproved: if strengthen {
-                    [unproved(Side::Gold, "count_reg_2")].to_vec()
+                    [Side::Gold, Side::Gate]
+                        .into_iter()
+                        .flat_map(|side| {
+                            ["count_reg_2", "count_reg_3"].map(|name| unproved(side, name))
+                        })
+                        .collect()
                 } else {
                     every_register(&counters)
                 },
@@ -779,6 +784,66 @@ fn the_base_case_of_an_unknown_covers_the_reset_hold() {
             ]
             .to_vec(),
             unproved_truncated: false,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn an_unproved_list_does_not_rest_on_the_outputs_that_failed() {
+    // `y` is tied low in the reference netlist and driven by a register that
+    // loads 1 in the other. The registers `obs` sample `y`, so they differ
+    // two cycles after the reset, and agree only while the outputs do. The
+    // reset is held for as long as the simulation runs, so simulation
+    // proposes them as equal.
+    let gold = "module m (input clk, input rst_n, output y, output q);
+    assign y = 1'b0;
+    DFFR obs (.D(y), .CK(clk), .RN(rst_n), .Q(q));
+endmodule
+";
+    let gate = "module m (input clk, input rst_n, output y, output q);
+    DFFR driver (.D(1'b1), .CK(clk), .RN(rst_n), .Q(y));
+    DFFR obs (.D(y), .CK(clk), .RN(rst_n), .Q(q));
+endmodule
+";
+    let case = Case::gold_cells(gold, gate);
+    let report = case.check_with("rst_n", false, 16, 1, true, Limits::default());
+    let Report::Unknown {
+        base_cycles,
+        unproved: listed,
+        unproved_truncated,
+        ..
+    } = report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(base_cycles, 17);
+    assert_eq!(
+        listed,
+        [
+            unproved(Side::Gold, "obs"),
+            unproved(Side::Gate, "driver"),
+            unproved(Side::Gate, "obs"),
+        ]
+    );
+    assert!(!unproved_truncated);
+}
+
+#[test]
+fn an_unknown_report_without_the_later_fields_still_reads() {
+    let old = r#"{"verdict":"unknown","k":1,"total":0,"truncated":false,"diagnostics":[]}"#;
+    let report: Report = serde_json::from_str(old).expect("the older report reads");
+    // It claims no base cycle, and its empty list of unproved registers is
+    // marked as leaving some out.
+    assert_eq!(
+        report,
+        Report::Unknown {
+            k: 1,
+            base_cycles: 0,
+            unproved: Vec::new(),
+            unproved_truncated: true,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
