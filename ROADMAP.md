@@ -115,15 +115,16 @@ Plan step 4, sequential LEC: landed (#61, #62).
   `enable_gate.v`, `enable_icg.v`, `enable_bug.v` and `enable_fall_*.v` of
   `formal-lec/fixtures/lec/` hold the pairs, with the cells of
   `clock_gate_cells.lib`.
-- The scope of the slice is the section below. Latches other than the
-  latch of a clock gate, retiming and more than one clock are outside it.
+- The scope below covers single-clock designs, including the supported
+  clock gates and retiming proved by register-to-net equalities (#132).
 
 Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
 the requested depth. The writer of the VCD counterexample traces has landed,
 over the witness of the sequential checker (#84), and the `sva` command
 checks properties from the command line and traces a violated assertion
 (#114). Sequences accept delay ranges with `disable iff` (#105) and
-consecutive repetition with constant bounds (#134).
+consecutive repetition with constant bounds (#134), and `cover property` is
+searched for to the same depth (#146).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -273,17 +274,44 @@ halves.
 - **Strengthening.** Plain induction fails on a state no trace reaches. The
   step assumes that its `k + 1` states are all different, the registers of
   both sides taken together (sound only after the reset hold, hence the
-  longer base case), and a set of register equalities between the
-  two sides. Simulation from reset proposes candidates, over 16 cycles on
-  64 pseudorandom traces; at each `k` only the candidates that hold from
-  reset and that their own step proves under the whole set are kept. A
-  candidate that a reachable trace refutes, or that no step proves, is
-  dropped and counted. With strengthening off, the check is plain induction
-  and reports no equality.
+  longer base case), and a set of equalities between the two sides (#132).
+  An equality pairs a register of each side, or a register with a named
+  net of the other side, equal or complemented; the second is what a
+  retimed netlist needs, after Leiserson and Saxe, *Retiming Synchronous
+  Circuitry* (Journal of Algorithms, 1991), since a register that faces the
+  AND of two registers holds what no register of the other side does. The
+  method is that of van Eijk, *Sequential Equivalence Checking without
+  State Space Traversal* (DATE 1998): correspondences are assumed of one
+  another and proved together. Simulation from reset proposes candidates,
+  over 16 cycles on 64 pseudorandom traces, among the registers and then
+  among the named nets of each side but its input ports. A net is eligible
+  if its cone lowers without depending on the clock port or a clock-gate
+  latch. Simulation skips constants and nets that never move on the simulated
+  traces. A net that is the same function of the inputs and state elements as
+  a register or an earlier net, up to complementation, is left out too; nets
+  that only agree in the simulated cycles are all kept. At each `k` only the
+  candidates that hold from reset and that their own step proves under the
+  whole set are kept. A candidate that a reachable trace refutes, or that
+  no step proves, is dropped and counted. At most 1024 candidates are kept,
+  the register equalities first, and the report's `candidates_cut` says
+  when the limit cut some. With strengthening off, the check is plain
+  induction and reports no equality.
+- **Retiming fixtures** (#132). `retime_fwd_gold.v` against
+  `retime_fwd_gate.v`, two enabled registers with the AND after them
+  against one register holding the AND, and `retime_bwd_gold.v` against
+  `retime_bwd_gate.v`, a register holding `s1 & y` against two registers
+  with the AND after them. Each is `Unknown` at `k = 16` without the net
+  equalities and `Equivalent` at `k = 1` with them, by one equality of a
+  register with a net, with the certificate checked. `retime_fwd_bug.v`
+  and `retime_bwd_bug.v` lost the enable of a register the retiming
+  created, and are `NonEquivalent` at cycle 3 and at cycle 5 with a witness
+  that replays.
 - **Verdicts.** `Equivalent` names `k` and the proved equalities, cut at a
-  stated limit. `NonEquivalent` carries the witness of the bounded check,
-  which replays. `Unknown` names the limit reached. A failed step is never
-  a difference.
+  stated limit, each term with its kind, `register` or `net`. `NonEquivalent`
+  carries the witness of the bounded check, which replays. `Unknown` names
+  the limit reached and the registers no proved equality names; an equality
+  with a net names its register alone, and the registers behind the net
+  stay listed. A failed step is never a difference.
 - **Certificate.** Every `Equivalent` report carries, for the outputs and
   for each reported equality, a base formula and a step formula, each with
   a DRAT refutation that `formal_lec::rup` checked before the report was
@@ -292,19 +320,27 @@ halves.
   verdict.
 - **Oracle.** `formal-lec-harness/tests/induction_oracle.rs` compares the
   verdicts with Yosys `sat -tempinduct -seq 1 -maxsteps 40` on every fixture
-  pair, and skips when Yosys is absent. On Yosys 0.67+post the verdicts
-  agree on all eight pairs. One pair has only one tool finish: run as plain
-  induction with the checker's limit of 10, the toggle pair is `Unknown` for
-  the checker and proved by Yosys at induction length 16. Yosys needs two
-  lengths for a pair the checker proves at `k = 1`, since `async2sync`
-  registers the controlled outputs; the two lengths are not comparable.
+  pair, and skips when Yosys is absent. On Yosys 0.67+post (git b8e7da6f)
+  the verdicts agree on all twelve pairs. Two pairs have only one tool
+  finish. Run as plain induction with the checker's limit of 10, the toggle
+  pair is `Unknown` for the checker and proved by Yosys at induction length
+  16. The backward-retimed pair is proved by the checker at `k = 1` and
+  left unfinished by Yosys at 40 steps, since its induction assumes nothing
+  of the state; Yosys proves the forward-retimed pair at length 33, one past
+  the period of its counter. Yosys needs two lengths for a pair the checker
+  proves at `k = 1`, since `async2sync` registers the controlled outputs;
+  the two lengths are not comparable.
 - **State pairs.** The solver is given a pair of cycles to hold distinct
   only once a model of a step has repeated their state. There are still up
   to `k (k + 1) / 2` such pairs, and a step whose models keep repeating
   states is solved again for each round of them.
-- **Not there.** Retimed pipelines have
-  no fixture yet, and the clock-gated pairs have an oracle for the bounded
-  check only (`clock_gate_oracle.rs`), none for induction.
+- **Not there.** The candidates come from
+  64 random traces, so a signal that only a long run of specific inputs
+  moves is proposed against every signal as quiet as it, and dropped at a
+  cost; the retimed fixtures pair a pipeline of a few registers, and
+  retiming across a reset boundary or a fan-out of several gates has no
+  fixture. The clock-gated pairs have an oracle for the bounded check only
+  (`clock_gate_oracle.rs`), none for induction.
 
 ## SVA checker scope
 
@@ -328,6 +364,12 @@ below.
 - **Assumptions.** An assumption removes the traces on which one of its
   attempts has failed, in the cycle of the failure and every later one. An
   attempt still pending removes no trace.
+- **Covers** (#146). A `cover property` is reached at the earliest cycle at
+  which the trace evaluator says an attempt holds: a completed match, or for
+  an implication a matched antecedent and a successful consequent. The result
+  is `reached` with a witness that meets the assumptions through that cycle,
+  `not_reached` to the depth, or cut short by contradictory assumptions.
+  Covers change no assertion verdict or vacuity.
 - **Vacuity.** A bounded pass says, per assertion, whether some trace that
   meets the assumptions through the full depth matched its antecedent
   within that depth. A pass with an unreachable antecedent is vacuous.
@@ -360,7 +402,7 @@ below.
 **Accepted.**
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
-  and `negedge`, with an optional `disable iff (boolean)` after the clock.
+  `cover` (#146) and `negedge`, with an optional `disable iff (boolean)` after the clock.
 - A body that is a sequence, `sequence |-> sequence` or
   `sequence |=> sequence`.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
@@ -382,7 +424,7 @@ without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
 `[*m:$]`), a repetition with a zero lower bound (`[*0:n]`, which can match
 no tick) or one that is not consecutive (`[->n]`, `[=n]`), a repetition
 inside an expression or on a parenthesized sequence, local variables,
-named sequences and properties, `cover` and
+named sequences and properties, `cover sequence`,
 `restrict`, liveness operators, the other sequence and property operators,
 action blocks and other system functions. The product of the widths of
 every `##[m:n]` and `[*m:n]` of a property is at most 1024. VCD output and reading properties
@@ -407,8 +449,9 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   unrolling, reset initialization, and invariant induction across retimed or
   clock-gated pipelines", by `k`-induction and bounded model checking. The
   scope of what has landed and of #62 is written above; flip-flops behind a
-  clock gate of the one recognised pattern landed with #121. Latches other
-  than a clock gate's and retiming have neither an issue nor a scope.
+  clock gate of the one recognised pattern landed with #121, and invariant
+  induction across retimed pipelines with #132. Latches other than a clock
+  gate's have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
   is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
   a command-line tool, the `sva` command (#114), delay ranges (#105) and

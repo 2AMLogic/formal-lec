@@ -1045,7 +1045,8 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
     assert_eq!(report_of(&json), library);
 
     // Two transitions prove it, with the two matched registers as
-    // equalities.
+    // equalities, and the net `run` of the binary encoding against the
+    // one-hot register `state_reg_0`, which it equals on every trace.
     let run = proving_run(&arguments, 2, 1, &[]);
     assert_eq!(run.code, 0);
     let json = run.json();
@@ -1057,7 +1058,15 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
         .iter()
         .map(|equality| equality["gold"].as_str().unwrap())
         .collect();
-    assert_eq!(equalities, ["state_reg_0", "state_reg_1"]);
+    assert_eq!(equalities, ["state_reg_0", "state_reg_1", "run"]);
+    assert_eq!(
+        json["equalities"][2],
+        serde_json::json!({
+            "gold": "run", "gate": "state_reg_0", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["candidates_cut"], false);
     assert_eq!(json["certificate"]["base_cycles"], 3);
     let library =
         serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(2, 1)).to_json())
@@ -1250,6 +1259,109 @@ fn an_induction_certificate_is_written_as_one_file_per_formula_and_checks() {
         .collect();
     every.sort();
     assert_eq!(written, every);
+}
+
+#[test]
+fn a_retimed_pair_prints_its_net_equality_and_a_certificate_that_checks() {
+    // The pair is proved at `k = 1` by the equality of a net of the
+    // reference with a register of the netlist under test, named with its
+    // kind on each side, and every refutation of the certificate is written
+    // and checks.
+    let dir = fresh("induction-retimed");
+    let (drat, dimacs, vcd) = (
+        dir.join("proof.drat"),
+        dir.join("miter.cnf"),
+        dir.join("retime.vcd"),
+    );
+    let arguments = comparison(
+        "seq",
+        "retime_fwd_gold.v",
+        "retime_fwd_gate.v",
+        "gold_cells.lib",
+    );
+    let run = proving_run(
+        &arguments,
+        16,
+        1,
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(
+        (
+            json["k"].as_u64(),
+            json["dropped"].as_u64(),
+            json["candidates_cut"].as_bool(),
+            json["truncated"].as_bool(),
+        ),
+        (Some(1), Some(2), Some(false), Some(false))
+    );
+    assert_eq!(json["equalities"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        json["equalities"][6],
+        serde_json::json!({
+            "gold": "both", "gate": "rp_reg", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["equalities"][0]["gold_kind"], "register");
+    let case = Case::read("retime_fwd_gold.v", "retime_fwd_gate.v", "gold_cells.lib");
+    let (gold, gate) = case.netlists();
+    let library =
+        serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(16, 1)).to_json())
+            .unwrap();
+    assert_eq!(report_of(&json), library);
+    let induction::Report::Equivalent { certificate, .. } =
+        induction::check(&gold, &gate, &proving(16, 1))
+    else {
+        panic!("no proof")
+    };
+    assert_eq!(certificate.equalities().len(), 7);
+    let parts = json["files"]["drat"]["parts"].as_array().unwrap();
+    let formulas = json["files"]["dimacs"]["parts"].as_array().unwrap();
+    assert_eq!((parts.len(), formulas.len()), (2 + 2 * 7, 2 + 2 * 7));
+    assert_eq!(parts.last().unwrap()["part"], "equality-6.step");
+    for (part, formula) in parts.iter().zip(formulas) {
+        assert_eq!(part["part"], formula["part"]);
+        assert_eq!(
+            rup::check(
+                &Cnf::parse_dimacs(&fs::read_to_string(formula["path"].as_str().unwrap()).unwrap())
+                    .unwrap(),
+                &Proof::parse_drat(&fs::read_to_string(part["path"].as_str().unwrap()).unwrap())
+                    .unwrap()
+            ),
+            Ok(()),
+            "{}",
+            part["part"]
+        );
+    }
+    // The copy that lost an enable parts in the fourth cycle, with a trace.
+    let run = proving_run(
+        &comparison(
+            "seq",
+            "retime_fwd_gold.v",
+            "retime_fwd_bug.v",
+            "gold_cells.lib",
+        ),
+        16,
+        1,
+        &["--vcd", vcd.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    assert_eq!(run.json()["cycle"].as_u64(), Some(3));
+    assert_eq!(run.json()["output"].as_str(), Some("o"));
+    assert_eq!(
+        run.json()["files"]["vcd"]["written"],
+        serde_json::json!(true)
+    );
+    assert!(run.json().get("certificate").is_none());
+    assert!(run.json().get("candidates_cut").is_none());
 }
 
 #[test]
@@ -2309,8 +2421,7 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition that is not consecutive, and a cover statement, are typed
-    // errors at their lines.
+    // A repetition that is not consecutive is a typed error at its line.
     let source = "// the request is seen three times, not necessarily in a row\n\
                   assert property (@(posedge clk) en[->3] |-> wrap);\n";
     let arguments = checking(
@@ -2418,6 +2529,14 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
         (
             words(&["sva", "--induction", "2"]),
             "unknown option `--induction` for `sva`",
+        ),
+        (
+            words(&["sva", "--hold", "en=1'b0"]),
+            "unknown option `--hold` for `sva`",
+        ),
+        (
+            words(&["sva", "--ignore", "count"]),
+            "unknown option `--ignore` for `sva`",
         ),
         (
             words(&["sva", "--netlist", "a.v"]),
@@ -2874,6 +2993,79 @@ fn two_property_checks_give_the_same_bytes() {
         ));
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn a_cover_is_reported_and_its_trace_gives_way_to_a_violation() {
+    // Out of reset in cycle 1, the enabled counter shows 1 in cycle 2 and 3
+    // in cycle 4. The first cover in file order is never reached, and the
+    // second is reached after the third.
+    let covers = "miss: cover property (@(posedge clk) !rst_n && count == 4'd1);\n\
+                  late: cover property (@(posedge clk) count == 4'd3);\n\
+                  cover property (@(posedge clk) count == 4'd1);\n";
+    let dir = scratch("sva-cover");
+    let path = dir.join("cover.vcd");
+    let run = launch(
+        &counter("cover", covers, "6", "1", &[]),
+        &[
+            "--vcd",
+            path.to_str().unwrap(),
+            "--max-results",
+            "1",
+            "--max-cycles",
+            "1",
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["total"], 0);
+    assert_eq!(json["covers"]["total"], 3);
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["truncated"], true);
+    assert_eq!(
+        json["covers"]["results"],
+        serde_json::json!([
+            {"verdict": "not_reached", "property": 0, "label": "miss", "depth": 6}
+        ])
+    );
+    // The selected cover is not among the printed results.
+    assert_eq!(
+        json["trace"],
+        serde_json::json!(
+            {"directive": "cover", "property": 1, "label": "late", "cycle": 4, "start": 4}
+        )
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let trace = vcd::Vcd::parse(&text);
+    assert_eq!(trace.times().last(), Some(&45));
+    assert_eq!(trace.value(trace.find("counter.count"), 40), "0011");
+
+    // A violated assertion keeps the trace, wherever it stands in the file.
+    let mixed = format!("{covers}p: assert property (@(posedge clk) count != 4'd2);\n");
+    let run = launch(
+        &counter("cover-mixed", &mixed, "6", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["results"][1]["cycle"], 4);
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 3, "label": "p", "cycle": 3, "start": 3})
+    );
+
+    // With no hit there is nothing to write, and the run is still a success.
+    let missed = dir.join("missed.vcd");
+    let run = launch(
+        &counter("cover-miss", covers, "1", "1", &[]),
+        &["--vcd", missed.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 0);
+    assert_eq!(json["files"]["vcd"]["written"], false);
+    assert!(!missed.exists());
 }
 
 /// The scan pins of the scan-inserted bank held off, and its scan output

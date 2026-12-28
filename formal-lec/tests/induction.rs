@@ -14,7 +14,9 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{Constraints, Held, Side};
 use formal_lec::rup;
-use formal_lec::seq::induction::{check, Equality, Limits, Options, Refutation, Report, Unproved};
+use formal_lec::seq::induction::{
+    check, Equality, Kind, Limits, Options, Refutation, Report, Unproved,
+};
 use formal_lec::seq::{Polarity, Reset};
 use pair::{
     on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE,
@@ -163,6 +165,7 @@ fn proved(report: &Report) -> (usize, Vec<Equality>, usize) {
         equalities,
         truncated,
         dropped,
+        candidates_cut,
         certificate,
         ..
     } = report
@@ -170,6 +173,7 @@ fn proved(report: &Report) -> (usize, Vec<Equality>, usize) {
         panic!("{report:?} is no proof")
     };
     assert!(!truncated, "{report:?}");
+    assert!(!*candidates_cut, "{report:?}");
     assert_eq!(certificate.k(), *k);
     let mut refutations: Vec<&Refutation> = vec![certificate.base(), certificate.step()];
     for proved in certificate.equalities() {
@@ -209,12 +213,29 @@ fn proved(report: &Report) -> (usize, Vec<Equality>, usize) {
     (*k, equalities.clone(), *dropped)
 }
 
-/// `gold = gate`, or `gold = !gate` when `complemented`.
+/// `gold = gate`, or `gold = !gate` when `complemented`: two registers.
 fn equality(gold: &str, gate: &str, complemented: bool) -> Equality {
     Equality {
         gold: gold.to_owned(),
         gate: gate.to_owned(),
+        gold_bit: None,
+        gate_bit: None,
         complemented,
+        gold_kind: Kind::Register,
+        gate_kind: Kind::Register,
+    }
+}
+
+/// An equality whose terms have the kinds given.
+fn terms(gold: &str, gold_kind: Kind, gate: &str, gate_kind: Kind, complemented: bool) -> Equality {
+    Equality {
+        gold: gold.to_owned(),
+        gate: gate.to_owned(),
+        gold_bit: None,
+        gate_bit: None,
+        complemented,
+        gold_kind,
+        gate_kind,
     }
 }
 
@@ -224,6 +245,11 @@ fn unproved(side: Side, name: &str) -> Unproved {
         side,
         name: name.to_owned(),
     }
+}
+
+/// The registers `names` of `side`, with no proved equality.
+fn unproved_of(side: Side, names: &[&str]) -> Vec<Unproved> {
+    names.iter().map(|name| unproved(side, name)).collect()
 }
 
 /// Every register of both sides, in the order the reports list them.
@@ -254,7 +280,7 @@ fn proves_the_counter_and_reports_k() {
     assert_eq!(dropped, 0);
     assert_eq!(
         report.to_json(),
-        r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"count_reg_0","gate":"count_reg_0","complemented":false},{"gold":"count_reg_1","gate":"count_reg_1","complemented":false},{"gold":"count_reg_2","gate":"count_reg_2","complemented":false},{"gold":"count_reg_3","gate":"count_reg_3","complemented":false}],"truncated":false,"dropped":0}"#
+        r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"count_reg_0","gate":"count_reg_0","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_1","gate":"count_reg_1","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_2","gate":"count_reg_2","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_3","gate":"count_reg_3","complemented":false,"gold_kind":"register","gate_kind":"register"}],"truncated":false,"dropped":0,"candidates_cut":false}"#
     );
     case.agrees_on_traces(24, 16);
 
@@ -297,13 +323,17 @@ fn proves_a_binary_and_a_one_hot_state_machine() {
     let (k, equalities, dropped) = proved(&report);
     // The one-hot encoding holds an unreachable state whose outputs agree
     // with the binary ones for one cycle and differ in the next, so one
-    // transition does not do; two do.
+    // transition does not do; two do. The net `run` of the binary encoding
+    // is `~state[1] & state[0]`, which the one-hot `state_reg_0` equals on
+    // every trace, since the state `2'b11` is on none: a register against
+    // a net, proved beside the two register equalities.
     assert_eq!(k, 2);
     assert_eq!(
         equalities,
         [
             equality("state_reg_0", "state_reg_0", false),
             equality("state_reg_1", "state_reg_1", false),
+            terms("run", Kind::Net, "state_reg_0", Kind::Register, false),
         ]
     );
     assert_eq!(dropped, 0);
@@ -333,6 +363,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
         base_cycles: 10,
         unproved: unproved.clone(),
         unproved_truncated: false,
+        candidates_cut: false,
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
@@ -341,7 +372,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
     assert_eq!(plain, unknown);
     assert_eq!(
         plain.to_json(),
-        r#"{"verdict":"unknown","k":10,"base_cycles":10,"unproved":[{"side":"gold","name":"phase_reg_0"},{"side":"gold","name":"phase_reg_1"},{"side":"gold","name":"phase_reg_2"},{"side":"gold","name":"phase_reg_3"},{"side":"gold","name":"toggle_reg"},{"side":"gate","name":"phase_reg_0"},{"side":"gate","name":"phase_reg_1"},{"side":"gate","name":"phase_reg_2"},{"side":"gate","name":"phase_reg_3"},{"side":"gate","name":"toggle_reg"}],"unproved_truncated":false,"total":0,"truncated":false,"diagnostics":[]}"#
+        r#"{"verdict":"unknown","k":10,"base_cycles":10,"unproved":[{"side":"gold","name":"phase_reg_0"},{"side":"gold","name":"phase_reg_1"},{"side":"gold","name":"phase_reg_2"},{"side":"gold","name":"phase_reg_3"},{"side":"gold","name":"toggle_reg"},{"side":"gate","name":"phase_reg_0"},{"side":"gate","name":"phase_reg_1"},{"side":"gate","name":"phase_reg_2"},{"side":"gate","name":"phase_reg_3"},{"side":"gate","name":"toggle_reg"}],"unproved_truncated":false,"candidates_cut":false,"total":0,"truncated":false,"diagnostics":[]}"#
     );
 
     // The unproved registers are cut at their limit, which says so.
@@ -363,6 +394,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
             base_cycles: 10,
             unproved: unproved[..3].to_vec(),
             unproved_truncated: true,
+            candidates_cut: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -450,6 +482,7 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
             ]
             .to_vec(),
             unproved_truncated: false,
+            candidates_cut: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -501,6 +534,7 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
                     every_register(&counters)
                 },
                 unproved_truncated: false,
+                candidates_cut: false,
                 total: 0,
                 truncated: false,
                 diagnostics: Vec::new(),
@@ -603,6 +637,7 @@ fn gives_no_verdict_for_a_pair_it_cannot_compare_and_for_no_depth() {
             base_cycles: 0,
             unproved: every_register(&["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"]),
             unproved_truncated: false,
+            candidates_cut: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -725,6 +760,7 @@ fn the_base_case_of_an_unknown_covers_the_reset_hold() {
             ]
             .to_vec(),
             unproved_truncated: false,
+            candidates_cut: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -786,6 +822,7 @@ fn an_unknown_report_without_the_later_fields_still_reads() {
             base_cycles: 0,
             unproved: Vec::new(),
             unproved_truncated: true,
+            candidates_cut: false,
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
@@ -798,7 +835,11 @@ fn an_unknown_report_without_the_later_fields_still_reads() {
 fn proves_a_clock_gated_netlist_equal_to_its_enable_multiplexers() {
     // The gates as separate cells and as one cell each, on the rising edge.
     // The reset sets every register on both sides, and one transition of
-    // equal registers gives the next: the latches are no registers.
+    // equal registers gives the next: the latches are no registers. The net
+    // `odd`, `count[3] ^ held[1]`, agrees with the register `h1` on every
+    // simulated trace because the counter never reaches 8 in sixteen
+    // cycles, so simulation proposes it both ways; the step refutes it,
+    // and the two drops are counted.
     let equalities = vec![
         equality("r0", "r0", false),
         equality("r1", "r1", false),
@@ -810,10 +851,10 @@ fn proves_a_clock_gated_netlist_equal_to_its_enable_multiplexers() {
     for gate in [ENABLE_GATE, ENABLE_ICG] {
         let case = Case::clock_gated(ENABLE_GOLD, gate, false);
         let report = case.prove();
-        assert_eq!(proved(&report), (1, equalities.clone(), 0));
+        assert_eq!(proved(&report), (1, equalities.clone(), 2));
         assert_eq!(
             report.to_json(),
-            r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"r0","gate":"r0","complemented":false},{"gold":"r1","gate":"r1","complemented":false},{"gold":"r2","gate":"r2","complemented":false},{"gold":"r3","gate":"r3","complemented":false},{"gold":"h0","gate":"h0","complemented":false},{"gold":"h1","gate":"h1","complemented":false}],"truncated":false,"dropped":0}"#
+            r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"r0","gate":"r0","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"r1","gate":"r1","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"r2","gate":"r2","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"r3","gate":"r3","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"h0","gate":"h0","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"h1","gate":"h1","complemented":false,"gold_kind":"register","gate_kind":"register"}],"truncated":false,"dropped":2,"candidates_cut":false}"#
         );
         case.agrees_on_traces(24, 8);
         // Plain induction proves it at the same depth, and seeks no equality.
@@ -840,7 +881,7 @@ fn proves_a_clock_gated_netlist_equal_to_its_enable_multiplexers() {
     }
     // Either netlist may be the one under test.
     let swapped = Case::clock_gated(ENABLE_ICG, ENABLE_GOLD, false);
-    assert_eq!(proved(&swapped.prove()), (1, equalities, 0));
+    assert_eq!(proved(&swapped.prove()), (1, equalities, 2));
 }
 
 #[test]
@@ -922,6 +963,657 @@ fn assumes_distinct_only_the_pairs_of_cycles_that_a_model_repeated() {
     assert!(certificate.state_pairs().is_empty());
 }
 
+const RETIME_FWD_GOLD: &str = include_str!("../fixtures/lec/retime_fwd_gold.v");
+const RETIME_FWD_GATE: &str = include_str!("../fixtures/lec/retime_fwd_gate.v");
+const RETIME_FWD_BUG: &str = include_str!("../fixtures/lec/retime_fwd_bug.v");
+const RETIME_BWD_GOLD: &str = include_str!("../fixtures/lec/retime_bwd_gold.v");
+const RETIME_BWD_GATE: &str = include_str!("../fixtures/lec/retime_bwd_gate.v");
+const RETIME_BWD_BUG: &str = include_str!("../fixtures/lec/retime_bwd_bug.v");
+
+#[test]
+fn proves_a_forward_and_a_backward_retimed_pair_by_a_register_against_a_net() {
+    // Forward: the reference holds `x` and `y` in two registers and ANDs
+    // them after; the netlist under test holds the AND in one register. No
+    // register of one side holds what a register of the other does, and
+    // plain induction fails at every depth, since the counter keeps the
+    // states of the step apart. The net `both` of the reference against
+    // the register `rp` is proved after one transition, and with it the
+    // toggles.
+    let case = Case::gold_cells(RETIME_FWD_GOLD, RETIME_FWD_GATE);
+    let report = case.prove();
+    let counters = [
+        "count_reg_0",
+        "count_reg_1",
+        "count_reg_2",
+        "count_reg_3",
+        "count_reg_4",
+    ];
+    let counters: Vec<Equality> = counters
+        .iter()
+        .map(|name| equality(name, name, false))
+        .collect();
+    let mut expected = vec![equality("o_reg", "o_reg", false)];
+    expected.extend(counters.clone());
+    expected.push(terms("both", Kind::Net, "rp_reg", Kind::Register, false));
+    assert_eq!(proved(&report), (1, expected, 2));
+    // The two drops pair the top two counter bits, which the random
+    // stimulus never sets in sixteen cycles.
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"o_reg","gate":"o_reg","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_0","gate":"count_reg_0","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_1","gate":"count_reg_1","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_2","gate":"count_reg_2","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_3","gate":"count_reg_3","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"count_reg_4","gate":"count_reg_4","complemented":false,"gold_kind":"register","gate_kind":"register"},{"gold":"both","gate":"rp_reg","complemented":false,"gold_kind":"net","gate_kind":"register"}],"truncated":false,"dropped":2,"candidates_cut":false}"#
+    );
+    // The independent simulator is slow on a netlist of this size, so a
+    // few traces stand for the sampling.
+    case.agrees_on_traces(11, 4);
+    // Plain induction has no equality to assume and fails at every depth
+    // tried, with every register of either side unproved.
+    let mut every = unproved_of(
+        Side::Gold,
+        &[
+            "count_reg_0",
+            "count_reg_1",
+            "count_reg_2",
+            "count_reg_3",
+            "count_reg_4",
+            "o_reg",
+            "ra_reg",
+            "rb_reg",
+        ],
+    );
+    every.extend(unproved_of(
+        Side::Gate,
+        &[
+            "count_reg_0",
+            "count_reg_1",
+            "count_reg_2",
+            "count_reg_3",
+            "count_reg_4",
+            "o_reg",
+            "rp_reg",
+        ],
+    ));
+    assert_eq!(
+        case.prove_with(3, false),
+        Report::Unknown {
+            k: 3,
+            base_cycles: 3,
+            unproved: every,
+            unproved_truncated: false,
+            candidates_cut: false,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            constraints: Constraints::default(),
+        }
+    );
+
+    // Backward: the reference holds `s1 & y` in a register; the netlist
+    // under test holds `s1` and `y` in two registers and ANDs them after.
+    // Here the equality is the register `s2` of the reference against the
+    // net `both`, and the pipeline register is equal on both sides.
+    let case = Case::gold_cells(RETIME_BWD_GOLD, RETIME_BWD_GATE);
+    let report = case.prove();
+    let mut expected = vec![
+        equality("s1_reg", "s1_reg", false),
+        equality("o_reg", "o_reg", false),
+    ];
+    expected.extend(counters);
+    expected.push(terms("s2_reg", Kind::Register, "both", Kind::Net, false));
+    assert_eq!(proved(&report), (1, expected, 0));
+    case.agrees_on_traces(11, 4);
+    assert!(matches!(
+        case.prove_with(3, false),
+        Report::Unknown {
+            k: 3,
+            candidates_cut: false,
+            ..
+        }
+    ));
+
+    // Either netlist may be the one under test.
+    let swapped = Case::gold_cells(RETIME_FWD_GATE, RETIME_FWD_GOLD);
+    let (k, equalities, _) = proved(&swapped.prove());
+    assert_eq!(k, 1);
+    assert_eq!(
+        equalities.last(),
+        Some(&terms("rp_reg", Kind::Register, "both", Kind::Net, false))
+    );
+}
+
+#[test]
+fn a_fault_a_retiming_can_leave_behind_gives_a_witness_that_replays() {
+    // The merged register lost the enable of the two it replaced, and in
+    // the other pair one of the two copies did. Both part once `en` is low
+    // and an input moves, and `o` parts the cycle after `go` is high.
+    for (gold, bug, cycle) in [
+        (RETIME_FWD_GOLD, RETIME_FWD_BUG, 3),
+        (RETIME_BWD_GOLD, RETIME_BWD_BUG, 5),
+    ] {
+        let case = Case::gold_cells(gold, bug);
+        for strengthen in [true, false] {
+            let report = case.prove_with(16, strengthen);
+            let Report::NonEquivalent(witness) = &report else {
+                panic!("{cycle} {strengthen}: {report:?} is not a witness")
+            };
+            assert_eq!((witness.cycle, witness.output.as_str()), (cycle, "o"));
+            assert_ne!(witness.gold, witness.gate);
+            assert!(!witness.truncated && witness.cycles.len() == cycle + 1);
+            assert_eq!(witness.cycles[0]["rst_n"], "1'b0");
+            case.replay(&report, 1);
+        }
+    }
+}
+
+#[test]
+fn the_candidate_limit_cuts_in_order_and_the_report_says_so() {
+    // The forward-retimed pair proposes eight register equalities and then
+    // the one the proof needs. Kept to eight, that one is left out, the
+    // report says so, and the proof fails; kept to nine, it is proved.
+    let case = Case::gold_cells(RETIME_FWD_GOLD, RETIME_FWD_GATE);
+    let cut = case.check_with(
+        "rst_n",
+        false,
+        1,
+        2,
+        true,
+        Limits {
+            candidates: 8,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        cut,
+        Report::Unknown {
+            k: 2,
+            base_cycles: 3,
+            unproved: [
+                unproved(Side::Gold, "o_reg"),
+                unproved(Side::Gold, "ra_reg"),
+                unproved(Side::Gold, "rb_reg"),
+                unproved(Side::Gate, "o_reg"),
+                unproved(Side::Gate, "rp_reg"),
+            ]
+            .to_vec(),
+            unproved_truncated: false,
+            candidates_cut: true,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            constraints: Constraints::default(),
+        }
+    );
+    assert!(cut.to_json().contains(r#""candidates_cut":true"#));
+    let report = case.check_with(
+        "rst_n",
+        false,
+        1,
+        2,
+        true,
+        Limits {
+            candidates: 9,
+            ..Limits::default()
+        },
+    );
+    let Report::Equivalent {
+        k,
+        equalities,
+        dropped,
+        candidates_cut,
+        ..
+    } = report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert_eq!(
+        (k, equalities.len(), dropped, candidates_cut),
+        (1, 7, 2, false)
+    );
+
+    // A cut changes no verdict that needed none of them: the counter is
+    // plain induction at the same depth, and keeps its first equalities.
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    let counters = ["count_reg_0", "count_reg_1", "count_reg_2", "count_reg_3"];
+    for kept in [0usize, 3] {
+        let report = case.check_with(
+            "rst_n",
+            false,
+            1,
+            2,
+            true,
+            Limits {
+                candidates: kept,
+                ..Limits::default()
+            },
+        );
+        let Report::Equivalent {
+            k,
+            equalities,
+            candidates_cut,
+            ..
+        } = report
+        else {
+            panic!("{kept}: {report:?} is no proof")
+        };
+        assert_eq!(k, 1);
+        assert_eq!(
+            equalities,
+            counters[..kept]
+                .iter()
+                .map(|name| equality(name, name, false))
+                .collect::<Vec<_>>()
+        );
+        assert!(candidates_cut, "{kept}");
+    }
+    // A limit that cuts nothing says so, also when no proof is found: the
+    // retimed pair as plain induction seeks no candidate and cuts none.
+    let case = Case::gold_cells(RETIME_FWD_GOLD, RETIME_FWD_GATE);
+    assert!(matches!(
+        case.prove_with(3, false),
+        Report::Unknown {
+            candidates_cut: false,
+            ..
+        }
+    ));
+}
+
+/// The registers of the forward-retimed pair beside a state machine that
+/// steps on their AND, in a binary encoding.
+const BEHIND_GOLD: &str = "module m (input clk, input rst_n, input en, input go, input x, input y, output busy, output done);
+    wire ra, rb, both, next_a, next_b;
+    wire [1:0] state, nxt;
+    wire idle, run;
+    MUX2 u_a (.A(ra), .B(x), .S(en), .Y(next_a));
+    MUX2 u_b (.A(rb), .B(y), .S(en), .Y(next_b));
+    DFFR ra_reg (.D(next_a), .CK(clk), .RN(rst_n), .Q(ra));
+    DFFR rb_reg (.D(next_b), .CK(clk), .RN(rst_n), .Q(rb));
+    AND2 u_both (.A(ra), .B(rb), .Y(both));
+    assign idle = ~state[1] & ~state[0];
+    assign run = ~state[1] & state[0];
+    assign nxt[0] = (idle & go) | (run & ~both);
+    assign nxt[1] = run & both;
+    assign busy = state[0];
+    assign done = state[1];
+    DFFR state_reg_0 (.D(nxt[0]), .CK(clk), .RN(rst_n), .Q(state[0]));
+    DFFR state_reg_1 (.D(nxt[1]), .CK(clk), .RN(rst_n), .Q(state[1]));
+endmodule";
+
+/// The same with the AND in one register and the state one-hot encoded.
+const BEHIND_GATE: &str = "module m (input clk, input rst_n, input en, input go, input x, input y, output busy, output done);
+    wire rp, both, next_p;
+    wire [2:0] state, nxt;
+    wire idle, run;
+    AND2 u_both (.A(x), .B(y), .Y(both));
+    MUX2 u_p (.A(rp), .B(both), .S(en), .Y(next_p));
+    DFFR rp_reg (.D(next_p), .CK(clk), .RN(rst_n), .Q(rp));
+    assign idle = ~state[2] & ~state[1] & ~state[0];
+    assign run = state[0];
+    assign nxt[0] = (idle & go) | (run & ~rp);
+    assign nxt[1] = run & rp;
+    assign nxt[2] = 1'b0;
+    assign busy = state[0];
+    assign done = state[1];
+    DFFR state_reg_0 (.D(nxt[0]), .CK(clk), .RN(rst_n), .Q(state[0]));
+    DFFR state_reg_1 (.D(nxt[1]), .CK(clk), .RN(rst_n), .Q(state[1]));
+    DFFR state_reg_2 (.D(nxt[2]), .CK(clk), .RN(rst_n), .Q(state[2]));
+endmodule";
+
+#[test]
+fn an_unproved_register_stays_listed_behind_a_proved_net() {
+    // The state needs two transitions, so at `k = 1` there is no proof;
+    // the equality of the net `both` with the register `rp` holds after
+    // one, also without the outputs agreeing. It names that register alone:
+    // `rp` is not among the unproved, while the two registers behind
+    // `both` are, since nothing was proved of them on their own.
+    let case = Case::gold_cells(BEHIND_GOLD, BEHIND_GATE);
+    assert_eq!(
+        case.check_with("rst_n", false, 1, 1, true, Limits::default()),
+        Report::Unknown {
+            k: 1,
+            base_cycles: 2,
+            unproved: [
+                unproved(Side::Gold, "ra_reg"),
+                unproved(Side::Gold, "rb_reg"),
+                unproved(Side::Gold, "state_reg_0"),
+                unproved(Side::Gold, "state_reg_1"),
+                unproved(Side::Gate, "state_reg_0"),
+                unproved(Side::Gate, "state_reg_1"),
+                unproved(Side::Gate, "state_reg_2"),
+            ]
+            .to_vec(),
+            unproved_truncated: false,
+            candidates_cut: false,
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            constraints: Constraints::default(),
+        }
+    );
+    // Two transitions prove the states beside that equality, and the net
+    // `run` of the binary encoding against the one-hot `state_reg_0`.
+    let report = case.check_with("rst_n", false, 1, 2, true, Limits::default());
+    assert_eq!(
+        proved(&report),
+        (
+            2,
+            vec![
+                equality("state_reg_0", "state_reg_0", false),
+                equality("state_reg_1", "state_reg_1", false),
+                terms("both", Kind::Net, "rp_reg", Kind::Register, false),
+                terms("run", Kind::Net, "state_reg_0", Kind::Register, false),
+            ],
+            0
+        )
+    );
+    case.agrees_on_traces(16, 8);
+}
+
+#[test]
+fn an_equality_without_its_kinds_names_two_registers() {
+    let old = r#"{"gold":"toggle_reg","gate":"toggle_reg","complemented":true}"#;
+    let equality: Equality = serde_json::from_str(old).expect("the older equality reads");
+    assert_eq!(equality.gold, "toggle_reg");
+    assert_eq!(equality.gate, "toggle_reg");
+    assert!(equality.complemented);
+    assert_eq!(
+        (equality.gold_kind, equality.gate_kind),
+        (Kind::Register, Kind::Register)
+    );
+    // A net is named by its name, with its kind beside.
+    let net = terms("both", Kind::Net, "rp", Kind::Register, false);
+    assert_eq!(
+        serde_json::to_string(&net).unwrap(),
+        r#"{"gold":"both","gate":"rp","complemented":false,"gold_kind":"net","gate_kind":"register"}"#
+    );
+    let bus = terms("count[2]", Kind::Register, "any", Kind::Net, true);
+    assert_eq!(
+        serde_json::to_string(&bus).unwrap(),
+        r#"{"gold":"count[2]","gate":"any","complemented":true,"gold_kind":"register","gate_kind":"net"}"#
+    );
+}
+
+/// A register holding `!(x | y)`, beside a counter.
+const COMPLEMENT_GOLD: &str = "module m (input clk, input rst_n, input en, input go, input x, input y, output o, output wire [3:0] count);
+    wire rn, next_n, none, load, next_o;
+    wire [1:0] carry;
+    wire [3:0] nxt;
+    NOR2 u_none (.A(x), .B(y), .Y(none));
+    MUX2 u_n (.A(rn), .B(none), .S(en), .Y(next_n));
+    DFFR rn_reg (.D(next_n), .CK(clk), .RN(rst_n), .Q(rn));
+    AND2 u_load (.A(go), .B(rn), .Y(load));
+    XOR2 u_o (.A(o), .B(load), .Y(next_o));
+    DFFR o_reg (.D(next_o), .CK(clk), .RN(rst_n), .Q(o));
+    INV  u_n0 (.A(count[0]), .Y(nxt[0]));
+    AND2 u_c0 (.A(count[1]), .B(count[0]), .Y(carry[0]));
+    XOR2 u_n1 (.A(count[1]), .B(count[0]), .Y(nxt[1]));
+    XOR2 u_n2 (.A(count[2]), .B(carry[0]), .Y(nxt[2]));
+    AND2 u_c1 (.A(count[2]), .B(carry[0]), .Y(carry[1]));
+    XOR2 u_n3 (.A(count[3]), .B(carry[1]), .Y(nxt[3]));
+    DFFR count_reg_0 (.D(nxt[0]), .CK(clk), .RN(rst_n), .Q(count[0]));
+    DFFR count_reg_1 (.D(nxt[1]), .CK(clk), .RN(rst_n), .Q(count[1]));
+    DFFR count_reg_2 (.D(nxt[2]), .CK(clk), .RN(rst_n), .Q(count[2]));
+    DFFR count_reg_3 (.D(nxt[3]), .CK(clk), .RN(rst_n), .Q(count[3]));
+endmodule";
+
+/// The register moved backward across the NOR: two registers hold `x` and
+/// `y`, the second set by the reset so that the OR of the two is high where
+/// the reference register is clear, and the NOR is taken after them.
+const COMPLEMENT_GATE: &str = "module m (input clk, input rst_n, input en, input go, input x, input y, output o, output wire [3:0] count);
+    wire rx, ry, any, none, next_x, next_y, load, next_o;
+    wire [1:0] carry;
+    wire [3:0] nxt;
+    MUX2 u_x (.A(rx), .B(x), .S(en), .Y(next_x));
+    MUX2 u_y (.A(ry), .B(y), .S(en), .Y(next_y));
+    DFFR rx_reg (.D(next_x), .CK(clk), .RN(rst_n), .Q(rx));
+    DFFS ry_reg (.D(next_y), .CK(clk), .SN(rst_n), .Q(ry));
+    OR2  u_any (.A(rx), .B(ry), .Y(any));
+    INV  u_none (.A(any), .Y(none));
+    AND2 u_load (.A(go), .B(none), .Y(load));
+    XOR2 u_o (.A(o), .B(load), .Y(next_o));
+    DFFR o_reg (.D(next_o), .CK(clk), .RN(rst_n), .Q(o));
+    INV  u_n0 (.A(count[0]), .Y(nxt[0]));
+    AND2 u_c0 (.A(count[1]), .B(count[0]), .Y(carry[0]));
+    XOR2 u_n1 (.A(count[1]), .B(count[0]), .Y(nxt[1]));
+    XOR2 u_n2 (.A(count[2]), .B(carry[0]), .Y(nxt[2]));
+    AND2 u_c1 (.A(count[2]), .B(carry[0]), .Y(carry[1]));
+    XOR2 u_n3 (.A(count[3]), .B(carry[1]), .Y(nxt[3]));
+    DFFR count_reg_0 (.D(nxt[0]), .CK(clk), .RN(rst_n), .Q(count[0]));
+    DFFR count_reg_1 (.D(nxt[1]), .CK(clk), .RN(rst_n), .Q(count[1]));
+    DFFR count_reg_2 (.D(nxt[2]), .CK(clk), .RN(rst_n), .Q(count[2]));
+    DFFR count_reg_3 (.D(nxt[3]), .CK(clk), .RN(rst_n), .Q(count[3]));
+endmodule";
+
+#[test]
+fn proves_a_pair_by_the_complement_of_a_net() {
+    // The register `rn` of the reference holds the complement of the net
+    // `any` of the netlist under test, and that equality, complemented, is
+    // what proves the pair. The net `none`, the complement of `any`, names
+    // the same node and is left out; the net `none` of the reference is no
+    // register's value and pairs with no register.
+    let case = Case::with_set_cell(COMPLEMENT_GOLD, COMPLEMENT_GATE);
+    let report = case.prove();
+    let mut expected: Vec<Equality> = [0, 1, 2, 3]
+        .iter()
+        .map(|bit| {
+            equality(
+                &format!("count_reg_{bit}"),
+                &format!("count_reg_{bit}"),
+                false,
+            )
+        })
+        .collect();
+    expected.insert(0, equality("o_reg", "o_reg", false));
+    expected.push(terms("rn_reg", Kind::Register, "any", Kind::Net, true));
+    assert_eq!(proved(&report), (1, expected, 0));
+    assert!(report.to_json().contains(r#"{"gold":"rn_reg","gate":"any","complemented":true,"gold_kind":"register","gate_kind":"net"}"#));
+    assert!(matches!(
+        case.prove_with(3, false),
+        Report::Unknown {
+            k: 3,
+            candidates_cut: false,
+            ..
+        }
+    ));
+    // The same with the sides swapped: the net against the register.
+    let swapped = Case::with_set_cell(COMPLEMENT_GATE, COMPLEMENT_GOLD).prove();
+    let (_, equalities, _) = proved(&swapped);
+    assert_eq!(
+        equalities.last(),
+        Some(&terms("any", Kind::Net, "rn_reg", Kind::Register, true))
+    );
+}
+
+/// Every net name of the reference netlist that an equality of `report` has.
+fn gold_nets(report: &Report) -> Vec<(String, Option<i32>)> {
+    let (_, equalities, _) = proved(report);
+    equalities
+        .into_iter()
+        .filter(|equality| equality.gold_kind == Kind::Net)
+        .map(|equality| (equality.gold, equality.gold_bit))
+        .collect()
+}
+
+fn net_equalities(report: &Report) -> (usize, Vec<Equality>) {
+    let (k, mut equalities, _) = proved(report);
+    equalities
+        .retain(|equality| equality.gold_kind == Kind::Net || equality.gate_kind == Kind::Net);
+    (k, equalities)
+}
+
+#[test]
+fn a_net_that_reads_an_undriven_bit_or_a_loop_is_in_no_equality() {
+    // `claimed` is `both` only if the bit it mixes in is taken for 0. That
+    // bit is lowered and cached before `claimed` when it is declared first,
+    // and its diagnostic is not reported a second time.
+    let declared = "wire       ra, rb, both, load, next_o;";
+    for (before, after) in [
+        ("wire floating, claimed;", ""),
+        ("wire claimed, floating;", ""),
+        (
+            "wire looped, claimed;",
+            "assign looped = looped & x; assign claimed = both ^ looped;",
+        ),
+        (
+            "wire claimed, looped;",
+            "assign looped = looped & x; assign claimed = both ^ looped;",
+        ),
+    ] {
+        let after = if after.is_empty() {
+            "assign claimed = both ^ floating;"
+        } else {
+            after
+        };
+        assert!(RETIME_FWD_GOLD.contains(declared));
+        let gold = RETIME_FWD_GOLD.replace(declared, &format!("{before}\n{declared}\n{after}"));
+        let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove();
+        assert_eq!(
+            gold_nets(&report),
+            [("both".to_owned(), None)],
+            "{before} {after}"
+        );
+    }
+}
+
+#[test]
+fn a_net_that_reads_a_clock_gate_latch_is_excluded_even_if_the_latch_is_cached() {
+    // The masked term in the latch's data expression visits its output
+    // before settling it. The candidate still depends on the latch.
+    let declared = "wire       ra, rb, both, load, next_o;";
+    let gated = "
+        wire claimed, en_q, inv_clk, gated_clk, latch_d, spare;
+        wire       ra, rb, both, load, next_o;
+        assign claimed = both ^ en_q;
+        assign inv_clk = ~clk;
+        assign latch_d = en ^ (en_q & 1'b0);
+        LATCH le (.D(latch_d), .G(inv_clk), .Q(en_q));
+        assign gated_clk = clk & en_q;
+        DFFR spare_reg (.D(x), .CK(gated_clk), .RN(rst_n), .Q(spare));
+    ";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let gold = RETIME_FWD_GOLD.replace(declared, gated);
+    let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove();
+    let nets = gold_nets(&report);
+    assert!(nets.contains(&("both".to_owned(), None)), "{nets:?}");
+    assert!(!nets.contains(&("claimed".to_owned(), None)), "{nets:?}");
+}
+
+#[test]
+fn separate_clock_bus_bits_cannot_cancel_in_a_candidate() {
+    let declared = "    wire       ra, rb, both, load, next_o;";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let on_bus = |design: &str| {
+        design
+            .replace("input  wire       clk,", "input  wire [2:0] clk,")
+            .replace(".CK(clk)", ".CK(clk[0])")
+    };
+    let gold = on_bus(RETIME_FWD_GOLD).replace(
+        declared,
+        "    wire claimed;
+         wire       ra, rb, both, load, next_o;
+         assign claimed = both ^ (clk[2] ^ clk[1]);",
+    );
+    let gate = on_bus(RETIME_FWD_GATE);
+    for (left, right, expected) in [
+        (
+            gold.as_str(),
+            gate.as_str(),
+            terms("both", Kind::Net, "rp_reg", Kind::Register, false),
+        ),
+        (
+            gate.as_str(),
+            gold.as_str(),
+            terms("rp_reg", Kind::Register, "both", Kind::Net, false),
+        ),
+    ] {
+        let report = Case::gold_cells(left, right).prove_with(1, true);
+        assert_eq!(net_equalities(&report), (1, vec![expected]));
+    }
+}
+
+#[test]
+fn a_clock_gate_latch_is_not_a_candidate_for_its_input() {
+    let declared = "    wire       ra, rb, both, load, next_o;";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let gold = RETIME_FWD_GOLD.replace(
+        declared,
+        "    wire claimed, nclk, gclk, spare;
+         wire       ra, rb, both, load, next_o;
+         assign nclk = ~clk;
+         LATCH l (.D(both), .G(nclk), .Q(claimed));
+         assign gclk = clk & claimed;
+         DFFR spare_reg (.D(x), .CK(gclk), .RN(rst_n), .Q(spare));",
+    );
+    let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove_with(1, true);
+    assert_eq!(
+        net_equalities(&report),
+        (
+            1,
+            vec![terms("both", Kind::Net, "rp_reg", Kind::Register, false)]
+        )
+    );
+}
+
+#[test]
+fn a_bit_of_a_bus_and_an_escaped_name_with_brackets_are_told_apart() {
+    let gold = r"
+        module names (input wire clk, input wire rst_n, input wire go,
+                      input wire x, input wire y, output wire p, output wire q);
+            wire ra, rb;
+            wire [0:0] pair;
+            wire \pair[0] ;
+            DFFR ra_reg (.D(x), .CK(clk), .RN(rst_n), .Q(ra));
+            DFFR rb_reg (.D(y), .CK(clk), .RN(rst_n), .Q(rb));
+            AND2 u_and (.A(ra), .B(rb), .Y(pair[0]));
+            OR2 u_or (.A(ra), .B(rb), .Y(\pair[0] ));
+            AND2 u_p (.A(go), .B(pair[0]), .Y(p));
+            AND2 u_q (.A(go), .B(\pair[0] ), .Y(q));
+        endmodule
+    ";
+    let gate = r"
+        module names (input wire clk, input wire rst_n, input wire go,
+                      input wire x, input wire y, output wire p, output wire q);
+            wire both, either, rp, rq;
+            AND2 u_and (.A(x), .B(y), .Y(both));
+            OR2 u_or (.A(x), .B(y), .Y(either));
+            DFFR rp_reg (.D(both), .CK(clk), .RN(rst_n), .Q(rp));
+            DFFR rq_reg (.D(either), .CK(clk), .RN(rst_n), .Q(rq));
+            AND2 u_p (.A(go), .B(rp), .Y(p));
+            AND2 u_q (.A(go), .B(rq), .Y(q));
+        endmodule
+    ";
+    let report = Case::gold_cells(gold, gate).prove();
+    assert_eq!(
+        gold_nets(&report),
+        [("pair".to_owned(), Some(0)), ("pair[0]".to_owned(), None)]
+    );
+    let json = report.to_json();
+    assert!(
+        json.contains(r#""gold":"pair","gate":"rp_reg","gold_bit":0,"#),
+        "{json}"
+    );
+    let Report::Equivalent { certificate, .. } = &report else {
+        unreachable!("proved above")
+    };
+    let certificate = certificate.to_json();
+    assert!(certificate.contains(r#""gold_bit":0"#), "{certificate}");
+    assert!(certificate.contains(r#""gold":"pair[0]""#), "{certificate}");
+}
+
+#[test]
+fn an_equivalent_report_without_the_later_fields_still_reads() {
+    let old = r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"r0","gate":"r0","complemented":false}],"truncated":false,"dropped":0}"#;
+    let report: Report = serde_json::from_str(old).expect("the older report reads");
+    let Report::Equivalent {
+        equalities,
+        candidates_cut,
+        ..
+    } = report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert!(!candidates_cut);
+    assert_eq!(equalities, [equality("r0", "r0", false)]);
+}
+
 /// The options of a proof from the reset, `rst_n` low for one cycle, with
 /// `k` up to 16, under `held` and `ignored`.
 fn scan_options<'a>(held: &'a [Held<&'a str>], ignored: &'a [&'a str]) -> Options<'a> {
@@ -950,6 +1642,7 @@ fn a_scan_inserted_bank_is_proved_with_the_scan_enable_held_off() {
         dropped,
         certificate,
         constraints,
+        ..
     } = &report
     else {
         panic!("the bank is proved with its scan pins held off: {report:?}");
@@ -1062,7 +1755,7 @@ fn an_inconclusive_proof_states_the_constraints_its_base_case_holds_under() {
     let (gold, gate) = adder.netlists();
     assert_eq!(
         check(&gold, &gate, &Options::default()).to_json(),
-        r#"{"verdict":"equivalent","k":1,"equalities":[],"truncated":false,"dropped":0}"#
+        r#"{"verdict":"equivalent","k":1,"equalities":[],"truncated":false,"dropped":0,"candidates_cut":false}"#
     );
 }
 
@@ -1124,4 +1817,65 @@ fn a_held_input_of_both_sides_is_held_in_the_step() {
     ) else {
         panic!("the counter fault shows with the enable free");
     };
+}
+
+#[test]
+fn a_net_that_only_agrees_in_the_simulated_cycles_does_not_hide_another() {
+    // `watched` is `both` until a one has passed through sixteen registers,
+    // later than any simulated cycle. The proof needs `both == rp_reg`,
+    // whichever of the two nets is declared first.
+    let mut stages = String::from("wire [15:0] ready;\n");
+    for stage in 0..16 {
+        let input = match stage {
+            0 => "1'b1".to_owned(),
+            _ => format!("ready[{}]", stage - 1),
+        };
+        stages.push_str(&format!(
+            "DFFR ready_{stage} (.D({input}), .CK(clk), .RN(rst_n), .Q(ready[{stage}]));\n"
+        ));
+    }
+    stages.push_str("assign watched = both ^ ready[15];\n");
+    let declared = "    wire       ra, rb, both, load, next_o;";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    for (before, after) in [("wire watched;", ""), ("", "wire watched;")] {
+        let gold = RETIME_FWD_GOLD.replace(
+            declared,
+            &format!("{before}\n{declared}\n{after}\n{stages}"),
+        );
+        let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove();
+        assert_eq!(
+            net_equalities(&report),
+            (
+                1,
+                vec![terms("both", Kind::Net, "rp_reg", Kind::Register, false)]
+            ),
+            "{before}{after}"
+        );
+    }
+}
+
+#[test]
+fn a_witness_says_that_the_candidate_limit_cut_the_search() {
+    let case = Case::gold_cells(RETIME_FWD_GOLD, RETIME_FWD_BUG);
+    for (candidates, cut) in [(1, true), (Limits::default().candidates, false)] {
+        let report = case.check_with(
+            "rst_n",
+            false,
+            1,
+            16,
+            true,
+            Limits {
+                candidates,
+                ..Limits::default()
+            },
+        );
+        let Report::NonEquivalent(witness) = &report else {
+            panic!("{report:?} is not a witness")
+        };
+        assert_eq!(witness.candidates_cut, cut);
+        let json = report.to_json();
+        assert_eq!(json.contains(r#""candidates_cut":true"#), cut, "{json}");
+        let read: Report = serde_json::from_str(&json).expect("the report reads");
+        assert_eq!(read, report);
+    }
 }

@@ -1398,6 +1398,8 @@ fn words_only_systemverilog_reserves_are_names() {
 
 #[test]
 fn diagnostics_are_deterministic() {
+    const LEFT: &str =
+        "only a net, a select or a concatenation of them can be on the left of an assignment";
     let header = "module t (input a, output y);";
     let cases: Vec<(Vec<&str>, usize, &str)> = vec![
         (
@@ -1553,15 +1555,76 @@ fn diagnostics_are_deterministic() {
             "the operator `>>` is not supported in a continuous assignment",
         ),
         (
-            vec![header, "  assign y = {a, a};", "endmodule"],
+            vec![header, "  assign y = {2{a}};", "endmodule"],
             2,
-            "a concatenation is not supported in a continuous assignment",
+            "a replication is not supported",
+        ),
+        (
+            vec![header, "  assign y = {a, {2 {a}}};", "endmodule"],
+            2,
+            "a replication is not supported",
+        ),
+        (
+            vec![header, "  assign y = {2'd2 {a}};", "endmodule"],
+            2,
+            "a replication is not supported",
+        ),
+        (
+            vec![header, "  assign y = {a & a, a};", "endmodule"],
+            2,
+            "expected `}`",
+        ),
+        (
+            vec![header, "  assign y = {a, ~a};", "endmodule"],
+            2,
+            "expected a net name",
+        ),
+        (
+            vec![header, "  assign y = {a, 1};", "endmodule"],
+            2,
+            "the constant 1 has no size; write one such as 1'b0",
         ),
         (
             vec![header, "  assign {y, y} = a;", "endmodule"],
             2,
-            "a concatenation is not supported on the left of an assignment",
+            "`y` is listed twice on the left of an assignment",
         ),
+        (
+            vec![
+                "module t (input a, output [0:3] y);",
+                "  assign {y[0:2], {y[2]}} = a;",
+                "endmodule",
+            ],
+            2,
+            "`y[2]` is listed twice on the left of an assignment",
+        ),
+        (
+            vec![header, "  assign {y, a} = a;", "endmodule"],
+            2,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  output y;",
+                "  wire a;",
+                "  assign {y, {a}} = 2'b01;",
+                "  input a;",
+                "endmodule",
+            ],
+            4,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![header, "  assign {y, 1'b0} = a;", "endmodule"],
+            2,
+            LEFT,
+        ),
+        (vec![header, "  assign {2{y}} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {y {y}} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {y & a} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {~y} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {(y)} = a;", "endmodule"], 2, LEFT),
         (
             vec![header, "  assign y = 1'bx;", "endmodule"],
             2,
@@ -1682,11 +1745,7 @@ fn diagnostics_are_deterministic() {
             2,
             "a `buf` instance cannot drive a constant",
         ),
-        (
-            vec![header, "  assign 1'b0 = a;", "endmodule"],
-            2,
-            "expected a net name",
-        ),
+        (vec![header, "  assign 1'b0 = a;", "endmodule"], 2, LEFT),
         // A word only SystemVerilog reserves is a type before a name.
         (
             vec![header, "  wire bit w;", "endmodule"],
@@ -2535,4 +2594,113 @@ endmodule";
         let error = Design::parse(&source).unwrap_err();
         assert_eq!((error.line, error.message.as_str()), (2, message));
     }
+}
+
+#[test]
+fn concatenations_are_read_on_both_sides_of_an_assignment() {
+    let text = source(&[
+        "module t (input [7:0] a, input [0:3] b, input c,",
+        "          output [3:0] y, output [0:3] z, output w, output v);",
+        "  wire [5:0] n;",
+        "  assign { y[3:2], {z[0:1], y[1:0]}, w } = { a[7:6], {b[1:2], {1'b1, c}}, a[0] };",
+        "  assign {z[2:3], v} = {b[0], c, a[1]}, n = {a[3], {2'b10}};",
+        "endmodule",
+    ]);
+    let module = module(&text, "t");
+    let one = |name: &str, index: i32| net(bit(&module, name, index));
+    let constant = BitExpr::Const;
+    let expected = vec![
+        (bit(&module, "y", 3), one("a", 7)),
+        (bit(&module, "y", 2), one("a", 6)),
+        (bit(&module, "z", 0), one("b", 1)),
+        (bit(&module, "z", 1), one("b", 2)),
+        (bit(&module, "y", 1), constant(true)),
+        (bit(&module, "y", 0), net(scalar(&module, "c"))),
+        (scalar(&module, "w"), one("a", 0)),
+        (bit(&module, "z", 2), one("b", 0)),
+        (bit(&module, "z", 3), net(scalar(&module, "c"))),
+        (scalar(&module, "v"), one("a", 1)),
+        // `{a[3], {2'b10}}` has three bits, extended to the six of `n`.
+        (bit(&module, "n", 5), constant(false)),
+        (bit(&module, "n", 4), constant(false)),
+        (bit(&module, "n", 3), constant(false)),
+        (bit(&module, "n", 2), one("a", 3)),
+        (bit(&module, "n", 1), constant(true)),
+        (bit(&module, "n", 0), constant(false)),
+    ];
+    assert_eq!(assignments(&module), expected);
+}
+
+#[test]
+fn a_concatenation_takes_the_total_width_of_its_items() {
+    let text = source(&[
+        "module t (input [1:0] a, input b, output [1:0] h, output l,",
+        "          output [3:0] y, output [3:0] n, output [2:0] m);",
+        // Cut to the three bits of the left side.
+        "  assign {h, l} = {b, a, a};",
+        // Extended with zeros, before and after an operator.
+        "  assign y = {a, b};",
+        "  assign n = ~{a, b};",
+        "  assign m = {a, b} & {1'b1, a};",
+        "endmodule",
+    ]);
+    let module = module(&text, "t");
+    let targets = |names: &[&str]| -> Vec<Bit> {
+        names
+            .iter()
+            .flat_map(|name| module.net(name).unwrap().bits())
+            .collect()
+    };
+    for a in 0..4 {
+        for b in 0..2 {
+            let mut set = ones(&module, "a", a);
+            set.extend(ones(&module, "b", b));
+            let ab = a << 1 | b;
+            let read = |names: &[&str]| driven(&module, &targets(names), &set);
+            assert_eq!(read(&["h", "l"]), (b << 4 | a << 2 | a) & 7);
+            assert_eq!(read(&["y"]), ab);
+            assert_eq!(read(&["n"]), !ab & 15);
+            assert_eq!(read(&["m"]), ab & (4 | a));
+        }
+    }
+}
+
+#[test]
+fn bounds_how_deep_concatenations_nest() {
+    const DEEPEST: usize = 256;
+    let nested =
+        |depth: usize, name: &str| format!("{}{name}{}", "{".repeat(depth), "}".repeat(depth));
+    // Each place that reads a concatenation, with the deepest one on a line
+    // of its own.
+    let statements: [fn(&str) -> String; 4] = [
+        |item| format!("  assign\n{item} = a;"),
+        |item| format!("  assign y =\n{};", item.replace('y', "a")),
+        |item| format!("  BUF u (.A(\n{}), .Y(y));", item.replace('y', "a")),
+        |item| format!("  buf (y,\n{});", item.replace('y', "a")),
+    ];
+    for statement in statements {
+        let parse = |depth| {
+            Design::parse(&source(&[
+                "module t (input a, output y);",
+                &statement(&nested(depth, "y")),
+                "endmodule",
+            ]))
+        };
+        assert!(parse(DEEPEST).is_ok());
+        for depth in [DEEPEST + 1, 1_000_000] {
+            let error = parse(depth).unwrap_err();
+            assert_eq!(
+                (error.line, error.message.as_str()),
+                (3, "concatenations nest more than 256 deep")
+            );
+        }
+    }
+    // The level is left at each `}`: it bounds depth, not how many there are.
+    let many = vec![nested(DEEPEST - 1, "a"); 3].join(", ");
+    let text = source(&[
+        "module t (input a, output [2:0] y);",
+        &format!("  assign y = {{{many}}};"),
+        "endmodule",
+    ]);
+    assert!(Design::parse(&text).is_ok());
 }

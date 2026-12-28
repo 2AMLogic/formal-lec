@@ -79,20 +79,58 @@
 //!   answer is the one the full set of pairs would give, since a model with
 //!   distinct states satisfies all of them and a formula with no model has
 //!   none with more assumed.
-//! - **Register equalities.** A register of the reference netlist and a
-//!   register of the netlist under test that hold the same value, or
-//!   complementary values, in every cycle of every trace from reset.
-//!   Simulation proposes them: the unrolling from reset is evaluated on 64
-//!   pseudorandom input traces over its first 16 cycles, and every pair
-//!   that agrees in each of those cycles is a candidate. A candidate is
-//!   assumed only once it is proved (the argument above, applied to the
-//!   outputs and the equalities together, covers them too). At each `k` the
-//!   candidates that hold from reset in the base cycles are kept while their own step holds
-//!   under the assumptions of the whole set, until the set stops changing;
-//!   only what remains is assumed and reported. A candidate that a trace
-//!   from reset refutes, or that the step does not prove at the final `k`,
-//!   is dropped, and the report counts the drops. No verdict rests on
-//!   simulation.
+//! - **Equalities.** A register of the reference netlist and a register of
+//!   the netlist under test that hold the same value, or complementary
+//!   values, in every cycle of every trace from reset, or such a register
+//!   and a named net of the other side: a net that no register of its own
+//!   side is, as a retimed netlist needs. Between two registers the value
+//!   is the one each holds at the start of the cycle; beside a net it is
+//!   the one the register shows in the cycle, once its controls have
+//!   acted, which is what the net reads. Simulation proposes them: the
+//!   unrolling from reset is evaluated on 64 pseudorandom input traces over
+//!   its first 16 cycles, and every pair that agrees in each of those
+//!   cycles is a candidate. A candidate is assumed only once it is proved
+//!   (the argument above, applied to the outputs and the equalities
+//!   together, covers them too). At each `k` the candidates that hold from
+//!   reset in the base cycles are kept while their own step holds under the
+//!   assumptions of the whole set, until the set stops changing; only what
+//!   remains is assumed and reported. A candidate that a trace from reset
+//!   refutes, or that the step does not prove at the final `k`, is dropped,
+//!   and the report counts the drops. No verdict rests on simulation.
+//!
+//! # Retimed netlists
+//!
+//! Retiming moves a register across combinational logic, after Leiserson
+//! and Saxe, *Retiming Synchronous Circuitry* (Journal of Algorithms, 1991):
+//! forward, a register before a gate becomes one after it, and two that
+//! feed a gate may become one; backward, one after a gate becomes one
+//! before each of its inputs. The outputs of the two netlists agree in
+//! every cycle, and no register of one holds what a register of the other
+//! does, so register equalities alone leave the step unproved. What does
+//! hold is a register against a net: `ra & rb` against a register that
+//! holds the same, as its complement, or the other way round. The method
+//! is that of van Eijk, *Sequential Equivalence Checking without State
+//! Space Traversal* (DATE 1998), where correspondences are assumed of one
+//! another and proved together, with the correspondences taken from
+//! simulation and among nets as well as registers. The nets are the named
+//! nets of each side but its input ports, in declaration order and a bit of
+//! a bus at a time. Candidate cones are checked with distinct clock-port
+//! bits and latch state before unrolling. Nets that depend on either, or
+//! have an undriven bit, a loop or a pin with no function, are excluded.
+//! So are constants, nets that stay at one value on every simulated trace,
+//! and nets that carry the value a register of their side shows, directly
+//! or complemented. The last case names that register, which the
+//! register equalities already pair. A net that is an earlier net or its
+//! complement is left out the same way.
+//!
+//! The fixtures are `retime_fwd_gold.v` against `retime_fwd_gate.v`, where
+//! two enabled registers and the AND after them face one register holding
+//! the AND, and `retime_bwd_gold.v` against `retime_bwd_gate.v`, where a
+//! register holding `s1 & y` faces two registers and the AND after them.
+//! Each is proved at `k = 1` by one equality of a register with a net, and
+//! plain induction proves neither at any small depth. The copies
+//! `retime_fwd_bug.v` and `retime_bwd_bug.v` lost the enable of a register
+//! the retiming created, and part with a witness that replays.
 //!
 //! # Verdicts
 //!
@@ -107,7 +145,23 @@
 //! `base_cycles`, and `unproved` lists the registers of either side that no
 //! equality was proved for at that `k`, cut at [`Limits::unproved`]. The
 //! equalities behind this list are proved without assuming that the outputs
-//! agree, since the step did not show that they do.
+//! agree, since the step did not show that they do. A register leaves the
+//! list when a proved equality names it as a register. An equality with a
+//! net names the one register it pairs and none behind the net: while
+//! `ra & rb == rp` is proved, `rp` leaves the list and `ra` and `rb` stay
+//! in it, since nothing was proved of them on their own.
+//!
+//! # Candidates
+//!
+//! Simulation proposes the register equalities first, then a register of
+//! the reference netlist against a net of the netlist under test, then the
+//! other way round, each side in register order and then in the order of
+//! its nets, equal before complemented. A net that is the same function of
+//! the inputs and state elements as a register or an earlier net of its
+//! side, or its complement, is left out. At most [`Limits::candidates`] are
+//! kept, the first in that order; `dropped` counts the candidates kept that
+//! the proof did not, and `candidates_cut` says whether the limit left
+//! some out, of a witness as of a proof or an inconclusive report.
 //!
 //! # Certificate
 //!
@@ -183,11 +237,13 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Formula, InitialState, Product, Reset, Start};
-use crate::aig::{Aig, Lit};
+use super::{placeholders, Formula, InitialState, Product, Reset, Start};
+use crate::aig::{Aig, Lit, Node};
+use crate::frontend::verilog::{Bit, Direction};
 use crate::lec::{self, Constraints, Diagnostic, DiagnosticKind, Held, Netlist, Side};
 use crate::rup::{self, Rejection};
 use crate::sat::{self, Cnf, Proof, SolveResult, Solver};
@@ -201,7 +257,8 @@ const SIMULATED_CYCLES: usize = 16;
 /// the run.
 const SIMULATION_SEED: u64 = 0x5eed;
 
-/// How many entries of each bounded list a [`Report`] carries.
+/// How many entries of each bounded list a [`Report`] carries, and how many
+/// candidate equalities simulation proposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// The most cycles of input values a witness lists.
@@ -210,18 +267,23 @@ pub struct Limits {
     pub equalities: usize,
     /// The most unproved registers a report lists.
     pub unproved: usize,
+    /// The most candidate equalities simulation proposes. The first in the
+    /// order of the module documentation are kept, and the report says
+    /// when some were left out.
+    pub candidates: usize,
     /// The most diagnostics a report lists.
     pub diagnostics: usize,
 }
 
 impl Default for Limits {
-    /// Witness cycles 16, equalities 64, unproved registers 64 and
-    /// diagnostics 32.
+    /// Witness cycles 16, equalities 64, unproved registers 64,
+    /// candidates 1024 and diagnostics 32.
     fn default() -> Self {
         Self {
             cycles: 16,
             equalities: 64,
             unproved: 64,
+            candidates: 1024,
             diagnostics: 32,
         }
     }
@@ -236,11 +298,11 @@ pub struct Options<'a> {
     pub reset: Option<Reset<'a>>,
     /// The largest `k` tried. The default is 16. A limit of 0 tries no `k`.
     pub max_k: usize,
-    /// Whether the step assumes distinct states and the register equalities
-    /// it proves. Without it the check is plain induction, and no equality
+    /// Whether the step assumes distinct states and the equalities it
+    /// proves. Without it the check is plain induction, and no equality
     /// is sought or reported.
     pub strengthen: bool,
-    /// The bounds of the report.
+    /// The bounds of the report, and of the candidate equalities.
     pub limits: Limits,
     /// The inputs held at a constant in every cycle, as for
     /// [`crate::seq::check`]: in the base case, in the step and in the
@@ -266,17 +328,45 @@ impl Default for Options<'_> {
     }
 }
 
-/// A register of each side that hold the same value in every cycle of every
-/// trace from reset.
+/// What an [`Equality`] names on one side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// A register, by state element name.
+    #[default]
+    Register,
+    /// A named net of the netlist that is no input port, by its declared
+    /// name, a bit of a bus with its declared index beside it.
+    Net,
+}
+
+/// A register or a named net of each side that hold the same value in
+/// every cycle of every trace from reset.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Equality {
-    /// The register of the reference netlist, by state element name.
+    /// The register or net of the reference netlist, by state element name
+    /// or by declared net name.
     pub gold: String,
-    /// The register of the netlist under test, by state element name.
+    /// The register or net of the netlist under test.
     pub gate: String,
-    /// Whether they are equal as complements: the gold register holds the
-    /// complement of the gate register.
+    /// The declared index of the bit, when `gold` names a net declared with
+    /// a range. It is apart from the name, since an escaped identifier may
+    /// hold brackets: the net `\\a[0] ` is not bit 0 of the bus `a`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gold_bit: Option<i32>,
+    /// The same for `gate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_bit: Option<i32>,
+    /// Whether they are equal as complements: the gold term holds the
+    /// complement of the gate term.
     pub complemented: bool,
+    /// Whether `gold` names a register or a net. A report without it, from
+    /// before nets were compared, names a register.
+    #[serde(default)]
+    pub gold_kind: Kind,
+    /// Whether `gate` names a register or a net.
+    #[serde(default)]
+    pub gate_kind: Kind,
 }
 
 /// A difference from reset: the witness of [`crate::seq::check`] for the
@@ -307,6 +397,10 @@ pub struct Witness {
     /// the JSON, when there are none.
     #[serde(default, skip_serializing_if = "Constraints::is_empty")]
     pub constraints: Constraints,
+    /// Whether [`Limits::candidates`] left candidates out of the search.
+    /// Left out of the JSON when it did not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidates_cut: bool,
 }
 
 impl Witness {
@@ -347,14 +441,19 @@ pub enum Report {
     Equivalent {
         /// The depth of the proof.
         k: usize,
-        /// The register equalities the proof assumes and proves, in the
-        /// order simulation proposed them, cut at [`Limits::equalities`].
+        /// The equalities the proof assumes and proves, in the order
+        /// simulation proposed them, cut at [`Limits::equalities`].
         equalities: Vec<Equality>,
         /// Whether `equalities` leaves some out.
         truncated: bool,
         /// How many candidate equalities simulation proposed and the proof
         /// did not keep.
         dropped: usize,
+        /// Whether [`Limits::candidates`] left candidates out before the
+        /// proof saw them. A report without it, from before the limit,
+        /// says no.
+        #[serde(default)]
+        candidates_cut: bool,
         /// The proofs, one per part. Left out of the JSON, so a report read
         /// back from JSON has none.
         #[serde(skip)]
@@ -382,8 +481,8 @@ pub enum Report {
         /// The registers of either side that no equality was proved for at
         /// `k` without assuming that the outputs agree, in side order then
         /// by name: every register when no `k` was tried, and none when the
-        /// netlists could not be compared. The list is cut at
-        /// [`Limits::unproved`].
+        /// netlists could not be compared. A register behind the net of an
+        /// equality is in the list. It is cut at [`Limits::unproved`].
         #[serde(default)]
         unproved: Vec<Unproved>,
         /// Whether `unproved` leaves out some registers. It is true in a
@@ -391,6 +490,11 @@ pub enum Report {
         /// say that every register was proved.
         #[serde(default = "omitted")]
         unproved_truncated: bool,
+        /// Whether [`Limits::candidates`] left candidates out before the
+        /// proof saw them. A report without it, from before the limit,
+        /// says no.
+        #[serde(default)]
+        candidates_cut: bool,
         /// The number of diagnostics found.
         total: usize,
         /// Whether `diagnostics` leaves out some of them.
@@ -605,7 +709,8 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         ignored: options.ignored,
     };
     let mut diagnostics = Vec::new();
-    let Some(from_reset) = Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
+    let Some(mut from_reset) =
+        Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
     else {
         let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
         return Report::Unknown {
@@ -613,6 +718,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             base_cycles: 0,
             unproved: Vec::new(),
             unproved_truncated: false,
+            candidates_cut: false,
             total,
             truncated: total > diagnostics.len(),
             diagnostics,
@@ -622,14 +728,19 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     let from_any = Product::build(gold, gate, &bounded, Start::AnyState, &mut diagnostics)
         .expect("a pair that unrolls from reset unrolls from any state");
 
-    let mut base = Unrolling::new(from_reset);
-    let candidates = if options.strengthen {
-        base.candidates()
+    let nets = if options.strengthen {
+        candidate_nets(&mut from_reset)
     } else {
-        Vec::new()
+        [Vec::new(), Vec::new()]
+    };
+    let mut base = Unrolling::new(from_reset, nets.clone());
+    let (candidates, candidates_cut) = if options.strengthen {
+        base.candidates(options.limits.candidates)
+    } else {
+        (Vec::new(), false)
     };
     base.watch(&candidates);
-    let mut step = Unrolling::new(from_any);
+    let mut step = Unrolling::new(from_any, nets);
     step.distinct = options.strengthen;
     step.watch(&candidates);
     // The candidates no trace from reset has refuted.
@@ -656,7 +767,9 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             }
             let any = base.any[cycle];
             match base.query(&[], any) {
-                SolveResult::Sat(model) => return difference(base, cycle, model, options.limits),
+                SolveResult::Sat(model) => {
+                    return difference(base, cycle, model, options.limits, candidates_cut)
+                }
                 SolveResult::Unsat => base.assume(!any),
             }
             let mut refuted = Vec::new();
@@ -679,7 +792,14 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         proved = step.inductive(k, &kept, true);
         let assumptions = step.assumptions(k, &proved);
         if let SolveResult::Unsat = step.step_query(k, &assumptions, step.any[k]) {
-            return equivalent((k, checked), &proved, base, step, options.limits);
+            return equivalent(
+                (k, checked),
+                &proved,
+                base,
+                step,
+                options.limits,
+                candidates_cut,
+            );
         }
     }
     // The set above assumed that the outputs agree, which the failed step
@@ -693,6 +813,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         base_cycles: checked,
         unproved,
         unproved_truncated,
+        candidates_cut,
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
@@ -705,15 +826,19 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
 /// some out.
 fn unproved(step: &Unrolling<'_>, proved: &[usize], limit: usize) -> (Vec<Unproved>, bool) {
     let mut unproved = Vec::new();
-    for (index, side) in [(0, Side::Gold), (1, Side::Gate)] {
-        let registers = &step.product.systems[index].registers;
+    for (side, side_name) in [(0, Side::Gold), (1, Side::Gate)] {
+        let registers = &step.product.systems[side].registers;
         let mut named = vec![false; registers.len()];
         for &candidate in proved {
             let candidate = step.candidates[candidate];
-            named[match side {
+            // A net names no register.
+            let term = match side_name {
                 Side::Gold => candidate.gold,
                 Side::Gate => candidate.gate,
-            }] = true;
+            };
+            if let Some(index) = term.register() {
+                named[index] = true;
+            }
         }
         unproved.extend(
             registers
@@ -721,7 +846,7 @@ fn unproved(step: &Unrolling<'_>, proved: &[usize], limit: usize) -> (Vec<Unprov
                 .zip(named)
                 .filter(|(_, named)| !*named)
                 .map(|(register, _)| Unproved {
-                    side,
+                    side: side_name,
                     name: register.name.clone(),
                 }),
         );
@@ -733,7 +858,13 @@ fn unproved(step: &Unrolling<'_>, proved: &[usize], limit: usize) -> (Vec<Unprov
 }
 
 /// The witness of a difference at `cycle`, read from `model`.
-fn difference(mut base: Unrolling<'_>, cycle: usize, model: sat::Model, limits: Limits) -> Report {
+fn difference(
+    mut base: Unrolling<'_>,
+    cycle: usize,
+    model: sat::Model,
+    limits: Limits,
+    candidates_cut: bool,
+) -> Report {
     let differs = std::mem::take(&mut base.differs[cycle]);
     let (output, model) = base
         .product
@@ -771,17 +902,20 @@ fn difference(mut base: Unrolling<'_>, cycle: usize, model: sat::Model, limits: 
         cycles,
         truncated,
         constraints,
+        candidates_cut,
     })
 }
 
-/// The `Equivalent` report of a proof at `k`. The certificate is built and
-/// checked first, and a refutation the checker rejects is no verdict.
+/// The `Equivalent` report of a proof at `k`, with whether the limit on
+/// candidates left some out. The certificate is built and checked first,
+/// and a refutation the checker rejects is no verdict.
 fn equivalent(
     (k, base_cycles): (usize, usize),
     proved: &[usize],
     mut base: Unrolling<'_>,
     mut step: Unrolling<'_>,
     limits: Limits,
+    candidates_cut: bool,
 ) -> Report {
     let certificate = match certificate((k, base_cycles), proved, &mut base, &mut step) {
         Ok(certificate) => certificate,
@@ -798,6 +932,7 @@ fn equivalent(
                 base_cycles,
                 unproved,
                 unproved_truncated,
+                candidates_cut,
                 total: diagnostics.len(),
                 truncated: false,
                 diagnostics,
@@ -818,6 +953,7 @@ fn equivalent(
         equalities,
         truncated,
         dropped: step.candidates.len() - total,
+        candidates_cut,
         certificate,
         constraints: step.product.constraints.given.clone(),
     }
@@ -850,14 +986,18 @@ fn certificate(
     let mut parts = Vec::with_capacity(proved.len());
     for &index in proved {
         let equality = step.equality_name(index);
+        let named = match equality.gold_bit {
+            Some(bit) => format!("bit {bit} of `{}`", equality.gold),
+            None => format!("`{}`", equality.gold),
+        };
         let violated: Vec<Lit> = (0..base_cycles)
             .map(|cycle| !base.holds[index][cycle])
             .collect();
         let claim = disjunction(base, &violated);
         let base_proof = refute(&base.product.aig, &[], claim)
-            .map_err(|rejection| (format!("the base case for `{}`", equality.gold), rejection))?;
+            .map_err(|rejection| (format!("the base case for {named}"), rejection))?;
         let step_proof = refute(&step.product.aig, &assumptions, !step.holds[index][k])
-            .map_err(|rejection| (format!("the step for `{}`", equality.gold), rejection))?;
+            .map_err(|rejection| (format!("the step for {named}"), rejection))?;
         parts.push(Proved {
             equality,
             base: base_proof,
@@ -906,15 +1046,131 @@ fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Reje
     Ok(Refutation { cnf, proof })
 }
 
-/// A candidate register equality: the `gold` register of the reference
-/// netlist and the `gate` register of the netlist under test, by index,
-/// equal as complements or not.
+/// A register or a named net of one side that an equality can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Term {
+    /// A register of the side, by index.
+    Register(usize),
+    /// A net of the side, by its place in the unrolling's list of them.
+    Net(usize),
+}
+
+impl Term {
+    /// The register, when the term is one.
+    fn register(self) -> Option<usize> {
+        match self {
+            Term::Register(index) => Some(index),
+            Term::Net(_) => None,
+        }
+    }
+
+    fn is_net(self) -> bool {
+        matches!(self, Term::Net(_))
+    }
+
+    /// What the term names in a report.
+    fn kind(self) -> Kind {
+        match self {
+            Term::Register(_) => Kind::Register,
+            Term::Net(_) => Kind::Net,
+        }
+    }
+}
+
+/// A candidate equality: a term of the reference netlist and a term of the
+/// netlist under test, equal as complements or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Candidate {
-    gold: usize,
-    gate: usize,
+    gold: Term,
+    gate: Term,
     complemented: bool,
 }
+
+/// A named net of one side that each cycle lowers, for the candidates.
+#[derive(Clone, Debug)]
+struct Net {
+    bit: Bit,
+    name: String,
+    /// The declared index of the bit, of a net declared with a range.
+    index: Option<i32>,
+}
+
+/// The named bits that can be read in both the base and step, in declaration
+/// order and most significant bit first.
+fn candidate_nets(product: &mut Product<'_>) -> [Vec<Net>; 2] {
+    let clock = product.clock;
+    std::array::from_fn(|side| {
+        let system = &mut product.systems[side];
+        let lowering = &mut system.lowering;
+        let flat = Rc::clone(&lowering.flat);
+        // Give each input bit and state element its own placeholder. Cycle
+        // lowering aliases the omitted clock-port bits and replaces a clock
+        // gate latch with the enable it holds at the upcoming edge.
+        let mut aig = Aig::new();
+        let ports = placeholders(lowering, &mut aig);
+        lowering.state_lits = (0..lowering.states.len())
+            .map(|_| aig.new_input())
+            .collect();
+        let mut diagnostics = Vec::new();
+        let mut lowered = Vec::new();
+        for net in flat
+            .nets()
+            .iter()
+            .filter(|net| net.direction() != Some(Direction::Input))
+        {
+            for bit in net.bits() {
+                let lit = lowering.lower_bit(&mut aig, &mut diagnostics, bit);
+                // Shared invalid cones may have been diagnosed at an earlier net.
+                if !lowering.tainted(bit) {
+                    lowered.push((net, bit, lit));
+                }
+                diagnostics.clear();
+            }
+        }
+
+        let clock_bits = clock
+            .map(|clock| {
+                flat.net(clock.port.name())
+                    .expect("a clock port is matched")
+            })
+            .into_iter()
+            .flat_map(|port| port.bits())
+            .map(|bit| ports[bit.index() as usize].expect("a port bit has a placeholder"));
+        let latches = system.gates.iter().map(|&state| lowering.state_lits[state]);
+        let mut depends_on_excluded = vec![false; aig.nodes().len()];
+        for lit in clock_bits.chain(latches) {
+            depends_on_excluded[lit.node_id()] = true;
+        }
+        for (id, node) in aig.nodes().iter().enumerate() {
+            if let Node::And(lhs, rhs) = node {
+                depends_on_excluded[id] =
+                    depends_on_excluded[lhs.node_id()] || depends_on_excluded[rhs.node_id()];
+            }
+        }
+        // A net that is the same function of the inputs and state elements
+        // as a register or an earlier net, or its complement, adds nothing.
+        // Nets that only agree in the simulated cycles are all kept: the
+        // step may prove the equality of one and refute that of another.
+        let mut seen: BTreeSet<usize> = system
+            .registers
+            .iter()
+            .map(|register| lowering.state_lits[register.state].node_id())
+            .collect();
+        lowered
+            .into_iter()
+            .filter(|(_, _, lit)| !depends_on_excluded[lit.node_id()] && seen.insert(lit.node_id()))
+            .map(|(net, bit, _)| Net {
+                bit,
+                name: net.name().to_owned(),
+                index: flat.location(bit).and_then(|(_, index)| index),
+            })
+            .collect()
+    })
+}
+
+/// The value of a term in each of the simulated cycles, one word of 64
+/// traces per cycle.
+type Signature = [u64; SIMULATED_CYCLES];
 
 /// One unrolling of the pair, cycle by cycle, with the formula that defines
 /// it and the literals each cycle adds.
@@ -922,6 +1178,10 @@ struct Unrolling<'a> {
     product: Product<'a>,
     formula: Formula,
     candidates: Vec<Candidate>,
+    /// Per side: the named nets the candidates may pair.
+    nets: [Vec<Net>; 2],
+    /// Per side, per net, per cycle: the literal that is 1 when the net is high.
+    net_lits: [Vec<Vec<Lit>>; 2],
     /// Whether the step assumes distinct states.
     distinct: bool,
     /// Per cycle: per matched output, the literal that is 1 when it differs.
@@ -929,8 +1189,14 @@ struct Unrolling<'a> {
     /// Per cycle: the literal that is 1 when any output differs.
     any: Vec<Lit>,
     /// Per cycle: the value each register of both sides holds at its start,
-    /// the reference netlist's registers first.
+    /// the reference netlist's registers first. The distinct states of the
+    /// step and the equalities between two registers read it.
     states: Vec<Vec<Lit>>,
+    /// Per cycle: the value each register of both sides shows in the cycle,
+    /// once its controls have acted, the reference netlist's registers
+    /// first. This is what a register's output net carries, and what an
+    /// equality with a net names.
+    shown: Vec<Vec<Lit>>,
     /// Per candidate, per cycle: the literal that is 1 when it holds.
     holds: Vec<Vec<Lit>>,
     /// The pairs of cycles the step assumes distinct, keyed by the later
@@ -943,15 +1209,19 @@ struct Unrolling<'a> {
 }
 
 impl<'a> Unrolling<'a> {
-    fn new(product: Product<'a>) -> Self {
+    fn new(product: Product<'a>, nets: [Vec<Net>; 2]) -> Self {
+        let net_lits = std::array::from_fn(|side| vec![Vec::new(); nets[side].len()]);
         Self {
             product,
             formula: Formula::default(),
             candidates: Vec::new(),
+            nets,
+            net_lits,
             distinct: false,
             differs: Vec::new(),
             any: Vec::new(),
             states: Vec::new(),
+            shown: Vec::new(),
             holds: Vec::new(),
             apart: BTreeMap::new(),
             state_vars: Vec::new(),
@@ -978,6 +1248,21 @@ impl<'a> Unrolling<'a> {
             .flat_map(|side| self.product.state(side, self.cycles()).iter().copied())
             .collect();
         self.states.push(state);
+        let shown: Vec<Lit> = (0..2)
+            .flat_map(|side| self.product.systems[side].shown())
+            .collect();
+        self.shown.push(shown);
+        // Read the validated nets as the outputs read them in this cycle.
+        let Product { aig, systems, .. } = &mut self.product;
+        for (side, system) in systems.iter_mut().enumerate() {
+            for (net, lits) in self.nets[side].iter().zip(&mut self.net_lits[side]) {
+                lits.push(system.lowering.lower_bit(aig, &mut diagnostics, net.bit));
+            }
+        }
+        debug_assert!(
+            diagnostics.is_empty(),
+            "validated nets lower: {diagnostics:?}"
+        );
         let cycle = self.cycles() - 1;
         let candidates = self.candidates.clone();
         let holds: Vec<Lit> = candidates
@@ -989,26 +1274,67 @@ impl<'a> Unrolling<'a> {
         }
     }
 
-    /// The literal that is 1 when `candidate` holds in `cycle`.
+    /// The value `term` of `side` in `cycle`: of a register, what it shows
+    /// once its controls have acted with `output`, and otherwise what it
+    /// holds at the start.
+    fn literal(&self, side: usize, term: Term, cycle: usize, output: bool) -> Lit {
+        match term {
+            Term::Register(index) => {
+                let offset = if side == 0 {
+                    0
+                } else {
+                    self.product.systems[0].registers.len()
+                };
+                let values = if output {
+                    &self.shown[cycle]
+                } else {
+                    &self.states[cycle]
+                };
+                values[offset + index]
+            }
+            Term::Net(index) => self.net_lits[side][index][cycle],
+        }
+    }
+
+    /// The literal that is 1 when `candidate` holds in `cycle`. A register
+    /// is read by what it shows when a net is involved, since a net reads
+    /// that, and otherwise by what it holds at the start of the cycle.
     fn equality(&mut self, candidate: &Candidate, cycle: usize) -> Lit {
-        let gate = self.product.state(0, cycle).len() + candidate.gate;
-        let gold = self.states[cycle][candidate.gold];
-        let gate = self.states[cycle][gate];
+        let output = candidate.gold.is_net() || candidate.gate.is_net();
+        let gold = self.literal(0, candidate.gold, cycle, output);
+        let gate = self.literal(1, candidate.gate, cycle, output);
         let gate = if candidate.complemented { !gate } else { gate };
         !self.product.aig.xor(gold, gate)
     }
 
-    /// The [`Equality`] that `candidate` is, by register names.
+    /// The name of `term` of `side` and, of a bit of a bus, its index, as a
+    /// report gives them.
+    fn term_name(&self, side: usize, term: Term) -> (String, Option<i32>) {
+        match term {
+            Term::Register(index) => (
+                self.product.systems[side].registers[index].name.clone(),
+                None,
+            ),
+            Term::Net(index) => {
+                let net = &self.nets[side][index];
+                (net.name.clone(), net.index)
+            }
+        }
+    }
+
+    /// The [`Equality`] that `candidate` is, by name.
     fn equality_name(&self, index: usize) -> Equality {
         let candidate = self.candidates[index];
+        let (gold, gold_bit) = self.term_name(0, candidate.gold);
+        let (gate, gate_bit) = self.term_name(1, candidate.gate);
         Equality {
-            gold: self.product.systems[0].registers[candidate.gold]
-                .name
-                .clone(),
-            gate: self.product.systems[1].registers[candidate.gate]
-                .name
-                .clone(),
+            gold,
+            gold_bit,
+            gate,
+            gate_bit,
             complemented: candidate.complemented,
+            gold_kind: candidate.gold.kind(),
+            gate_kind: candidate.gate.kind(),
         }
     }
 
@@ -1029,11 +1355,32 @@ impl<'a> Unrolling<'a> {
         }
     }
 
-    /// The candidates that simulation from reset proposes: the unrolling
-    /// of its first [`SIMULATED_CYCLES`] cycles is evaluated on 64
-    /// pseudorandom input traces, and a register of each side that agree in
-    /// every one of those cycles, as complements or not, is a candidate.
-    fn candidates(&mut self) -> Vec<Candidate> {
+    /// The terms of `side` that the candidates pair: its registers, then
+    /// its validated nets in declaration order. Skip nets that are constant
+    /// in the simulated cycles or stay at one value on every simulated
+    /// trace. `word` gives the value of a literal on the simulated traces.
+    fn terms(&self, side: usize, word: &impl Fn(Lit) -> u64) -> Vec<Term> {
+        let registers = (0..self.product.systems[side].registers.len()).map(Term::Register);
+        let nets = (0..self.nets[side].len()).map(Term::Net).filter(|&term| {
+            let lowered: [Lit; SIMULATED_CYCLES] =
+                std::array::from_fn(|cycle| self.literal(side, term, cycle, true));
+            if lowered.iter().all(|lit| lit.node_id() == 0) {
+                return false;
+            }
+            // A net at one value on every simulated trace would pair with
+            // every register as quiet as it.
+            let values = lowered.map(word);
+            !(values.iter().all(|&value| value == 0) || values.iter().all(|&value| value == !0))
+        });
+        registers.chain(nets).collect()
+    }
+
+    /// The candidates that simulation from reset proposes, and whether the
+    /// limit left some out: the unrolling of its first [`SIMULATED_CYCLES`]
+    /// cycles is evaluated on 64 pseudorandom input traces, and two terms
+    /// that agree in every one of those cycles, as complements or not, are
+    /// a candidate. The order is that of the module documentation.
+    fn candidates(&mut self, limit: usize) -> (Vec<Candidate>, bool) {
         while self.cycles() < SIMULATED_CYCLES {
             self.lower();
         }
@@ -1046,32 +1393,45 @@ impl<'a> Unrolling<'a> {
                 word
             }
         };
-        let (gold, gate) = (
-            self.product.state(0, 0).len(),
-            self.product.state(1, 0).len(),
-        );
+        let terms: [Vec<Term>; 2] = std::array::from_fn(|side| self.terms(side, &word));
+        let signature = |side, term, output| {
+            let words: Signature =
+                std::array::from_fn(|cycle| word(self.literal(side, term, cycle, output)));
+            // Orient every signature so its first bit is 0. A term and its
+            // complement use the same key, with opposite polarities.
+            if words[0] & 1 == 0 {
+                (words, false)
+            } else {
+                (words.map(|word| !word), true)
+            }
+        };
         let mut candidates = Vec::new();
-        for g in 0..gold {
-            for t in 0..gate {
-                for complemented in [false, true] {
-                    let agrees = (0..SIMULATED_CYCLES).all(|cycle| {
-                        let (a, b) = (
-                            word(self.states[cycle][g]),
-                            word(self.states[cycle][gold + t]),
-                        );
-                        a == (if complemented { !b } else { b })
-                    });
-                    if agrees {
-                        candidates.push(Candidate {
-                            gold: g,
-                            gate: t,
-                            complemented,
-                        });
+        let mut cut = false;
+        'search: for (gold_nets, gate_nets) in [(false, false), (false, true), (true, false)] {
+            // The registers are read by what they hold at the start of a
+            // cycle between themselves, and by what they show beside a net.
+            let output = gold_nets || gate_nets;
+            let mut gate_terms: BTreeMap<Signature, Vec<(Term, bool)>> = BTreeMap::new();
+            for &gate in terms[1].iter().filter(|term| term.is_net() == gate_nets) {
+                let (key, inverted) = signature(1, gate, output);
+                gate_terms.entry(key).or_default().push((gate, inverted));
+            }
+            for &gold in terms[0].iter().filter(|term| term.is_net() == gold_nets) {
+                let (key, inverted) = signature(0, gold, output);
+                for &(gate, gate_inverted) in gate_terms.get(&key).into_iter().flatten() {
+                    if candidates.len() == limit {
+                        cut = true;
+                        break 'search;
                     }
+                    candidates.push(Candidate {
+                        gold,
+                        gate,
+                        complemented: inverted ^ gate_inverted,
+                    });
                 }
             }
         }
-        candidates
+        (candidates, cut)
     }
 
     /// The literal that is 1 when the states of cycles `earlier` and

@@ -46,6 +46,18 @@
 //! either order and with the same range: the two name one net, which keeps
 //! the bits of the first.
 //!
+//! The left side of a continuous assignment is a net, a bit or part select,
+//! or a concatenation of these and of further concatenations, its first item
+//! the most significant (IEEE Std 1364-2005, 6.1 and 5.1.14). No bit is
+//! listed twice within one left side. On the right, a concatenation of nets,
+//! selects, sized constants and further concatenations may stand wherever an
+//! operand may, so `{a, b} & c` is read. Each of its items has its own width,
+//! the width of the concatenation is their sum, and it is unsigned: like a
+//! net, it is extended with zeros or cut by its context. An item that is an
+//! expression, such as `{a & b, c}`, and a replication, such as `{2{a}}`, are
+//! rejected. Concatenations nest at most 256 deep, on either side of an
+//! assignment and in the connection of a pin.
+//!
 //! A continuous assignment is resolved bit by bit at the width of its
 //! context: every operand is extended with zeros to the wider of the two
 //! sides before an operator is applied to it, so `~a` drives ones into the
@@ -1067,6 +1079,11 @@ impl std::error::Error for VerilogError {}
 /// The widest bus a module may declare.
 const MAX_NET_WIDTH: u64 = 1 << 20;
 
+/// The deepest a concatenation may nest. Each level is a level of recursion
+/// in the parser, so an unbounded depth would let a source overflow the
+/// stack.
+const MAX_CONCAT_DEPTH: usize = 256;
+
 /// Switch-level primitives, which have no Boolean function.
 const UNSUPPORTED_GATES: &[&str] = &[
     "bufif0", "bufif1", "notif0", "notif1", "nmos", "pmos", "cmos", "rnmos", "rpmos", "rcmos",
@@ -1801,6 +1818,16 @@ impl<'a> ModuleBuilder<'a> {
         self.nets.partition_point(|net| net.first <= bit.index()) - 1
     }
 
+    /// How a diagnostic names `bit`: its net, with the index of a bus.
+    fn bit_name(&self, bit: Bit) -> String {
+        let net = &self.nets[self.net_index(bit)];
+        let offset = i64::from(bit.index() - net.first);
+        match net.range.and_then(|range| range.index(offset)) {
+            Some(index) => format!("{}[{index}]", net.name),
+            None => net.name.clone(),
+        }
+    }
+
     /// Declares a net, or joins the declaration to an earlier one of the
     /// same name. `typed` tells whether the declaration is complete, as the
     /// field of that name records.
@@ -1966,6 +1993,8 @@ impl<'a> ModuleBuilder<'a> {
 struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token<'a>,
+    /// How many concatenations are open around the current token.
+    nesting: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1978,7 +2007,11 @@ impl<'a> Parser<'a> {
             sized: false,
         };
         let token = lexer.next()?;
-        Ok(Self { lexer, token })
+        Ok(Self {
+            lexer,
+            token,
+            nesting: 0,
+        })
     }
 
     fn advance(&mut self) -> Result<Token<'a>, VerilogError> {
@@ -2346,6 +2379,9 @@ impl<'a> Parser<'a> {
     /// its size.
     fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
         let size = self.advance()?;
+        if self.at("{") {
+            return Err(error(size.line, "a replication is not supported"));
+        }
         if self.token.kind != TokenKind::Based {
             return Err(error(
                 size.line,
@@ -2367,19 +2403,40 @@ impl<'a> Parser<'a> {
         if self.token.kind == TokenKind::Number {
             return self.constant();
         }
-        if !self.eat("{")? {
+        if !self.at("{") {
             let bits = self.net_reference(builder)?;
             return Ok(bits.into_iter().map(Signal::Net).collect());
         }
+        self.open_concatenation()?;
         let mut bits = Vec::new();
         loop {
             bits.extend(self.connection(builder)?);
+            // A count before a brace that is not a bare number, such as
+            // `2'd2 {a}`.
+            if self.at("{") {
+                return Err(self.error("a replication is not supported"));
+            }
             if !self.eat(",")? {
                 break;
             }
         }
         self.expect("}")?;
+        self.nesting -= 1;
         Ok(bits)
+    }
+
+    /// Reads the `{` that opens a concatenation, one level deeper than the
+    /// one around it. The reader of the concatenation leaves the level at
+    /// its `}`; an error ends the parse, so it need not.
+    fn open_concatenation(&mut self) -> Result<(), VerilogError> {
+        if self.nesting == MAX_CONCAT_DEPTH {
+            return Err(self.error(format!(
+                "concatenations nest more than {MAX_CONCAT_DEPTH} deep"
+            )));
+        }
+        self.expect("{")?;
+        self.nesting += 1;
+        Ok(())
     }
 
     /// Reads a connection that must denote exactly one bit.
@@ -2412,12 +2469,8 @@ impl<'a> Parser<'a> {
 
     /// Reads one `target = expression` of an `assign` statement.
     fn net_assignment(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
-        let line = self.token.line;
-        if self.at("{") {
-            return Err(self.error("a concatenation is not supported on the left of an assignment"));
-        }
-        let target = self.net_reference(builder)?;
-        builder.check_drivable(&target, line)?;
+        let mut target = Vec::new();
+        self.assignment_target(builder, &mut BTreeSet::new(), &mut target)?;
         self.expect("=")?;
         let source = self.expression(builder, target.len())?;
         builder.connections.push(Connection::Assign {
@@ -2427,6 +2480,59 @@ impl<'a> Parser<'a> {
                 .map(|(target, source)| Assignment { target, source })
                 .collect(),
         });
+        Ok(())
+    }
+
+    /// Reads the left side of an assignment, or one item of a concatenation
+    /// there, and appends its bits to `target` from the most significant
+    /// end. One left side names a bit once: `listed` holds the bits read so
+    /// far inside a concatenation. A net or a select that stands alone
+    /// cannot repeat one, so its bits are not listed.
+    fn assignment_target(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        listed: &mut BTreeSet<Bit>,
+        target: &mut Vec<Bit>,
+    ) -> Result<(), VerilogError> {
+        const ONLY: &str = "only a net, a select or a concatenation of them \
+                            can be on the left of an assignment";
+        let line = self.token.line;
+        if self.at("{") {
+            self.open_concatenation()?;
+            loop {
+                self.assignment_target(builder, listed, target)?;
+                if !self.eat(",")? {
+                    break;
+                }
+            }
+            // A replication, or an expression that starts with a net.
+            if !self.eat("}")? {
+                return Err(self.error(ONLY));
+            }
+            self.nesting -= 1;
+            return Ok(());
+        }
+        // A constant or an expression. Anything else that is not a name is
+        // reported as a missing one.
+        if matches!(self.token.kind, TokenKind::Number | TokenKind::Op) || self.at("(") {
+            return Err(self.error(ONLY));
+        }
+        let bits = self.net_reference(builder)?;
+        builder.check_drivable(&bits, line)?;
+        if self.nesting == 0 {
+            *target = bits;
+            return Ok(());
+        }
+        if let Some(&bit) = bits.iter().find(|&&bit| !listed.insert(bit)) {
+            return Err(error(
+                line,
+                format!(
+                    "`{}` is listed twice on the left of an assignment",
+                    builder.bit_name(bit)
+                ),
+            ));
+        }
+        target.extend(bits);
         Ok(())
     }
 
@@ -2520,7 +2626,9 @@ impl<'a> Parser<'a> {
             )));
         }
         if self.at("{") {
-            return Err(self.error("a concatenation is not supported in a continuous assignment"));
+            // Its bits are those of its items at their own widths, and it is
+            // unsigned, so it is one operand like a net.
+            return Ok(Expr::Operand(self.connection(builder)?));
         }
         Err(self.error("expected an operand"))
     }
