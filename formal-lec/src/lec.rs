@@ -937,6 +937,11 @@ pub enum Report {
         /// and left out of the JSON, when no limit did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
@@ -958,12 +963,13 @@ pub struct Stopped {
 
 impl Report {
     /// The `Unknown` report of a comparison a limit stopped.
-    pub fn stopped(limit: Stopped) -> Self {
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
         Self::Unknown {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
             limit: Some(limit),
+            constraints,
         }
     }
 
@@ -997,13 +1003,17 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
 fn compare(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options, budget: &Budget) -> Report {
     let limits = &options.limits;
     let mut diagnostics = Vec::new();
-    budget.publish(Snapshot::Comb(Report::stopped(Stopped {
+    let given = Constraints::given(options.held, options.ignored);
+    let publish = |limit| {
+        budget.publish(Snapshot::Comb(Report::stopped(limit, given.clone())));
+    };
+    publish(Stopped {
         hit: Limit::Conflicts,
         phase: Phase::Build,
         endpoints: 0,
         decided: 0,
         differing: 0,
-    })));
+    });
     match Product::build(gold, gate, options.held, options.ignored, &mut diagnostics) {
         Some(product) if product.probes.iter().all(|probe| probe.gold == probe.gate) => {
             Report::Equivalent {
@@ -1021,14 +1031,14 @@ fn compare(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options, budget: &B
                     decided: product.probes.iter().filter(|p| p.gold == p.gate).count(),
                     differing: 0,
                 };
-                budget.publish(Snapshot::Comb(Report::stopped(stopped)));
+                publish(stopped);
                 if !product.sweep(seed, budget) {
-                    return Report::stopped(stopped);
+                    return Report::stopped(stopped, given);
                 }
             }
             match product.decide(limits, None, Phase::Solve, budget) {
                 Ok((report, _)) => report,
-                Err(stopped) => Report::stopped(stopped),
+                Err(stopped) => Report::stopped(stopped, given),
             }
         }
         None => no_verdict(diagnostics, limits),
@@ -1063,13 +1073,17 @@ pub fn certify(
     let mut proof = Proof::new();
     // The verdict is known and not yet certified.
     let endpoints = product.probes.len();
-    budget.publish(Snapshot::Comb(Report::stopped(Stopped {
-        hit: Limit::Conflicts,
-        phase: Phase::Certificate,
-        endpoints,
-        decided: endpoints,
-        differing: 0,
-    })));
+    let given = Constraints::given(options.held, options.ignored);
+    budget.publish(Snapshot::Comb(Report::stopped(
+        Stopped {
+            hit: Limit::Conflicts,
+            phase: Phase::Certificate,
+            endpoints,
+            decided: endpoints,
+            differing: 0,
+        },
+        given.clone(),
+    )));
     let (report, miter) = product
         .decide(
             &options.limits,
@@ -1078,11 +1092,12 @@ pub fn certify(
             &budget,
         )
         .map_err(|stopped| {
-            Report::stopped(Stopped {
+            let limit = Stopped {
                 decided: endpoints,
                 differing: 0,
                 ..stopped
-            })
+            };
+            Report::stopped(limit, given)
         })?;
     let Report::Equivalent { endpoints, .. } = report else {
         return Err(report);
@@ -1119,6 +1134,7 @@ fn no_verdict(mut diagnostics: Vec<Diagnostic>, limits: &Limits) -> Report {
         truncated: total > diagnostics.len(),
         diagnostics,
         limit: None,
+        constraints: Constraints::default(),
     }
 }
 
@@ -1678,30 +1694,41 @@ impl<'a> Product<'a> {
         };
         let mut solver = Solver::from(&cnf);
         let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
-        // The endpoints before `index` are settled, as are those without a
-        // query and those an earlier model separated.
-        let stopped = |index: usize, differences: &[Option<Difference>]| Stopped {
+        // The endpoints settled so far: those without a query, those an
+        // earlier model separated and those queried. Counted as they are
+        // settled, so that reporting progress costs no scan of them.
+        let mut decided = differs.iter().filter(|bits| bits.is_empty()).count();
+        let mut differing = 0;
+        let stopped = |decided, differing| Stopped {
             hit: Limit::Conflicts,
             phase,
-            endpoints: differences.len(),
-            decided: (0..differences.len())
-                .filter(|&at| at < index || differs[at].is_empty() || differences[at].is_some())
-                .count(),
-            differing: differences.iter().flatten().count(),
+            endpoints: probes.len(),
+            decided,
+            differing,
         };
+        if phase == Phase::Solve {
+            budget.publish(Snapshot::Comb(Report::stopped(
+                stopped(decided, differing),
+                constraints.given.clone(),
+            )));
+        }
         for (index, disjuncts) in differs.iter().enumerate() {
             if phase == Phase::Solve {
-                budget.publish(Snapshot::Comb(Report::stopped(stopped(
-                    index,
-                    &differences,
-                ))));
+                budget.amend(|snapshot| {
+                    if let Snapshot::Comb(Report::Unknown {
+                        limit: Some(limit), ..
+                    }) = snapshot
+                    {
+                        *limit = stopped(decided, differing);
+                    }
+                });
             }
             for &(_, disjunct) in disjuncts {
                 if differences[index].is_some() {
                     break;
                 }
                 let Some(result) = solver.solve_limited(&[disjunct], budget, &mut record) else {
-                    return Err(stopped(index, &differences));
+                    return Err(stopped(decided, differing));
                 };
                 let SolveResult::Sat(model) = result else {
                     // The formula only defines gates, so it implies the negation
@@ -1734,10 +1761,14 @@ impl<'a> Product<'a> {
                 });
                 // One assignment may separate several endpoints: it is a witness
                 // for each of them, and none of those needs a query of its own.
-                for (probe, difference) in probes.iter().zip(&mut differences) {
+                let pairs = probes.iter().zip(&mut differences);
+                for ((probe, difference), bits) in pairs.zip(&differs) {
                     let gold = constant(&probe.gold, &values);
                     let gate = constant(&probe.gate, &values);
                     if difference.is_none() && gold != gate {
+                        // Only an endpoint not yet settled can be new here.
+                        decided += usize::from(!bits.is_empty());
+                        differing += 1;
                         *difference = Some(Difference {
                             assignment: Rc::clone(&assignment),
                             gold,
@@ -1750,10 +1781,11 @@ impl<'a> Product<'a> {
                     "a model of a miter disjunct separates its endpoint"
                 );
             }
+            // An endpoint every query left equal is settled now.
+            decided += usize::from(!disjuncts.is_empty() && differences[index].is_none());
         }
 
         let endpoints = probes.len();
-        let differing = differences.iter().flatten().count();
         let report = if differing == 0 {
             // Every disjunct is false, so the clause of them all is.
             record(&[]);
@@ -3232,8 +3264,10 @@ mod tests {
                     name: String::new(),
                     detail: "the proof checker rejected the certificate: proof step 0: lemma lacks the RUP property"
                         .to_owned(),
-                }], limit: None,
-}
+                }],
+                limit: None,
+                constraints: Constraints::default(),
+            }
         );
         // The report cuts that diagnostic at the limit like any other.
         let Report::Unknown { truncated, .. } = checked(

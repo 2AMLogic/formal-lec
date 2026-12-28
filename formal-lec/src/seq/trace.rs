@@ -231,6 +231,9 @@ pub enum Error {
     },
     /// The witness replays, but not to the difference the report names.
     Replay(Replay),
+    /// The conflicts of [`Options::budget`] ran out while the netlists were
+    /// lowered for the replay.
+    Stopped,
     /// The file cannot be written.
     Format(crate::vcd::Error),
 }
@@ -272,6 +275,7 @@ pub enum Replay {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped => write!(f, "the conflict limit stopped the replay"),
             Self::NoWitness => {
                 write!(
                     f,
@@ -413,15 +417,21 @@ pub fn vcd(
     }
 
     let mut diagnostics = Vec::new();
-    let Some(product) = Product::build(
+    // Lowering may ask the solver about controls, on the run's budget.
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = budget.stopped_queries();
+    let product = Product::build(
         gold,
         gate,
         options,
         Start::FromReset,
-        // Nothing is searched for: no query is limited.
-        &crate::limit::Budget::default(),
+        &budget,
         &mut diagnostics,
-    ) else {
+    );
+    if budget.stopped_queries() != stopped {
+        return Err(Error::Stopped);
+    }
+    let Some(product) = product else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
     let index = product

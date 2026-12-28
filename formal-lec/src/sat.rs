@@ -664,10 +664,15 @@ impl Solver {
         budget: &Budget,
         sink: impl FnMut(&[Lit]),
     ) -> Option<SolveResult> {
-        if budget.exhausted() {
-            return None;
+        let result = if budget.exhausted() {
+            None
+        } else {
+            self.search(assumptions, Some(budget), sink)
+        };
+        if result.is_none() {
+            budget.stop_query();
         }
-        self.search(assumptions, Some(budget), sink)
+        result
     }
 
     fn search(

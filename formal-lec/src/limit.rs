@@ -74,6 +74,7 @@ struct Inner {
     max_conflicts: Option<u64>,
     conflicts: AtomicU64,
     exhausted: AtomicBool,
+    stopped: AtomicU64,
     latest: Mutex<Option<Snapshot>>,
 }
 
@@ -104,6 +105,16 @@ impl Budget {
     /// Whether a query has been stopped. From then on every query is.
     pub fn exhausted(&self) -> bool {
         self.0.exhausted.load(Ordering::Relaxed)
+    }
+
+    /// The queries stopped so far. Unlike [`Budget::exhausted`], a caller
+    /// can compare two readings to learn whether its own queries were.
+    pub(crate) fn stopped_queries(&self) -> u64 {
+        self.0.stopped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stop_query(&self) {
+        self.0.stopped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Draws one conflict. `false`, and exhausted, when none is left.

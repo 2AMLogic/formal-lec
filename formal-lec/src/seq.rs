@@ -411,6 +411,11 @@ pub enum Report {
         /// left out of the JSON, when no limit did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
@@ -431,12 +436,13 @@ pub struct Stopped {
 
 impl Report {
     /// The `Unknown` report of a check a limit stopped.
-    pub fn stopped(limit: Stopped) -> Self {
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
         Self::Unknown {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
             limit: Some(limit),
+            constraints,
         }
     }
 
@@ -456,7 +462,8 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         depth: options.depth,
         equivalent_through: None,
     };
-    budget.publish(Snapshot::Seq(Report::stopped(stopped)));
+    let given = Constraints::given(options.held, options.ignored);
+    budget.publish(Snapshot::Seq(Report::stopped(stopped, given.clone())));
     let mut diagnostics = Vec::new();
     let product = Product::build(
         gold,
@@ -469,7 +476,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     // Lowering asks the solver about controls: what it built on a stopped
     // query is not to be relied on.
     if budget.exhausted() {
-        return Report::stopped(stopped);
+        return Report::stopped(stopped, given);
     }
     match product {
         Some(product) => product.search(options, &budget),
@@ -480,6 +487,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
                 truncated: total > diagnostics.len(),
                 diagnostics,
                 limit: None,
+                constraints: Constraints::default(),
             }
         }
     }
@@ -972,12 +980,15 @@ impl<'a> Product<'a> {
         let mut formula = Formula::on(budget);
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
-            let stopped = Report::stopped(Stopped {
-                hit: Limit::Conflicts,
-                phase: Phase::Search,
-                depth: options.depth,
-                equivalent_through: depth.checked_sub(1),
-            });
+            let stopped = Report::stopped(
+                Stopped {
+                    hit: Limit::Conflicts,
+                    phase: Phase::Search,
+                    depth: options.depth,
+                    equivalent_through: depth.checked_sub(1),
+                },
+                self.constraints.given.clone(),
+            );
             budget.publish(Snapshot::Seq(stopped.clone()));
             self.lower_frame(&mut diagnostics);
             assert!(

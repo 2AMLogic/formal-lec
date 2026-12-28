@@ -265,8 +265,11 @@ pub enum Antecedent {
 }
 
 /// The outcome of [`check`].
+///
+/// A [`Report::Checked`] that a limit stopped is written with the verdict
+/// `unknown`, with all of its fields, and read back as `Checked`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "verdict", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "verdict", rename_all = "snake_case")]
 pub enum Report {
     /// The assumptions are consistent through the requested depth, or through
     /// the cycles checked before a limit.
@@ -326,6 +329,59 @@ pub enum Report {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<Stopped>,
     },
+}
+
+impl Serialize for Report {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// A stopped check, its fields in the order of [`Report::Checked`].
+        #[derive(Serialize)]
+        struct Undecided<'a> {
+            verdict: &'static str,
+            total: usize,
+            violated: usize,
+            unknown: usize,
+            truncated: bool,
+            results: &'a [Assertion],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            covers: Option<&'a Covers>,
+            limit: Stopped,
+        }
+        match self {
+            Self::Checked {
+                total,
+                violated,
+                unknown,
+                truncated,
+                results,
+                covers,
+                limit: Some(limit),
+            } => Undecided {
+                verdict: "unknown",
+                total: *total,
+                violated: *violated,
+                unknown: *unknown,
+                truncated: *truncated,
+                results,
+                covers: covers.as_ref(),
+                limit: *limit,
+            }
+            .serialize(serializer),
+            // The derived form, the inherent function of `remote`.
+            _ => Report::serialize(self, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Report {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        // Only a stopped check has results under `unknown`.
+        if value["verdict"] == "unknown" && value.get("results").is_some() {
+            value["verdict"] = "checked".into();
+        }
+        // The derived form, the inherent function of `remote`.
+        Report::deserialize(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// How far a property check got when a limit stopped it.

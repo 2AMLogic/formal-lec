@@ -481,6 +481,7 @@ impl SolveResponse {
             truncated,
             diagnostics: bounded.clone(),
             limit: None,
+            constraints: Default::default(),
         };
         Self {
             status: "INCOMPARABLE".to_owned(),

@@ -478,12 +478,7 @@ fn the_program_stops_at_a_limit_with_complete_json_and_no_certificate() {
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert!(json.contains(hit), "{command} {flag}: {json}");
             assert!(value.get("certificate").is_none(), "{json}");
-            let expected = if command == "sva" && flag == "--max-conflicts" {
-                "checked"
-            } else {
-                "unknown"
-            };
-            assert_eq!(value["verdict"], expected, "{command} {flag}: {json}");
+            assert_eq!(value["verdict"], "unknown", "{command} {flag}: {json}");
             assert_eq!(files.certificates(), 0);
             if flag == "--max-conflicts" {
                 assert_eq!(files.run(command, &[flag, "0"]), (code, json));
@@ -627,8 +622,194 @@ fn a_violation_found_before_the_time_runs_out_stands() {
     let json = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(1), "{json}");
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // Undecided as a whole, with the violation and its exit code kept.
+    assert_eq!(value["verdict"], "unknown", "{json}");
     assert_eq!(value["violated"], 1, "{json}");
     assert_eq!(value["results"][0]["verdict"], "violated", "{json}");
     assert_eq!(value["results"][1]["verdict"], "unknown", "{json}");
     assert_eq!(value["results"][1]["limit"]["hit"], "timeout", "{json}");
+}
+
+/// A stopped report that gives progress names what it was made under.
+#[test]
+fn a_stopped_run_names_its_holds_and_ignores() {
+    let files = Files::new("constraints");
+    for command in ["comb", "seq", "induction"] {
+        let extra = ["--max-conflicts", "0", "--hold", "a[0]=1'b0"];
+        let (code, json) = files.run(command, &extra);
+        assert_eq!(code, 2, "{command}: {json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["constraints"]["held"][0]["input"], "a",
+            "{command}: {json}"
+        );
+    }
+    // The timeout report is the one the check left behind.
+    files.write("twice.v", &commuted_products(16));
+    let output = Command::new(env!("CARGO_BIN_EXE_formal-lec"))
+        .current_dir(&files.0)
+        .args(
+            "seq --gold twice.v --gate twice.v --gold-lib cells.lib --gate-lib cells.lib"
+                .split(' '),
+        )
+        .args([
+            "--depth",
+            "1000000",
+            "--hold",
+            "a[0]=1'b0",
+            "--timeout",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    let json = String::from_utf8(output.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["limit"]["hit"], "timeout", "{json}");
+    assert_eq!(value["constraints"]["held"][0]["input"], "a", "{json}");
+}
+
+/// The trace costs no second search: at the conflicts the check takes, a
+/// witness cut from the report is still traced whole.
+#[test]
+fn a_trace_at_the_conflict_boundary_searches_once() {
+    let files = Files::new("boundary");
+    // The sum of two inputs differs in its last bit.
+    let gate = accumulator(Carry::Majority, 4).replace(".Y(p[3])", ".Y(unused)");
+    let gate = gate
+        .replace("wire [3:0] r;", "wire [3:0] r;\n  wire unused;")
+        .replace("endmodule", "  INV bug (.A(unused), .Y(p[3]));\nendmodule");
+    files.write("gate.v", &gate);
+    for command in ["seq", "induction"] {
+        let (code, whole) = files.run(command, &["--vcd", "whole.vcd"]);
+        assert_eq!(code, 1, "{whole}");
+        let extra = ["--max-cycles", "0", "--vcd", "cut.vcd"];
+        let (code, cut) = files.run(command, &extra);
+        assert_eq!(code, 1, "{cut}");
+        let value: serde_json::Value = serde_json::from_str(&cut).unwrap();
+        assert_eq!(value["truncated"], true, "{cut}");
+        assert_eq!(value["cycles"].as_array().unwrap().len(), 0, "{cut}");
+        assert_eq!(value["files"]["vcd"]["written"], true, "{cut}");
+        assert_eq!(
+            fs::read(files.0.join("cut.vcd")).unwrap(),
+            fs::read(files.0.join("whole.vcd")).unwrap()
+        );
+    }
+}
+
+/// An output that nothing reads holds the program in its write.
+#[cfg(unix)]
+#[test]
+fn a_timeout_bounds_a_blocked_output() {
+    let files = Files::new("write");
+    files.write("comb_gate.v", &combinational(Carry::Ripple, 6));
+    let made = Command::new("mkfifo")
+        .arg(files.0.join("blocked"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let start = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_formal-lec"))
+        .current_dir(&files.0)
+        .args(
+            "comb --gold comb_gold.v --gate comb_gate.v --gold-lib cells.lib --gate-lib cells.lib"
+                .split(' '),
+        )
+        .args(["--drat", "blocked", "--timeout", "0.5"])
+        .output()
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(60));
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["verdict"], "equivalent", "{json}");
+    assert_eq!(value["files"]["drat"]["written"], false, "{json}");
+}
+
+/// A vacuous pass judged before the time ran out keeps its label.
+#[test]
+fn a_timeout_keeps_the_label_of_a_vacuous_pass() {
+    let files = Files::new("vacuous");
+    files.write("twice.v", &commuted_products(16));
+    files.write(
+        "twice.sva",
+        "idle: assert property (@(posedge clk) (a[0] && !a[0]) |-> same);\n\
+         hard: assert property (@(posedge clk) !same |-> !no);\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_formal-lec"))
+        .current_dir(&files.0)
+        .args("sva --netlist twice.v --lib cells.lib --properties twice.sva".split(' '))
+        .args(["--depth", "0", "--timeout", "5"])
+        .output()
+        .unwrap();
+    let json = String::from_utf8(output.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["verdict"], "unknown", "{json}");
+    assert_eq!(value["never_triggered"][0]["label"], "idle", "{json}");
+    let read: bounded::Report = serde_json::from_str(&json).unwrap();
+    assert!(matches!(
+        read,
+        bounded::Report::Checked { limit: Some(_), .. }
+    ));
+}
+
+/// The lowering of a replay asks the solver about controls on the run's
+/// budget.
+#[test]
+fn a_replay_draws_on_the_budget_of_the_run() {
+    let library = Library::parse(
+        r#"library (cells) {
+          cell ( DFFRS ) {
+            pin ( D ) { direction : input; }
+            pin ( CK ) { direction : input; }
+            pin ( RN ) { direction : input; }
+            pin ( SN ) { direction : input; }
+            ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; clear : "!RN"; preset : "!SN"; }
+            pin ( Q ) { direction : output; function : "IQ"; }
+          }
+          cell ( INV ) {
+            pin ( A ) { direction : input; }
+            pin ( Y ) { direction : output; function : "!A"; }
+          }
+        }"#,
+    )
+    .unwrap();
+    let side = |body: &str| {
+        design(&format!(
+            "module top (input wire clk, input wire d, output wire y);\n\
+             wire q;\n  DFFRS r (.D(d), .CK(clk), .RN(d), .SN(1'b1), .Q(q));\n  {body}\n\
+             endmodule\n"
+        ))
+    };
+    let gold = side("INV a (.A(d), .Y(y));");
+    let gate = side("wire n;\n  INV a (.A(d), .Y(n));\n  INV b (.A(n), .Y(y));");
+    let (gold, gate) = (netlist(&gold, &library), netlist(&gate, &library));
+    let options = seq::Options::default();
+    let report = seq::check(&gold, &gate, &options);
+    seq::trace::vcd(&gold, &gate, &options, &report).unwrap();
+
+    let spent = Budget::new(Some(0));
+    let adders = [
+        design(&combinational(Carry::Ripple, 6)),
+        design(&combinational(Carry::Majority, 6)),
+    ];
+    let cells = Library::parse(CELLS).unwrap();
+    let stopped = lec::Options {
+        budget: Some(&spent),
+        ..lec::Options::default()
+    };
+    lec::certify(
+        &netlist(&adders[0], &cells),
+        &netlist(&adders[1], &cells),
+        &stopped,
+    )
+    .unwrap_err();
+    assert!(spent.exhausted());
+    let options = seq::Options {
+        budget: Some(&spent),
+        ..options
+    };
+    assert_eq!(
+        seq::trace::vcd(&gold, &gate, &options, &report),
+        Err(seq::trace::Error::Stopped)
+    );
 }
