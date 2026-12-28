@@ -35,6 +35,18 @@
 //! and the simulation of the candidate equalities holds it as given, so a
 //! proof covers a reset asserted at any time.
 //!
+//! # Held inputs and ignored ports
+//!
+//! [`Options::held`] and [`Options::ignored`] are those of
+//! [`crate::seq::check`], and the hold is kept wherever the check asks the
+//! solver: in every cycle of the base case, in every cycle of the step,
+//! which starts from any state and leaves the reset free but keeps the
+//! hold, and in the simulation that proposes the register equalities, which
+//! evaluates the unrolling from reset on inputs that are held where given.
+//! A proof is therefore a statement about the netlists with the hold, and
+//! the report and its [`Certificate`] state them in their
+//! [`Constraints`].
+//!
 //! # Strengthening
 //!
 //! Plain induction fails when a state that no trace reaches lets the
@@ -165,7 +177,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Formula, InitialState, Product, Reset, Start};
 use crate::aig::{Aig, Lit};
-use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
+use crate::lec::{self, Constraints, Diagnostic, DiagnosticKind, Held, Netlist, Side};
 use crate::rup::{self, Rejection};
 use crate::sat::{self, Cnf, Proof, SolveResult, Solver};
 use crate::tseitin::Encoder;
@@ -219,17 +231,26 @@ pub struct Options<'a> {
     pub strengthen: bool,
     /// The bounds of the report.
     pub limits: Limits,
+    /// The inputs held at a constant in every cycle, as for
+    /// [`crate::seq::check`]: in the base case, in the step and in the
+    /// simulation that proposes the equalities.
+    pub held: &'a [Held<&'a str>],
+    /// The ports left out of the comparison, by name, as for
+    /// [`crate::seq::check`].
+    pub ignored: &'a [&'a str],
 }
 
 impl Default for Options<'_> {
     /// The options of [`check`]: no reset, `k` up to 16, strengthening on,
-    /// and the default [`Limits`].
+    /// the default [`Limits`], nothing held and nothing ignored.
     fn default() -> Self {
         Self {
             reset: None,
             max_k: 16,
             strengthen: true,
             limits: Limits::default(),
+            held: &[],
+            ignored: &[],
         }
     }
 }
@@ -271,6 +292,10 @@ pub struct Witness {
     pub cycles: Vec<BTreeMap<String, String>>,
     /// Whether `cycles` leaves out some cycles.
     pub truncated: bool,
+    /// The inputs held and the ports ignored. Empty, and left out of
+    /// the JSON, when there are none.
+    #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+    pub constraints: Constraints,
 }
 
 impl Witness {
@@ -286,6 +311,7 @@ impl Witness {
             initial_gate: self.initial_gate.clone(),
             cycles: self.cycles.clone(),
             truncated: self.truncated,
+            constraints: self.constraints.clone(),
         }
     }
 }
@@ -322,11 +348,17 @@ pub enum Report {
         /// back from JSON has none.
         #[serde(skip)]
         certificate: Certificate,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
-    /// An output differs, first at `cycle`, from reset.
+    /// An output differs, first at `cycle`, from reset. The witness states
+    /// the constraints it was found under.
     NonEquivalent(Witness),
     /// No proof and no difference: the step failed at every `k` up to
-    /// `k = max_k`, or the netlists could not be compared.
+    /// `k = max_k`, or the netlists could not be compared. Where the base
+    /// case holds, it holds under the constraints the report states.
     Unknown {
         /// The largest `k` tried, which is 0 when the netlists could not be
         /// compared at all, or when [`Options::max_k`] is 0.
@@ -354,6 +386,10 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
@@ -422,10 +458,12 @@ pub struct Certificate {
     base: Refutation,
     step: Refutation,
     equalities: Vec<Proved>,
+    constraints: Constraints,
 }
 
 impl Default for Certificate {
-    /// No proof: the certificate of a report read back from JSON.
+    /// No proof, under no constraint: the certificate of a report read back
+    /// from JSON.
     fn default() -> Self {
         Self {
             k: 0,
@@ -433,6 +471,7 @@ impl Default for Certificate {
             base: Refutation::default(),
             step: Refutation::default(),
             equalities: Vec::new(),
+            constraints: Constraints::default(),
         }
     }
 }
@@ -469,9 +508,17 @@ impl Certificate {
         &self.equalities
     }
 
+    /// The inputs held and the ports ignored, as they were given. Every
+    /// refutation of the certificate is made under them. Empty for an
+    /// unconstrained proof.
+    pub fn constraints(&self) -> &Constraints {
+        &self.constraints
+    }
+
     /// The certificate as compact JSON: the depth, the base cycles, and for each refutation
     /// the variables and clauses of its formula and the lemmas of its
-    /// proof, in a fixed order.
+    /// proof, in a fixed order. `constraints` names the inputs held and the
+    /// ports ignored, and is left out when there are none.
     pub fn to_json(&self) -> String {
         let count = |proof: &Refutation| Count {
             variables: proof.cnf.num_vars(),
@@ -493,6 +540,7 @@ impl Certificate {
                     step: count(&proved.step),
                 })
                 .collect(),
+            constraints: self.constraints.clone(),
         };
         serde_json::to_string(&map).expect("a certificate always serializes")
     }
@@ -506,6 +554,9 @@ struct CertificateMap {
     base: Count,
     step: Count,
     equalities: Vec<ProvedMap>,
+    /// The inputs held and the ports ignored, left out when there are none.
+    #[serde(skip_serializing_if = "Constraints::is_empty")]
+    constraints: Constraints,
 }
 
 #[derive(Serialize)]
@@ -529,6 +580,8 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         depth: 0,
         limits: super::Limits::default(),
         reset: options.reset,
+        held: options.held,
+        ignored: options.ignored,
     };
     let mut diagnostics = Vec::new();
     let Some(from_reset) = Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
@@ -542,6 +595,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             total,
             truncated: total > diagnostics.len(),
             diagnostics,
+            constraints: Constraints::given(options.held, options.ignored),
         };
     };
     let from_any = Product::build(gold, gate, &bounded, Start::AnyState, &mut diagnostics)
@@ -621,6 +675,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
+        constraints: step.product.constraints.given.clone(),
     }
 }
 
@@ -671,6 +726,7 @@ fn difference(mut base: Unrolling<'_>, cycle: usize, model: sat::Model, limits: 
         initial_gate,
         cycles,
         truncated,
+        constraints,
     } = base.product.witness(
         cycle,
         output,
@@ -693,6 +749,7 @@ fn difference(mut base: Unrolling<'_>, cycle: usize, model: sat::Model, limits: 
         initial_gate,
         cycles,
         truncated,
+        constraints,
     })
 }
 
@@ -723,6 +780,7 @@ fn equivalent(
                 total: diagnostics.len(),
                 truncated: false,
                 diagnostics,
+                constraints: step.product.constraints.given.clone(),
             };
         }
     };
@@ -740,6 +798,7 @@ fn equivalent(
         truncated,
         dropped: step.candidates.len() - total,
         certificate,
+        constraints: step.product.constraints.given.clone(),
     }
 }
 
@@ -753,6 +812,7 @@ fn certificate(
     step: &mut Unrolling<'_>,
 ) -> Result<Certificate, (String, Rejection)> {
     let assumptions = step.assumptions(k, proved);
+    let constraints = step.product.constraints.given.clone();
     // What a base refutation rules out, over the cycles of the base case.
     let disjunction = |unrolling: &mut Unrolling<'_>, lits: &[Lit]| {
         lits.iter().fold(Lit::ZERO, |claim, &lit| {
@@ -788,6 +848,7 @@ fn certificate(
         base: base_proof,
         step: step_proof,
         equalities: parts,
+        constraints,
     })
 }
 

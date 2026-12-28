@@ -323,6 +323,8 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             diagnostics: 32,
         },
         sweep: req.sweep.then_some(0),
+        held: &[],
+        ignored: &[],
     };
     // `certify` returns `Equivalent` only with a certificate that
     // `rup::check` accepted; without `verify_rup` the checker alone decides.
@@ -331,6 +333,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             Ok(certificate) => (
                 Report::Equivalent {
                     endpoints: certificate.endpoints(),
+                    constraints: certificate.constraints().clone(),
                 },
                 Some(certificate),
             ),
@@ -1364,6 +1367,8 @@ endmodule
                 diagnostics: 32,
             },
             sweep: Some(0),
+            held: &[],
+            ignored: &[],
         };
         let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
         assert_eq!(

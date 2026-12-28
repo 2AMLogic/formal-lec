@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{DiagnosticKind, Netlist, Side};
+use formal_lec::lec::{Constraints, DiagnosticKind, Netlist, Side};
 use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 use formal_lec_harness::oracle::{
     clocked_sequence_script, parse_sequence_outcome, parse_version, Discovery, Edge,
@@ -280,7 +280,10 @@ fn the_checker_alone_holds_four_pairs_and_parts_the_fifth_at_cycle_2() {
     // Below the cycle of the difference the pair holds.
     assert_eq!(
         checker(ENABLE_GOLD, ENABLE_BUG, 1),
-        Report::BoundedEquivalent { depth: 1 }
+        Report::BoundedEquivalent {
+            depth: 1,
+            constraints: Constraints::default(),
+        }
     );
 }
 
@@ -293,7 +296,7 @@ fn with_yosys_present_clock_gated_verdicts_agree_from_reset_to_the_depth() {
     for pair in &PAIRS {
         for depth in depths() {
             match checker(pair.gold, pair.gate, depth) {
-                Report::BoundedEquivalent { depth: found } => {
+                Report::BoundedEquivalent { depth: found, .. } => {
                     assert_eq!(found, depth, "{}", pair.name);
                     assert_eq!(
                         oracle(

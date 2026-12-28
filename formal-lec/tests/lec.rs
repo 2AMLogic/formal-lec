@@ -13,8 +13,8 @@ use formal_lec::frontend::verilog::{
     BitExpr, Connection, Design, Gate, Module, PinConnection, Signal,
 };
 use formal_lec::lec::{
-    certify, check, check_with, Basis, Certificate, Diagnostic, DiagnosticKind, Endpoint,
-    EndpointKind, Limits, Miter, Netlist, Options, Report, Side, Witness,
+    certify, check, check_with, Basis, Certificate, Constraints, Diagnostic, DiagnosticKind,
+    Endpoint, EndpointKind, Held, Limits, Miter, Netlist, Options, Report, Side, Witness,
 };
 use formal_lec::rup::{self, Rejection};
 use formal_lec::sat::{Cnf, Proof, ProofStep};
@@ -471,7 +471,13 @@ fn diagnostics(report: Report) -> Vec<Diagnostic> {
 fn proves_refactored_adders_of_8_and_16_bits_equivalent() {
     for (gold, gate) in [(ADDER8_GOLD, ADDER8_GATE), (ADDER16_GOLD, ADDER16_GATE)] {
         let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
-        assert_eq!(case.check(), Report::Equivalent { endpoints: 2 });
+        assert_eq!(
+            case.check(),
+            Report::Equivalent {
+                endpoints: 2,
+                constraints: Constraints::default()
+            }
+        );
         case.agrees_on_samples(48);
     }
 }
@@ -479,14 +485,26 @@ fn proves_refactored_adders_of_8_and_16_bits_equivalent() {
 #[test]
 fn proves_a_barrel_rotator_with_refactored_control_equivalent() {
     let case = Case::gold_cells(ROTATOR_GOLD, ROTATOR_GATE);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 2 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 2,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(96);
 }
 
 #[test]
 fn proves_netlists_in_cells_of_different_libraries_equivalent() {
     let case = Case::new(SELECT4_GOLD, GOLD_CELLS, SELECT4_GATE, GATE_CELLS);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 3,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(96);
 
     // The verdict rests on the functions of the cells, not on their names:
@@ -504,7 +522,13 @@ fn proves_netlists_in_cells_of_different_libraries_equivalent() {
 fn proves_a_counter_equivalent_at_its_outputs_and_state_elements() {
     let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
     // Two outputs, and the next state, clock and clear of four flip-flops.
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 14 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 14,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(128);
 }
 
@@ -611,7 +635,13 @@ fn reads_a_clear_that_one_side_lacks_as_tied_off() {
 
     // The output, and the next state, clock and clear of the flip-flop.
     let case = Case::new(&tied, GOLD_CELLS, gate, GATE_CELLS);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 4 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 4,
+            constraints: Constraints::default()
+        }
+    );
 
     let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
     let witnesses = case.differing(&[(EndpointKind::Clear, "r")]);
@@ -633,7 +663,13 @@ fn compares_the_data_and_the_enable_of_a_latch() {
     endmodule";
     let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
     // The output, and the data and the enable of the latch.
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 3,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(16);
 
     let faulty = gate.replace(".E(some)", ".E(none)");
@@ -686,7 +722,13 @@ fn matches_buses_of_equal_width_from_the_most_significant_end() {
         "module m (input [3:0] a, output [3:0] y); assign y = a; endmodule",
         "module m (input [0:3] a, output [4:1] y); assign y = a; endmodule",
     );
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 #[test]
@@ -917,7 +959,13 @@ fn a_state_element_cuts_a_loop() {
         dfqr r (.D(n), .CP(clk), .CDN(1'b1), .Q(q), .QN(n));
     endmodule";
     let case = Case::new(gold, GOLD_CELLS, gate, GATE_CELLS);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 4 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 4,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(8);
 }
 
@@ -951,7 +999,10 @@ fn selects_the_compared_module() {
     let limits = Limits::default();
     assert_eq!(
         case.check_tops(Some("right"), None, &limits),
-        Report::Equivalent { endpoints: 1 }
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
     );
     assert!(matches!(
         case.check_tops(Some("left"), None, &limits),
@@ -1089,6 +1140,7 @@ fn cuts_witnesses_at_the_limit_and_says_so() {
                 differing: 3,
                 truncated: limit < 3,
                 witnesses: all[..kept].to_vec(),
+                constraints: Constraints::default(),
             }
         );
     }
@@ -1176,7 +1228,13 @@ fn lowers_every_gate_primitive_at_any_number_of_terminals() {
         assign y[8] = b;
     endmodule";
     let case = Case::gold_cells(gold, gate);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
     case.agrees_on_samples(32);
 
     // The one output is one endpoint, however many of its bits differ.
@@ -1337,7 +1395,10 @@ fn sweeping_keeps_a_conjunction_apart_from_the_constant_that_simulation_takes_it
         let case = Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS);
         assert_eq!(
             case.check_sweeping(sweep),
-            Report::Equivalent { endpoints: 1 }
+            Report::Equivalent {
+                endpoints: 1,
+                constraints: Constraints::default()
+            }
         );
     }
     Case::new(gold, GOLD_CELLS, mapped, GATE_CELLS).agrees_on_samples(256);
@@ -1381,7 +1442,13 @@ fn follows_a_pin_function_that_reads_another_pin() {
         HALF u (.A(a), .B(b), .ANY(y));
     endmodule";
     let case = Case::new(gold, GOLD_CELLS, gate, CORNER_CELLS);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 #[test]
@@ -1475,7 +1542,13 @@ fn check_pin_condition(attribute: &str, reason: &str) {
     };
 
     let case = Case::new(netlist, DRIVER_CELLS, netlist, DRIVER_CELLS);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
 
     let case = Case::new(netlist, DRIVER_CELLS, netlist, &qualified);
     assert_eq!(
@@ -1514,7 +1587,13 @@ fn check_pin_condition(attribute: &str, reason: &str) {
         assign y = a;
     endmodule";
     let case = Case::new(beside, DRIVER_CELLS, beside, &qualified);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 #[test]
@@ -1545,7 +1624,10 @@ fn reports_flip_flops_with_clocked_on_also() {
 
     assert_eq!(
         Case::new(netlist, cells, &rewired, cells).check(),
-        Report::Equivalent { endpoints: 3 }
+        Report::Equivalent {
+            endpoints: 3,
+            constraints: Constraints::default()
+        }
     );
     assert_eq!(
         diagnostics(Case::new(netlist, &dual_clock, netlist, cells).check()),
@@ -1599,14 +1681,29 @@ fn never_binds_an_instance_of_a_design_module_to_a_library_cell() {
     // Equal to a gold that inverts: the instance is the module and not the
     // cell. Named explicitly, the compared module is still the top one.
     let case = Case::new(inverted, cells, &gate, cells);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
     assert_eq!(
         case.check_tops(Some("m"), Some("m"), &Limits::default()),
-        Report::Equivalent { endpoints: 1 }
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
     );
     // With no module of that name in the design, the instance is the cell.
     let case = Case::new(gold, cells, instance, cells);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 #[test]
@@ -1616,7 +1713,13 @@ fn names_each_state_element_of_a_cell_that_holds_several() {
     endmodule";
     let same = Case::new(gold, CORNER_CELLS, gold, CORNER_CELLS);
     // Two outputs, and the next state and clock of two flip-flops.
-    assert_eq!(same.check(), Report::Equivalent { endpoints: 6 });
+    assert_eq!(
+        same.check(),
+        Report::Equivalent {
+            endpoints: 6,
+            constraints: Constraints::default()
+        }
+    );
 
     let gate = gold.replace(".D1(b)", ".D1(a)");
     let case = Case::new(gold, CORNER_CELLS, &gate, CORNER_CELLS);
@@ -2031,7 +2134,7 @@ fn a_pair_that_structural_hashing_makes_equal_gets_a_certificate_that_says_so() 
         assert_eq!(
             certificate.endpoints(),
             match case.check() {
-                Report::Equivalent { endpoints } => endpoints,
+                Report::Equivalent { endpoints, .. } => endpoints,
                 _ => panic!("the pair is equivalent"),
             }
         );
@@ -2173,14 +2276,16 @@ fn matches_a_hierarchy_with_its_flattened_form_and_names_each_register_by_its_pa
     assert_eq!(
         case.check(),
         Report::Equivalent {
-            endpoints: SHIFT_ENDPOINTS
+            endpoints: SHIFT_ENDPOINTS,
+            constraints: Constraints::default()
         }
     );
     let same = Case::gold_cells(SHIFT_FLAT, SHIFT_FLAT);
     assert_eq!(
         same.check(),
         Report::Equivalent {
-            endpoints: SHIFT_ENDPOINTS
+            endpoints: SHIFT_ENDPOINTS,
+            constraints: Constraints::default()
         }
     );
     // The flattened form only adds wires that stand for others, so both
@@ -2243,6 +2348,7 @@ fn finds_a_fault_two_levels_down_with_a_witness_that_replays_on_the_flattened_fo
         differing,
         truncated,
         witnesses,
+        ..
     } = case.check()
     else {
         panic!("the registers differ in their next state");
@@ -2320,7 +2426,8 @@ fn flattens_with_yosys_as_an_external_program_and_reads_what_it_writes() {
     assert_eq!(
         check(&side(&hier), &side(&flat), &Limits::default()),
         Report::Equivalent {
-            endpoints: SHIFT_ENDPOINTS
+            endpoints: SHIFT_ENDPOINTS,
+            constraints: Constraints::default()
         }
     );
 }
@@ -2349,7 +2456,13 @@ fn joins_each_port_of_an_expanded_module_as_the_instance_connects_it() {
         assign z = a[0];
     endmodule";
     let case = Case::gold_cells(flat, hier);
-    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: 3,
+            constraints: Constraints::default()
+        }
+    );
     // The constants fold, and the two sides lower to one graph.
     let certificate = case.certify().unwrap();
     assert_eq!(certificate.basis(), Basis::StructuralHashing);
@@ -2420,7 +2533,10 @@ fn a_library_cell_may_leave_pins_unconnected() {
             whole
         )
         .check(),
-        Report::Equivalent { endpoints: 1 }
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
     );
     let read = "module m (input a, input b, output y); AND2 u (.A(), .B(b), .Y(y)); endmodule";
     assert_eq!(
@@ -2626,7 +2742,10 @@ fn reports_two_nets_or_instances_with_one_name_once_expanded() {
             apart
         )
         .check(),
-        Report::Equivalent { endpoints: 2 }
+        Report::Equivalent {
+            endpoints: 2,
+            constraints: Constraints::default()
+        }
     );
 }
 
@@ -2647,7 +2766,10 @@ fn stops_expanding_at_a_stated_size() {
     let (four, five) = (Design::parse(&four).unwrap(), Design::parse(&five).unwrap());
     assert_eq!(
         check(&side(&four), &side(&four), &Limits::default()),
-        Report::Equivalent { endpoints: 0 }
+        Report::Equivalent {
+            endpoints: 0,
+            constraints: Constraints::default()
+        }
     );
     assert_eq!(
         check(&side(&four), &side(&five), &Limits::default()),
@@ -2727,7 +2849,10 @@ fn reads_an_escaped_name_spelled_as_an_operator_or_punctuation() {
             gate
         )
         .check(),
-        Report::Equivalent { endpoints: 1 }
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
     );
 }
 
@@ -2744,6 +2869,658 @@ fn reads_an_escaped_name_as_the_type_of_an_instance() {
             gate
         )
         .check(),
-        Report::Equivalent { endpoints: 1 }
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default()
+        }
     );
+}
+
+const REGBANK_GOLD: &str = include_str!("../fixtures/lec/regbank_gold.v");
+const REGBANK_SCAN: &str = include_str!("../fixtures/lec/regbank_scan.v");
+const REGBANK_SCAN_BUG: &str = include_str!("../fixtures/lec/regbank_scan_bug.v");
+
+/// The scan pins of the scan-inserted bank held off, and its scan output
+/// left out: what a functional comparison of the bank asks for.
+fn scan_off() -> (Vec<Held<&'static str>>, Vec<&'static str>) {
+    (
+        vec![
+            Held {
+                input: "scan_en",
+                bit: None,
+                value: "1'b0",
+            },
+            Held {
+                input: "scan_in",
+                bit: None,
+                value: "1'b0",
+            },
+        ],
+        vec!["scan_out"],
+    )
+}
+
+impl Case {
+    /// The report of the pair under `held` and `ignored`.
+    fn constrained(&self, held: &[Held<&str>], ignored: &[&str]) -> Report {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        check_with(
+            &side(&self.gold, &self.gold_cells),
+            &side(&self.gate, &self.gate_cells),
+            &Options {
+                held,
+                ignored,
+                ..Options::default()
+            },
+        )
+    }
+
+    /// The certificate of the pair under `held` and `ignored`, or the
+    /// report that says there is none.
+    fn certify_constrained(
+        &self,
+        held: &[Held<&str>],
+        ignored: &[&str],
+    ) -> Result<Certificate, Report> {
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        certify(
+            &side(&self.gold, &self.gold_cells),
+            &side(&self.gate, &self.gate_cells),
+            &Options {
+                held,
+                ignored,
+                ..Options::default()
+            },
+        )
+    }
+
+    /// Evaluates both netlists under the assignment of `witness` and
+    /// confirms the values it reports, and that they differ. A port one
+    /// netlist has alone is named `gold.x` or `gate.x`: each side reads its
+    /// own under `x`.
+    fn replay_constrained(&self, witness: &Witness) {
+        let value = |design: &Design, cells: &Library, side: &str, other: &str| {
+            let module = &design.modules()[0];
+            let prefix = format!("{side}.");
+            let inputs: Values = witness
+                .inputs
+                .iter()
+                .filter(|(name, _)| !name.starts_with(other))
+                .map(|(name, value)| {
+                    let name = name.strip_prefix(&prefix).unwrap_or(name);
+                    (name.to_owned(), value.clone())
+                })
+                .collect();
+            let bits = settle(module, cells, &inputs, &witness.state);
+            endpoint_value(module, cells, &bits, &witness.state, &witness.endpoint)
+        };
+        let gold = value(&self.gold, &self.gold_cells, "gold", "gate.");
+        let gate = value(&self.gate, &self.gate_cells, "gate", "gold.");
+        assert_eq!((&gold, &gate), (&witness.gold, &witness.gate));
+        assert_ne!(gold, gate, "{:?} does not differ", witness.endpoint);
+    }
+}
+
+#[test]
+fn a_scan_inserted_bank_is_uncomparable_until_its_scan_pins_are_held_and_its_scan_output_ignored() {
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN, GATE_CELLS);
+    let diagnostics = diagnostics(case.check());
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (DiagnosticKind::UnmatchedInput, "scan_en"),
+            (DiagnosticKind::UnmatchedInput, "scan_in"),
+            (DiagnosticKind::UnmatchedOutput, "scan_out"),
+        ]
+    );
+    // With the scan enable and the scan input held off, and the scan output
+    // left out, the bank equals its reference at every endpoint, and the
+    // report says what it was compared under.
+    let (held, ignored) = scan_off();
+    let report = case.constrained(&held, &ignored);
+    assert_eq!(
+        report,
+        Report::Equivalent {
+            endpoints: 13,
+            constraints: Constraints {
+                held: held
+                    .iter()
+                    .map(|held| Held {
+                        input: held.input.to_owned(),
+                        bit: held.bit,
+                        value: held.value.to_owned(),
+                    })
+                    .collect(),
+                ignored: ignored.iter().map(|name| name.to_string()).collect(),
+            },
+        }
+    );
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"equivalent","endpoints":13,"constraints":{"held":[{"input":"scan_en","value":"1'b0"},{"input":"scan_in","value":"1'b0"}],"ignored":["scan_out"]}}"#
+    );
+    // A report made without a hold or an ignore does not mention them.
+    let plain = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS).check();
+    assert_eq!(plain.to_json(), r#"{"verdict":"equivalent","endpoints":2}"#);
+}
+
+#[test]
+fn a_certificate_states_the_constraints_it_was_made_under() {
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN, GATE_CELLS);
+    let (held, ignored) = scan_off();
+    let certificate = case.certify_constrained(&held, &ignored).unwrap();
+    assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+    assert_eq!(
+        certificate.constraints(),
+        &Constraints {
+            held: held
+                .iter()
+                .map(|held| Held {
+                    input: held.input.to_owned(),
+                    bit: held.bit,
+                    value: held.value.to_owned(),
+                })
+                .collect(),
+            ignored: ignored.iter().map(|name| name.to_string()).collect(),
+        }
+    );
+    // The held inputs are constants: the formula holds no variable for
+    // them, and they are named by their side.
+    let map = certificate_map(&certificate);
+    assert_eq!(
+        map["inputs"],
+        serde_json::json!([
+            {"name": "clk", "variables": [null]},
+            {"name": "rst_n", "variables": [null]},
+            {"name": "en", "variables": [null]},
+            {"name": "d", "variables": [null, null, null, null]},
+            {"name": "gate.scan_en", "variables": [null]},
+            {"name": "gate.scan_in", "variables": [null]},
+        ])
+    );
+    assert_eq!(
+        map["constraints"]["ignored"],
+        serde_json::json!(["scan_out"])
+    );
+    assert_eq!(
+        map["constraints"]["held"],
+        serde_json::json!([
+            {"input": "scan_en", "value": "1'b0"},
+            {"input": "scan_in", "value": "1'b0"}
+        ])
+    );
+    // The same pair without constraints has no certificate, and a
+    // certificate of an unconstrained pair names none.
+    let adder = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS)
+        .certify()
+        .unwrap();
+    assert!(adder.to_json().contains("\"inputs\":[{\"name\":\"a\""));
+    assert!(!adder.to_json().contains("constraints"));
+}
+
+#[test]
+fn a_wrong_scan_polarity_differs_with_the_scan_enable_held_off_and_its_witness_shows_the_hold() {
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN_BUG, GATE_CELLS);
+    let (held, ignored) = scan_off();
+    let Report::NonEquivalent {
+        endpoints,
+        differing,
+        truncated,
+        witnesses,
+        constraints,
+    } = case.constrained(&held, &ignored)
+    else {
+        panic!("the scan multiplexers have the wrong polarity");
+    };
+    assert_eq!((endpoints, differing, truncated), (13, 4, false));
+    let reported: Vec<(EndpointKind, &str)> = witnesses
+        .iter()
+        .map(|witness| (witness.endpoint.kind, witness.endpoint.name.as_str()))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            (EndpointKind::NextState, "r0"),
+            (EndpointKind::NextState, "r1"),
+            (EndpointKind::NextState, "r2"),
+            (EndpointKind::NextState, "r3"),
+        ]
+    );
+    for witness in &witnesses {
+        // The held inputs are at their constants, under the name of their
+        // side, and the ignored output is nowhere.
+        assert_eq!(witness.inputs["gate.scan_en"], "1'b0");
+        assert_eq!(witness.inputs["gate.scan_in"], "1'b0");
+        assert!(!witness.inputs.contains_key("scan_out"));
+        assert_eq!(witness.inputs.len(), 6);
+        case.replay_constrained(witness);
+    }
+    assert_eq!(constraints.held.len(), 2);
+    // The faulty bank equals its reference with the scan enable held high:
+    // that is the level its multiplexers take as functional.
+    let high = [Held {
+        input: "scan_en",
+        bit: None,
+        value: "1'b1",
+    }];
+    assert!(matches!(
+        case.constrained(&high, &["scan_in", "scan_out"]),
+        Report::Equivalent { .. }
+    ));
+}
+
+#[test]
+fn an_ignored_input_is_free_on_each_side_and_an_ignored_output_is_not_compared() {
+    // `mode` is read by neither output, and `bypass` mirrors it on the
+    // netlist under test alone.
+    let gold = "module m (input a, input mode, output y); assign y = a; endmodule";
+    let gate = "module m (input a, input mode, output y, output bypass);
+        assign y = a;
+        assign bypass = mode;
+    endmodule";
+    let case = Case::gold_cells(gold, gate);
+    let report = case.constrained(&[], &["bypass", "mode"]);
+    assert_eq!(
+        report,
+        Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints {
+                held: Vec::new(),
+                ignored: vec!["bypass".to_owned(), "mode".to_owned()],
+            },
+        }
+    );
+    // The certificate names the port of each side apart.
+    let certificate = case.certify_constrained(&[], &["bypass", "mode"]).unwrap();
+    let map = certificate_map(&certificate);
+    let names: Vec<&str> = map["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|port| port["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "gold.mode", "gate.mode"]);
+    // An ignored input is matched by nothing, so two sides that read it to
+    // different effects differ, and the witness shows a value per side.
+    let gold = "module m (input mode, output y); assign y = mode; endmodule";
+    let gate = "module m (input mode, output y); assign y = ~mode; endmodule";
+    let case = Case::gold_cells(gold, gate);
+    let Report::NonEquivalent { witnesses, .. } = case.constrained(&[], &[]) else {
+        panic!("a matched input makes the two agree");
+    };
+    assert_eq!(witnesses[0].inputs.len(), 1);
+    let Report::NonEquivalent { witnesses, .. } = case.constrained(&[], &["mode"]) else {
+        panic!("an ignored input is free on each side");
+    };
+    assert_eq!(witnesses[0].inputs.len(), 2);
+    assert_eq!(
+        witnesses[0].inputs["gold.mode"],
+        witnesses[0].inputs["gate.mode"]
+    );
+    case.replay_constrained(&witnesses[0]);
+    // A held input may exist on one side alone, and is a constant there.
+    let gate =
+        "module m (input a, input test_mode, output y); assign y = a & (~test_mode); endmodule";
+    let case = Case::gold_cells(
+        "module m (input a, output y); assign y = a; endmodule",
+        gate,
+    );
+    let held = [Held {
+        input: "test_mode",
+        bit: None,
+        value: "1'b0",
+    }];
+    assert!(case.certify_constrained(&held, &[]).is_ok());
+    // Held the other way, the two differ, and the witness shows the hold.
+    let held = [Held {
+        input: "test_mode",
+        bit: None,
+        value: "1'b1",
+    }];
+    let Report::NonEquivalent { witnesses, .. } = case.constrained(&held, &[]) else {
+        panic!("the test mode gates the output");
+    };
+    assert_eq!(witnesses[0].inputs["gate.test_mode"], "1'b1");
+    assert_eq!(
+        (&witnesses[0].gold, &witnesses[0].gate),
+        (&"1'b1".to_owned(), &"1'b0".to_owned())
+    );
+    case.replay_constrained(&witnesses[0]);
+    // An input one side has alone that is neither held nor ignored stays a
+    // diagnostic, as does one held at some of its bits only.
+    let found = diagnostics(case.constrained(&[], &[]));
+    assert_eq!(
+        found
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.side, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            DiagnosticKind::UnmatchedInput,
+            Some(Side::Gate),
+            "test_mode"
+        )]
+    );
+    let partial = [Held {
+        input: "d",
+        bit: Some(1),
+        value: "1'b0",
+    }];
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN, GATE_CELLS);
+    let found = diagnostics(case.constrained(&partial, &["scan_out"]));
+    assert_eq!(
+        found
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (DiagnosticKind::UnmatchedInput, "scan_en"),
+            (DiagnosticKind::UnmatchedInput, "scan_in"),
+        ]
+    );
+}
+
+#[test]
+fn holding_an_input_keeps_an_unmatched_output_of_the_same_name() {
+    let input = "module m (input a, input mode, output y); assign y = a & ~mode; endmodule";
+    let output =
+        "module m (input a, output mode, output y); assign mode = a; assign y = a; endmodule";
+    let held = [Held {
+        input: "mode",
+        bit: None,
+        value: "1'b0",
+    }];
+
+    for (gold, gate, output_side) in [(input, output, Side::Gate), (output, input, Side::Gold)] {
+        let case = Case::gold_cells(gold, gate);
+        let found = diagnostics(case.constrained(&held, &[]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, DiagnosticKind::UnmatchedOutput);
+        assert_eq!(found[0].side, Some(output_side));
+        assert_eq!(found[0].name, "mode");
+    }
+}
+
+#[test]
+fn a_bit_is_held_by_its_declared_index_and_a_whole_input_by_its_width() {
+    // The second bit of `y` is the constant 1 on the netlist under test:
+    // the two agree exactly when the second bit of `d` is set.
+    let gold = "module m (input [3:0] d, output [3:0] y); assign y = d; endmodule";
+    let gate = "module m (input [3:0] d, output [3:0] y);
+        assign y[3] = d[3];
+        assign y[2] = d[2] | (~d[2]);
+        assign y[1] = d[1];
+        assign y[0] = d[0];
+    endmodule";
+    let case = Case::gold_cells(gold, gate);
+    let bit = |bit: i32, value: &'static str| {
+        vec![Held {
+            input: "d",
+            bit: Some(bit),
+            value,
+        }]
+    };
+    let whole = |value: &'static str| {
+        vec![Held {
+            input: "d",
+            bit: None,
+            value,
+        }]
+    };
+    assert!(matches!(
+        case.constrained(&bit(2, "1'b1"), &[]),
+        Report::Equivalent { .. }
+    ));
+    let Report::NonEquivalent { witnesses, .. } = case.constrained(&bit(2, "1'b0"), &[]) else {
+        panic!("the second bit is 0 on one side and 1 on the other");
+    };
+    // The witness holds the bit, the second from the left bound, and the
+    // other bits are free.
+    assert!(!digits(&witnesses[0].inputs["d"], 4)[1]);
+    assert!(!digits(&witnesses[0].gold, 4)[1]);
+    assert!(digits(&witnesses[0].gate, 4)[1]);
+    // Another bit held leaves the difference, whichever level it is held at.
+    for value in ["1'b0", "1'b1"] {
+        assert!(matches!(
+            case.constrained(&bit(1, value), &[]),
+            Report::NonEquivalent { .. }
+        ));
+    }
+    // A whole input is held at a value as wide as the port: at the one
+    // that sets the bit the two agree, at any other they do not.
+    assert!(matches!(
+        case.constrained(&whole("4'b0100"), &[]),
+        Report::Equivalent { .. }
+    ));
+    for value in ["4'b0000", "4'b1011"] {
+        let Report::NonEquivalent { witnesses, .. } = case.constrained(&whole(value), &[]) else {
+            panic!("{value} does not set the bit the two agree on");
+        };
+        assert_eq!(witnesses[0].inputs["d"], value);
+    }
+    // A left bound that is not the highest index: the bit is still named
+    // by its declared index, from the left bound.
+    let gold = "module m (input [1:4] d, output y); assign y = d[2]; endmodule";
+    let gate = "module m (input [1:4] d, output y); assign y = d[2] | (~d[2]); endmodule";
+    let case = Case::gold_cells(gold, gate);
+    assert!(matches!(
+        case.constrained(&bit(2, "1'b1"), &[]),
+        Report::Equivalent { .. }
+    ));
+    assert!(matches!(
+        case.constrained(&bit(3, "1'b1"), &[]),
+        Report::NonEquivalent { .. }
+    ));
+    let Report::NonEquivalent { witnesses, .. } = case.constrained(&bit(2, "1'b0"), &[]) else {
+        panic!("the bit is 0 on one side and 1 on the other");
+    };
+    // `d` is [1:4]: its left bound is 1, and the held bit is the second
+    // from it.
+    assert!(!digits(&witnesses[0].inputs["d"], 4)[1]);
+    assert!(digits(&witnesses[0].gate, 1)[0]);
+}
+
+/// One hold or ignore that cannot be applied: what was given, and the
+/// diagnostic it must give.
+type HoldCase = (Vec<Held<&'static str>>, Vec<&'static str>, Vec<Diagnostic>);
+
+#[test]
+fn a_hold_or_an_ignore_that_cannot_be_applied_is_a_diagnostic_that_names_it() {
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN, GATE_CELLS);
+    let hold =
+        |input: &'static str, bit: Option<i32>, value: &'static str| Held { input, bit, value };
+    let one = |held: Held<&'static str>, ignored: &[&'static str], expected: Diagnostic| {
+        (vec![held], ignored.to_vec(), vec![expected])
+    };
+    let both = |first: Held<&'static str>, second: Held<&'static str>, expected: Diagnostic| {
+        (vec![first, second], Vec::new(), vec![expected])
+    };
+    let cases: Vec<HoldCase> = vec![
+        // No netlist has the input, and an output is no input.
+        one(
+            hold("nope", None, "1'b0"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "nope",
+                "no netlist has an input port of this name",
+            ),
+        ),
+        one(
+            hold("scan_out", None, "1'b0"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "scan_out",
+                "no netlist has an input port of this name",
+            ),
+        ),
+        // Values that do not fit a scalar, a whole bus, or a selected bit.
+        one(
+            hold("scan_en", None, "2'b00"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                Some(Side::Gate),
+                "scan_en",
+                "`scan_en` is 1 bit wide and the value has 2",
+            ),
+        ),
+        one(
+            hold("d", None, "1'b0"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d",
+                "`d` is 4 bits wide and the value has 1",
+            ),
+        ),
+        one(
+            hold("d", Some(2), "4'b0100"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d[2]",
+                "`d[2]` is 1 bit wide and the value has 4",
+            ),
+        ),
+        // Not a sized binary constant.
+        one(
+            hold("scan_en", None, "0"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                Some(Side::Gate),
+                "scan_en",
+                "`0` is not a sized binary constant such as 1'b0",
+            ),
+        ),
+        // A bit outside the bus takes precedence over a width mismatch.
+        one(
+            hold("d", Some(4), "4'b0000"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d[4]",
+                "`d` is [3:0], and it has no bit 4",
+            ),
+        ),
+        // A scalar has no declared bit index.
+        one(
+            hold("scan_en", Some(0), "1'b0"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                Some(Side::Gate),
+                "scan_en[0]",
+                "`scan_en` is one bit wide, and it has no bit 0",
+            ),
+        ),
+        // A bit held twice, and a bit given again through its whole input,
+        // whichever way round.
+        both(
+            hold("d", Some(2), "1'b0"),
+            hold("d", Some(2), "1'b1"),
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d[2]",
+                "the bit is held twice",
+            ),
+        ),
+        both(
+            hold("d", None, "4'b0000"),
+            hold("d", Some(2), "1'b1"),
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d[2]",
+                "the bit is held twice",
+            ),
+        ),
+        both(
+            hold("d", Some(2), "1'b1"),
+            hold("d", None, "4'b0000"),
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d",
+                "a bit of the port is held twice",
+            ),
+        ),
+        // A whole input given twice, at the same value or another.
+        both(
+            hold("d", None, "4'b0000"),
+            hold("d", None, "4'b0000"),
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d",
+                "a bit of the port is held twice",
+            ),
+        ),
+        // A port both held and ignored, an ignored port no netlist has, and
+        // one ignored twice.
+        one(
+            hold("scan_en", None, "1'b0"),
+            &["scan_en"],
+            diagnostic(
+                DiagnosticKind::IgnoredPort,
+                None,
+                "scan_en",
+                "the port is ignored, and an ignored port cannot be held",
+            ),
+        ),
+        (
+            Vec::new(),
+            vec!["nope"],
+            vec![diagnostic(
+                DiagnosticKind::IgnoredPort,
+                None,
+                "nope",
+                "no netlist has a port of this name",
+            )],
+        ),
+        (
+            Vec::new(),
+            vec!["scan_out", "scan_out"],
+            vec![diagnostic(
+                DiagnosticKind::IgnoredPort,
+                None,
+                "scan_out",
+                "the port is ignored twice",
+            )],
+        ),
+    ];
+    for (held, ignored, expected) in cases {
+        let report = case.constrained(&held, &ignored);
+        assert!(
+            matches!(report, Report::Unknown { .. }),
+            "{held:?} {ignored:?}"
+        );
+        // The diagnostic is there; what else the pair reports about its
+        // unmatched ports is not this test's concern.
+        let found = diagnostics(report);
+        for expected in expected {
+            assert!(
+                found.contains(&expected),
+                "{held:?} {ignored:?}: {expected:?} is not among {found:?}"
+            );
+        }
+    }
 }
