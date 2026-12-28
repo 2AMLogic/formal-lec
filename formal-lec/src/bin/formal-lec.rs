@@ -497,16 +497,18 @@ fn induction<'a>(
     // Both families are named before either is written: a file that two
     // parts name would hold only the second.
     let parts = proof.map(refutations).unwrap_or_default();
-    let clash = clash(&parts, options, None);
+    let destinations = Destinations::reserve(&parts, options, None);
     let save_family = |flag, text| {
-        options.get(flag).map(|path| match (&proof, &clash) {
-            (None, _) => (File::missing(path, NO_CERTIFICATE), false),
-            (Some(_), Some(why)) => (File::missing(path, why.as_str()), true),
-            (Some(proof), None) => {
-                let listed = 2 + 2 * settings.limits.equalities.min(proof.equalities().len());
-                save_certificate(&parts, path, text, listed, NO_CERTIFICATE)
-            }
-        })
+        options
+            .get(flag)
+            .map(|path| match (&proof, &destinations.clash) {
+                (None, _) => (File::missing(path, NO_CERTIFICATE), false),
+                (Some(_), Some(why)) => (File::missing(path, why.as_str()), true),
+                (Some(proof), None) => {
+                    let listed = 2 + 2 * settings.limits.equalities.min(proof.equalities().len());
+                    save_certificate(&parts, path, text, listed, NO_CERTIFICATE)
+                }
+            })
     };
     let drat = save_family("--drat", Text::Drat);
     let dimacs = save_family("--dimacs", Text::Dimacs);
@@ -872,9 +874,9 @@ fn proved_assertions<'a>(
         .collect();
 
     let trace_path = path.filter(|_| summary.first_violation.is_some());
-    let clash = clash(&parts, options, trace_path);
+    let destinations = Destinations::reserve(&parts, options, trace_path);
     let save_family = |flag, text| {
-        options.get(flag).map(|path| match &clash {
+        options.get(flag).map(|path| match &destinations.clash {
             Some(why) => (File::missing(path, why.as_str()), true),
             None => save_certificate(&parts, path, text, 2 * listed_proofs, NO_CERTIFICATE),
         })
@@ -906,7 +908,7 @@ fn proved_assertions<'a>(
             cycle: *cycle,
             start: *start,
         });
-        if let Some(why) = &clash {
+        if let Some(why) = &destinations.clash {
             return (File::missing(path, why.as_str()), true);
         }
         // The witness is the bounded check's, and replays as one.
@@ -928,10 +930,13 @@ fn proved_assertions<'a>(
         };
         match bounded::trace::vcd(netlist, items, &bounded, &witness) {
             Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
-            Err(error) => (
-                File::missing(path, format!("the witness has no trace: {error}")),
-                true,
-            ),
+            Err(error) => {
+                destinations.discard(path);
+                (
+                    File::missing(path, format!("the witness has no trace: {error}")),
+                    true,
+                )
+            }
         }
     });
 
@@ -1395,40 +1400,65 @@ enum Text {
     Drat,
 }
 
-/// Check the actual output destinations, including parts omitted from the
-/// printed report and a trace when a violated assertion has one.
-fn clash(
-    parts: &[(String, &Refutation)],
-    options: &Options<'_>,
-    trace: Option<&str>,
-) -> Option<String> {
-    let targets = [options.get("--drat"), options.get("--dimacs")]
-        .into_iter()
-        .flatten()
-        .flat_map(|path| parts.iter().map(move |(part, _)| named(path, part)))
-        .chain(trace.map(str::to_owned));
-    let mut created = Vec::new();
-    let repeated = repeated(targets, &mut created);
-    for path in created {
-        if let Err(error) = fs::remove_file(&path) {
-            return Some(format!("cannot remove `{}`: {error}", path.display()));
-        }
-    }
-    repeated
-}
-
-/// Why one of `targets` cannot be written beside those before it.
+/// The actual output destinations of a run: those of every part, including
+/// parts omitted from the printed report, and of a trace when a violated
+/// assertion has one.
 ///
 /// Only the filesystem knows whether two names are one file: those of a
 /// case-insensitive directory can differ in their spelling. So a file that
-/// does not exist yet is created, empty, and listed in `created` for the
-/// caller to remove. No file that exists is opened or changed.
+/// does not exist yet is created, empty, before any output is written, and
+/// the write then fills it. No file that exists is opened or changed here.
+struct Destinations {
+    /// The files created here, under their resolved names.
+    created: Vec<PathBuf>,
+    /// Why one of the destinations cannot be written beside the others.
+    clash: Option<String>,
+}
+
+impl Destinations {
+    /// With a clash nothing is written, and the files created here are
+    /// removed. Without one they stay, so that writing a new file needs no
+    /// permission to remove one.
+    fn reserve(
+        parts: &[(String, &Refutation)],
+        options: &Options<'_>,
+        trace: Option<&str>,
+    ) -> Self {
+        let targets = [options.get("--drat"), options.get("--dimacs")]
+            .into_iter()
+            .flatten()
+            .flat_map(|path| parts.iter().map(move |(part, _)| named(path, part)))
+            .chain(trace.map(str::to_owned));
+        let mut created = Vec::new();
+        let clash = repeated(targets, &mut created);
+        if clash.is_some() {
+            for path in created.drain(..) {
+                // The run fails for the clash whether or not this succeeds;
+                // at worst an empty file stays.
+                let _ = fs::remove_file(path);
+            }
+        }
+        Self { created, clash }
+    }
+
+    /// Remove the file created for `path` when it gets no content after all.
+    /// One that existed before is left as it is.
+    fn discard(&self, path: &str) {
+        let name = resolved_name(Path::new(path));
+        if self.created.contains(&name) {
+            let _ = fs::remove_file(name);
+        }
+    }
+}
+
+/// Why one of `targets` cannot be written beside those before it. Each one
+/// that does not exist yet is created and listed in `created`.
 fn repeated(targets: impl Iterator<Item = String>, created: &mut Vec<PathBuf>) -> Option<String> {
     let mut seen = HashSet::new();
     for target in targets {
         let name = resolved_name(Path::new(&target));
-        // A failure leaves nothing to remove: either the file exists, or the
-        // write of it will fail too and say why.
+        // A failure creates nothing: either the file exists, or the write of
+        // it will fail too and say why.
         if fs::File::create_new(&name).is_ok() {
             created.push(name);
         }

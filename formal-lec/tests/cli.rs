@@ -3394,15 +3394,10 @@ fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_
 /// volume of macOS, or one named by `FORMAL_LEC_CASE_INSENSITIVE_DIR`.
 #[test]
 fn certificate_files_that_differ_only_in_case_are_one_file_where_names_fold_case() {
-    let dir = std::env::var_os("FORMAL_LEC_CASE_INSENSITIVE_DIR").map_or_else(
-        || fresh("sva-output-case"),
-        |root| {
-            let dir = PathBuf::from(root).join("sva-output-case");
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            dir
-        },
-    );
+    let root = env::var_os("FORMAL_LEC_CASE_INSENSITIVE_DIR")
+        .map_or_else(|| scratch("sva-output-case"), PathBuf::from);
+    let owned = OwnedDir::create(&root, "sva-output-case");
+    let dir = owned.0.clone();
     fs::write(dir.join("probe"), "").unwrap();
     if !dir.join("PROBE").exists() {
         eprintln!("skipped: {} does not fold case", dir.display());
@@ -3442,6 +3437,119 @@ fn certificate_files_that_differ_only_in_case_are_one_file_where_names_fold_case
         fs::read_to_string(&existing).unwrap(),
         "previous certificate"
     );
+}
+
+/// A directory this invocation made, and removes with its content. The root
+/// it is made in may belong to the caller, so nothing else there is touched.
+struct OwnedDir(PathBuf);
+
+impl OwnedDir {
+    fn create(root: &Path, kind: &str) -> Self {
+        let id = std::process::id();
+        for run in 0.. {
+            let dir = root.join(format!("formal-lec-{kind}-{id}-{run}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create {}: {error}", dir.display()),
+            }
+        }
+        unreachable!("every run number is taken")
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `command` under a Linux Landlock rule that denies the removal of
+/// files and nothing else. `None` where the kernel has no Landlock.
+#[cfg(target_os = "linux")]
+fn run_without_removal(command: &mut Command) -> Option<Run> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::raw::{c_int, c_long};
+    use std::os::unix::process::CommandExt;
+
+    extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+    // The numbers are the same on every architecture.
+    const CREATE_RULESET: c_long = 444;
+    const RESTRICT_SELF: c_long = 446;
+    const REMOVE_FILE: u64 = 1 << 5;
+    const SET_NO_NEW_PRIVS: c_int = 38;
+
+    let handled = REMOVE_FILE;
+    // SAFETY: the attribute is one `u64` that lives through the call, and
+    // its size is passed with it.
+    let ruleset = unsafe { syscall(CREATE_RULESET, &handled, size_of::<u64>(), 0 as c_long) };
+    if ruleset < 0 {
+        return None;
+    }
+    // SAFETY: the call returned a new descriptor that nothing else owns.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(c_int::try_from(ruleset).unwrap()) };
+    let fd = ruleset.as_raw_fd();
+    // SAFETY: between fork and exec the closure makes only system calls.
+    unsafe {
+        command.pre_exec(move || {
+            let (one, zero): (c_long, c_long) = (1, 0);
+            if prctl(SET_NO_NEW_PRIVS, one, zero, zero, zero) != 0
+                || syscall(RESTRICT_SELF, c_long::from(fd), zero) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Some(run(command))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn new_traces_and_certificates_are_written_without_permission_to_remove_files() {
+    let dir = fresh("sva-output-no-removal");
+    let (vcd, dimacs, drat) = (
+        dir.join("trace.vcd"),
+        dir.join("proof.cnf"),
+        dir.join("proof.drat"),
+    );
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-no-removal",
+        "assert property (@(posedge clk) 1'b1);\nassert property (@(posedge clk) 1'b0);",
+        "1",
+        true,
+        "1",
+        &[
+            "--vcd",
+            vcd.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+            "--drat",
+            drat.to_str().unwrap(),
+        ],
+    );
+    let mut command = Command::new(PROGRAM);
+    command.args(&args);
+    let Some(run) = run_without_removal(&mut command) else {
+        eprintln!("skipped: no Landlock");
+        return;
+    };
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    for family in ["vcd", "dimacs", "drat"] {
+        assert_eq!(json["files"][family]["written"], true);
+    }
+    for path in [
+        vcd,
+        dir.join("proof.property-0.base.cnf"),
+        dir.join("proof.property-0.step.cnf"),
+    ] {
+        assert!(fs::metadata(&path).unwrap().len() > 0, "{}", path.display());
+    }
 }
 
 #[test]
