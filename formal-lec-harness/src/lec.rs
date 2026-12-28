@@ -806,6 +806,7 @@ mod tests {
     fn a_scope_difference_needs_a_confirmed_witness() {
         let equivalent = Report::Equivalent {
             endpoints: 3,
+            registers: Default::default(),
             constraints: Constraints::default(),
         };
         let different = Report::NonEquivalent {
@@ -813,6 +814,7 @@ mod tests {
             differing: 1,
             truncated: false,
             witnesses: Vec::new(),
+            registers: Default::default(),
             constraints: Constraints::default(),
         };
         let proven = OracleVerdict::Equivalent {
@@ -902,6 +904,7 @@ mod tests {
         assert_eq!(
             abc_class(
                 &Report::Equivalent {
+                    registers: Default::default(),
                     endpoints: 1,
                     constraints: Constraints::default()
                 },
@@ -920,6 +923,7 @@ mod tests {
         .is_some());
         assert!(abc_class(
             &Report::Equivalent {
+                registers: Default::default(),
                 endpoints: 1,
                 constraints: Constraints::default()
             },
@@ -936,6 +940,7 @@ mod tests {
         let mut counts = MutantCounts::default();
         let mut agreed = entry(Class::Agree);
         agreed.checker = Some(Report::Equivalent {
+            registers: Default::default(),
             endpoints: 1,
             constraints: Constraints::default(),
         });

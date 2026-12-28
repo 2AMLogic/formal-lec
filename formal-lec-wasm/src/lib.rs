@@ -321,10 +321,12 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         limits: Limits {
             witnesses: 64,
             diagnostics: 32,
+            registers: 64,
         },
         sweep: req.sweep.then_some(0),
         held: &[],
         ignored: &[],
+        match_nets: true,
     };
     // `certify` returns `Equivalent` only with a certificate that
     // `rup::check` accepted; without `verify_rup` the checker alone decides.
@@ -333,6 +335,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             Ok(certificate) => (
                 Report::Equivalent {
                     endpoints: certificate.endpoints(),
+                    registers: Box::new(certificate.registers().clone()),
                     constraints: certificate.constraints().clone(),
                 },
                 Some(certificate),
@@ -1365,10 +1368,12 @@ endmodule
             limits: Limits {
                 witnesses: 64,
                 diagnostics: 32,
+                registers: 64,
             },
             sweep: Some(0),
             held: &[],
             ignored: &[],
+            match_nets: true,
         };
         let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
         assert_eq!(

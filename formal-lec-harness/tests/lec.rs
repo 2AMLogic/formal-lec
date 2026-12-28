@@ -517,9 +517,11 @@ fn state_witness() -> Report {
             ]
             .into_iter()
             .collect(),
+            gate_state: Default::default(),
             gold: "1'b0".to_owned(),
             gate: "1'b1".to_owned(),
         }],
+        registers: Default::default(),
         constraints: Constraints::default(),
     }
 }
@@ -600,6 +602,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 endpoints,
                 differing,
                 truncated,
+                registers,
                 constraints,
                 mut witnesses,
             } = state_witness()
@@ -615,6 +618,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 differing,
                 truncated,
                 witnesses,
+                registers,
                 constraints,
             }
         },
@@ -794,6 +798,7 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
         &|parsed, pair, limits| match lec::formal_lec_checker(parsed, pair, limits) {
             Report::NonEquivalent { endpoints, .. } => Report::Equivalent {
                 endpoints,
+                registers: Default::default(),
                 constraints: Constraints::default(),
             },
             report => report,
@@ -834,9 +839,11 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
                     .into_iter()
                     .collect(),
                     state: [].into_iter().collect(),
+                    gate_state: Default::default(),
                     gold: "8'b00000001".to_owned(),
                     gate: "8'b00000000".to_owned(),
                 }],
+                registers: Default::default(),
                 constraints: Constraints::default(),
             }
         },

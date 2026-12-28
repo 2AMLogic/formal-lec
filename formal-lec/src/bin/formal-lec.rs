@@ -345,6 +345,8 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         "--top",
         "--max-witnesses",
         "--max-diagnostics",
+        "--max-registers",
+        "--match-registers",
         "--hold",
         "--ignore",
         "--drat",
@@ -356,10 +358,21 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
     let defaults = lec::Limits::default();
     let held = options.held()?;
     let ignored = options.ignored();
+    let match_nets = match options.get("--match-registers") {
+        None | Some("net") => true,
+        Some("name") => false,
+        Some(other) => {
+            return Err(Error::usage(format!(
+                "`--match-registers` is `net` or `name`, not `{other}`"
+            )))
+        }
+    };
     let settings = lec::Options {
+        match_nets,
         limits: lec::Limits {
             witnesses: options.count("--max-witnesses", defaults.witnesses)?,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+            registers: options.count("--max-registers", defaults.registers)?,
         },
         held: &held,
         ignored: &ignored,
@@ -371,6 +384,7 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
+                registers: Box::new(proof.registers().clone()),
                 constraints: proof.constraints().clone(),
             },
             Some(proof),
@@ -1392,6 +1406,7 @@ Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
+                  [--max-registers <n>] [--match-registers net|name]
                   [--drat <file>] [--dimacs <file>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   (--depth <n> | --induction <k>)
