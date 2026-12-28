@@ -962,6 +962,11 @@ fn a_fixed_repetition_is_its_written_out_sequence() {
     alike("a && b[*2]", "(a && b)[*2]");
     alike("!a[*2] |-> b", "!a ##1 !a |-> b");
     alike("$rose(a)[*2] |-> b", "$rose(a) ##1 $rose(a) |-> b");
+    alike("$stable(a)[*2] |-> b", "$stable(a) ##1 $stable(a) |-> b");
+    alike(
+        "$countones(4'b0101)[*2] |-> b",
+        "$countones(4'b0101) ##1 $countones(4'b0101) |-> b",
+    );
     alike(
         "disable iff (b) a[*3] |-> b",
         "disable iff (b) a ##1 a ##1 a |-> b",
