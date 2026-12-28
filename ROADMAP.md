@@ -141,7 +141,8 @@ consecutive repetition with constant bounds (#134).
   Each property becomes logic over the unrolled cycles, with the evaluator's
   rules: an attempt that the bound cuts short is pending, a net read before
   the first cycle is unknown, and `$rose` and `$fell` take the unknown value
-  as a change. It returns `Checked` with a result per assertion, subject to
+  as a change, as `$changed` does while `$stable` takes an unknown as equal
+  to an unknown. It returns `Checked` with a result per assertion, subject to
   the report limit. A result can be a `BoundedPass` with antecedent reachability,
   a `Violated` with the start of the failing attempt and a witness, or `Unknown`
   with binding diagnostics. `ContradictoryAssumptions` gives the first
@@ -228,13 +229,21 @@ halves.
   parts from the reference in the second cycle after the reset with a
   witness that replays on a simulator that models the latch and the gated
   clock. The VCD trace of such a witness shows the latch output and the
-  gated clock. The Yosys oracle suites do not cover these pairs: `sat -seq`
-  gives every flip-flop an edge at each step, whatever its clock, so a
-  gated clock has no effect there. Observed on Yosys 0.67+post (git
-  b8e7da6f): the miter of `enable_gold.v` and `enable_gate.v`, read with
-  their libraries and passed through `async2sync` as in
-  `sequence_oracle.rs`, gives `sat -seq 5 -set-at 1 in_rst_n 0 -prove-asserts
-  m` a model.
+  gated clock. The oracle of the sequence suites cannot check these pairs:
+  `async2sync` gives every flip-flop an edge at each step, whatever its
+  clock, so a gated clock has no effect there, and the miter of
+  `enable_gold.v` and `enable_gate.v` gives `sat -seq 5 -set-at 1 in_rst_n 0
+  -prove-asserts m` a false model. So
+  `formal-lec-harness/tests/clock_gate_oracle.rs` compares them with
+  `clk2fflogic`, which makes the clock an ordinary input, fixed at every
+  step so that two steps of `sat -seq` are one cycle of the checker. On
+  Yosys 0.67+post (git b8e7da6f) the verdicts agree on these five pairs (no
+  agreement is claimed for every pair) at
+  each depth from 0 to 8 and at 20, `enable_bug.v` first differs at the even
+  step of the cycle the checker names, and a gate with its latch on the wrong
+  phase or with no latch, which the checker refuses, is refuted. The script,
+  the mapping of steps to cycles and the results are in
+  `formal-lec-harness/fixtures/README.md`.
 - **Supported designs.** One clock port, one active edge, no latches but
   those of clock gates, and a clock port that nothing reads as data. A
   clock gate of any other form, a latch that is no clock gate's, two clocks
@@ -246,7 +255,9 @@ halves.
   limit.
 - **Oracle.** `formal-lec-harness/tests/sequence_oracle.rs` compares the
   verdicts with Yosys (`miter -equiv`, `async2sync`, `sat -seq`) on every
-  fixture pair at every depth, and skips when Yosys is absent.
+  fixture pair at every depth, and skips when Yosys is absent. The
+  clock-gated pairs, which `async2sync` cannot check, are compared by
+  `formal-lec-harness/tests/clock_gate_oracle.rs` (see Clock gates above).
 
 **Unbounded proof by `k`-induction** (#62, landed as
 `formal_lec::seq::induction`).
@@ -289,8 +300,8 @@ halves.
   registers the controlled outputs; the two lengths are not comparable.
 - **Not there.** The distinctness constraints of the step grow with the
   square of `k`, so a limit much above 16 is slow. Retimed pipelines have
-  no fixture yet, and the clock-gated pairs have no Yosys oracle (see
-  Clock gates above).
+  no fixture yet, and the clock-gated pairs have an oracle for the bounded
+  check only (`clock_gate_oracle.rs`), none for induction.
 
 ## SVA checker scope
 
@@ -320,7 +331,11 @@ below.
 - **First cycle.** Before the first tick, nets are unknown and constants
   retain their values. In cycle 0, `$past(a)` is unknown for a one-bit
   net `a`, and `$past(1'b1)` is true. At that tick `$rose(a)` is true
-  when `a` is 1 and `$fell(a)` when `a` is 0.
+  when `a` is 1 and `$fell(a)` when `a` is 0; `$stable(a)` is false and
+  `$changed(a)` true, while `$stable($past(a))` is true, since two unknown
+  values are equal. `$countones` counts no unknown bit, so
+  `$countones($past(a))` is 0, `$onehot($past(a))` false and
+  `$onehot0($past(a))` true.
 - **Alternatives and disable.** A delay range `##[m:n]` (#105) and a range
   repetition `[*m:n]` (#134) give an attempt one alternative per choice.
   An attempt fails at the cycle its last alternative dies, and every
@@ -354,7 +369,9 @@ below.
   alternative per choice (#105).
 - Net names, constant bit and part selects, sized constants, `!`, `~`, `&&`,
   `||`, `&`, `|`, `^`, `==`, `!=`, parentheses, `$past(e)`, `$past(e, n)`,
-  `$rose(e)` and `$fell(e)`. The operands of `&`, `|`, `^`, `==` and `!=`
+  `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)`, and `$onehot(e)`,
+  `$onehot0(e)` and `$countones(e)`, each with one argument. `$countones`
+  gives the 32 bits of an `int`. The operands of `&`, `|`, `^`, `==` and `!=`
   must have one width, which is stricter than the standard.
 
 **Left out**, each a typed error at its line: a delay range or repetition

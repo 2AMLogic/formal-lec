@@ -21,7 +21,8 @@
 //! every number of cycles from the sum of the lower bounds to the sum of the
 //! upper bounds. A repetition `b[*m:n]` reads its term at each of `m` to
 //! `n` cycles in a row from there, and ends at the last of them.
-//! `$past`, `$rose` and `$fell` read cycles before that one.
+//! `$past`, `$rose`, `$fell`, `$stable` and `$changed` read cycles before
+//! that one.
 //!
 //! - A path through a sequence is one choice of a delay for each of its
 //!   ranges and of a count for each of its repetitions. A prefix of a path
@@ -58,6 +59,11 @@
 //! combined by the four-state tables (11.4.5, 11.4.7, 11.4.8). For a one-bit
 //! net `a`, at cycle 0 `$past(a)` is unknown, `$rose(a)` is `a` and `$fell(a)`
 //! is `!a`. Both `$past(1'b1)` and `!($past(a) && 1'b0)` are true there.
+//! `$stable(a)` is false there and `$changed(a)` true, while
+//! `$stable($past(a))` is true: two unknown bits are equal, as two `x` are.
+//! The bits that are 1 are counted with the unknown ones left out (20.7), so
+//! `$countones($past(a))` is 0, `$onehot0($past(a))` is true and
+//! `$onehot($past(a))` false.
 //!
 //! # Verdicts
 //!
@@ -172,7 +178,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Repetition, Select,
-    Sequence,
+    Sequence, INT_BITS,
 };
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
@@ -1072,7 +1078,12 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         | ExprKind::BitNot(a)
         | ExprKind::Past(a, _)
         | ExprKind::Rose(a)
-        | ExprKind::Fell(a) => visit(a, f),
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a)
+        | ExprKind::CountOnes(a) => visit(a, f),
         ExprKind::Binary(_, a, b) => {
             visit(a, f);
             visit(b, f);
@@ -1155,11 +1166,21 @@ fn width(module: &Module, expr: &Expr) -> Result<usize, String> {
     Ok(match expr.kind() {
         ExprKind::Net { name, select } => select_bits(module, name, *select)?.len(),
         ExprKind::Const(bits) => bits.len(),
-        ExprKind::LogicalNot(a) | ExprKind::Rose(a) | ExprKind::Fell(a) => {
+        ExprKind::LogicalNot(a)
+        | ExprKind::Rose(a)
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a) => {
             width(module, a)?;
             1
         }
         ExprKind::BitNot(a) | ExprKind::Past(a, _) => width(module, a)?,
+        ExprKind::CountOnes(a) => {
+            width(module, a)?;
+            INT_BITS
+        }
         ExprKind::Binary(op, a, b) => {
             let (a, b) = (width(module, a)?, width(module, b)?);
             match op {
@@ -1656,6 +1677,11 @@ impl Compiler<'_> {
             ExprKind::Past(a, back) => self.value(a, tick - i64::from(back.unwrap_or(1))).to_vec(),
             ExprKind::Rose(a) => self.changed(a, tick, true),
             ExprKind::Fell(a) => self.changed(a, tick, false),
+            ExprKind::Stable(a) => vec![self.stable(a, tick)],
+            ExprKind::Changed(a) => vec![self.stable(a, tick).flips()],
+            ExprKind::OneHot(a) => vec![self.one_hot(a, tick, true)],
+            ExprKind::OneHot0(a) => vec![self.one_hot(a, tick, false)],
+            ExprKind::CountOnes(a) => self.count_ones(a, tick),
         }
     }
 
@@ -1673,6 +1699,82 @@ impl Compiler<'_> {
             known: Lit::ONE,
             value: self.aig.and(now, !was),
         }]
+    }
+
+    /// Whether the whole value of `a` at `tick` is what it was the cycle
+    /// before, bit for bit (16.9.3). Two unknown bits are equal, as an `x`
+    /// equals an `x`. The result is a bit, never unknown.
+    fn stable(&mut self, a: &Expr, tick: i64) -> Sample {
+        let (now, was) = (self.value(a, tick), self.value(a, tick - 1));
+        let mut same = Lit::ONE;
+        for (&now, &was) in now.iter().zip(was.iter()) {
+            // Both unknown, or both known with one value. The value of an
+            // unknown bit is read under its `known` only.
+            let unknown = self.aig.and(!now.known, !was.known);
+            let known = self.aig.and(now.known, was.known);
+            let differs = self.aig.xor(now.value, was.value);
+            let equal = self.aig.and(known, !differs);
+            let either = self.aig.or(unknown, equal);
+            same = self.aig.and(same, either);
+        }
+        Sample {
+            known: Lit::ONE,
+            value: same,
+        }
+    }
+
+    /// The bits of `a` at `tick` that are 1: a literal for each, which is 1
+    /// when the bit is known to be 1. An unknown bit is not 1 (20.7).
+    fn ones(&mut self, a: &Expr, tick: i64) -> Vec<Lit> {
+        self.value(a, tick)
+            .iter()
+            .map(|bit| self.aig.and(bit.known, bit.value))
+            .collect()
+    }
+
+    /// `$onehot` of `a` at `tick` when `exactly`, and `$onehot0` otherwise:
+    /// whether exactly one bit is 1, or at most one is (20.7). The result is
+    /// a bit, never unknown.
+    fn one_hot(&mut self, a: &Expr, tick: i64, exactly: bool) -> Sample {
+        let (mut seen, mut pair) = (Lit::ZERO, Lit::ZERO);
+        for one in self.ones(a, tick) {
+            let both = self.aig.and(seen, one);
+            pair = self.aig.or(pair, both);
+            seen = self.aig.or(seen, one);
+        }
+        let value = if exactly {
+            self.aig.and(seen, !pair)
+        } else {
+            !pair
+        };
+        Sample {
+            known: Lit::ONE,
+            value,
+        }
+    }
+
+    /// `$countones` of `a` at `tick`: its bits that are 1 (20.7), counted
+    /// into the bits of an `int`, most significant first.
+    fn count_ones(&mut self, a: &Expr, tick: i64) -> Vec<Sample> {
+        let mut count = vec![Lit::ZERO; INT_BITS];
+        for one in self.ones(a, tick) {
+            // Add one from the least significant end. A carry that is a
+            // constant adds no node beyond it.
+            let mut carry = one;
+            for bit in &mut count {
+                let next = self.aig.and(*bit, carry);
+                *bit = self.aig.xor(*bit, carry);
+                carry = next;
+            }
+        }
+        count.reverse();
+        count
+            .into_iter()
+            .map(|value| Sample {
+                known: Lit::ONE,
+                value,
+            })
+            .collect()
     }
 
     fn net(&mut self, name: &str, select: Option<Select>, tick: i64) -> Vec<Sample> {

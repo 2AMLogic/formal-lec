@@ -34,15 +34,19 @@ mod yosys_run;
 use support::StubDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
+const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
 const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../../formal-lec/fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../../formal-lec/fixtures/lec/safety_pair.v");
+const FSM: &str = include_str!("../../formal-lec/fixtures/lec/fsm_onehot.v");
 
 /// One case: a netlist, a property, and an observer that raises `fail`
 /// where an attempt of the property fails.
 struct Case {
     /// The netlist under test, with every net the property reads a port.
     netlist: String,
+    /// The library of its cells.
+    cells: &'static str,
     /// The module `observer`.
     observer: &'static str,
     /// The property, as the checker reads it.
@@ -63,10 +67,20 @@ fn pipe_with_r0() -> String {
     .replace("    wire r0;\n", "")
 }
 
+/// The one-hot controller with its state as a port, in the gold cells.
+fn fsm_with_state() -> String {
+    FSM.replace(
+        "    output wire done\n",
+        "    output wire done,\n    output wire [2:0] state\n",
+    )
+    .replace("    wire [2:0] state;\n", "")
+}
+
 fn cases() -> Vec<Case> {
     let case =
         |netlist: String, observer: &'static str, property: &'static str, reset, depth| Case {
             netlist,
+            cells: CELLS,
             observer,
             property,
             reset,
@@ -285,6 +299,90 @@ endmodule",
             false,
             6,
         ),
+        // $stable(count): unknown before the first cycle, so the count has
+        // changed in cycle 0 whatever it is.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg first = 1'b1;
+    reg [3:0] c = 4'b0000;
+    always @(posedge clk) begin
+        first <= 1'b0;
+        c <= count;
+    end
+    assign fail = first | count != c;
+endmodule",
+            "$stable(count)",
+            true,
+            4,
+        ),
+        // en |=> $stable(count): the clear holds the count in cycle 1, and
+        // `en` in cycle 1 makes it change in cycle 2.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg a = 1'b0;
+    reg [3:0] c = 4'b0000;
+    always @(posedge clk) begin
+        a <= en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "en |=> $stable(count)",
+            true,
+            4,
+        ),
+        // !en |=> $stable(count): a count that is not enabled holds.
+        case(
+            PAIR.to_owned(),
+            "module observer (input clk, input en, input keep, output fail);
+    wire [1:0] count;
+    pair dut (.clk(clk), .en(en), .keep(keep), .count(count));
+    reg a = 1'b0;
+    reg [1:0] c = 2'b00;
+    always @(posedge clk) begin
+        a <= !en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "!en |=> $stable(count)",
+            false,
+            6,
+        ),
+        // $onehot0(state) on the controller whose state is at most one hot.
+        Case {
+            netlist: fsm_with_state(),
+            cells: GOLD_CELLS,
+            observer: "module observer (input clk, input rst_n, input go, input step, output fail);
+    wire [2:0] state;
+    fsm dut (.clk(clk), .rst_n(rst_n), .go(go), .step(step), .busy(), .done(), .state(state));
+    assign fail = (state[0] & state[1]) | (state[1] & state[2]) | (state[0] & state[2]);
+endmodule",
+            property: "$onehot0(state)",
+            reset: true,
+            depth: 12,
+        },
+        // $onehot(state): the reset state is all zeros, with no bit set.
+        Case {
+            netlist: fsm_with_state(),
+            cells: GOLD_CELLS,
+            observer: "module observer (input clk, input rst_n, input go, input step, output fail);
+    wire [2:0] state;
+    fsm dut (.clk(clk), .rst_n(rst_n), .go(go), .step(step), .busy(), .done(), .state(state));
+    assign fail = state != 3'b001 && state != 3'b010 && state != 3'b100;
+endmodule",
+            property: "$onehot(state)",
+            reset: true,
+            depth: 12,
+        },
         // disable iff (!rst_n) d[*2] |=> r0: d held for two cycles out of
         // reset, r0 one cycle after, the attempt disabled from its start
         // through its decision.
@@ -349,7 +447,7 @@ endmodule",
 
 fn checker(case: &Case) -> Assertion {
     let design = Design::parse(&case.netlist).expect("the netlist parses");
-    let library = Library::parse(CELLS).expect("the library parses");
+    let library = Library::parse(case.cells).expect("the library parses");
     let items = parse(&format!(
         "assert property (@(posedge clk) {});",
         case.property
@@ -425,7 +523,7 @@ fn violable(program: &Path, dir: &Path, case: &Case, steps: usize) -> bool {
         program,
         dir,
         &[
-            ("cells.lib", CELLS),
+            ("cells.lib", case.cells),
             ("net.v", &case.netlist),
             ("observer.v", case.observer),
         ],
@@ -496,6 +594,15 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             None,
             Some(1),
             Some(1),
+            // $stable(count) fails in cycle 0 by the first-cycle rule; with
+            // `en` it fails first in cycle 2, as the clear holds the count
+            // in cycle 1. The state is at most one hot from the reset state
+            // of all zeros, and exactly one hot in no cycle of the reset.
+            Some(0),
+            Some(2),
+            None,
+            None,
+            Some(0),
             None,
             Some(1),
             Some(2),
@@ -530,6 +637,7 @@ fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
     let dir = StubDir::new("naive");
     let Case {
         netlist,
+        cells,
         property,
         reset,
         depth,
@@ -537,6 +645,7 @@ fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
     } = cases().remove(5);
     let naive = Case {
         netlist,
+        cells,
         property,
         reset,
         depth,
