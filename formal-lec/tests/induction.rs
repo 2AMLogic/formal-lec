@@ -1391,6 +1391,30 @@ fn a_net_that_reads_an_undriven_bit_or_a_loop_is_in_no_equality() {
 }
 
 #[test]
+fn a_net_that_reads_a_clock_gate_latch_reads_the_enable_of_the_cycle() {
+    // `claimed` is `both` only if the latch is taken for 0. The masked term
+    // of its `data_in` has the latch lowered and cached before it is
+    // settled to `en`.
+    let declared = "wire       ra, rb, both, load, next_o;";
+    let gated = "
+        wire claimed, en_q, inv_clk, gated_clk, latch_d, spare;
+        wire       ra, rb, both, load, next_o;
+        assign claimed = both ^ en_q;
+        assign inv_clk = ~clk;
+        assign latch_d = en ^ (en_q & 1'b0);
+        LATCH le (.D(latch_d), .G(inv_clk), .Q(en_q));
+        assign gated_clk = clk & en_q;
+        DFFR spare_reg (.D(x), .CK(gated_clk), .RN(rst_n), .Q(spare));
+    ";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let gold = RETIME_FWD_GOLD.replace(declared, gated);
+    let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove();
+    let nets = gold_nets(&report);
+    assert!(nets.contains(&("both".to_owned(), None)), "{nets:?}");
+    assert!(!nets.contains(&("claimed".to_owned(), None)), "{nets:?}");
+}
+
+#[test]
 fn a_bit_of_a_bus_and_an_escaped_name_with_brackets_are_told_apart() {
     let gold = r"
         module names (input wire clk, input wire rst_n, input wire go,

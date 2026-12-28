@@ -1676,7 +1676,7 @@ pub(crate) struct Lowering<'a> {
     values: Vec<Option<Lit>>,
     /// Whether each bit reads a state symbol directly or through another bit.
     reads_state: Vec<bool>,
-    /// Cached bits to discard when a register changes within a cycle.
+    /// Cached bits to discard when a state element changes within a cycle.
     cached_state_bits: Vec<Bit>,
     /// Whether each bit's function rests on a stand-in for something that
     /// was diagnosed: a diagnostic is reported once, so a later reader of the
@@ -1852,8 +1852,8 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Changes the value a register shows within a cycle. Lowering a control
-    /// may have visited nets whose dependence on this register disappeared
+    /// Changes the value a register or latch shows within a cycle. Lowering a
+    /// control may have visited nets whose dependence on it disappeared
     /// from the simplified control. Their cached values still need refreshing.
     pub(crate) fn settle_state(&mut self, state: usize, shown: Lit) {
         if self.state_lits[state] != shown {
