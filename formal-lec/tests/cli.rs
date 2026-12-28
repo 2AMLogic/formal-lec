@@ -1045,7 +1045,8 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
     assert_eq!(report_of(&json), library);
 
     // Two transitions prove it, with the two matched registers as
-    // equalities.
+    // equalities, and the net `run` of the binary encoding against the
+    // one-hot register `state_reg_0`, which it equals on every trace.
     let run = proving_run(&arguments, 2, 1, &[]);
     assert_eq!(run.code, 0);
     let json = run.json();
@@ -1057,7 +1058,15 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
         .iter()
         .map(|equality| equality["gold"].as_str().unwrap())
         .collect();
-    assert_eq!(equalities, ["state_reg_0", "state_reg_1"]);
+    assert_eq!(equalities, ["state_reg_0", "state_reg_1", "run"]);
+    assert_eq!(
+        json["equalities"][2],
+        serde_json::json!({
+            "gold": "run", "gate": "state_reg_0", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["candidates_cut"], false);
     assert_eq!(json["certificate"]["base_cycles"], 3);
     let library =
         serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(2, 1)).to_json())
@@ -1250,6 +1259,109 @@ fn an_induction_certificate_is_written_as_one_file_per_formula_and_checks() {
         .collect();
     every.sort();
     assert_eq!(written, every);
+}
+
+#[test]
+fn a_retimed_pair_prints_its_net_equality_and_a_certificate_that_checks() {
+    // The pair is proved at `k = 1` by the equality of a net of the
+    // reference with a register of the netlist under test, named with its
+    // kind on each side, and every refutation of the certificate is written
+    // and checks.
+    let dir = fresh("induction-retimed");
+    let (drat, dimacs, vcd) = (
+        dir.join("proof.drat"),
+        dir.join("miter.cnf"),
+        dir.join("retime.vcd"),
+    );
+    let arguments = comparison(
+        "seq",
+        "retime_fwd_gold.v",
+        "retime_fwd_gate.v",
+        "gold_cells.lib",
+    );
+    let run = proving_run(
+        &arguments,
+        16,
+        1,
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(
+        (
+            json["k"].as_u64(),
+            json["dropped"].as_u64(),
+            json["candidates_cut"].as_bool(),
+            json["truncated"].as_bool(),
+        ),
+        (Some(1), Some(2), Some(false), Some(false))
+    );
+    assert_eq!(json["equalities"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        json["equalities"][6],
+        serde_json::json!({
+            "gold": "both", "gate": "rp_reg", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["equalities"][0]["gold_kind"], "register");
+    let case = Case::read("retime_fwd_gold.v", "retime_fwd_gate.v", "gold_cells.lib");
+    let (gold, gate) = case.netlists();
+    let library =
+        serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(16, 1)).to_json())
+            .unwrap();
+    assert_eq!(report_of(&json), library);
+    let induction::Report::Equivalent { certificate, .. } =
+        induction::check(&gold, &gate, &proving(16, 1))
+    else {
+        panic!("no proof")
+    };
+    assert_eq!(certificate.equalities().len(), 7);
+    let parts = json["files"]["drat"]["parts"].as_array().unwrap();
+    let formulas = json["files"]["dimacs"]["parts"].as_array().unwrap();
+    assert_eq!((parts.len(), formulas.len()), (2 + 2 * 7, 2 + 2 * 7));
+    assert_eq!(parts.last().unwrap()["part"], "equality-6.step");
+    for (part, formula) in parts.iter().zip(formulas) {
+        assert_eq!(part["part"], formula["part"]);
+        assert_eq!(
+            rup::check(
+                &Cnf::parse_dimacs(&fs::read_to_string(formula["path"].as_str().unwrap()).unwrap())
+                    .unwrap(),
+                &Proof::parse_drat(&fs::read_to_string(part["path"].as_str().unwrap()).unwrap())
+                    .unwrap()
+            ),
+            Ok(()),
+            "{}",
+            part["part"]
+        );
+    }
+    // The copy that lost an enable parts in the fourth cycle, with a trace.
+    let run = proving_run(
+        &comparison(
+            "seq",
+            "retime_fwd_gold.v",
+            "retime_fwd_bug.v",
+            "gold_cells.lib",
+        ),
+        16,
+        1,
+        &["--vcd", vcd.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    assert_eq!(run.json()["cycle"].as_u64(), Some(3));
+    assert_eq!(run.json()["output"].as_str(), Some("o"));
+    assert_eq!(
+        run.json()["files"]["vcd"]["written"],
+        serde_json::json!(true)
+    );
+    assert!(run.json().get("certificate").is_none());
+    assert!(run.json().get("candidates_cut").is_none());
 }
 
 #[test]
