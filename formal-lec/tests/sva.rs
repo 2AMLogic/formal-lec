@@ -519,7 +519,7 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         rejects(&text, ErrorKind::Unsupported(construct), 3);
     }
     let statements = [
-        ("cover property (@(posedge clk) a);", Cover),
+        ("cover sequence (@(posedge clk) a);", Cover),
         ("sequence s; a ##1 b; endsequence", NamedSequence),
         ("property p; a; endproperty", NamedSequence),
         ("int x;", LocalVariable),

@@ -2431,6 +2431,7 @@ fn assertions_have_independent_results_in_item_order() {
         unknown: 0,
         truncated: false,
         results,
+        covers: None,
     } = case.batch(source, None, 1)
     else {
         panic!("expected four results");
@@ -2859,6 +2860,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated: false,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2893,6 +2895,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2930,6 +2933,7 @@ fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() 
             unknown,
             truncated,
             results,
+            covers: None,
         } = check(&case.netlist(), &items, &options)
         else {
             panic!("expected results");
@@ -3059,6 +3063,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         unknown,
         truncated,
         results,
+        covers: None,
     } = case.batch(source, None, 0)
     else {
         panic!("expected results");
@@ -3113,7 +3118,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     );
     assert!(matches!(
         report,
-        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results }
+        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results, covers: None }
             if matches!(results.as_slice(),
                 [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
                     if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
@@ -3314,7 +3319,8 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
         }
     );
     let assumed =
@@ -3327,7 +3333,8 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
         }
     );
 }

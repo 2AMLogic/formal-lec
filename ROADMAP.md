@@ -123,7 +123,8 @@ the requested depth. The writer of the VCD counterexample traces has landed,
 over the witness of the sequential checker (#84), and the `sva` command
 checks properties from the command line and traces a violated assertion
 (#114). Sequences accept delay ranges with `disable iff` (#105) and
-consecutive repetition with constant bounds (#134).
+consecutive repetition with constant bounds (#134), and `cover property` is
+searched for to the same depth (#146).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -325,6 +326,12 @@ below.
 - **Assumptions.** An assumption removes the traces on which one of its
   attempts has failed, in the cycle of the failure and every later one. An
   attempt still pending removes no trace.
+- **Covers** (#146). A `cover property` is reached at the earliest cycle at
+  which the trace evaluator says an attempt holds: a completed match, or for
+  an implication a matched antecedent and a successful consequent. The result
+  is `reached` with a witness that meets the assumptions through that cycle,
+  `not_reached` to the depth, or cut short by contradictory assumptions.
+  Covers change no assertion verdict or vacuity.
 - **Vacuity.** A bounded pass says, per assertion, whether some trace that
   meets the assumptions through the full depth matched its antecedent
   within that depth. A pass with an unreachable antecedent is vacuous.
@@ -357,7 +364,7 @@ below.
 **Accepted.**
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
-  and `negedge`, with an optional `disable iff (boolean)` after the clock.
+  `cover` (#146) and `negedge`, with an optional `disable iff (boolean)` after the clock.
 - A body that is a sequence, `sequence |-> sequence` or
   `sequence |=> sequence`.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
@@ -379,7 +386,7 @@ without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
 `[*m:$]`), a repetition with a zero lower bound (`[*0:n]`, which can match
 no tick) or one that is not consecutive (`[->n]`, `[=n]`), a repetition
 inside an expression or on a parenthesized sequence, local variables,
-named sequences and properties, `cover` and
+named sequences and properties, `cover sequence`,
 `restrict`, liveness operators, the other sequence and property operators,
 action blocks and other system functions. The product of the widths of
 every `##[m:n]` and `[*m:n]` of a property is at most 1024. VCD output and reading properties

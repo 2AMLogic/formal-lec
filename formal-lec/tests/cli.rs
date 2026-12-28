@@ -2309,8 +2309,7 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition that is not consecutive, and a cover statement, are typed
-    // errors at their lines.
+    // A repetition that is not consecutive is a typed error at its line.
     let source = "// the request is seen three times, not necessarily in a row\n\
                   assert property (@(posedge clk) en[->3] |-> wrap);\n";
     let arguments = checking(
@@ -2418,6 +2417,14 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
         (
             words(&["sva", "--induction", "2"]),
             "unknown option `--induction` for `sva`",
+        ),
+        (
+            words(&["sva", "--hold", "en=1'b0"]),
+            "unknown option `--hold` for `sva`",
+        ),
+        (
+            words(&["sva", "--ignore", "count"]),
+            "unknown option `--ignore` for `sva`",
         ),
         (
             words(&["sva", "--netlist", "a.v"]),
@@ -2874,6 +2881,79 @@ fn two_property_checks_give_the_same_bytes() {
         ));
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn a_cover_is_reported_and_its_trace_gives_way_to_a_violation() {
+    // Out of reset in cycle 1, the enabled counter shows 1 in cycle 2 and 3
+    // in cycle 4. The first cover in file order is never reached, and the
+    // second is reached after the third.
+    let covers = "miss: cover property (@(posedge clk) !rst_n && count == 4'd1);\n\
+                  late: cover property (@(posedge clk) count == 4'd3);\n\
+                  cover property (@(posedge clk) count == 4'd1);\n";
+    let dir = scratch("sva-cover");
+    let path = dir.join("cover.vcd");
+    let run = launch(
+        &counter("cover", covers, "6", "1", &[]),
+        &[
+            "--vcd",
+            path.to_str().unwrap(),
+            "--max-results",
+            "1",
+            "--max-cycles",
+            "1",
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["total"], 0);
+    assert_eq!(json["covers"]["total"], 3);
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["truncated"], true);
+    assert_eq!(
+        json["covers"]["results"],
+        serde_json::json!([
+            {"verdict": "not_reached", "property": 0, "label": "miss", "depth": 6}
+        ])
+    );
+    // The selected cover is not among the printed results.
+    assert_eq!(
+        json["trace"],
+        serde_json::json!(
+            {"directive": "cover", "property": 1, "label": "late", "cycle": 4, "start": 4}
+        )
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let trace = vcd::Vcd::parse(&text);
+    assert_eq!(trace.times().last(), Some(&45));
+    assert_eq!(trace.value(trace.find("counter.count"), 40), "0011");
+
+    // A violated assertion keeps the trace, wherever it stands in the file.
+    let mixed = format!("{covers}p: assert property (@(posedge clk) count != 4'd2);\n");
+    let run = launch(
+        &counter("cover-mixed", &mixed, "6", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["results"][1]["cycle"], 4);
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 3, "label": "p", "cycle": 3, "start": 3})
+    );
+
+    // With no hit there is nothing to write, and the run is still a success.
+    let missed = dir.join("missed.vcd");
+    let run = launch(
+        &counter("cover-miss", covers, "1", "1", &[]),
+        &["--vcd", missed.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 0);
+    assert_eq!(json["files"]["vcd"]["written"], false);
+    assert!(!missed.exists());
 }
 
 /// The scan pins of the scan-inserted bank held off, and its scan output
