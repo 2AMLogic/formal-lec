@@ -3231,6 +3231,27 @@ fn an_ignored_input_is_free_on_each_side_and_an_ignored_output_is_not_compared()
 }
 
 #[test]
+fn holding_an_input_keeps_an_unmatched_output_of_the_same_name() {
+    let input = "module m (input a, input mode, output y); assign y = a & ~mode; endmodule";
+    let output =
+        "module m (input a, output mode, output y); assign mode = a; assign y = a; endmodule";
+    let held = [Held {
+        input: "mode",
+        bit: None,
+        value: "1'b0",
+    }];
+
+    for (gold, gate, output_side) in [(input, output, Side::Gate), (output, input, Side::Gold)] {
+        let case = Case::gold_cells(gold, gate);
+        let found = diagnostics(case.constrained(&held, &[]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, DiagnosticKind::UnmatchedOutput);
+        assert_eq!(found[0].side, Some(output_side));
+        assert_eq!(found[0].name, "mode");
+    }
+}
+
+#[test]
 fn a_bit_is_held_by_its_declared_index_and_a_whole_input_by_its_width() {
     // The second bit of `y` is the constant 1 on the netlist under test:
     // the two agree exactly when the second bit of `d` is set.
@@ -3346,7 +3367,7 @@ fn a_hold_or_an_ignore_that_cannot_be_applied_is_a_diagnostic_that_names_it() {
                 "no netlist has an input port of this name",
             ),
         ),
-        // A value too wide for its port, and one too narrow for a bus.
+        // Values that do not fit a scalar, a whole bus, or a selected bit.
         one(
             hold("scan_en", None, "2'b00"),
             &[],
@@ -3367,6 +3388,16 @@ fn a_hold_or_an_ignore_that_cannot_be_applied_is_a_diagnostic_that_names_it() {
                 "`d` is 4 bits wide and the value has 1",
             ),
         ),
+        one(
+            hold("d", Some(2), "4'b0100"),
+            &[],
+            diagnostic(
+                DiagnosticKind::HeldInput,
+                None,
+                "d[2]",
+                "`d[2]` is 1 bit wide and the value has 4",
+            ),
+        ),
         // Not a sized binary constant.
         one(
             hold("scan_en", None, "0"),
@@ -3378,9 +3409,9 @@ fn a_hold_or_an_ignore_that_cannot_be_applied_is_a_diagnostic_that_names_it() {
                 "`0` is not a sized binary constant such as 1'b0",
             ),
         ),
-        // A bit outside the bus, and a bit of a scalar.
+        // A bit outside the bus takes precedence over a width mismatch.
         one(
-            hold("d", Some(4), "1'b0"),
+            hold("d", Some(4), "4'b0000"),
             &[],
             diagnostic(
                 DiagnosticKind::HeldInput,
@@ -3389,6 +3420,7 @@ fn a_hold_or_an_ignore_that_cannot_be_applied_is_a_diagnostic_that_names_it() {
                 "`d` is [3:0], and it has no bit 4",
             ),
         ),
+        // A scalar has no declared bit index.
         one(
             hold("scan_en", Some(0), "1'b0"),
             &[],

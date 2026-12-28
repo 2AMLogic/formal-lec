@@ -104,8 +104,8 @@
 //! and says [`Constraints`] so in its JSON. An ignored output is not
 //! compared, and an ignored input is matched by nothing: each side that has
 //! it reads a free variable of its own. A held input may exist on one side
-//! alone. An input or output that one side has alone, and that is neither
-//! held at every bit nor ignored, is a diagnostic as before.
+//! alone. An unmatched input must be held at every bit or ignored, and an
+//! unmatched output must be ignored. Otherwise the checker reports the port.
 //!
 //! A port that is matched by nothing, a held input one side has alone or an
 //! ignored input, is named in a witness and in the JSON of a certificate by
@@ -322,7 +322,8 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit};
 use crate::frontend::liberty::{self, Cell, Expr, Library, Reference, Sequential};
 use crate::frontend::verilog::{
-    Bit, BitExpr, Connection, Design, FlattenErrorKind, Gate, Module, Net, PinConnection, Signal,
+    Bit, BitExpr, Connection, Design, Direction, FlattenErrorKind, Gate, Module, Net,
+    PinConnection, Signal,
 };
 use crate::rup;
 use crate::sat::{self, Cnf, Proof, ProofStep, SolveResult, Solver};
@@ -487,11 +488,13 @@ impl<'a> Resolved<'a> {
             .and_then(|bits| bits.get(position).copied().flatten())
     }
 
-    /// Whether every bit of the input `name` is held.
-    pub(crate) fn fully_held(&self, name: &str) -> bool {
-        self.held
-            .get(name)
-            .is_some_and(|bits| bits.iter().all(Option::is_some))
+    /// Whether the port is an input and every bit of it is held.
+    fn fully_held(&self, net: &Net) -> bool {
+        net.direction() == Some(Direction::Input)
+            && self
+                .held
+                .get(net.name())
+                .is_some_and(|bits| bits.iter().all(Option::is_some))
     }
 }
 
@@ -594,47 +597,39 @@ pub(crate) fn resolve<'a>(
             );
             continue;
         };
-        let width = if held.bit.is_some() { 1 } else { net.width() };
+        let positions = match held.bit {
+            None => 0..net.width(),
+            Some(index) => {
+                let Some(bit) = net.bit(index) else {
+                    let detail = match net.range() {
+                        Some(range) => format!(
+                            "`{}` is [{}:{}], and it has no bit {index}",
+                            net.name(),
+                            range.msb(),
+                            range.lsb()
+                        ),
+                        None => format!(
+                            "`{}` is one bit wide, and it has no bit {index}",
+                            net.name()
+                        ),
+                    };
+                    report(diagnostics, detail);
+                    continue;
+                };
+                let first = net.bits().next().map(Bit::index).unwrap_or(0);
+                let position = (bit.index() - first) as usize;
+                position..position + 1
+            }
+        };
+        let width = positions.len();
         if size != width {
+            let unit = if width == 1 { "bit" } else { "bits" };
             report(
                 diagnostics,
-                format!(
-                    "`{}` is {} bit{} wide and the value has {size}",
-                    net.name(),
-                    net.width(),
-                    if net.width() == 1 { "" } else { "s" }
-                ),
+                format!("`{name}` is {width} {unit} wide and the value has {size}"),
             );
             continue;
         }
-        let first = net.bits().next().map(Bit::index).unwrap_or(0);
-        let positions: Vec<usize> = match held.bit {
-            None => (0..net.width()).collect(),
-            Some(bit) => match net.bit(bit) {
-                Some(bit) => vec![(bit.index() - first) as usize],
-                None => match net.range() {
-                    Some(range) => {
-                        report(
-                            diagnostics,
-                            format!(
-                                "`{}` is [{}:{}], and it has no bit {bit}",
-                                net.name(),
-                                range.msb(),
-                                range.lsb()
-                            ),
-                        );
-                        continue;
-                    }
-                    None => {
-                        report(
-                            diagnostics,
-                            format!("`{}` is one bit wide, and it has no bit {bit}", net.name()),
-                        );
-                        continue;
-                    }
-                },
-            },
-        };
         if ignored_ports.contains(&net.name()) {
             diagnostics.push(Diagnostic::new(
                 DiagnosticKind::IgnoredPort,
@@ -647,7 +642,7 @@ pub(crate) fn resolve<'a>(
         let entry = taken
             .entry(net.name())
             .or_insert_with(|| vec![None; net.width()]);
-        for (position, bit) in positions.into_iter().zip(bits.iter().cycle()) {
+        for (position, bit) in positions.zip(bits) {
             if entry[position].is_some() {
                 report(
                     diagnostics,
@@ -658,7 +653,7 @@ pub(crate) fn resolve<'a>(
                     },
                 );
             } else {
-                entry[position] = Some(*bit);
+                entry[position] = Some(bit);
             }
         }
     }
@@ -1830,7 +1825,7 @@ pub(crate) fn match_ports<'a>(
         diagnostics: &mut Vec<Diagnostic>,
         solo: &mut Vec<Solo<'a>>,
     ) {
-        if constraints.fully_held(net.name()) {
+        if constraints.fully_held(net) {
             solo.push(Solo {
                 side,
                 net,
