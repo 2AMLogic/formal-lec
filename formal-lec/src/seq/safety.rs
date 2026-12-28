@@ -467,6 +467,12 @@ impl<'a> Unrolling<'a> {
             return Some(self.watched.len());
         }
         let before = diagnostics.len();
+        // With the enable in place of a latch, a watched bit would read the
+        // enable of the edge to come and not the value the latch shows.
+        let gated = !self.system.gates.is_empty();
+        if gated {
+            self.system.restart_on_latches();
+        }
         let roots: Vec<_> = bits
             .iter()
             .map(|(name, bit)| {
@@ -478,6 +484,10 @@ impl<'a> Unrolling<'a> {
             })
             .collect();
         if let Some(clock) = self.system.clock {
+            if gated {
+                self.system
+                    .latch_reads(&self.aig, clock.port, &roots, diagnostics);
+            }
             self.system
                 .clock_as_data(&self.aig, clock.port, &roots, diagnostics);
         }

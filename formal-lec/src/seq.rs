@@ -458,6 +458,11 @@ struct System<'a> {
     /// The placeholder the analysis gave each input port bit of its first
     /// cycle, by bit index.
     port_placeholders: Vec<Option<Lit>>,
+    /// The placeholder the analysis gave each input port bit, and each state
+    /// element, before any latch of a clock gate stood for its enable: what
+    /// a function reads of a latch shows on these alone.
+    analysed_ports: Vec<Option<Lit>>,
+    analysed_states: Vec<Lit>,
     /// The outputs and the registers of that cycle, with the literals of the
     /// functions that must not read the clock port.
     roots: Vec<(String, Vec<Lit>)>,
@@ -1068,6 +1073,50 @@ impl<'a> System<'a> {
             .collect()
     }
 
+    /// Restarts the lowering as the analysis began it, on a design with a
+    /// clock gate: each latch stands for itself and not for its enable, so a
+    /// function lowered now shows what it reads of one.
+    fn restart_on_latches(&mut self) {
+        let ports = &self.analysed_ports;
+        self.lowering.state_lits.clone_from(&self.analysed_states);
+        self.lowering
+            .restart(|bit| ports[bit.index() as usize].expect("a port bit has a placeholder"));
+    }
+
+    /// Reports each latch of a clock gate that a function of `roots`, lowered
+    /// since [`System::restart_on_latches`], reads. One that reads the clock
+    /// port `clock` as well is left to [`System::clock_as_data`].
+    fn latch_reads(
+        &self,
+        aig: &Aig,
+        clock: &Net,
+        roots: &[(String, Vec<Lit>)],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let clock_bits: BTreeSet<Lit> = clock
+            .bits()
+            .filter_map(|bit| self.analysed_ports[bit.index() as usize])
+            .collect();
+        let cones: Vec<_> = roots
+            .iter()
+            .flat_map(|(name, lits)| {
+                lits.iter()
+                    .map(move |&lit| (name.as_str(), aig.cone_of_influence(lit)))
+            })
+            .filter(|(_, cone)| !cone.iter().any(|node| clock_bits.contains(node)))
+            .collect();
+        for &latch in &self.gates {
+            let readers: BTreeSet<&str> = cones
+                .iter()
+                .filter(|(_, cone)| cone.contains(&self.analysed_states[latch]))
+                .map(|&(name, _)| name)
+                .collect();
+            if !readers.is_empty() {
+                diagnostics.push(latch_read(&self.lowering, latch, readers));
+            }
+        }
+    }
+
     /// Reports each function of `roots` that reads a bit of `port`,
     /// as the analysis lowered it.
     fn clock_as_data(
@@ -1079,7 +1128,11 @@ impl<'a> System<'a> {
     ) {
         let placeholders: BTreeSet<Lit> = port
             .bits()
-            .filter_map(|bit| self.port_placeholders[bit.index() as usize])
+            .flat_map(|bit| {
+                let bit = bit.index() as usize;
+                [self.port_placeholders[bit], self.analysed_ports[bit]]
+            })
+            .flatten()
             .collect();
         for (root, lits) in roots {
             if lits.iter().any(|&lit| {
@@ -1215,6 +1268,8 @@ impl<'a> System<'a> {
             })
             .collect();
         let mut gated = vec![false; states];
+        // Whether a latch has been reported for failing the pattern.
+        let mut reported = vec![false; states];
         // The clock gate each flip-flop is clocked through, by state element.
         let mut gates = vec![None; states];
 
@@ -1233,13 +1288,9 @@ impl<'a> System<'a> {
         let mut dependencies = vec![BTreeSet::new(); states];
         let mut clocks = Vec::new();
         // The functions that may read no latch of a clock gate: the outputs,
-        // and every expression of a state element but a `clocked_on`.
+        // and every expression of a state element but a `clocked_on`. They
+        // are read here, while each latch still stands for itself.
         let mut roots: Vec<(String, Lit)> = Vec::new();
-        let module = lowering.module;
-        for net in module.outputs() {
-            let lits = lowering.lower_net(aig, diagnostics, net);
-            roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
-        }
         for state in 0..states {
             let model = lowering.states[state].model;
             let instance = lowering.states[state].instance;
@@ -1247,15 +1298,7 @@ impl<'a> System<'a> {
             let instance_name = lowering.instances[instance].name;
             let name = lowering.states[state].name.clone();
             let Sequential::FlipFlop { clocked_on, .. } = model else {
-                // A latch clocks nothing; its data is a root.
-                if latches[state].is_some() {
-                    let lit = lowering
-                        .controls(aig, diagnostics, state)
-                        .into_iter()
-                        .find(|(kind, _)| *kind == EndpointKind::DataIn)
-                        .and_then(|(_, lit)| lit);
-                    roots.extend(lit.map(|lit| (name, lit)));
-                }
+                // A latch clocks nothing.
                 continue;
             };
             let control = controls_of(&mut lowering, aig, diagnostics, state);
@@ -1298,8 +1341,9 @@ impl<'a> System<'a> {
                         Derived::Latch { latch, diagnostic } => {
                             // The latch fails the pattern once, however many
                             // flip-flops its gate clocks.
-                            if !gated[latch] {
+                            if !reported[latch] {
                                 diagnostics.push(diagnostic);
+                                reported[latch] = true;
                             }
                             gated[latch] = true;
                         }
@@ -1344,12 +1388,41 @@ impl<'a> System<'a> {
                 }
             }
         }
+        // The outputs and the latch data are read only for a design with a
+        // latch, so that any other is lowered, and diagnosed, as without
+        // clock gates. A fault found on the way is left to the lowering of
+        // the first cycle, which reads these functions again and reports it.
+        if latches.iter().any(Option::is_some) {
+            let mut repeated = Vec::new();
+            lowering.restart(|bit| {
+                port_ph[bit.index() as usize].expect("a port bit has a placeholder")
+            });
+            let module = lowering.module;
+            for net in module.outputs() {
+                let lits = lowering.lower_net(aig, &mut repeated, net);
+                roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
+            }
+            for state in 0..states {
+                if latches[state].is_some() {
+                    let lit = lowering
+                        .controls(aig, &mut repeated, state)
+                        .into_iter()
+                        .find(|(kind, _)| *kind == EndpointKind::DataIn)
+                        .and_then(|(_, lit)| lit);
+                    let name = lowering.states[state].name.clone();
+                    roots.extend(lit.map(|lit| (name, lit)));
+                }
+            }
+        }
         // A latch transparent on the port bit the flip-flops are clocked by
         // is there to gate their clock, and must be a gate: one a flip-flop
         // is clocked through, and one its gate alone reads.
         let clock = clocks.first().map(|&(_, clock)| clock);
-        // A function that reads the clock port is reported there, as reading
-        // the clock as data: that covers one that reads a gated clock.
+        // A function that reads a latch and the clock port, as one that reads
+        // a gated clock does, is reported as reading the clock as data. It is
+        // kept as it reads here: with the enable in place of the latch it may
+        // no longer read the clock.
+        let mut clocked_reads: Vec<(String, Lit)> = Vec::new();
         let clock_bits: BTreeSet<Lit> = clock
             .map(|clock| {
                 clock
@@ -1381,40 +1454,32 @@ impl<'a> System<'a> {
                 ));
                 continue;
             }
-            let mut readers: BTreeSet<&str> = roots
-                .iter()
-                .filter(|(_, lit)| {
-                    let cone = aig.cone_of_influence(*lit);
-                    cone.contains(&state_ph[state])
-                        && !cone.iter().any(|node| clock_bits.contains(node))
-                })
-                .map(|(name, _)| name.as_str())
-                .collect();
-            let diagnostic = |detail: String| {
-                Diagnostic::new(DiagnosticKind::ClockGate, Some(side), &element.name, detail)
-            };
-            if let Some(reader) = readers.pop_first() {
-                let others = readers
-                    .iter()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>();
-                let and = match others.len() {
-                    0 => String::new(),
-                    1 => format!(" and {}", others[0]),
-                    _ => format!(" and {}", others.join(", ")),
-                };
-                diagnostics.push(diagnostic(format!(
-                    "the value of latch `{}` of cell `{cell}` is read by `{reader}`{and}, and the \
-                     latch of a clock gate is read by its gate alone",
-                    element.name
-                )));
+            let mut readers = BTreeSet::new();
+            for (name, lit) in &roots {
+                let cone = aig.cone_of_influence(*lit);
+                if !cone.contains(&state_ph[state]) {
+                    continue;
+                }
+                if cone.iter().any(|node| clock_bits.contains(node)) {
+                    clocked_reads.push((name.clone(), *lit));
+                } else {
+                    readers.insert(name.as_str());
+                }
+            }
+            if !readers.is_empty() {
+                diagnostics.push(latch_read(&lowering, state, readers));
             } else if !gated[state] {
-                diagnostics.push(diagnostic(format!(
-                    "latch `{}` of cell `{cell}` is enabled by the clock {}, but no flip-flop is \
-                     clocked through a clock gate made of it, and no other latch is modelled",
-                    element.name,
-                    latch.enable.bit_name()
-                )));
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::ClockGate,
+                    Some(side),
+                    &element.name,
+                    format!(
+                        "latch `{}` of cell `{cell}` is enabled by the clock {}, but no flip-flop \
+                         is clocked through a clock gate made of it, and no other latch is modelled",
+                        element.name,
+                        latch.enable.bit_name()
+                    ),
+                ));
             }
         }
         if let Some(&(first, first_clock)) = clocks.first() {
@@ -1479,6 +1544,8 @@ impl<'a> System<'a> {
             clock,
             idle_clock: aig.new_input(),
             port_placeholders: Vec::new(),
+            analysed_ports: port_ph,
+            analysed_states: state_ph.clone(),
             roots: Vec::new(),
         };
         // The first cycle as the search lowers it, controls applied, to ask
@@ -1540,8 +1607,41 @@ impl<'a> System<'a> {
                     .map(|(register, control)| (register.name.clone(), control.lits())),
             )
             .collect();
+        for (name, lit) in clocked_reads {
+            match system.roots.iter_mut().find(|(root, _)| *root == name) {
+                Some((_, lits)) => lits.push(lit),
+                None => system.roots.push((name, vec![lit])),
+            }
+        }
         Some(system)
     }
+}
+
+/// The diagnostic of a latch of a clock gate, the state element `latch`,
+/// that the functions named `readers` read.
+fn latch_read(lowering: &Lowering<'_>, latch: usize, mut readers: BTreeSet<&str>) -> Diagnostic {
+    let element = &lowering.states[latch];
+    let cell = lowering.instances[element.instance].cell_name;
+    let first = readers.pop_first().expect("a latch read has a reader");
+    let others = readers
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>();
+    let and = match others.len() {
+        0 => String::new(),
+        1 => format!(" and {}", others[0]),
+        _ => format!(" and {}", others.join(", ")),
+    };
+    Diagnostic::new(
+        DiagnosticKind::ClockGate,
+        Some(lowering.side()),
+        &element.name,
+        format!(
+            "the value of latch `{}` of cell `{cell}` is read by `{first}`{and}, and the latch of \
+             a clock gate is read by its gate alone",
+            element.name
+        ),
+    )
 }
 
 /// A latch a clock gate could be made of: one with neither a `clear` nor a

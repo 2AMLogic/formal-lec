@@ -3059,6 +3059,23 @@ fn a_property_that_reads_a_latch_or_a_gated_clock_of_a_clock_gate_is_a_diagnosti
         "{report:?}"
     );
 
+    // A property that names the latch net: the latch holds the enable of
+    // the cycle before when it is sampled, which the model has no value for.
+    let case = Case::clock_gated(ENABLE_GATE);
+    for source in [
+        "assert property (@(posedge clk) en_q == en);",
+        "assert property (@(posedge clk) 1'b1 |=> en_q == $past(en));",
+    ] {
+        let Assertion::Unknown { diagnostics, .. } = case.run(source, None, 4) else {
+            panic!("the assertion reads a latch")
+        };
+        assert!(
+            matches!(&diagnostics[..], [diagnostic] if diagnostic.kind == DiagnosticKind::ClockGate
+            && diagnostic.name == "u_en"),
+            "{diagnostics:?}"
+        );
+    }
+
     // The gated clock itself reads the clock port: the assertion is unknown.
     let case = Case::clock_gated(ENABLE_GATE);
     let source = "assert property (@(posedge clk) count_clk |-> 1'b0);";

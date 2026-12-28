@@ -1444,3 +1444,65 @@ fn refuses_every_clock_gate_but_the_one_pattern() {
          `clk` & `u_count_gate`, which rises on the rising edge of `clk`"
     );
 }
+
+#[test]
+fn refuses_a_latch_one_consumer_misuses_whatever_the_instance_order() {
+    // The gate of `a` is the pattern, and that of `b` ANDs the same latch
+    // with another clock.
+    let a = "DFFR a (.D(d), .CK(gclk), .RN(rst_n), .Q(q));";
+    let b = "DFFR b (.D(d), .CK(gclk2), .RN(rst_n), .Q(y));";
+    for (first, second) in [(a, b), (b, a)] {
+        let source = gated(&format!(
+            "{RISING_GATE}
+            wire gclk2;
+            AND2 h (.A(ck2), .B(lq), .Y(gclk2));
+            {first}
+            {second}"
+        ));
+        let found = Case::clock_gated(&source, &source, false).refusals();
+        assert!(
+            found
+                .iter()
+                .map(|(kind, _, name, _)| (*kind, name.as_str()))
+                .eq([(DiagnosticKind::ClockGate, "gl"); 2]),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_latch_read_that_the_enable_would_cancel() {
+    // With `en` in place of the latch this is the constant 0, but the latch
+    // holds the enable of the cycle before while the clock is high.
+    let source = ENABLE_GATE.replace(
+        "assign odd = count[3] ^ held[1];",
+        "wire diff; XOR2 x (.A(en_q), .B(en), .Y(diff)); AND2 m (.A(clk), .B(diff), .Y(odd));",
+    );
+    let found = Case::clock_gated(&source, &source, false).refusals();
+    assert!(
+        found
+            .iter()
+            .map(|(kind, _, name, _)| (*kind, name.as_str()))
+            .eq([(DiagnosticKind::ClockAsData, "odd"); 2]),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn reports_every_fault_of_the_outputs_of_a_design_without_a_clock_gate() {
+    let source = "module m (input clk, input rst_n, input d, output q, output u, output c);
+        DFFR r (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+        assign c = clk;
+    endmodule";
+    let found = Case::clock_gated(source, source, false).refusals();
+    let kinds = |kind| found.iter().filter(|(found, ..)| *found == kind).count();
+    assert_eq!(
+        (
+            found.len(),
+            kinds(DiagnosticKind::UndrivenNet),
+            kinds(DiagnosticKind::ClockAsData)
+        ),
+        (4, 2, 2),
+        "{found:?}"
+    );
+}

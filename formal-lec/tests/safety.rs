@@ -734,3 +734,10 @@ fn a_clock_gate_that_is_not_the_one_pattern_is_a_diagnostic() {
         [(DiagnosticKind::GatedClock, "r".to_owned())]
     );
 }
+
+#[test]
+fn a_watched_latch_of_a_clock_gate_is_a_diagnostic() {
+    let case = Case::clock_gated(ENABLE_GATE);
+    let found = unknown_in(&case, &[high("en_q", None)]);
+    assert_eq!(found, [(DiagnosticKind::ClockGate, "u_en".to_owned())]);
+}
