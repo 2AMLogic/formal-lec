@@ -1320,7 +1320,8 @@ impl<'a> System<'a> {
             .map(|index| {
                 let latch = self.gates[index];
                 let enable = self.enable(aig, diagnostics, latch);
-                self.lowering.state_lits[latch] = enable;
+                // What was lowered before now may have read the latch.
+                self.lowering.settle_state(latch, enable);
                 enable
             })
             .collect();

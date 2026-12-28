@@ -579,6 +579,7 @@ fn induction<'a>(
             cycles: options.count("--max-cycles", defaults.cycles)?,
             equalities: defaults.equalities,
             unproved: defaults.unproved,
+            candidates: defaults.candidates,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
         held: &constraints.held,
