@@ -1,0 +1,658 @@
+//! Named sequences and properties (IEEE Std 1800-2017, 16.8 and 16.12): the
+//! form the reader leaves them in, and their expansion into items, after
+//! which nothing downstream knows of a name.
+//!
+//! Every declaration is expanded once, after the ones it uses, with its
+//! formal arguments left in place, and a use copies that expansion with the
+//! actual arguments put in. Expansion is on the syntax tree, never on text.
+
+use std::collections::BTreeMap;
+
+use super::{
+    error, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Property,
+    Repetition, Sequence, SvaError, Term, MAX_CONSTANT_BITS, MAX_DEPTH,
+};
+
+/// The most the uses of named sequences and properties may copy, over the
+/// whole source: one for every term and every expression node, and one more
+/// for every 16 bytes of a net name.
+pub const MAX_EXPANDED_SIZE: usize = 1 << 18;
+
+/// The net name that stands for the formal argument at `position`. No source
+/// name can hold a NUL, so no net is ever taken for a formal argument.
+pub(super) fn formal(position: usize) -> String {
+    format!("\0{position}")
+}
+
+fn formal_position(name: &str) -> Option<usize> {
+    name.strip_prefix('\0')?.parse().ok()
+}
+
+/// A sequence as written.
+pub(super) type Chain = Vec<Step>;
+
+pub(super) struct Step {
+    /// Whether a `##` is written before the unit.
+    pub delayed: bool,
+    pub delay: Delay,
+    /// Whether a repetition is written after the unit.
+    pub repeated: bool,
+    pub repetition: Repetition,
+    pub unit: Unit,
+}
+
+pub(super) enum Unit {
+    Expr(Expr),
+    Instance(Instance),
+}
+
+pub(super) struct Instance {
+    pub name: String,
+    pub actuals: Vec<Actual>,
+    pub line: usize,
+}
+
+pub(super) struct Actual {
+    /// The formal argument, when the actual is given by name.
+    pub name: Option<String>,
+    /// A net or a constant.
+    pub value: Expr,
+}
+
+/// What a statement or a declaration says, as written.
+pub(super) struct Spec {
+    pub clock: Option<(Edge, String)>,
+    pub disable: Option<Expr>,
+    /// The sequence, or the antecedent when `then` is there.
+    pub first: Chain,
+    /// Whether the implication is overlapping, and the consequent.
+    pub then: Option<(bool, Chain)>,
+}
+
+pub(super) struct Declaration<'a> {
+    pub line: usize,
+    pub name: &'a str,
+    /// `property`, not `sequence`.
+    pub property: bool,
+    /// The formal arguments and their positions.
+    pub formals: BTreeMap<&'a str, usize>,
+    pub spec: Spec,
+}
+
+pub(super) struct Statement {
+    pub line: usize,
+    pub label: Option<String>,
+    pub directive: Directive,
+    pub spec: Spec,
+}
+
+/// A spec with every name it uses expanded.
+struct Expansion {
+    clock: Option<(Edge, String)>,
+    disable: Option<Expr>,
+    body: Body,
+    /// The named property the spec itself uses.
+    property_name: Option<String>,
+}
+
+pub(super) fn expand(
+    declarations: &[Declaration<'_>],
+    statements: Vec<Statement>,
+) -> Result<Vec<Item>, SvaError> {
+    let mut expander = Expander {
+        declarations,
+        names: declarations
+            .iter()
+            .enumerate()
+            .map(|(index, declaration)| (declaration.name, index))
+            .collect(),
+        expanded: declarations.iter().map(|_| None).collect(),
+        size: 0,
+        copied_bits: 0,
+    };
+    // Every declaration, used or not, so that each is checked.
+    for index in expander.order()? {
+        let expansion = expander.spec(&declarations[index].spec)?;
+        expander.expanded[index] = Some(expansion);
+    }
+    let mut constant_bits = 0;
+    let mut items = Vec::new();
+    for statement in statements {
+        let line = statement.line;
+        let expansion = expander.spec(&statement.spec)?;
+        let Some((edge, clock)) = expansion.clock else {
+            return Err(error(
+                line,
+                ErrorKind::Syntax,
+                "the property has no clocking event `@(posedge ...)` or `@(negedge ...)`",
+            ));
+        };
+        // The limits hold for the property as expanded.
+        expansion
+            .body
+            .validate_terms()
+            .map_err(|found| SvaError { line, ..found })?;
+        let terms = expansion.body.sequences().flat_map(|s| &s.terms);
+        for expr in expansion.disable.iter().chain(terms.map(|term| &term.expr)) {
+            constant_bits += bits_in(expr);
+        }
+        if constant_bits > MAX_CONSTANT_BITS {
+            return Err(error(
+                line,
+                ErrorKind::Limit,
+                format!("the expanded constants hold more than {MAX_CONSTANT_BITS} bits"),
+            ));
+        }
+        items.push(Item {
+            line,
+            label: statement.label,
+            directive: statement.directive,
+            property_name: expansion.property_name,
+            property: Property {
+                edge,
+                clock,
+                disable: expansion.disable,
+                body: expansion.body,
+            },
+        });
+    }
+    Ok(items)
+}
+
+/// The bits of the constants of `expr`, whose height is at most
+/// [`MAX_DEPTH`].
+fn bits_in(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::Net { .. } => 0,
+        ExprKind::Const(bits) => bits.len(),
+        ExprKind::LogicalNot(a)
+        | ExprKind::BitNot(a)
+        | ExprKind::Past(a, _)
+        | ExprKind::Rose(a)
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a)
+        | ExprKind::CountOnes(a) => bits_in(a),
+        ExprKind::Binary(_, a, b) => bits_in(a) + bits_in(b),
+    }
+}
+
+struct Expander<'d, 'a> {
+    declarations: &'d [Declaration<'a>],
+    names: BTreeMap<&'a str, usize>,
+    /// Filled in the order of [`Expander::order`].
+    expanded: Vec<Option<Expansion>>,
+    /// What has been copied so far, against [`MAX_EXPANDED_SIZE`].
+    size: usize,
+    /// The constant bits copied so far.
+    copied_bits: usize,
+}
+
+impl Expander<'_, '_> {
+    fn index(&self, instance: &Instance) -> usize {
+        // The reader refuses a use of an undeclared name.
+        self.names[instance.name.as_str()]
+    }
+
+    /// The declarations, each after every one it uses. The walk keeps its own
+    /// stack, so that no chain of references can overflow the call stack.
+    fn order(&self) -> Result<Vec<usize>, SvaError> {
+        let uses: Vec<Vec<(usize, usize)>> = self
+            .declarations
+            .iter()
+            .map(|declaration| {
+                let spec = &declaration.spec;
+                spec.first
+                    .iter()
+                    .chain(spec.then.iter().flat_map(|(_, chain)| chain))
+                    .filter_map(|step| match &step.unit {
+                        Unit::Instance(instance) => Some((self.index(instance), instance.line)),
+                        Unit::Expr(_) => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        // The longest chain of references from each declaration, once the
+        // walk has left it.
+        let mut depth: Vec<Option<usize>> = vec![None; uses.len()];
+        let mut open = vec![false; uses.len()];
+        let mut order = Vec::new();
+        for root in 0..uses.len() {
+            if depth[root].is_some() {
+                continue;
+            }
+            // A declaration and how many of its uses have been walked.
+            let mut stack = vec![(root, 0)];
+            open[root] = true;
+            while let Some(&(at, next)) = stack.last() {
+                if let Some(&(used, line)) = uses[at].get(next) {
+                    let last = stack.len() - 1;
+                    stack[last].1 += 1;
+                    if open[used] {
+                        return Err(error(
+                            line,
+                            ErrorKind::BadReference,
+                            format!(
+                                "{} is recursive, which is not supported",
+                                self.declarations[used].name
+                            ),
+                        ));
+                    }
+                    if depth[used].is_none() {
+                        open[used] = true;
+                        stack.push((used, 0));
+                    }
+                    continue;
+                }
+                let mut longest = 0;
+                for &(used, line) in &uses[at] {
+                    let through = 1 + depth[used].unwrap_or(0);
+                    if through > MAX_DEPTH {
+                        return Err(error(
+                            line,
+                            ErrorKind::Limit,
+                            format!("a chain of references is more than {MAX_DEPTH} long"),
+                        ));
+                    }
+                    longest = longest.max(through);
+                }
+                depth[at] = Some(longest);
+                open[at] = false;
+                order.push(at);
+                stack.pop();
+            }
+        }
+        Ok(order)
+    }
+
+    fn spec(&mut self, spec: &Spec) -> Result<Expansion, SvaError> {
+        let mut clock = spec.clock.clone();
+        let mut disable = spec.disable.clone();
+        let mut property_name = None;
+        let body = match &spec.then {
+            None => match self.property_use(&spec.first) {
+                Some(instance) => {
+                    let used = self.instantiate(instance)?;
+                    merge_clock(&mut clock, used.clock, instance.line)?;
+                    if used.disable.is_some() {
+                        if disable.is_some() {
+                            return Err(error(
+                                instance.line,
+                                ErrorKind::Unsupported(Construct::DisableIff),
+                                format!(
+                                    "`disable iff` cannot be nested: {} has one of its own",
+                                    instance.name
+                                ),
+                            ));
+                        }
+                        disable = used.disable;
+                    }
+                    property_name = Some(instance.name.clone());
+                    used.body
+                }
+                None => Body::Sequence(self.sequence(&spec.first)?),
+            },
+            Some((overlapping, chain)) => {
+                let antecedent = self.sequence(&spec.first)?;
+                let consequent = match self.property_use(chain) {
+                    Some(instance) => {
+                        let used = self.instantiate(instance)?;
+                        if used.disable.is_some() {
+                            return Err(error(
+                                instance.line,
+                                ErrorKind::Unsupported(Construct::DisableIff),
+                                format!(
+                                    "{} has a `disable iff`, so it cannot be a consequent",
+                                    instance.name
+                                ),
+                            ));
+                        }
+                        // Only the clock already written around it.
+                        if used.clock.is_some() && used.clock != clock {
+                            return Err(second_clock(instance.line));
+                        }
+                        let Body::Sequence(sequence) = used.body else {
+                            return Err(error(
+                                instance.line,
+                                ErrorKind::Unsupported(Construct::Other),
+                                format!(
+                                    "a nested implication is not supported: {} is an implication",
+                                    instance.name
+                                ),
+                            ));
+                        };
+                        property_name = Some(instance.name.clone());
+                        sequence
+                    }
+                    None => self.sequence(chain)?,
+                };
+                Body::Implication {
+                    antecedent,
+                    overlapping: *overlapping,
+                    consequent,
+                }
+            }
+        };
+        Ok(Expansion {
+            clock,
+            disable,
+            body,
+            property_name,
+        })
+    }
+
+    /// The instance, when `chain` is one use of a property and nothing else.
+    fn property_use<'s>(&self, chain: &'s Chain) -> Option<&'s Instance> {
+        match chain.as_slice() {
+            [Step {
+                delayed: false,
+                repeated: false,
+                unit: Unit::Instance(instance),
+                ..
+            }] if self.declarations[self.index(instance)].property => Some(instance),
+            _ => None,
+        }
+    }
+
+    /// The terms of `chain`, with every sequence it names spliced in.
+    fn sequence(&mut self, chain: &Chain) -> Result<Sequence, SvaError> {
+        let mut terms = Vec::new();
+        for step in chain {
+            let instance = match &step.unit {
+                Unit::Expr(expr) => {
+                    terms.push(Term {
+                        delay: step.delay,
+                        repetition: step.repetition,
+                        expr: expr.clone(),
+                    });
+                    continue;
+                }
+                Unit::Instance(instance) => instance,
+            };
+            let line = instance.line;
+            if self.declarations[self.index(instance)].property {
+                return Err(error(
+                    line,
+                    ErrorKind::BadReference,
+                    format!(
+                        "the property {} cannot be used as a sequence",
+                        instance.name
+                    ),
+                ));
+            }
+            let Body::Sequence(mut used) = self.instantiate(instance)?.body else {
+                unreachable!("a sequence declaration has no implication");
+            };
+            if step.repeated {
+                // A repetition of anything but one Boolean would apply to
+                // a sequence.
+                match used.terms.as_mut_slice() {
+                    [term]
+                        if term.delay == Delay::fixed(0) && term.repetition == Repetition::ONCE =>
+                    {
+                        term.repetition = step.repetition;
+                    }
+                    _ => {
+                        return Err(error(
+                            line,
+                            ErrorKind::Unsupported(Construct::Repetition),
+                            format!(
+                                "a repetition of a sequence is not supported: {} is more than one Boolean",
+                                instance.name
+                            ),
+                        ))
+                    }
+                }
+            }
+            // `r ##N s` reads the first term of `s` N ticks after `r`, on
+            // top of the delay `s` itself starts with (16.7).
+            if let Some(first) = used.terms.first_mut() {
+                let add = |a: u32, b: u32| {
+                    a.checked_add(b)
+                        .ok_or_else(|| error(line, ErrorKind::Limit, "a delay is not below 2^32"))
+                };
+                first.delay = Delay {
+                    min: add(step.delay.min, first.delay.min)?,
+                    max: add(step.delay.max, first.delay.max)?,
+                };
+            }
+            terms.append(&mut used.terms);
+        }
+        Ok(Sequence { terms })
+    }
+
+    /// The expansion of the declaration `instance` uses, with its actual
+    /// arguments put in.
+    fn instantiate(&mut self, instance: &Instance) -> Result<Expansion, SvaError> {
+        let index = self.index(instance);
+        let actuals = bind(&self.declarations[index], instance)?;
+        // Taken out while it is copied: no declaration uses itself.
+        let used = self.expanded[index]
+            .take()
+            .expect("a declaration is expanded before its uses");
+        let copy = self.copy(&used, &actuals, instance.line);
+        self.expanded[index] = Some(used);
+        copy
+    }
+
+    fn copy(
+        &mut self,
+        used: &Expansion,
+        actuals: &[&Expr],
+        line: usize,
+    ) -> Result<Expansion, SvaError> {
+        let clock = match &used.clock {
+            None => None,
+            Some((edge, name)) => {
+                let name = match formal_position(name) {
+                    None => name,
+                    Some(position) => match &actuals[position].kind {
+                        ExprKind::Net { name, select: None } => name,
+                        _ => return Err(error(
+                            line,
+                            ErrorKind::BadReference,
+                            "the actual argument for a clock must be a net name without a select",
+                        )),
+                    },
+                };
+                self.charge(1 + name.len() / 16, line)?;
+                Some((*edge, name.clone()))
+            }
+        };
+        let disable = match &used.disable {
+            None => None,
+            Some(condition) => Some(self.expr(condition, actuals, line)?),
+        };
+        let body = match &used.body {
+            Body::Sequence(sequence) => Body::Sequence(self.terms(sequence, actuals, line)?),
+            Body::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            } => Body::Implication {
+                antecedent: self.terms(antecedent, actuals, line)?,
+                overlapping: *overlapping,
+                consequent: self.terms(consequent, actuals, line)?,
+            },
+        };
+        Ok(Expansion {
+            clock,
+            disable,
+            body,
+            property_name: None,
+        })
+    }
+
+    fn terms(
+        &mut self,
+        sequence: &Sequence,
+        actuals: &[&Expr],
+        line: usize,
+    ) -> Result<Sequence, SvaError> {
+        let mut terms = Vec::new();
+        for term in &sequence.terms {
+            self.charge(1, line)?;
+            terms.push(Term {
+                delay: term.delay,
+                repetition: term.repetition,
+                expr: self.expr(&term.expr, actuals, line)?,
+            });
+        }
+        Ok(Sequence { terms })
+    }
+
+    fn charge(&mut self, size: usize, line: usize) -> Result<(), SvaError> {
+        self.size = self.size.saturating_add(size);
+        if self.size > MAX_EXPANDED_SIZE {
+            return Err(error(
+                line,
+                ErrorKind::Limit,
+                format!("the named sequences and properties expand to more than {MAX_EXPANDED_SIZE} nodes"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A copy of `expr` with the formal arguments replaced. A leaf is
+    /// replaced by a leaf, so the height stays.
+    fn expr(&mut self, expr: &Expr, actuals: &[&Expr], line: usize) -> Result<Expr, SvaError> {
+        let mut leaf = None;
+        if let ExprKind::Net { name, select } = &expr.kind {
+            if let Some(position) = formal_position(name) {
+                leaf = Some(match (&actuals[position].kind, *select) {
+                    (ExprKind::Net { name, select: None }, outer) => (name, outer),
+                    (ExprKind::Net { name, select }, None) => (name, *select),
+                    (ExprKind::Const(_), None) => return self.expr(actuals[position], &[], line),
+                    _ => return Err(error(
+                        line,
+                        ErrorKind::BadReference,
+                        "a select cannot be applied to a constant or to a selected actual argument",
+                    )),
+                });
+            } else {
+                leaf = Some((name, *select));
+            }
+        }
+        let mut boxed = |a: &Expr| Ok::<_, SvaError>(Box::new(self.expr(a, actuals, line)?));
+        let kind = match &expr.kind {
+            ExprKind::Net { .. } => {
+                let (name, select) = leaf.expect("set for a net above");
+                self.charge(1 + name.len() / 16, line)?;
+                ExprKind::Net {
+                    name: name.clone(),
+                    select,
+                }
+            }
+            ExprKind::Const(bits) => {
+                self.charge(1, line)?;
+                self.copied_bits = self.copied_bits.saturating_add(bits.len());
+                if self.copied_bits > MAX_CONSTANT_BITS {
+                    return Err(error(
+                        line,
+                        ErrorKind::Limit,
+                        format!("the expanded constants hold more than {MAX_CONSTANT_BITS} bits"),
+                    ));
+                }
+                ExprKind::Const(bits.clone())
+            }
+            ExprKind::LogicalNot(a) => ExprKind::LogicalNot(boxed(a)?),
+            ExprKind::BitNot(a) => ExprKind::BitNot(boxed(a)?),
+            ExprKind::Past(a, ticks) => ExprKind::Past(boxed(a)?, *ticks),
+            ExprKind::Rose(a) => ExprKind::Rose(boxed(a)?),
+            ExprKind::Fell(a) => ExprKind::Fell(boxed(a)?),
+            ExprKind::Stable(a) => ExprKind::Stable(boxed(a)?),
+            ExprKind::Changed(a) => ExprKind::Changed(boxed(a)?),
+            ExprKind::OneHot(a) => ExprKind::OneHot(boxed(a)?),
+            ExprKind::OneHot0(a) => ExprKind::OneHot0(boxed(a)?),
+            ExprKind::CountOnes(a) => ExprKind::CountOnes(boxed(a)?),
+            ExprKind::Binary(op, a, b) => {
+                let a = boxed(a)?;
+                ExprKind::Binary(*op, a, boxed(b)?)
+            }
+        };
+        if !matches!(expr.kind, ExprKind::Net { .. } | ExprKind::Const(_)) {
+            self.charge(1, line)?;
+        }
+        Ok(Expr {
+            kind,
+            line: expr.line,
+            height: expr.height,
+        })
+    }
+}
+
+fn second_clock(line: usize) -> SvaError {
+    error(
+        line,
+        ErrorKind::Unsupported(Construct::Other),
+        "a second clocking event is not supported",
+    )
+}
+
+/// The clock of a property and of the one it is used as.
+fn merge_clock(
+    clock: &mut Option<(Edge, String)>,
+    used: Option<(Edge, String)>,
+    line: usize,
+) -> Result<(), SvaError> {
+    match (clock.as_ref(), used) {
+        (_, None) => {}
+        (None, used) => *clock = used,
+        (Some(own), Some(used)) if *own == used => {}
+        _ => return Err(second_clock(line)),
+    }
+    Ok(())
+}
+
+/// The actual argument of each formal argument of `declaration`, in order:
+/// first those given by position, then those given by name (16.8.1).
+fn bind<'i>(
+    declaration: &Declaration<'_>,
+    instance: &'i Instance,
+) -> Result<Vec<&'i Expr>, SvaError> {
+    let wrong = |message: String| error(instance.line, ErrorKind::BadReference, message);
+    let count = || {
+        wrong(format!(
+            "{} takes {} arguments: {} are given",
+            declaration.name,
+            declaration.formals.len(),
+            instance.actuals.len()
+        ))
+    };
+    if instance.actuals.len() != declaration.formals.len() {
+        return Err(count());
+    }
+    let mut bound: Vec<Option<&Expr>> = vec![None; declaration.formals.len()];
+    let mut named = false;
+    for (position, actual) in instance.actuals.iter().enumerate() {
+        let position = match &actual.name {
+            None if named => {
+                return Err(wrong(
+                    "an argument by position cannot follow one by name".to_string(),
+                ))
+            }
+            None => position,
+            Some(name) => {
+                named = true;
+                *declaration.formals.get(name.as_str()).ok_or_else(|| {
+                    wrong(format!(
+                        "{} has no formal argument {name}",
+                        declaration.name
+                    ))
+                })?
+            }
+        };
+        if bound[position].replace(&actual.value).is_some() {
+            return Err(wrong(format!(
+                "an argument of {} is given twice",
+                declaration.name
+            )));
+        }
+    }
+    bound
+        .into_iter()
+        .map(|actual| actual.ok_or_else(count))
+        .collect()
+}

@@ -757,6 +757,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             property,
             line: item.line,
             label: item.label.as_deref(),
+            property_name: item.property_name.as_deref(),
             source: item.to_string(),
         })
         .collect();
@@ -767,6 +768,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         .map(|&(property, antecedent)| NeverTriggered {
             property,
             label: items[property].label.as_deref(),
+            property_name: items[property].property_name.as_deref(),
             antecedent,
         })
         .collect();
@@ -783,6 +785,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -792,6 +795,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 directive: None,
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
@@ -801,6 +805,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -810,6 +815,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 directive: Some("cover"),
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
@@ -1182,6 +1188,8 @@ struct Assumption<'a> {
     /// The one-based line the item starts on.
     line: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     source: String,
 }
 
@@ -1192,6 +1200,8 @@ struct NeverTriggered<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     antecedent: Antecedent,
 }
 
@@ -1204,6 +1214,8 @@ struct Traced<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     /// The cycle in which the attempt fails, or succeeds for a cover.
     cycle: usize,
     /// The cycle that attempt starts at.
@@ -1426,7 +1438,8 @@ Options:
   --netlist <file>          (sva) The netlist to check, structural Verilog.
   --lib <file>              (sva) The Liberty library of its cells.
   --properties <file>       (sva) The assert, assume and cover properties, one
-                            per statement.
+                            per statement, with the sequence and property
+                            declarations they use.
   --top <module>            The module to check or compare. Without it, the one
                             module that no other module of its design
                             instantiates.
@@ -1474,7 +1487,8 @@ Options:
 Cover results (sva):
   A file with a cover has a `covers` object: `total`, `reached`, `unknown`,
   `truncated` and `results`, in item order. Each result has `property` (the
-  item index), `label` and `verdict`: `reached`, with the earliest completion
+  item index), `label`, `property_name` when the cover uses a named property,
+  and `verdict`: `reached`, with the earliest completion
   `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
   `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
   `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.
