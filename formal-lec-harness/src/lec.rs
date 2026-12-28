@@ -697,6 +697,10 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
             else {
                 continue;
             };
+            // `.QN()` leaves the pin open, as omitting it does.
+            if connection.bits.is_empty() {
+                continue;
+            }
             let [Signal::Net(bit)] = &connection.bits[..] else {
                 return Err(format!(
                     "the state pin `{pin}` of `{}` is not one net bit",

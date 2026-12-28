@@ -71,10 +71,12 @@
 //!   the module lacks or more connections by position than it has ports a
 //!   [`DiagnosticKind::UnknownPort`] diagnostic, a connection wider or
 //!   narrower than the port a [`DiagnosticKind::ConnectionWidth`] one, two
-//!   nets, instances or state elements with one name once expanded (an
+//!   nets, instances, connected ports or state elements with one name once
+//!   expanded (an
 //!   escaped instance `\a.b ` beside an instance `b` in an instance `a`) a
 //!   [`DiagnosticKind::AmbiguousName`] one, and an expansion past 2^22
-//!   bits or 2^22 added objects, or more than 256 levels deep, a
+//!   bits or 2^22 added objects, more than 2^22 bits in the modules expanded
+//!   together, or more than 256 levels deep, a
 //!   [`DiagnosticKind::HierarchyBound`] one. A module that needs more is
 //!   flattened by another tool first.
 //! * **Clock, enable, clear and preset.** They are compared, as endpoints of
@@ -414,8 +416,8 @@ pub enum DiagnosticKind {
     /// `\a.b ` beside an instance `b` in an instance `a` gives two.
     /// `name` is that name.
     AmbiguousName,
-    /// An expansion of the hierarchy past 2^22 bits. `name` is the
-    /// instance path at which the expansion passed a bound.
+    /// An expansion of the hierarchy past one of its bounds on bits, objects
+    /// or depth. `name` is the instance path at which it passed the bound.
     HierarchyBound,
     /// An instance that the library model cannot give a function. `name` is
     /// the instance.

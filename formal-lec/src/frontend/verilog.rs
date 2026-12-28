@@ -503,6 +503,12 @@ pub(crate) const MAX_FLAT_BITS: u32 = 1 << 22;
 /// connected ports grows without declaring a new bit.
 const MAX_FLAT_OBJECTS: u64 = 1 << 22;
 
+/// The most bits of the modules being expanded together: the compared
+/// module aside, one instance a level, each with a map from its bits to the
+/// flattened ones. A bit a port joins is no new bit of the flattened module
+/// but takes room in the map.
+const MAX_MAPPED_BITS: u64 = 1 << 22;
+
 /// The most levels of module instances below the compared module. The
 /// expansion recurses once per level, and each level lengthens every path.
 const MAX_FLAT_DEPTH: usize = 256;
@@ -512,6 +518,7 @@ const MAX_FLAT_DEPTH: usize = 256;
 struct FlattenLimits {
     bits: u32,
     objects: u64,
+    mapped: u64,
     depth: usize,
 }
 
@@ -520,6 +527,7 @@ impl Default for FlattenLimits {
         Self {
             bits: MAX_FLAT_BITS,
             objects: MAX_FLAT_OBJECTS,
+            mapped: MAX_MAPPED_BITS,
             depth: MAX_FLAT_DEPTH,
         }
     }
@@ -538,7 +546,8 @@ pub(crate) enum FlattenErrorKind {
     /// Two nets or instances with one name once expanded.
     Ambiguous,
     /// An expansion past a [`FlattenLimits`] bound: its bits, the objects
-    /// it adds or the depth of its hierarchy.
+    /// it adds, the bits of the modules expanded together or the depth of
+    /// its hierarchy.
     Bound,
     /// An output port connected to a constant.
     ConstantOutput,
@@ -586,6 +595,8 @@ struct Flattener<'d> {
     limits: FlattenLimits,
     /// The objects the expanded modules have added.
     objects: u64,
+    /// The bits of the modules being expanded, the compared module aside.
+    mapped: u64,
     /// Whether a bound was reported, after which the expansion stops: one
     /// error says it.
     exhausted: bool,
@@ -626,6 +637,7 @@ impl<'d> Flattener<'d> {
             errors: Vec::new(),
             limits,
             objects: 0,
+            mapped: 0,
             exhausted: false,
         }
     }
@@ -846,6 +858,17 @@ impl<'d> Flattener<'d> {
         if !self.charge(&full, 1 + module.ports.len()) {
             return;
         }
+        // The connections of the ports and the map of the bits each take
+        // room for every bit of the module, joined or not.
+        let size = u64::from(module.bit_count());
+        if self.mapped + size > self.limits.mapped {
+            let limit = self.limits.mapped;
+            self.exhaust(
+                &full,
+                format!("the modules expanded together hold more than {limit} bits"),
+            );
+            return;
+        }
         let ports = self.ports(module, &full, map, pins);
         let mut joined: Vec<bool> = vec![false; module.nets().len()];
         for (index, bits) in ports.iter().enumerate() {
@@ -878,6 +901,14 @@ impl<'d> Flattener<'d> {
                 continue;
             };
             let net = &module.nets()[module.ports[index] as usize];
+            // A joined port adds no net, and its path is still its name.
+            let name = under(&full, net.name());
+            let what = format!("the port `{name}` of instance `{full}`");
+            // The same port already claimed means that two instances share
+            // this path, which is reported for the instances.
+            if self.names.get(&name) != Some(&what) {
+                self.claim(&name, what);
+            }
             for (bit, signal) in net.bits().zip(bits) {
                 inner[bit.index() as usize] = *signal;
             }
@@ -905,8 +936,12 @@ impl<'d> Flattener<'d> {
                 inner[bit.index() as usize] = Signal::Net(Bit(first + offset as u32));
             }
         }
+        // Only the map is needed below.
+        drop(ports);
         self.stack.push(module.name());
+        self.mapped += size;
         self.expand(module, &full, &inner);
+        self.mapped -= size;
         self.stack.pop();
     }
 
@@ -2765,6 +2800,31 @@ mod tests {
             bound(source, limits(23)),
             [(FlattenErrorKind::Bound, "u".to_owned())]
         );
+    }
+
+    #[test]
+    fn bounds_the_maps_of_the_modules_expanded_together() {
+        // Every port is joined to the same bus, so no level adds a bit, and
+        // the map of each still holds every bit of its module.
+        let source = "module top (input [7:0] i); a u (.p(i), .q(i), .r(i)); endmodule
+            module a (input [7:0] p, input [7:0] q, input [7:0] r);
+              b u (.p(p)); b v (.p(q));
+            endmodule
+            module b (input [7:0] p); endmodule";
+        let within = |mapped| {
+            bound(
+                source,
+                FlattenLimits {
+                    mapped,
+                    ..FlattenLimits::default()
+                },
+            )
+        };
+        // 24 bits of `a` and 8 of one `b` at a time: the second `b` takes
+        // the room the first gave back.
+        assert_eq!(within(32), []);
+        assert_eq!(within(31), [(FlattenErrorKind::Bound, "u.u".to_owned())]);
+        assert_eq!(within(23), [(FlattenErrorKind::Bound, "u".to_owned())]);
     }
 
     #[test]

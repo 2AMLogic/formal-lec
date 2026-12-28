@@ -2665,6 +2665,27 @@ fn stops_expanding_at_a_stated_size() {
 }
 
 #[test]
+fn reports_a_connected_port_and_a_cell_with_one_path_once_expanded() {
+    // The joined port `p` of an instance `\s.t ` beside a flip-flop `\t.p `
+    // in an instance `s`: the port adds no net, and both are `s.t.p`.
+    let source = r"module top (input d, input clk, output y, output z);
+        leaf \s.t  (.p(d), .o(y));
+        stage s (.d(d), .clk(clk), .q(z));
+    endmodule
+    module leaf (input p, output o); assign o = p; endmodule
+    module stage (input d, input clk, output q); DFF \t.p  (.D(d), .CK(clk), .Q(q)); endmodule";
+    assert_eq!(
+        diagnostics(Case::gold_cells(source, source).check()),
+        [Side::Gold, Side::Gate].map(|side| diagnostic(
+            DiagnosticKind::AmbiguousName,
+            Some(side),
+            "s.t.p",
+            "the instance `s.t.p` of cell `DFF` and the port `s.t.p` of instance `s.t` are both named `s.t.p` once expanded"
+        ))
+    );
+}
+
+#[test]
 fn reports_two_cells_with_one_path_once_expanded() {
     // A flip-flop `r` in an instance `u` beside an escaped one `\u.r `: as
     // one register name, their witness values could not be told apart.
