@@ -330,6 +330,16 @@ halves.
   the period of its counter. Yosys needs two lengths for a pair the checker
   proves at `k = 1`, since `async2sync` registers the controlled outputs;
   the two lengths are not comparable.
+  The clock-gated pairs, which `async2sync` cannot model, are compared by
+  `formal-lec-harness/tests/clock_gate_induction_oracle.rs` under
+  `clk2fflogic`, with the clock pattern of the bounded clock-gate oracle
+  fixed in the base case and free in the step, so that a proof covers every
+  run from reset under the checker's clock and the step holds for every
+  clock behaviour. On Yosys 0.67+post (git b8e7da6f) the four pairs are
+  proved at induction length 1, `enable_bug.v` fails the base case at the
+  step of the cycle the checker names, and the two refused gates fail it
+  too; the refusal and the refutation are asserted as such, not as two
+  equal verdicts. Both files skip when Yosys is absent.
 - **State pairs.** The solver is given a pair of cycles to hold distinct
   only once a model of a step has repeated their state. There are still up
   to `k (k + 1) / 2` such pairs, and a step whose models keep repeating
@@ -339,8 +349,7 @@ halves.
   moves is proposed against every signal as quiet as it, and dropped at a
   cost; the retimed fixtures pair a pipeline of a few registers, and
   retiming across a reset boundary or a fan-out of several gates has no
-  fixture. The clock-gated pairs have an oracle for the bounded check only
-  (`clock_gate_oracle.rs`), none for induction.
+  fixture.
 
 ## SVA checker scope
 

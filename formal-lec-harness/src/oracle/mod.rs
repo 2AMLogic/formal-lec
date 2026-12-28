@@ -19,7 +19,9 @@
 //! The sequence oracle applies it to the bounded sequential checker: Yosys
 //! proves or refutes the same bounded claim on the same pair of netlists,
 //! and [`clocked_sequence_script`] does so with the clock for an ordinary
-//! input on a pair clocked through a clock gate.
+//! input on a pair clocked through a clock gate. The induction oracle
+//! applies it to the induction checker with [`induction_script`], and
+//! [`clocked_induction_script`] does so on such a clocked pair.
 
 mod abc;
 mod mapped;
@@ -36,9 +38,9 @@ pub use sat::{
     SatOutcome, SatReport, SatVerdict,
 };
 pub use yosys::{
-    clocked_sequence_script, induction_script, parse_induction_outcome, parse_proof_status,
-    parse_sequence_outcome, parse_version, sequence_script, Edge, InductionOutcome, ProofStatus,
-    SequenceOutcome,
+    clocked_induction_script, clocked_sequence_script, induction_script, parse_induction_outcome,
+    parse_proof_status, parse_sequence_outcome, parse_version, sequence_script, Edge,
+    InductionOutcome, ProofStatus, SequenceOutcome,
 };
 
 use std::collections::BTreeMap;
