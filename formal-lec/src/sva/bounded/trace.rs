@@ -579,6 +579,8 @@ fn replay(
         options.reset,
         &[],
         Some(first_clock),
+        // The witness is replayed, not searched for: no query is limited.
+        &crate::limit::Budget::default(),
         &mut diagnostics,
     ) else {
         return Err(unknown(diagnostics, options.limits.diagnostics));

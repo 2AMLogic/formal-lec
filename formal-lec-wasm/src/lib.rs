@@ -325,6 +325,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         sweep: req.sweep.then_some(0),
         held: &[],
         ignored: &[],
+        budget: None,
     };
     // `certify` returns `Equivalent` only with a certificate that
     // `rup::check` accepted; without `verify_rup` the checker alone decides.
@@ -479,6 +480,7 @@ impl SolveResponse {
             total,
             truncated,
             diagnostics: bounded.clone(),
+            limit: None,
         };
         Self {
             status: "INCOMPARABLE".to_owned(),
@@ -1369,6 +1371,7 @@ endmodule
             sweep: Some(0),
             held: &[],
             ignored: &[],
+            budget: None,
         };
         let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
         assert_eq!(

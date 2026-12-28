@@ -459,6 +459,7 @@ fn diagnostics(report: Report) -> Vec<Diagnostic> {
         total,
         truncated,
         diagnostics,
+        limit: None,
     } = report
     else {
         panic!("{report:?} gives a verdict");
@@ -1183,6 +1184,7 @@ fn cuts_diagnostics_at_the_limit_and_says_so() {
                 total: 5,
                 truncated: limit < 5,
                 diagnostics: all[..kept].to_vec(),
+                limit: None,
             }
         );
     }
@@ -2782,6 +2784,7 @@ fn stops_expanding_at_a_stated_size() {
                 "c",
                 "expanding it takes the flattened module past 4194304 bits"
             )],
+            limit: None,
         }
     );
 }

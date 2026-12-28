@@ -413,8 +413,15 @@ pub fn vcd(
     }
 
     let mut diagnostics = Vec::new();
-    let Some(product) = Product::build(gold, gate, options, Start::FromReset, &mut diagnostics)
-    else {
+    let Some(product) = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        // Nothing is searched for: no query is limited.
+        &crate::limit::Budget::default(),
+        &mut diagnostics,
+    ) else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
     let index = product

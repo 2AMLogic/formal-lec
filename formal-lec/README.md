@@ -49,6 +49,8 @@ Each option takes its value as the next argument. `comb` and `seq` take `--gold`
 | `--max-cycles <n>` | `seq`, `sva` | The most cycles of input values a printed witness lists. The default is 16. |
 | `--max-results <n>` | `sva` | Maximum entries in each of `results`, `covers.results`, `assumptions` and `never_triggered`, in item order. The default is 100. |
 | `--max-diagnostics <n>` | `comb`, `seq`, `sva` | The most diagnostics printed. The default is 32. |
+| `--max-conflicts <n>` | `comb`, `seq`, `sva` | Stop once the solvers of the whole run have resolved `n` conflicts and meet another. See [Limits](#limits). |
+| `--timeout <seconds>` | `comb`, `seq`, `sva` | Stop after this long, wherever the run is. See [Limits](#limits). |
 | `--drat <file>` | `comb`, `seq --induction` | The DRAT refutation behind an `equivalent` verdict. With `--induction`, one file per refutation of the certificate. |
 | `--dimacs <file>` | `comb`, `seq --induction` | The formula it refutes, in DIMACS: the miter, or with `--induction` one file per refutation. |
 | `--vcd <file>` | `seq`, `sva` | The witness of a `non_equivalent` verdict, as a VCD trace of both netlists; or of a `violated` result, or with none that of a `reached` cover, as a VCD trace of the netlist. |
@@ -107,6 +109,26 @@ $ formal-lec sva --netlist counter_gate.v --lib gate_cells.lib --properties cove
 {"verdict":"checked","total":0,"violated":0,"unknown":0,"truncated":false,"results":[],"covers":{"total":1,"reached":1,"unknown":0,"truncated":false,"results":[{"verdict":"reached","cycle":2,"property":0,"label":"seen","start":2,"initial":{},"initial_truncated":false,"cycles":[{"en":"1'b0","rst_n":"1'b0"},{"en":"1'b1","rst_n":"1'b1"},{"en":"1'b0","rst_n":"1'b1"}],"truncated":false}]},"depth":3,"assumptions_total":0,"assumptions_truncated":false,"assumptions":[],"never_triggered_total":0,"never_triggered_truncated":false,"never_triggered":[],"checked":{"netlist":"counter_gate.v","library":"gate_cells.lib","properties":"cover.sva","top":null}}
 ```
 
+### Limits
+
+Without `--max-conflicts` or `--timeout` a run works until it has its verdict. A run that reaches either limit prints a complete report with verdict `unknown`, exits with 2 and writes no certificate. It never reports `equivalent`, `bounded_equivalent`, `bounded_pass`, a vacuous pass, `not_reached` or `contradictory_assumptions` for work it did not finish.
+
+- `--max-conflicts <n>` counts the conflicts of every solver the run uses together: sweeping, querying, the second solve for a certificate, the base case and the step. The same inputs and `n` give byte-identical output. Reading, lowering, simulation and proof checking cost no conflicts.
+- `--timeout <seconds>` (a number, fractions allowed) covers all of the run up to its verdict, including reading, simulation and proof checking. How far a run gets in that time varies from run to run. A run that has its verdict finishes writing its files.
+
+The report's `limit` object says which limit was hit (`hit`: `conflicts` or `timeout`) and how far the run got:
+
+| Command | Progress |
+|---|---|
+| `comb` | `limit.phase` (`read`, `build`, `sweep`, `solve`, `certificate`), `limit.endpoints`, `limit.decided` (endpoints proved equal or shown to differ) and `limit.differing`. In the `certificate` phase every endpoint is decided and the verdict is not yet certified. |
+| `seq --depth` | `limit.phase`, `limit.depth` (the depth asked for) and `limit.equivalent_through`: the outputs agree in every cycle up to this one, or `null` when not even cycle 0 was settled. |
+| `seq --induction` | `limit.phase` (`read`, `build`, `base`, `step`, `unproved`, `certificate`), with `k` the depth the proof had reached and `base_cycles` the cycles from reset in which the outputs agree. `unproved` is empty and `unproved_truncated` is `true`: the list was not worked out. |
+| `sva` | The verdict stays `checked`. Each assertion and cover not yet judged is `unknown` and has its own `limit`, whose `checked_through` is the last cycle searched for it (or `null`); the report's `limit` says the same for the run. Results found before the limit stand, so a violation still exits with 1. Stopped before any property is bound, the verdict is `unknown`. |
+
+After a `--timeout`, a requested file is not written, a `--vcd` trace of a violation already found included.
+
+In the library, each command's `Options` takes a `formal_lec::limit::Budget` of conflicts. Time limits are the program's.
+
 ### Files
 
 A requested file is written only when the verdict gives it: `--drat` and `--dimacs` need `equivalent`, and `--vcd` needs `non_equivalent` for `seq`, or a `violated` result or a `reached` cover for `sva`. Otherwise nothing is written and a file of that name is left as it is; the verdict and its exit code stand, and the entry under `files` says `written: false` with the `reason`. When a file cannot be written, the JSON is printed with the reason and the exit code is 3.
@@ -125,7 +147,7 @@ With no violated assertion, the VCD follows the first `reached` cover in item or
 |---|---|
 | 0 | No difference: `equivalent`, or `bounded_equivalent` up to the depth; for `sva`, every assertion holds up to the depth and none is vacuous, whether or not any cover is reached. |
 | 1 | `non_equivalent`, or a `violated` assertion. |
-| 2 | `unknown`, including an inconclusive induction check or an assertion or cover that could not be bound. Contradictory assumptions also give 2. |
+| 2 | `unknown`, including a run stopped by a limit, an inconclusive induction check, or an assertion or cover that could not be bound. Contradictory assumptions also give 2. |
 | 3 | A usage error, a file that could not be read, or an output file that could not be written. |
 | 4 | (`sva`) Every assertion holds up to the depth, and at least one is vacuous: its antecedent never matched within the depth, or every attempt of it was disabled. |
 
@@ -133,6 +155,6 @@ For `seq`, a bounded pass exits with 0, like a proof: the check found no differe
 
 A property file that mixes outcomes exits with the first that applies of: 1, any assertion is violated; 2, anything could not be decided, which is an `unknown` result, a `contradictory_assumptions` result or report, or an `unknown` report; 4, an assertion is vacuous; 0. A vacuous assertion counts toward exit code 4 even when omitted from the printed lists.
 
-For a usage or read error, standard output holds a JSON object whose `error` is `usage` or `read`, with the `message`; for a property file outside the accepted subset, `line` is the line of the first statement the reader refuses; for a usage error, the usage follows on standard error. `--help`, `-h` and `help` print the usage and exit with 0. Two runs on the same inputs give byte-identical standard output and output files: neither names the time, the host or the run.
+For a usage or read error, standard output holds a JSON object whose `error` is `usage` or `read`, with the `message`; for a property file outside the accepted subset, `line` is the line of the first statement the reader refuses; for a usage error, the usage follows on standard error. `--help`, `-h` and `help` print the usage and exit with 0. Two runs on the same inputs, without `--timeout`, give byte-identical standard output and output files: neither names the time, the host or the run.
 
 See the [workspace README](../README.md) for the architecture and plan.

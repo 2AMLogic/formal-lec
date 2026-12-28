@@ -336,6 +336,7 @@ impl Case {
             depth,
             reset,
             limits: limits(),
+            budget: None,
         };
         let report = check(&self.netlist(), &items, &options);
         if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
@@ -758,6 +759,7 @@ fn against_exhaustive(case: &Case, reset: Option<Reset<'_>>, bodies: &[&str], ma
                 depth,
                 reset,
                 limits: limits(),
+                budget: None,
             };
             let report = single(check(&case.netlist(), &items, &options));
             if matches!(report, Assertion::Violated { .. }) {
@@ -1595,6 +1597,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     assert_eq!(
         check(&case.netlist(), &items, &options).to_json(),
@@ -2432,6 +2435,7 @@ fn assertions_have_independent_results_in_item_order() {
         truncated: false,
         results,
         covers: None,
+        limit: None,
     } = case.batch(source, None, 1)
     else {
         panic!("expected four results");
@@ -2682,7 +2686,8 @@ fn a_latch_in_a_flip_flop_control_is_a_shared_diagnostic() {
         };
         let report = check(&netlist, &one("q"), &Options::default());
         assert!(
-            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics }
+            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics, limit: None,
+}
             if diagnostics[0].kind == DiagnosticKind::Latch
                 && diagnostics[0].name == "l"
                 && diagnostics[0].side.is_none()),
@@ -2934,6 +2939,7 @@ fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() 
             truncated,
             results,
             covers: None,
+            limit: None,
         } = check(&case.netlist(), &items, &options)
         else {
             panic!("expected results");
@@ -3064,6 +3070,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         truncated,
         results,
         covers: None,
+        limit: None,
     } = case.batch(source, None, 0)
     else {
         panic!("expected results");
@@ -3076,6 +3083,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         total: 2,
         truncated: false,
         diagnostics,
+        limit: None,
     } = &results[0]
     else {
         panic!("expected a diagnostic result: {:?}", results[0]);
@@ -3117,12 +3125,13 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results, covers: None }
-            if matches!(results.as_slice(),
-                [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
-                    if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
-    ));
+            report,
+            Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results, covers: None, limit: None,
+    }
+                if matches!(results.as_slice(),
+                    [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
+                        if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
+        ));
 }
 
 #[test]
@@ -3142,13 +3151,14 @@ fn an_invalid_assumption_withholds_all_assertion_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Unknown { total: 2, truncated: true, diagnostics }
-            if diagnostics.len() == 1
-                && diagnostics[0].kind == DiagnosticKind::Property
-                && diagnostics[0].name == "broken"
-                && diagnostics[0].detail.contains("absent")
-    ));
+            report,
+            Report::Unknown { total: 2, truncated: true, diagnostics, limit: None,
+    }
+                if diagnostics.len() == 1
+                    && diagnostics[0].kind == DiagnosticKind::Property
+                    && diagnostics[0].name == "broken"
+                    && diagnostics[0].detail.contains("absent")
+        ));
 }
 
 #[test]
@@ -3183,6 +3193,7 @@ fn the_report_is_bounded() {
                 cycles: 3,
                 ..Limits::default()
             },
+            budget: None,
         },
     ));
     let Assertion::Violated {
@@ -3213,6 +3224,7 @@ fn the_report_is_bounded() {
                 registers: 0,
                 ..Limits::default()
             },
+            budget: None,
         },
     ));
     assert!(
@@ -3230,6 +3242,7 @@ fn the_report_is_bounded() {
             depth: 20,
             reset: Some(RESET),
             limits: Limits::default(),
+            budget: None,
         },
     ));
     assert!(
@@ -3255,8 +3268,8 @@ fn the_json_is_deterministic_and_round_trips() {
             max_results: 100,
             depth,
             reset: Some(RESET),
-            limits: limits(),
-        };
+            limits: limits(), budget: None,
+};
         let report = check(&case.netlist(), &items, &options);
         let again = check(&case.netlist(), &items, &options);
         assert_eq!(report.to_json(), again.to_json(), "{source}");
@@ -3269,6 +3282,7 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     assert_eq!(
         check(&case.netlist(), &asserted, &options).to_json(),
@@ -3291,6 +3305,7 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 16,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     let json = check(&case.netlist(), &items, &options).to_json();
     assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
@@ -3321,6 +3336,7 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             truncated: false,
             results: vec![],
             covers: None,
+            limit: None,
         }
     );
     let assumed =
@@ -3350,6 +3366,7 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
         depth: 10,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     let Assertion::Violated {
         cycle,

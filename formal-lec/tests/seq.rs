@@ -105,6 +105,7 @@ impl Case {
             total,
             truncated,
             diagnostics,
+            limit: None,
         } = self.check("rst_n", false, 1, 4)
         else {
             panic!("the pair gives a verdict");
@@ -215,6 +216,7 @@ impl Case {
             total,
             truncated,
             diagnostics,
+            limit: None,
         } = self.check(input, active_high, cycles, 4)
         else {
             panic!("the pair gives a verdict");

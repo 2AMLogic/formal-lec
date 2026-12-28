@@ -68,6 +68,7 @@
 //! ```
 
 use crate::aig::{Aig, Lit, Node};
+use crate::limit::Budget;
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -151,8 +152,14 @@ fn image(images: &[Lit], lit: Lit) -> Lit {
 
 /// Sweeps `aig` with the candidates that simulation under `seed` proposes.
 pub fn sweep(aig: &Aig, seed: u64) -> Swept {
+    sweep_within(aig, seed, &Budget::default()).expect("a budget without a limit lasts")
+}
+
+/// [`sweep`] on the conflicts of `budget`. `None` when it ran out: a
+/// comparison left unanswered merges nothing.
+pub fn sweep_within(aig: &Aig, seed: u64, budget: &Budget) -> Option<Swept> {
     let mut classes = Classes::new(aig, seed);
-    let mut prover = Prover::new(aig);
+    let mut prover = Prover::new(aig, budget);
     let mut stats = Stats::default();
     let mut swept = Aig::new();
     let mut images = Vec::with_capacity(aig.nodes().len());
@@ -169,7 +176,7 @@ pub fn sweep(aig: &Aig, seed: u64) -> Swept {
                         let Some((node, leader)) = classes.candidate(id) else {
                             break None;
                         };
-                        let Some(values) = prover.separate(node, leader) else {
+                        let Some(values) = prover.separate(node, leader)? else {
                             break Some(leader);
                         };
                         stats.refuted += 1;
@@ -187,11 +194,11 @@ pub fn sweep(aig: &Aig, seed: u64) -> Swept {
         };
         images.push(lit);
     }
-    Swept {
+    Some(Swept {
         aig: swept,
         stats,
         images,
-    }
+    })
 }
 
 /// The candidates that are still open: classes of nodes that no assignment
@@ -271,12 +278,14 @@ struct Prover<'a> {
     /// How many variables and clauses of `cnf` the solver holds.
     variables: usize,
     clauses: usize,
+    budget: &'a Budget,
 }
 
 impl<'a> Prover<'a> {
-    fn new(aig: &'a Aig) -> Self {
+    fn new(aig: &'a Aig, budget: &'a Budget) -> Self {
         Self {
             aig,
+            budget,
             encoder: Encoder::new(),
             cnf: Cnf::new(),
             solver: Solver::new(),
@@ -308,12 +317,16 @@ impl<'a> Prover<'a> {
 
     /// The value of every node under an assignment that gives `lhs` and
     /// `rhs` different values. `None` when there is none, which proves the
-    /// two equal.
-    fn separate(&mut self, lhs: Lit, rhs: Lit) -> Option<Vec<bool>> {
+    /// two equal. The outer `None` is a budget that ran out, which proves
+    /// nothing.
+    fn separate(&mut self, lhs: Lit, rhs: Lit) -> Option<Option<Vec<bool>>> {
         let (lhs_var, rhs_var) = (self.encode(lhs), self.encode(rhs));
         for (set, clear) in [(lhs_var, rhs_var), (rhs_var, lhs_var)] {
             let assumptions = [set, !clear];
-            if let SolveResult::Sat(model) = self.solver.solve_with_assumptions(&assumptions) {
+            let result = self
+                .solver
+                .solve_limited(&assumptions, self.budget, |_| {})?;
+            if let SolveResult::Sat(model) = result {
                 // An input outside every encoded cone is free: take 0.
                 let values = self.aig.evaluate(|input| {
                     self.encoder
@@ -324,13 +337,13 @@ impl<'a> Prover<'a> {
                     lhs.eval(&values) != rhs.eval(&values),
                     "a model of a difference separates the two nodes"
                 );
-                return Some(values);
+                return Some(Some(values));
             }
             // The formula only defines gates, so it implies the implication
             // that it cannot break.
             self.solver.add_clause(&[!set, clear]);
         }
-        None
+        Some(None)
     }
 }
 
