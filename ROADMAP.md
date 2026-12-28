@@ -389,10 +389,10 @@ below.
   cases with Yosys `sat -tempinduct -seq 1 -maxsteps 40` through
   hand-written observers, an assumption being an observer output that
   turns `fail` off from its first failure on, and skips when Yosys is
-  absent. On Yosys 0.67+post the two tools agree on all eight: four proofs,
+  absent. On Yosys 0.67+post the two tools agree on all eight: five proofs,
   among them the island of states that plain induction cannot rule out and
-  an assertion under a temporal assumption, and four reachable failures
-  with the same first cycle (3, 1, 1 and 16). The two tools prove at
+  assertions under a temporal assumption, and three reachable failures
+  with the same first cycle (3, 1 and 16). The two tools prove at
   lengths that are not comparable.
 
 **Accepted.**

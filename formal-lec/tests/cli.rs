@@ -3390,6 +3390,60 @@ fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_
     assert!(!dir.join("proof.property-0.base").exists());
 }
 
+/// Runs where the directory folds case: the scratch directory on the default
+/// volume of macOS, or one named by `FORMAL_LEC_CASE_INSENSITIVE_DIR`.
+#[test]
+fn certificate_files_that_differ_only_in_case_are_one_file_where_names_fold_case() {
+    let dir = std::env::var_os("FORMAL_LEC_CASE_INSENSITIVE_DIR").map_or_else(
+        || fresh("sva-output-case"),
+        |root| {
+            let dir = PathBuf::from(root).join("sva-output-case");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        },
+    );
+    fs::write(dir.join("probe"), "").unwrap();
+    if !dir.join("PROBE").exists() {
+        eprintln!("skipped: {} does not fold case", dir.display());
+        return;
+    }
+    let drat = dir.join("proof.out");
+    let dimacs = dir.join("PROOF.out");
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-case",
+        "assert property (@(posedge clk) 1'b1);",
+        "1",
+        true,
+        "1",
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let assert_clash = || {
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let run = launch(&args, &[]);
+        assert_eq!(run.code, 3);
+        let json = run.json();
+        for family in ["drat", "dimacs"] {
+            assert_eq!(json["files"][family]["written"], false);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
+    };
+    assert_clash();
+    let existing = dir.join("proof.property-0.base.out");
+    fs::write(&existing, "previous certificate").unwrap();
+    assert_clash();
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        "previous certificate"
+    );
+}
+
 #[test]
 fn property_trace_and_certificate_aliases_are_rejected_before_any_write() {
     let dir = fresh("sva-output-aliases");

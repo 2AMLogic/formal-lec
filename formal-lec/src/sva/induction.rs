@@ -422,6 +422,9 @@ pub struct Summary {
     /// Complete witness of the first violated assertion in item order,
     /// when requested and a violation was found.
     pub first_violation: Option<Assertion>,
+    /// The cycles the base case lowered.
+    #[cfg(test)]
+    base_frames: usize,
 }
 
 /// Proves or refutes, for each `assert` property of `items`, that it holds
@@ -637,6 +640,11 @@ fn run(
     // The base case: the bounded check from reset, without its vacuity.
     let mut contradiction = None;
     for cycle in 0..depth {
+        // Without an assumption there is no later contradiction to find, so
+        // nothing more is learned once every assertion has its result.
+        if assumptions.is_empty() && !run.outcomes.contains(&Outcome::Pending) {
+            break;
+        }
         let failures = base.lower();
         let assumed: Vec<_> = assumptions
             .iter()
@@ -854,6 +862,8 @@ fn run(
         report,
         proofs: run.proofs,
         first_violation: run.first_violation,
+        #[cfg(test)]
+        base_frames: base.len(),
     }
 }
 
@@ -985,6 +995,8 @@ fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
         },
         proofs: Vec::new(),
         first_violation: None,
+        #[cfg(test)]
+        base_frames: 0,
     }
 }
 
@@ -1087,6 +1099,26 @@ mod tests {
                 _ => Ok(proof),
             }
         }
+    }
+
+    #[test]
+    fn the_base_case_stops_at_an_early_violation_unless_assumptions_remain() {
+        let design = Design::parse(HOLD).unwrap();
+        let library = Library::parse(CELLS).unwrap();
+        let netlist = Netlist {
+            design: &design,
+            library: &library,
+            top: None,
+        };
+        let frames = |source: &str| {
+            let items = parse(source).unwrap();
+            run(&netlist, &items, &options(), false, &mut refuter(None)).base_frames
+        };
+        let failing = "assert property (@(posedge clk) 1'b0 ##64 1'b1);";
+        assert_eq!(frames(failing), 1);
+        // An assumption may still contradict in a later cycle of the window.
+        let assumed = format!("{failing}\nassume property (@(posedge clk) 1'b1);");
+        assert!(frames(&assumed) > 64);
     }
 
     #[test]

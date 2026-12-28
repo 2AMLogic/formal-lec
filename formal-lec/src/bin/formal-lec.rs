@@ -1407,8 +1407,31 @@ fn clash(
         .flatten()
         .flat_map(|path| parts.iter().map(move |(part, _)| named(path, part)))
         .chain(trace.map(str::to_owned));
+    let mut created = Vec::new();
+    let repeated = repeated(targets, &mut created);
+    for path in created {
+        if let Err(error) = fs::remove_file(&path) {
+            return Some(format!("cannot remove `{}`: {error}", path.display()));
+        }
+    }
+    repeated
+}
+
+/// Why one of `targets` cannot be written beside those before it.
+///
+/// Only the filesystem knows whether two names are one file: those of a
+/// case-insensitive directory can differ in their spelling. So a file that
+/// does not exist yet is created, empty, and listed in `created` for the
+/// caller to remove. No file that exists is opened or changed.
+fn repeated(targets: impl Iterator<Item = String>, created: &mut Vec<PathBuf>) -> Option<String> {
     let mut seen = HashSet::new();
     for target in targets {
+        let name = resolved_name(Path::new(&target));
+        // A failure leaves nothing to remove: either the file exists, or the
+        // write of it will fail too and say why.
+        if fs::File::create_new(&name).is_ok() {
+            created.push(name);
+        }
         let key = match identity(Path::new(&target)) {
             Ok(key) => key,
             Err(error) => return Some(format!("cannot identify output file `{target}`: {error}")),
