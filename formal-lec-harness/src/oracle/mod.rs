@@ -36,8 +36,9 @@ pub use sat::{
     SatOutcome, SatReport, SatVerdict,
 };
 pub use yosys::{
-    clocked_sequence_script, induction_script, parse_induction_outcome, parse_sequence_outcome,
-    parse_version, sequence_script, Edge, InductionOutcome, SequenceOutcome,
+    clocked_sequence_script, induction_script, parse_induction_outcome, parse_proof_status,
+    parse_sequence_outcome, parse_version, sequence_script, Edge, InductionOutcome, ProofStatus,
+    SequenceOutcome,
 };
 
 use std::collections::BTreeMap;

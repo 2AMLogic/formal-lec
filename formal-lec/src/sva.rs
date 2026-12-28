@@ -15,22 +15,32 @@
 //! item     = [ label ":" ] ("assert" | "assume") "property"
 //!            "(" "@" "(" ("posedge" | "negedge") clock ")"
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
-//! body     = sequence [ ("|->" | "|=>") sequence ]
-//! sequence = [ delay ] boolean { delay boolean }
-//! delay    = "##" N | "##" "[" N ":" N "]"
+//! body       = sequence [ ("|->" | "|=>") sequence ]
+//! sequence   = [ delay ] term { delay term }
+//! term       = boolean [ repetition ]
+//! delay      = "##" N | "##" "[" N ":" N "]"
+//! repetition = "[*" N "]" | "[*" N ":" N "]"
 //! ```
 //!
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
 //! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
-//! parentheses, `$past(e)`, `$past(e, n)`, `$rose(e)` and `$fell(e)`. The
-//! binary operators bind in the order written here, `==` and `!=` tightest
-//! (11.3.2). `N` and `n` are unsigned decimal numbers below 2^32, and `n` is
-//! at least 1 (16.9.3). A range `##[m:n]` has `m <= n`.
+//! parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
+//! `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)` (16.9.3), and the
+//! bit vector functions `$onehot(e)`, `$onehot0(e)` and `$countones(e)`
+//! (20.7). The last five take one argument: a further argument of any of
+//! them, a gate or a clocking event, is not accepted. The binary operators
+//! bind in the order written here, `==` and `!=` tightest (11.3.2). `N` and
+//! `n` are unsigned decimal numbers below 2^32, and `n` is at least 1
+//! (16.9.3). A range `##[m:n]` has `m <= n`, and a repetition
+//! `[*m:n]` has `1 <= m <= n`.
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
-//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`),
-//! repetition, `disable iff` anywhere but right after the clock and
+//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`), a
+//! repetition without constant bounds or with a zero lower bound (`[*]`,
+//! `[+]`, `[*m:$]`, `[*0:n]`, `[->n]`, `[=n]`), a repetition inside an
+//! expression or on a parenthesized sequence, `disable iff` anywhere but
+//! right after the clock and
 //! `default disable iff`, local variables, named sequences and properties,
 //! `cover` and `restrict`, liveness operators, the other sequence and
 //! property operators, parenthesized sequences, action blocks and every
@@ -49,6 +59,10 @@
 //!   standard gives it.
 //! - A constant with an `x` or `z` digit, one without a size and a signed one
 //!   are errors.
+//! - `$rose`, `$fell`, `$stable`, `$changed`, `$onehot` and `$onehot0` give
+//!   one bit, which is never `x`. `$countones` gives the 32 bits of the `int`
+//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and it compares
+//!   with `32'd0`, not with `4'd0`.
 //!
 //! # Time
 //!
@@ -61,6 +75,12 @@
 //!   `$past(e, 1)` (16.9.3).
 //! - `$rose(e)` is true when the least significant bit of `e` is 1 and was not
 //!   1 one tick earlier; `$fell(e)` when it is 0 and was not 0 (16.9.3).
+//! - `$stable(e)` is true when the whole value of `e` is what it was one tick
+//!   earlier, each bit equal to the bit it was, an `x` equal to an `x`; and
+//!   `$changed(e)` when it is not (16.9.3).
+//! - `$countones(e)` is the number of bits of `e` that are 1: a bit that is
+//!   `x` is not counted. `$onehot(e)` is true when exactly one bit is 1, and
+//!   `$onehot0(e)` when at most one is (20.7).
 //!
 //! # Before the first tick
 //!
@@ -76,7 +96,15 @@
 //!   `a & 1'b0`, has that value at tick 0;
 //! - at tick 0, `$rose(a)` is true exactly when `a` is 1 (`x` to 1 is a rise),
 //!   and `$fell(a)` exactly when `a` is 0 (`x` to 0 is a fall);
-//! - a `$rose` or `$fell` before tick 0 is false: nothing changes there.
+//! - at tick 0, `$stable(a)` is false and `$changed(a)` true, since `a` is
+//!   known where `$past(a)` is `x`; `$stable(1'b1)` is true there, and so is
+//!   `$stable($past(a))`, whose two sides are both `x`;
+//! - at tick 0, `$countones($past(a))` is 0, so `$onehot($past(a))` is false
+//!   and `$onehot0($past(a))` true;
+//! - before tick 0 nothing has a value but its default, so nothing changes
+//!   there: a `$rose`, `$fell` or `$changed` before tick 0 is false and a
+//!   `$stable` is true. So `$past($rose(a))` is false at tick 0 and
+//!   `$past($stable(a))` is true.
 //!
 //! An `x` can arise in no other way. `4'b0` compared with a value holding an
 //! `x` is false as soon as one known bit differs (11.4.5).
@@ -89,11 +117,19 @@
 //! - `##[m:n]` is the same with every delay from `m` to `n` (16.9.2): the
 //!   attempt has one alternative per choice of a delay for each range of
 //!   the sequence, and `##[m:m]` is `##m`.
+//! - `b[*n]` reads `b` at `n` ticks in a row, and is `b ##1 b ##1 ... b`
+//!   with `n` terms (16.9.2). `b[*m:n]` is the same with every count from
+//!   `m` to `n`: one more alternative per count, as a range has one per
+//!   delay, and `[*n:n]` is `[*n]`. The repetition follows the whole
+//!   Boolean term before it: `a && b[*2]` reads `a && b` twice, and `!a[*2]`
+//!   reads `!a` twice.
 //! - An attempt of a sequence holds as soon as one alternative has matched
 //!   every term, and fails only when no alternative can match any more: at
 //!   the tick at which its last alternative reads a false term (16.12.2). So
 //!   `a ##[1:3] b`, with `b` false at the first two ticks and true at the
 //!   third, holds, and fails at the third tick when `b` is false there too.
+//!   So `b[*2:3]` holds where `b` is true at two ticks in a row, however
+//!   `b` reads at the third, and fails at the first false tick of `b`.
 //!   An alternative that would read past the end of the trace keeps the
 //!   attempt pending, unless another has matched.
 //! - `r |-> s` starts `s` at the tick at which the match of `r` ends;
@@ -104,7 +140,9 @@
 //!   which one of them fails, is pending while one of them is, and holds
 //!   when all of them do. So an antecedent with a range is vacuous only
 //!   when none of its alternatives can match; one whose last alternative
-//!   lies past the end of the trace keeps the attempt pending.
+//!   lies past the end of the trace keeps the attempt pending. A range
+//!   repetition `b[*2:3]` matches at the second and again at the third of
+//!   three ticks of `b`, and each match is an obligation of its own.
 //!
 //! # Disable condition
 //!
@@ -161,8 +199,10 @@
 //! Source of more than [`MAX_TOKENS`] tokens, constants of more than
 //! [`MAX_CONSTANT_BITS`] bits together, parentheses, unary operators, calls
 //! or an expression tree nested more than [`MAX_DEPTH`] deep, and delay
-//! ranges with more than [`MAX_EXPANSION`] alternatives in one property are
-//! errors of the kind [`ErrorKind::Limit`].
+//! ranges and repetitions with more than [`MAX_EXPANSION`] alternatives in
+//! one property (the product of the widths of every `##[m:n]` and `[*m:n]`
+//! over its antecedent and consequent) are errors of the kind
+//! [`ErrorKind::Limit`].
 //!
 //! ```
 //! use formal_lec::sva::{parse, Trace, Verdict};
@@ -192,6 +232,24 @@
 //! assert_eq!(
 //!     items[0].property.evaluate(&trace).unwrap(),
 //!     [Verdict::Holds, Verdict::Vacuous, Verdict::Vacuous, Verdict::Vacuous],
+//! );
+//! ```
+//!
+//! A repetition:
+//!
+//! ```
+//! use formal_lec::sva::{parse, Trace, Verdict};
+//!
+//! // `ack` at the third tick in a row of `req`.
+//! let items = parse("assert property (@(posedge clk) req[*3] |-> ack);").unwrap();
+//! let mut trace = Trace::new(4);
+//! trace.add_bit("req", &[true, true, true, false]).unwrap();
+//! trace.add_bit("ack", &[false, false, false, true]).unwrap();
+//! // The request is held from tick 0, and no acknowledgement comes at tick 2.
+//! // Every later attempt reads `req` false, and is vacuous.
+//! assert_eq!(
+//!     items[0].property.evaluate(&trace).unwrap(),
+//!     [Verdict::Fails { tick: 2 }, Verdict::Vacuous, Verdict::Vacuous, Verdict::Vacuous],
 //! );
 //! ```
 
@@ -276,11 +334,15 @@ impl Body {
         antecedent.into_iter().chain(std::iter::once(consequent))
     }
 
-    fn validate_delays(&self) -> Result<(), SvaError> {
+    /// Checks the delay ranges and repetitions against the limit shared by
+    /// both sequences, with the line of each term's expression.
+    fn validate_terms(&self) -> Result<(), SvaError> {
         let mut expansion = 1;
         for sequence in self.sequences() {
             for term in &sequence.terms {
-                term.delay.include_in(&mut expansion, term.expr.line())?;
+                let line = term.expr.line();
+                term.delay.include_in(&mut expansion, line)?;
+                term.repetition.include_in(&mut expansion, line)?;
             }
         }
         Ok(())
@@ -303,6 +365,8 @@ pub struct Term {
     /// the start of the sequence for the first term, where it is 0 when
     /// nothing is written.
     pub delay: Delay,
+    /// How many ticks in a row the expression is read: one without `[*n]`.
+    pub repetition: Repetition,
     pub expr: Expr,
 }
 
@@ -311,6 +375,18 @@ pub struct Term {
 /// is `##N`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delay {
+    /// The fewest ticks.
+    pub min: u32,
+    /// The most ticks.
+    pub max: u32,
+}
+
+/// How many ticks in a row a term is read (IEEE Std 1800-2017, 16.9.2):
+/// `[*N]`, or every count from `min` to `max` for `[*min:max]`, where the
+/// attempt has one alternative per count. A parsed repetition has
+/// `1 <= min <= max`, and `[*N:N]` is `[*N]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repetition {
     /// The fewest ticks.
     pub min: u32,
     /// The most ticks.
@@ -329,15 +405,12 @@ impl Delay {
     /// How many delays the range counts from `min` to `max`, or zero for
     /// an empty range.
     pub fn width(self) -> u64 {
-        self.max
-            .checked_sub(self.min)
-            .map_or(0, |span| u64::from(span) + 1)
+        width(self.min, self.max)
     }
 
     /// Count this range against the limit shared by both sequences.
     fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
-        let width = self.width();
-        if width == 0 {
+        if self.width() == 0 {
             return Err(error(
                 line,
                 ErrorKind::Syntax,
@@ -347,18 +420,69 @@ impl Delay {
                 ),
             ));
         }
-        *expansion = expansion.saturating_mul(width);
-        if *expansion > MAX_EXPANSION as u64 {
+        count_alternatives(self.width(), expansion, line)
+    }
+}
+
+impl Repetition {
+    /// One read: the term of a sequence written without a repetition.
+    pub const ONCE: Self = Self { min: 1, max: 1 };
+
+    /// How many counts the range takes from `min` to `max`, or zero for an
+    /// empty range.
+    pub fn width(self) -> u64 {
+        width(self.min, self.max)
+    }
+
+    /// Count this range against the limit shared by both sequences.
+    fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
+        // 16.9.2.1: a repetition with a zero lower bound can match no tick
+        // at all, which the subset does not read.
+        if self.min == 0 {
             return Err(error(
                 line,
-                ErrorKind::Limit,
+                ErrorKind::Unsupported(Construct::Repetition),
                 format!(
-                    "the delay ranges of the property have more than {MAX_EXPANSION} alternatives"
+                    "a repetition with a zero lower bound, which matches no tick, is not supported: found {}",
+                    self
                 ),
             ));
         }
-        Ok(())
+        if self.width() == 0 {
+            return Err(error(
+                line,
+                ErrorKind::Syntax,
+                format!(
+                    "the repetition [*{}:{}] is empty: the first bound exceeds the second",
+                    self.min, self.max
+                ),
+            ));
+        }
+        count_alternatives(self.width(), expansion, line)
     }
+}
+
+/// How many numbers a range counts from `min` to `max`, or zero for an
+/// empty range.
+fn width(min: u32, max: u32) -> u64 {
+    max.checked_sub(min).map_or(0, |span| u64::from(span) + 1)
+}
+
+/// Multiply the `width` ways of a delay range or a repetition into the
+/// alternatives of the property so far, and refuse more than
+/// [`MAX_EXPANSION`].
+fn count_alternatives(width: u64, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
+    *expansion = expansion.saturating_mul(width);
+    if *expansion > MAX_EXPANSION as u64 {
+        return Err(error(
+            line,
+            ErrorKind::Limit,
+            format!(
+                "the delay ranges and repetitions of the property have more than {MAX_EXPANSION} alternatives"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A Boolean expression. Lines are not compared.
@@ -462,7 +586,22 @@ pub enum ExprKind {
     Past(Box<Expr>, Option<u32>),
     Rose(Box<Expr>),
     Fell(Box<Expr>),
+    /// `$stable`: the value is what it was one tick earlier.
+    Stable(Box<Expr>),
+    /// `$changed`: the value is not what it was one tick earlier.
+    Changed(Box<Expr>),
+    /// `$onehot`: exactly one bit is 1.
+    OneHot(Box<Expr>),
+    /// `$onehot0`: at most one bit is 1.
+    OneHot0(Box<Expr>),
+    /// `$countones`: the number of bits that are 1, in the 32 bits of an
+    /// `int`.
+    CountOnes(Box<Expr>),
 }
+
+/// The width of the `int` that `$countones` returns (IEEE Std 1800-2017,
+/// 20.7).
+const INT_BITS: usize = 32;
 
 /// What is wrong with a property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +628,9 @@ pub enum ErrorKind {
 pub enum Construct {
     /// A delay range without an upper bound: `##[*]`, `##[+]` or `##[m:$]`.
     DelayRange,
+    /// A repetition without constant bounds or with a zero lower bound
+    /// (`[*]`, `[+]`, `[*m:$]`, `[*0:n]`), one that is not consecutive
+    /// (`[->n]`, `[=n]`), or one inside an expression.
     Repetition,
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
@@ -572,6 +714,9 @@ impl fmt::Display for Sequence {
                 write!(f, "{} ", term.delay)?;
             }
             write!(f, "{}", term.expr)?;
+            if term.repetition != Repetition::ONCE {
+                write!(f, "{}", term.repetition)?;
+            }
         }
         Ok(())
     }
@@ -583,6 +728,16 @@ impl fmt::Display for Delay {
             write!(f, "##{}", self.min)
         } else {
             write!(f, "##[{}:{}]", self.min, self.max)
+        }
+    }
+}
+
+impl fmt::Display for Repetition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.min == self.max {
+            write!(f, "[*{}]", self.min)
+        } else {
+            write!(f, "[*{}:{}]", self.min, self.max)
         }
     }
 }
@@ -644,18 +799,22 @@ impl Expr {
                 }
                 write!(f, ")")
             }
-            ExprKind::Rose(operand) => {
-                write!(f, "$rose(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
-            ExprKind::Fell(operand) => {
-                write!(f, "$fell(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
+            ExprKind::Rose(operand) => call(f, "$rose", operand),
+            ExprKind::Fell(operand) => call(f, "$fell", operand),
+            ExprKind::Stable(operand) => call(f, "$stable", operand),
+            ExprKind::Changed(operand) => call(f, "$changed", operand),
+            ExprKind::OneHot(operand) => call(f, "$onehot", operand),
+            ExprKind::OneHot0(operand) => call(f, "$onehot0", operand),
+            ExprKind::CountOnes(operand) => call(f, "$countones", operand),
         }
     }
+}
+
+/// A system function with one argument, without a second one.
+fn call(f: &mut fmt::Formatter<'_>, name: &str, operand: &Expr) -> fmt::Result {
+    write!(f, "{name}(")?;
+    operand.write(f, 0)?;
+    write!(f, ")")
 }
 
 impl fmt::Display for Expr {

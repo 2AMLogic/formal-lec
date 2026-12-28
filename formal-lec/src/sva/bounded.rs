@@ -19,25 +19,31 @@
 //! counted from `s`: the `i`th term of a sequence, counted from 0, is read
 //! the sum of the delays before it later, which for a range `##[m:n]` is
 //! every number of cycles from the sum of the lower bounds to the sum of the
-//! upper bounds. `$past`, `$rose` and `$fell` read cycles before that one.
+//! upper bounds. A repetition `b[*m:n]` reads its term at each of `m` to
+//! `n` cycles in a row from there, and ends at the last of them.
+//! `$past`, `$rose`, `$fell`, `$stable` and `$changed` read cycles before
+//! that one.
 //!
 //! - A path through a sequence is one choice of a delay for each of its
-//!   ranges. A prefix of a path holds when each of its terms is true where
-//!   it is read. The compiler fills prefixes in term order at each tick,
-//!   visiting only the starts for which that term is due. It schedules no
-//!   consequent before the earliest possible end of the antecedent, plus
-//!   one cycle for `|=>`.
+//!   ranges and of a count for each of its repetitions. A prefix of a path
+//!   holds when each of its terms is true where it is read, a repeated
+//!   term at each of its cycles in a row. The compiler fills prefixes in
+//!   term order at each tick, visiting only the starts for which that term
+//!   can be read. It schedules no consequent before the earliest possible
+//!   end of the antecedent, plus one cycle for `|=>`.
 //! - An attempt of a sequence fails at cycle `n` when some path reads a term
 //!   false at `n` after a holding prefix, and no path can still match: none
-//!   has completed, and none has a holding prefix whose next term can lie
-//!   past `n`. That is the cycle at which its last alternative dies, as the
+//!   has completed, none has a holding prefix whose next term can lie
+//!   past `n`, and no repeated term is in progress with every read so far
+//!   true. That is the cycle at which its last alternative dies, as the
 //!   trace evaluator judges it. The attempt holds once a path is complete.
 //!   An attempt that the bound cuts short, because a term it needs lies
 //!   past the depth, is pending: it is no violation.
 //! - An attempt of `r |-> c` or `r |=> c` fails at `n` when a path through
 //!   `r` completes at cycle `e`, and the attempt of `c` that starts at `e`,
 //!   one cycle later for `|=>`, fails at `n`. Every match of `r` is an
-//!   obligation of its own.
+//!   obligation of its own, and a range repetition matches at each cycle
+//!   its count can end at.
 //! - A `disable iff (d)` condition adds to every failure that `d` is not
 //!   true in any cycle from the start of the attempt through `n`: a disabled
 //!   attempt fails nowhere, so a disabled assumption removes no trace, and
@@ -53,6 +59,11 @@
 //! combined by the four-state tables (11.4.5, 11.4.7, 11.4.8). For a one-bit
 //! net `a`, at cycle 0 `$past(a)` is unknown, `$rose(a)` is `a` and `$fell(a)`
 //! is `!a`. Both `$past(1'b1)` and `!($past(a) && 1'b0)` are true there.
+//! `$stable(a)` is false there and `$changed(a)` true, while
+//! `$stable($past(a))` is true: two unknown bits are equal, as two `x` are.
+//! The bits that are 1 are counted with the unknown ones left out (20.7), so
+//! `$countones($past(a))` is 0, `$onehot0($past(a))` is true and
+//! `$onehot($past(a))` false.
 //!
 //! # Verdicts
 //!
@@ -166,7 +177,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Select, Sequence,
+    BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Repetition, Select,
+    Sequence, INT_BITS,
 };
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
@@ -767,9 +779,9 @@ struct Seq<'p> {
 impl<'p> Seq<'p> {
     fn new(sequence: &'p Sequence, first_start: i64) -> Self {
         let (mut first, mut last) = (0i64, 0i64);
-        let mut column = |delay: Delay, expr| {
-            first = first.saturating_add(i64::from(delay.min));
-            last = last.saturating_add(i64::from(delay.max));
+        let mut column = |delay: Delay, repetition: Repetition, expr| {
+            first = first.saturating_add(i64::from(delay.min) + i64::from(repetition.min) - 1);
+            last = last.saturating_add(i64::from(delay.max) + i64::from(repetition.max) - 1);
             let prefixes = if first == last {
                 Prefixes::Fixed(Vec::new())
             } else {
@@ -777,19 +789,23 @@ impl<'p> Seq<'p> {
             };
             TermColumn {
                 delay,
+                repetition,
                 expr,
                 first_start,
                 first,
                 last,
                 prefixes,
+                streaks: Vec::new(),
+                runs: Vec::new(),
+                runs_filled: -1,
             }
         };
         let terms = match sequence.terms.as_slice() {
             // The empty prefix is already a complete match at the start tick.
-            [] => vec![column(Delay::fixed(0), None)],
+            [] => vec![column(Delay::fixed(0), Repetition::ONCE, None)],
             terms => terms
                 .iter()
-                .map(|term| column(term.delay, Some(&term.expr)))
+                .map(|term| column(term.delay, term.repetition, Some(&term.expr)))
                 .collect(),
         };
         Self { terms }
@@ -800,18 +816,34 @@ impl<'p> Seq<'p> {
             .last()
             .expect("every compiled sequence has a column")
     }
+
+    /// Whether a term of the sequence reads more than one cycle in a row.
+    fn repeats(&self) -> bool {
+        self.terms.iter().any(TermColumn::repeated)
+    }
 }
 
 struct TermColumn<'p> {
     delay: Delay,
+    repetition: Repetition,
     /// An empty sequence has a single unconditional column.
     expr: Option<&'p Expr>,
     /// Earliest possible sequence start, also the origin of the prefix rows.
     first_start: i64,
-    /// Inclusive offsets from the start at which this term can be read.
+    /// Inclusive offsets from the start at which this term can end: the
+    /// delays and counts before it, each with its own.
     first: i64,
     last: i64,
     prefixes: Prefixes,
+    /// For a repeated term, per start: a path that read the term at the last
+    /// tick it was due and held, after a holding prefix.
+    streaks: Vec<Lit>,
+    /// For a repeated term, per count `k` and indexed by the first tick `t`
+    /// of its `k` ticks: the term held at each tick from `t` through
+    /// `t + k - 1`. One table for every start.
+    runs: Vec<Vec<Lit>>,
+    /// The last tick whose runs are filled, or one before the first.
+    runs_filled: i64,
 }
 
 /// Indexed by attempt start. A fixed offset has just one possible prefix
@@ -822,9 +854,74 @@ enum Prefixes {
 }
 
 impl TermColumn<'_> {
-    /// Attempt starts whose term span includes this tick.
+    /// The most ticks from the end of the term before, or from the start,
+    /// to the end of this term: its longest delay, then one a read.
+    fn span(&self) -> i64 {
+        i64::from(self.delay.max) + i64::from(self.repetition.max) - 1
+    }
+
+    fn repeated(&self) -> bool {
+        self.repetition.max > 1
+    }
+
+    /// Attempt starts whose term can end at this tick.
     fn due_starts(&self, tick: i64) -> std::ops::RangeInclusive<i64> {
         (tick - self.last).max(self.first_start)..=tick - self.first
+    }
+
+    /// Attempt starts whose term can be read at this tick: a first read
+    /// `delay.min` to `delay.max` after the end of the term before, then
+    /// one a tick for `repetition.max` reads.
+    fn read_starts(&self, tick: i64) -> std::ops::RangeInclusive<i64> {
+        (tick - self.last).max(self.first_start)..=tick - i64::from(self.delay.min)
+    }
+
+    /// The term held at each of the `count` ticks ending at `tick`. The
+    /// runs of the ticks not filled yet are filled, each from those of the
+    /// tick before it. The runs of `count` ticks are indexed by the first
+    /// of them.
+    fn run(&mut self, compiler: &mut Compiler<'_>, count: i64, tick: i64) -> Lit {
+        let expr = self.expr.expect("a repeated term reads an expression");
+        while self.runs_filled < tick {
+            self.runs_filled += 1;
+            let t = self.runs_filled;
+            let holds = compiler.holds_at(expr, t);
+            // No count is longer than the ticks read so far.
+            for count in 1..=i64::from(self.repetition.max).min(t + 1) {
+                let first = (t - count + 1) as usize;
+                if self.runs.len() < count as usize {
+                    self.runs.push(Vec::new());
+                }
+                let before = if count == 1 {
+                    Lit::ONE
+                } else {
+                    self.runs[count as usize - 2][first]
+                };
+                let run = compiler.aig.and(before, holds);
+                self.runs[count as usize - 1].push(run);
+            }
+        }
+        self.runs[count as usize - 1][(tick - count + 1) as usize]
+    }
+
+    /// For a repeated term, whether a path of this start read the term at
+    /// the tick before the one being compiled and held, after a holding
+    /// prefix.
+    fn streak(&self, start: i64) -> Lit {
+        self.streaks
+            .get((start - self.first_start) as usize)
+            .copied()
+            .unwrap_or(Lit::ZERO)
+    }
+
+    fn set_streak(&mut self, start: i64, lit: Lit) {
+        let row = (start - self.first_start) as usize;
+        if row == self.streaks.len() {
+            self.streaks.push(lit);
+        } else {
+            debug_assert!(row < self.streaks.len());
+            self.streaks[row] = lit;
+        }
     }
 
     fn push(&mut self, aig: &mut Aig, start: i64, lit: Lit) {
@@ -841,6 +938,37 @@ impl TermColumn<'_> {
                 rows[start].push(aig, lit);
             }
         }
+    }
+
+    /// Whether a path of the attempt from `start` can read this term for
+    /// the first time at `first_read`: the term before ended `delay.min`
+    /// to `delay.max` ticks earlier, or, for a first term, the attempt
+    /// started then.
+    fn due(
+        &self,
+        aig: &mut Aig,
+        previous: Option<&TermColumn<'_>>,
+        start: i64,
+        first_read: i64,
+    ) -> Lit {
+        previous.map_or(
+            if (start.saturating_add(i64::from(self.delay.min))
+                ..=start.saturating_add(i64::from(self.delay.max)))
+                .contains(&first_read)
+            {
+                Lit::ONE
+            } else {
+                Lit::ZERO
+            },
+            |prev| {
+                prev.any_prefix(
+                    aig,
+                    start,
+                    first_read - i64::from(self.delay.max),
+                    first_read - i64::from(self.delay.min),
+                )
+            },
+        )
     }
 
     /// Whether any prefix of this attempt ends at this term within the window.
@@ -895,7 +1023,7 @@ fn bind(
             detail,
         ))
     };
-    if let Err(error) = item.property.body.validate_delays() {
+    if let Err(error) = item.property.body.validate_terms() {
         report(error.to_string());
         return Err(diagnostics);
     }
@@ -950,7 +1078,12 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         | ExprKind::BitNot(a)
         | ExprKind::Past(a, _)
         | ExprKind::Rose(a)
-        | ExprKind::Fell(a) => visit(a, f),
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a)
+        | ExprKind::CountOnes(a) => visit(a, f),
         ExprKind::Binary(_, a, b) => {
             visit(a, f);
             visit(b, f);
@@ -1033,11 +1166,21 @@ fn width(module: &Module, expr: &Expr) -> Result<usize, String> {
     Ok(match expr.kind() {
         ExprKind::Net { name, select } => select_bits(module, name, *select)?.len(),
         ExprKind::Const(bits) => bits.len(),
-        ExprKind::LogicalNot(a) | ExprKind::Rose(a) | ExprKind::Fell(a) => {
+        ExprKind::LogicalNot(a)
+        | ExprKind::Rose(a)
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a) => {
             width(module, a)?;
             1
         }
         ExprKind::BitNot(a) | ExprKind::Past(a, _) => width(module, a)?,
+        ExprKind::CountOnes(a) => {
+            width(module, a)?;
+            INT_BITS
+        }
         ExprKind::Binary(op, a, b) => {
             let (a, b) = (width(module, a)?, width(module, b)?);
             match op {
@@ -1123,9 +1266,9 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
-    /// Fill only the prefixes whose terms are due at this tick. Previous
-    /// terms, including those at zero delay, are ready when read. For a
-    /// consequent, also collect the starts whose alternatives can die here.
+    /// Fill only the prefixes whose terms can be read at this tick.
+    /// Previous terms, including those at zero delay, are ready when read.
+    /// For a consequent, also collect the starts whose paths can die here.
     fn advance(
         &mut self,
         seq: &mut Seq<'_>,
@@ -1135,36 +1278,77 @@ impl Compiler<'_> {
         let mut deaths = BTreeMap::new();
         let mut previous: Option<&TermColumn<'_>> = None;
         for column in &mut seq.terms {
-            let starts = column.due_starts(tick);
+            let starts = column.read_starts(tick);
             if starts.is_empty() {
                 break; // later terms have at least this lower bound
             }
             let holds = column
                 .expr
                 .map_or(Lit::ONE, |expr| self.holds_at(expr, tick));
-            let delay = column.delay;
+            let repeated = column.repeated();
             for start in starts {
-                let due = previous.map_or(Lit::ONE, |prev| {
-                    prev.any_prefix(
-                        self.aig,
-                        start,
-                        tick - i64::from(delay.max),
-                        tick - i64::from(delay.min),
-                    )
-                });
-                let prefix = self.aig.and(due, holds);
-                column.push(self.aig, start, prefix);
+                let due = column.due(self.aig, previous, start, tick);
+                // A path waiting to read at this tick: one whose first read
+                // is due, or, for a repeated term, one that read at the tick
+                // before and held. The latter includes a path that has since
+                // completed, which `alive` recognises.
+                let waiting = if repeated && collect_deaths {
+                    let waiting = self.aig.or(due, column.streak(start));
+                    let held = self.aig.and(waiting, holds);
+                    column.set_streak(start, held);
+                    waiting
+                } else {
+                    due
+                };
                 if collect_deaths {
-                    let died = self.aig.and(due, !holds);
+                    let died = self.aig.and(waiting, !holds);
                     if died != Lit::ZERO {
                         let entry = deaths.entry(start).or_insert(Lit::ZERO);
                         *entry = self.aig.or(*entry, died);
                     }
                 }
+                // The term can end at this tick for this start.
+                if start + column.first <= tick {
+                    let prefix = if repeated {
+                        self.matched(column, previous, start, tick)
+                    } else {
+                        self.aig.and(due, holds)
+                    };
+                    column.push(self.aig, start, prefix);
+                }
             }
             previous = Some(column);
         }
         deaths
+    }
+
+    /// A path through a repeated term that ends at `tick`: the term before
+    /// ended in time for a first read, and the term held at each tick from
+    /// there to `tick`, for a count in range.
+    fn matched(
+        &mut self,
+        column: &mut TermColumn<'_>,
+        previous: Option<&TermColumn<'_>>,
+        start: i64,
+        tick: i64,
+    ) -> Lit {
+        let least = i64::from(column.repetition.min);
+        // The first read of the `count`th alternative lies `count - 1`
+        // ticks before `tick`, and not before the earliest a delay can
+        // put it.
+        let most = i64::from(column.repetition.max).min(tick - start - column.first + least);
+        let mut any = Lit::ZERO;
+        for count in least..=most {
+            let first_read = tick - count + 1;
+            let due = column.due(self.aig, previous, start, first_read);
+            if due == Lit::ZERO {
+                continue;
+            }
+            let run = column.run(self, count, tick);
+            let path = self.aig.and(due, run);
+            any = self.aig.or(any, path);
+        }
+        any
     }
 
     /// The failing attempts due at this tick, in start order.
@@ -1174,12 +1358,16 @@ impl Compiler<'_> {
         }
         let deaths = self.advance(&mut plan.consequent, tick, true);
         let mut failures = BTreeMap::new();
-        let last = plan.consequent.last_term();
+        // A sequence whose every path reads each term at one tick has only
+        // one path, and its death decides the failure immediately. With a
+        // range or a repetition, every path must be dead.
+        let at_once = {
+            let last = plan.consequent.last_term();
+            last.first == last.last && !plan.consequent.repeats()
+        };
         for (from, mut fails) in deaths {
-            // A fixed-delay sequence has only one path. Its death decides
-            // the failure immediately. With ranges, every path must be dead.
-            if last.first != last.last {
-                let alive = self.alive(&plan.consequent, from, tick);
+            if !at_once {
+                let alive = self.alive(&mut plan.consequent, from, tick);
                 fails = self.aig.and(fails, !alive);
                 if fails == Lit::ZERO {
                     continue;
@@ -1215,10 +1403,11 @@ impl Compiler<'_> {
             .collect()
     }
 
-    /// A completed path, or one that can still wait for its next term.
-    fn alive(&mut self, seq: &Seq<'_>, start: i64, tick: i64) -> Lit {
-        if tick - start < seq.terms[0].last {
-            return Lit::ONE; // the first term itself can still wait
+    /// A completed path, or one that can still match: a term that has not
+    /// been read yet and can be, or a repeated one in progress.
+    fn alive(&mut self, seq: &mut Seq<'_>, start: i64, tick: i64) -> Lit {
+        if tick - start < i64::from(seq.terms[0].delay.max) {
+            return Lit::ONE; // the first term can still wait for a longer delay
         }
         let mut alive = seq.last_term().any_prefix(self.aig, start, start, tick);
         for pair in seq.terms.windows(2) {
@@ -1226,7 +1415,87 @@ impl Compiler<'_> {
             let waiting = pair[0].any_prefix(self.aig, start, from, tick);
             alive = self.aig.or(alive, waiting);
         }
+        for index in 0..seq.terms.len() {
+            let progress = self.in_progress(seq, index, start, tick);
+            alive = self.aig.or(alive, progress);
+        }
         alive
+    }
+
+    /// A path of the repeated term `index` in progress: it read at `tick`
+    /// and held, for `count` ticks in a row with `count` below
+    /// `repetition.max`, after the term before ended in time for the first
+    /// of them.
+    fn in_progress(&mut self, seq: &mut Seq<'_>, index: usize, start: i64, tick: i64) -> Lit {
+        if !seq.terms[index].repeated() {
+            return Lit::ZERO;
+        }
+        let (before, at) = seq.terms.split_at_mut(index);
+        let column = &mut at[0];
+        let previous = before.last();
+        let least = i64::from(column.repetition.min);
+        let most = (i64::from(column.repetition.max) - 1).min(tick - start - column.first + least);
+        let mut progress = Lit::ZERO;
+        for count in 1..=most {
+            let first_read = tick - count + 1;
+            let due = column.due(self.aig, previous, start, first_read);
+            if due == Lit::ZERO {
+                continue;
+            }
+            let run = column.run(self, count, tick);
+            let path = self.aig.and(due, run);
+            progress = self.aig.or(progress, path);
+        }
+        progress
+    }
+
+    /// Whether every alternative of the term `index` that continues from a
+    /// match of the term before at `end` is decided by `tick`, matched or
+    /// dead: none waits for a longer delay, and no repeated one is in
+    /// progress.
+    fn settled_from(&mut self, column: &mut TermColumn<'_>, end: i64, tick: i64) -> Lit {
+        if tick - end < i64::from(column.delay.max) {
+            return Lit::ZERO;
+        }
+        // A path in progress at `tick` made its first read `count - 1`
+        // ticks before it, `delay.min` to `delay.max` after `end`, and has
+        // fewer than `repetition.max` reads so far.
+        let least = (tick - end - i64::from(column.delay.max) + 1).max(1);
+        let most = (i64::from(column.repetition.max) - 1)
+            .min(tick - end - i64::from(column.delay.min) + 1);
+        let mut progress = Lit::ZERO;
+        for count in least..=most {
+            let run = column.run(self, count, tick);
+            progress = self.aig.or(progress, run);
+        }
+        !progress
+    }
+
+    /// Every alternative of the term `index` that continues from `end` is
+    /// decided at some tick up to its latest end, which lies in the trace,
+    /// and the attempt stays enabled from `end` through that tick. For a
+    /// first term, `end` is the start of the attempt.
+    fn settled_while_enabled(
+        &mut self,
+        seq: &mut Seq<'_>,
+        index: usize,
+        end: i64,
+        disable: &Expr,
+        depth: i64,
+    ) -> Lit {
+        let first_tick = end.saturating_add(i64::from(seq.terms[index].delay.max));
+        let last_tick = end.saturating_add(seq.terms[index].span()).min(depth);
+        let mut any = Lit::ZERO;
+        for tick in first_tick..=last_tick {
+            let settled = self.settled_from(&mut seq.terms[index], end, tick);
+            if settled == Lit::ZERO {
+                continue;
+            }
+            let free = self.not_disabled(disable, end, tick);
+            let settled = self.aig.and(settled, free);
+            any = self.aig.or(any, settled);
+        }
+        any
     }
 
     /// One literal per start: some final prefix matched before disable.
@@ -1260,60 +1529,52 @@ impl Compiler<'_> {
     /// enabled, or is still enabled at the bound. In the latter case the
     /// attempt starting at the bound is itself enabled. Keep this evidence
     /// symbolic until the assumptions for the whole trace have been applied.
-    fn some_enabled(&mut self, plan: &Plan<'_>, disable: &Expr, depth: i64) -> Lit {
+    fn some_enabled(&mut self, plan: &mut Plan<'_>, disable: &Expr, depth: i64) -> Lit {
         let at_bound = !self.holds_at(disable, depth);
         if at_bound == Lit::ONE {
             return at_bound;
         }
         // A sequence completes on its first enabled match.
-        let mut finished = self.matches_by_start(&plan.consequent, Some(disable), depth);
-        if let Some((antecedent, overlapping)) = &plan.antecedent {
-            let consequents = finished;
-            // The empty prefix always reaches the first delay. Every later
-            // holding prefix must also get through its longest possible wait
-            // before disable or the bound. A complete prefix must instead
-            // reach a successful consequent.
-            let first_wait = antecedent.terms[0].delay.max;
-            finished = (0..=depth)
-                .map(|start| self.enabled_through_delay(disable, start, first_wait, depth))
-                .collect();
-            for (j, column) in antecedent.terms.iter().enumerate() {
-                for end in column.first..=depth {
-                    let required = match antecedent.terms.get(j + 1) {
-                        Some(next) => {
-                            self.enabled_through_delay(disable, end, next.delay.max, depth)
+        let consequents = self.matches_by_start(&plan.consequent, Some(disable), depth);
+        let finished = match &mut plan.antecedent {
+            None => consequents,
+            Some((antecedent, overlapping)) => {
+                // The empty prefix always reaches the first term. Every term
+                // must get settled, with each of its alternatives matched or
+                // dead, at some tick up to its latest end, before disable or
+                // the bound. A complete prefix must instead reach a
+                // successful consequent.
+                let mut finished: Vec<Lit> = (0..=depth)
+                    .map(|start| self.settled_while_enabled(antecedent, 0, start, disable, depth))
+                    .collect();
+                for j in 0..antecedent.terms.len() {
+                    for end in antecedent.terms[j].first..=depth {
+                        let required = if j + 1 < antecedent.terms.len() {
+                            self.settled_while_enabled(antecedent, j + 1, end, disable, depth)
+                        } else {
+                            consequents
+                                .get(end as usize + usize::from(!*overlapping))
+                                .copied()
+                                .unwrap_or(Lit::ZERO)
+                        };
+                        if required == Lit::ONE {
+                            continue;
                         }
-                        None => consequents
-                            .get(end as usize + usize::from(!overlapping))
-                            .copied()
-                            .unwrap_or(Lit::ZERO),
-                    };
-                    if required == Lit::ONE {
-                        continue;
-                    }
-                    for start in column.due_starts(end) {
-                        let prefix = column.any_prefix(self.aig, start, end, end);
-                        let satisfied = self.aig.or(!prefix, required);
-                        let entry = &mut finished[start as usize];
-                        *entry = self.aig.and(*entry, satisfied);
+                        let column = &antecedent.terms[j];
+                        for start in column.due_starts(end) {
+                            let prefix = column.any_prefix(self.aig, start, end, end);
+                            let satisfied = self.aig.or(!prefix, required);
+                            let entry = &mut finished[start as usize];
+                            *entry = self.aig.and(*entry, satisfied);
+                        }
                     }
                 }
+                finished
             }
-        }
+        };
         finished
             .into_iter()
             .fold(at_bound, |any, lit| self.aig.or(any, lit))
-    }
-
-    /// The endpoint of an antecedent delay is in the trace and the wait
-    /// through that endpoint stays enabled.
-    fn enabled_through_delay(&mut self, expr: &Expr, start: i64, delay: u32, depth: i64) -> Lit {
-        let delay = i64::from(delay);
-        if delay > depth - start {
-            Lit::ZERO
-        } else {
-            self.not_disabled(expr, start, start + delay)
-        }
     }
 
     /// A literal that is 1 when the disable condition is never true from
@@ -1416,6 +1677,11 @@ impl Compiler<'_> {
             ExprKind::Past(a, back) => self.value(a, tick - i64::from(back.unwrap_or(1))).to_vec(),
             ExprKind::Rose(a) => self.changed(a, tick, true),
             ExprKind::Fell(a) => self.changed(a, tick, false),
+            ExprKind::Stable(a) => vec![self.stable(a, tick)],
+            ExprKind::Changed(a) => vec![self.stable(a, tick).flips()],
+            ExprKind::OneHot(a) => vec![self.one_hot(a, tick, true)],
+            ExprKind::OneHot0(a) => vec![self.one_hot(a, tick, false)],
+            ExprKind::CountOnes(a) => self.count_ones(a, tick),
         }
     }
 
@@ -1433,6 +1699,82 @@ impl Compiler<'_> {
             known: Lit::ONE,
             value: self.aig.and(now, !was),
         }]
+    }
+
+    /// Whether the whole value of `a` at `tick` is what it was the cycle
+    /// before, bit for bit (16.9.3). Two unknown bits are equal, as an `x`
+    /// equals an `x`. The result is a bit, never unknown.
+    fn stable(&mut self, a: &Expr, tick: i64) -> Sample {
+        let (now, was) = (self.value(a, tick), self.value(a, tick - 1));
+        let mut same = Lit::ONE;
+        for (&now, &was) in now.iter().zip(was.iter()) {
+            // Both unknown, or both known with one value. The value of an
+            // unknown bit is read under its `known` only.
+            let unknown = self.aig.and(!now.known, !was.known);
+            let known = self.aig.and(now.known, was.known);
+            let differs = self.aig.xor(now.value, was.value);
+            let equal = self.aig.and(known, !differs);
+            let either = self.aig.or(unknown, equal);
+            same = self.aig.and(same, either);
+        }
+        Sample {
+            known: Lit::ONE,
+            value: same,
+        }
+    }
+
+    /// The bits of `a` at `tick` that are 1: a literal for each, which is 1
+    /// when the bit is known to be 1. An unknown bit is not 1 (20.7).
+    fn ones(&mut self, a: &Expr, tick: i64) -> Vec<Lit> {
+        self.value(a, tick)
+            .iter()
+            .map(|bit| self.aig.and(bit.known, bit.value))
+            .collect()
+    }
+
+    /// `$onehot` of `a` at `tick` when `exactly`, and `$onehot0` otherwise:
+    /// whether exactly one bit is 1, or at most one is (20.7). The result is
+    /// a bit, never unknown.
+    fn one_hot(&mut self, a: &Expr, tick: i64, exactly: bool) -> Sample {
+        let (mut seen, mut pair) = (Lit::ZERO, Lit::ZERO);
+        for one in self.ones(a, tick) {
+            let both = self.aig.and(seen, one);
+            pair = self.aig.or(pair, both);
+            seen = self.aig.or(seen, one);
+        }
+        let value = if exactly {
+            self.aig.and(seen, !pair)
+        } else {
+            !pair
+        };
+        Sample {
+            known: Lit::ONE,
+            value,
+        }
+    }
+
+    /// `$countones` of `a` at `tick`: its bits that are 1 (20.7), counted
+    /// into the bits of an `int`, most significant first.
+    fn count_ones(&mut self, a: &Expr, tick: i64) -> Vec<Sample> {
+        let mut count = vec![Lit::ZERO; INT_BITS];
+        for one in self.ones(a, tick) {
+            // Add one from the least significant end. A carry that is a
+            // constant adds no node beyond it.
+            let mut carry = one;
+            for bit in &mut count {
+                let next = self.aig.and(*bit, carry);
+                *bit = self.aig.xor(*bit, carry);
+                carry = next;
+            }
+        }
+        count.reverse();
+        count
+            .into_iter()
+            .map(|value| Sample {
+                known: Lit::ONE,
+                value,
+            })
+            .collect()
     }
 
     fn net(&mut self, name: &str, select: Option<Select>, tick: i64) -> Vec<Sample> {
@@ -1572,5 +1914,40 @@ mod tests {
         assert_eq!(antecedent.last_term().due_starts(4099), 1..=3);
         assert!(plan.consequent.last_term().due_starts(4099).is_empty());
         assert_eq!(plan.consequent.last_term().due_starts(8192), 4096..=4096);
+    }
+
+    #[test]
+    fn a_repeated_term_is_read_from_its_delay_and_ends_at_its_count() {
+        // `##[1:2] a[*2:3] ##1 b`: the first term ends 2 to 4 ticks after
+        // the start, and is read from 1 tick after it on, for 3 ticks.
+        let items =
+            crate::sva::parse("assert property (@(posedge clk) ##[1:2] a[*2:3] ##1 b);").unwrap();
+        let plan = Plan::new(&items[0].property);
+        let (first, second) = (&plan.consequent.terms[0], &plan.consequent.terms[1]);
+        assert_eq!((first.first, first.last), (2, 4));
+        assert_eq!((second.first, second.last), (3, 5));
+        assert!(first.read_starts(0).is_empty());
+        assert_eq!(first.read_starts(1), 0..=0);
+        assert_eq!(first.read_starts(2), 0..=1);
+        assert_eq!(first.read_starts(5), 1..=4);
+        assert_eq!(first.due_starts(3), 0..=1);
+        assert_eq!(first.span(), 4);
+        // Only a first read one or two ticks after the start is due.
+        let mut aig = Aig::new();
+        assert_eq!(first.due(&mut aig, None, 0, 1), Lit::ONE);
+        assert_eq!(first.due(&mut aig, None, 0, 2), Lit::ONE);
+        assert_eq!(first.due(&mut aig, None, 0, 0), Lit::ZERO);
+        assert_eq!(first.due(&mut aig, None, 0, 3), Lit::ZERO);
+        // A consequent starts at the earliest end of the antecedent, counts
+        // included, one tick later for `|=>`.
+        for (arrow, start) in [("|->", 3), ("|=>", 4)] {
+            let items = crate::sva::parse(&format!(
+                "assert property (@(posedge clk) a[*4] {arrow} b);"
+            ))
+            .unwrap();
+            let plan = Plan::new(&items[0].property);
+            assert_eq!(plan.consequent.terms[0].first_start, start, "{arrow}");
+            assert_eq!(plan.antecedent.as_ref().unwrap().0.last_term().last, 3);
+        }
     }
 }

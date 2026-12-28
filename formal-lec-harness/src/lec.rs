@@ -606,7 +606,7 @@ fn classify(report: &Report, verdict: &OracleVerdict, replay: &Option<WitnessRep
 
 fn reason(report: &Report, verdict: &OracleVerdict, replay: &Option<WitnessReplay>) -> String {
     let checker = match report {
-        Report::Equivalent { endpoints } => {
+        Report::Equivalent { endpoints, .. } => {
             format!("the checker proves {endpoints} endpoints equal")
         }
         Report::NonEquivalent { differing, .. } => {
@@ -781,7 +781,7 @@ fn endpoint_from_eval(
 mod tests {
     use super::*;
     use crate::mutant::MutationKind;
-    use formal_lec::lec::{Diagnostic, DiagnosticKind};
+    use formal_lec::lec::{Constraints, Diagnostic, DiagnosticKind};
 
     fn entry(class: Class) -> LecEntry {
         LecEntry {
@@ -804,12 +804,16 @@ mod tests {
 
     #[test]
     fn a_scope_difference_needs_a_confirmed_witness() {
-        let equivalent = Report::Equivalent { endpoints: 3 };
+        let equivalent = Report::Equivalent {
+            endpoints: 3,
+            constraints: Constraints::default(),
+        };
         let different = Report::NonEquivalent {
             endpoints: 3,
             differing: 1,
             truncated: false,
             witnesses: Vec::new(),
+            constraints: Constraints::default(),
         };
         let proven = OracleVerdict::Equivalent {
             method: ProofMethod::Equiv,
@@ -897,7 +901,10 @@ mod tests {
         );
         assert_eq!(
             abc_class(
-                &Report::Equivalent { endpoints: 1 },
+                &Report::Equivalent {
+                    endpoints: 1,
+                    constraints: Constraints::default()
+                },
                 &AbcOutcome::Equivalent {
                     diagnostics: vec![]
                 }
@@ -912,7 +919,10 @@ mod tests {
         )
         .is_some());
         assert!(abc_class(
-            &Report::Equivalent { endpoints: 1 },
+            &Report::Equivalent {
+                endpoints: 1,
+                constraints: Constraints::default()
+            },
             &AbcOutcome::Skipped {
                 reason: String::new()
             }
@@ -925,7 +935,10 @@ mod tests {
     fn counts_and_identities_name_the_class_of_every_mutant() {
         let mut counts = MutantCounts::default();
         let mut agreed = entry(Class::Agree);
-        agreed.checker = Some(Report::Equivalent { endpoints: 1 });
+        agreed.checker = Some(Report::Equivalent {
+            endpoints: 1,
+            constraints: Constraints::default(),
+        });
         agreed.oracle_verdict = Some(OracleVerdict::Equivalent {
             method: ProofMethod::Sat,
             basis: String::new(),

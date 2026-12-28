@@ -47,6 +47,22 @@
 //! witness shows the two initial values. Without a reset, and with a reset
 //! held for no cycle, every register starts free.
 //!
+//! # Held inputs and ignored ports
+//!
+//! A netlist after scan insertion equals the one it came from only while
+//! the scan enable is low, and it has ports the other lacks. As for
+//! [`crate::lec`], [`Options::held`] holds input bits, or whole inputs, at
+//! a constant, and [`Options::ignored`] leaves ports out: a held input is
+//! held in every cycle of every trace, a held input may exist on one side
+//! alone, an ignored output is not compared, and an ignored input is a free
+//! input of each side that has it. A verdict made under a hold or an ignore
+//! is a statement about the netlists with it, and every report that gives
+//! one states them in its [`Constraints`]; the witness of a difference
+//! shows a held input at its constant in every cycle, and a port one netlist
+//! has alone as `gold.x` or `gate.x`. The clock port can be neither held
+//! nor ignored, and the reset is held by [`Options::reset`] alone: a hold
+//! that names either is a [`DiagnosticKind::HeldInput`] diagnostic.
+//!
 //! # Flip-flops
 //!
 //! The `clear` and `preset` of a cell are asynchronous, and they act within
@@ -101,7 +117,7 @@
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
-//! use formal_lec::lec::Netlist;
+//! use formal_lec::lec::{Constraints, Netlist};
 //! use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 //!
 //! let library = Library::parse(
@@ -158,7 +174,10 @@
 //!     reset: Some(Reset { input: "rst_n", polarity: Polarity::ActiveLow, cycles: 1 }),
 //!     ..Options::default()
 //! };
-//! assert_eq!(check(&side(&gold), &side(&gate), &options), Report::BoundedEquivalent { depth: 8 });
+//! assert_eq!(
+//!     check(&side(&gold), &side(&gate), &options),
+//!     Report::BoundedEquivalent { depth: 8, constraints: Constraints::default() }
+//! );
 //! ```
 //!
 //! # Supported designs
@@ -254,7 +273,8 @@ use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Net, Signal};
 use crate::lec::{
-    self, Diagnostic, DiagnosticKind, EndpointKind, Lowering, Netlist, Side, StateElement,
+    self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
+    Side, Solo, StateElement,
 };
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
@@ -304,16 +324,24 @@ pub struct Options<'a> {
     pub limits: Limits,
     /// The reset. `None` asserts none, so every register starts free.
     pub reset: Option<Reset<'a>>,
+    /// The inputs held at a constant in every cycle of every trace, as
+    /// [`Held`] gives them, for the whole comparison.
+    pub held: &'a [Held<&'a str>],
+    /// The ports left out of the comparison, by name: an output that is not
+    /// compared, and an input that each side reads as its own.
+    pub ignored: &'a [&'a str],
 }
 
 impl Default for Options<'_> {
-    /// The options of [`check`]: depth 0, the default [`Limits`], and no
-    /// reset.
+    /// The options of [`check`]: depth 0, the default [`Limits`], no
+    /// reset, nothing held and nothing ignored.
     fn default() -> Self {
         Self {
             depth: 0,
             limits: Limits::default(),
             reset: None,
+            held: &[],
+            ignored: &[],
         }
     }
 }
@@ -331,6 +359,10 @@ pub enum Report {
     BoundedEquivalent {
         /// The last cycle whose outputs were compared.
         depth: usize,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// An output differs, first at `cycle`.
     NonEquivalent {
@@ -351,10 +383,16 @@ pub enum Report {
         initial_gate: InitialState,
         /// The inputs of every cycle from the first to the one that differs,
         /// each a value for every input port but the clock, most significant
-        /// bit first. The list is cut at [`Limits::cycles`].
+        /// bit first: the matched ports by name, with a held input at its
+        /// constant, then a port one netlist has alone as `gold.x` or
+        /// `gate.x`. The list is cut at [`Limits::cycles`].
         cycles: Vec<BTreeMap<String, String>>,
         /// Whether `cycles` leaves out some cycles.
         truncated: bool,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// The netlists could not be compared.
     Unknown {
@@ -489,6 +527,9 @@ struct Cycle {
 struct Frame {
     /// The input ports, in port order, and their bits.
     inputs: Vec<Vec<Lit>>,
+    /// Per side: the ports that side has alone, in the order of
+    /// [`Product::solo`] for that side, and their bits.
+    solo: [Vec<Vec<Lit>>; 2],
     /// Per side: the outputs in the order of the matched pairs, so that one
     /// index names the same port on both sides, and the next value of each
     /// register.
@@ -516,6 +557,9 @@ enum Start {
 struct Product<'a> {
     aig: Aig,
     inputs: Vec<Port<'a>>,
+    /// The input ports that are matched by nothing: held by one side
+    /// alone, or ignored and read by each side that has it.
+    solo: Vec<Solo<'a>>,
     outputs: Vec<Port<'a>>,
     reset: Option<(usize, Polarity, usize)>,
     clock: Option<Clock<'a>>,
@@ -523,6 +567,9 @@ struct Product<'a> {
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
     start: Start,
+    /// The inputs held and the ports ignored, as resolved against the
+    /// modules.
+    constraints: Resolved<'a>,
     frames: Vec<Frame>,
 }
 
@@ -591,17 +638,33 @@ impl<'a> Product<'a> {
         let gold = Lowering::new(gold, Side::Gold, diagnostics);
         let gate = Lowering::new(gate, Side::Gate, diagnostics);
         let (gold, gate) = (gold?, gate?);
+        // A hold or an ignore that cannot be applied is the whole report:
+        // the ports it names are then not matched, and to report them
+        // would hide the reason.
+        let constraints = lec::resolve(
+            options.held,
+            options.ignored,
+            gold.module,
+            gate.module,
+            options.reset.map(|reset| reset.input),
+            diagnostics,
+        )?;
+        let mut solo = Vec::new();
         let mut inputs = lec::match_ports(
             DiagnosticKind::UnmatchedInput,
             gold.module.inputs(),
             gate.module.inputs(),
+            &constraints,
             diagnostics,
+            &mut solo,
         );
         let outputs = lec::match_ports(
             DiagnosticKind::UnmatchedOutput,
             gold.module.outputs(),
             gate.module.outputs(),
+            &constraints,
             diagnostics,
+            &mut Vec::new(),
         );
         if !diagnostics.is_empty() {
             return None;
@@ -662,6 +725,33 @@ impl<'a> Product<'a> {
         // The clock port is omitted from the witness, so compared functions
         // cannot depend on any bit of that port.
         let clock = systems.iter().find_map(|system| system.clock);
+        if let Some(clock) = clock {
+            let before = diagnostics.len();
+            let port = clock.port.name();
+            if constraints.is_ignored(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::IgnoredPort,
+                    None,
+                    port,
+                    "the port is the clock port, the time reference of every trace, and cannot be \
+                     ignored",
+                ));
+            }
+            if constraints.holds(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::HeldInput,
+                    None,
+                    port,
+                    "the port is the clock port, which toggles once in each cycle by definition, \
+                     and cannot be held",
+                ));
+            }
+            // The clock port must stay a matched input, which the step
+            // below takes for granted: stop before it is looked up.
+            if diagnostics.len() > before {
+                return None;
+            }
+        }
         let clock_port = clock.map(|clock| {
             let index = inputs
                 .iter()
@@ -718,12 +808,14 @@ impl<'a> Product<'a> {
         Some(Self {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
             clock,
             systems,
             initial,
             start,
+            constraints,
             frames: Vec::new(),
         })
     }
@@ -733,15 +825,18 @@ impl<'a> Product<'a> {
         let Product {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
             systems,
             initial,
             start,
+            constraints,
             frames,
             ..
         } = self;
-        // From any state the reset port is no special input.
+        // From any state the reset port is no special input; a held input
+        // is held in every cycle of either unrolling.
         let reset = match start {
             Start::FromReset => *reset,
             Start::AnyState => None,
@@ -750,18 +845,44 @@ impl<'a> Product<'a> {
             aig,
             inputs.iter().map(|(gold, _)| *gold),
             reset,
+            constraints,
             frames.len(),
         );
+        // A held input one side has alone is its constant in the cycle, and
+        // an ignored input a variable of that side's own.
+        let mut frame_solo = |side: usize| {
+            solos(solo, side)
+                .map(|solo| {
+                    solo.net
+                        .bits()
+                        .enumerate()
+                        .map(|(position, _)| {
+                            if constraints.is_ignored(solo.net.name()) {
+                                aig.new_input()
+                            } else {
+                                lec::literal(constraints.constant(solo.net.name(), position).expect(
+                                    "an input one side has alone is held at every bit, or ignored",
+                                ))
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         let mut frame = Frame {
             inputs: frame_inputs,
+            solo: [frame_solo(0), frame_solo(1)],
             outputs: vec![Vec::new(); 2],
             state: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
             latches: vec![Vec::new(); 2],
         };
         for (side, system) in systems.iter_mut().enumerate() {
+            let alone = solos(solo, side).map(|solo| solo.net);
             system.begin_cycle(
-                nets(inputs, side).zip(&frame.inputs),
+                nets(inputs, side)
+                    .zip(&frame.inputs)
+                    .chain(alone.zip(&frame.solo[side])),
                 frames.last().map(|last| last.next[side].as_slice()),
                 &initial[side],
                 *start,
@@ -807,6 +928,7 @@ impl<'a> Product<'a> {
         }
         Report::BoundedEquivalent {
             depth: options.depth,
+            constraints: self.constraints.given.clone(),
         }
     }
 
@@ -898,6 +1020,13 @@ impl<'a> Product<'a> {
                     .iter()
                     .zip(&self.inputs)
                     .map(|(lits, (gold, _))| (gold.name().to_owned(), word(lits)))
+                    .chain((0..2).flat_map(|side| {
+                        solos(&self.solo, side)
+                            .zip(&frame.solo[side])
+                            .map(|(solo, lits)| {
+                                (lec::solo_name(solo.side, solo.net.name()), word(lits))
+                            })
+                    }))
                     .collect()
             })
             .collect();
@@ -910,6 +1039,7 @@ impl<'a> Product<'a> {
             initial_gate: initial(1),
             cycles,
             truncated: span > limits.cycles,
+            constraints: self.constraints.given.clone(),
         }
     }
 }
@@ -974,13 +1104,15 @@ impl<'a> Clock<'a> {
 }
 
 /// The literals of the input ports in cycle `cycle`: a new variable for
-/// every bit, but the asserting level for the reset port while it is held.
-/// `reset` is the reset port as an index into `ports`, its polarity and the
-/// number of cycles it is held.
+/// every bit, but the asserting level for the reset port while it is held,
+/// and the constant of every bit that `constraints` holds. `reset` is the
+/// reset port as an index into `ports`, its polarity and the number of
+/// cycles it is held.
 fn cycle_inputs<'a>(
     aig: &mut Aig,
     ports: impl Iterator<Item = &'a Net>,
     reset: Option<(usize, Polarity, usize)>,
+    constraints: &Resolved<'a>,
     cycle: usize,
 ) -> Vec<Vec<Lit>> {
     ports
@@ -990,7 +1122,11 @@ fn cycle_inputs<'a>(
                 .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
                 .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh));
             net.bits()
-                .map(|_| held.unwrap_or_else(|| aig.new_input()))
+                .enumerate()
+                .map(|(position, _)| {
+                    held.or_else(|| constraints.constant(net.name(), position).map(lec::literal))
+                        .unwrap_or_else(|| aig.new_input())
+                })
                 .collect()
         })
         .collect()
@@ -2133,6 +2269,12 @@ fn nets<'a>(ports: &'a [Port<'a>], side: usize) -> impl Iterator<Item = &'a Net>
     ports
         .iter()
         .map(move |&port| if side == 0 { port.0 } else { port.1 })
+}
+
+/// The input ports that are matched by nothing and that the side `side`
+/// has, in the order the product lists them.
+fn solos<'a>(solo: &'a [Solo<'a>], side: usize) -> impl Iterator<Item = &'a Solo<'a>> + 'a {
+    solo.iter().filter(move |solo| solo.side.index() == side)
 }
 
 /// The value a register takes at the edge when it is clocked through a gate

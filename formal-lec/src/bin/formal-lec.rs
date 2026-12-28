@@ -48,7 +48,7 @@ use std::process::ExitCode;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{self, Basis, Netlist};
+use formal_lec::lec::{self, Basis, Held, Netlist};
 use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
 use formal_lec::sva::{
@@ -197,15 +197,26 @@ fn eprint(text: &str) {
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
-/// The options of one command, each with its value.
-struct Options<'a>(BTreeMap<&'a str, &'a str>);
+/// The options of one command, each with its value: the flags that may be
+/// given once, and those that may be repeated, in the order given.
+struct Options<'a> {
+    flags: BTreeMap<&'a str, &'a str>,
+    repeated: Vec<(&'a str, &'a str)>,
+}
 
 impl<'a> Options<'a> {
     /// Reads `--flag value` pairs. An argument that is not a flag of
     /// `command`, a flag without a value and a flag given twice are usage
-    /// errors.
-    fn parse(arguments: &'a [String], command: &str, taken: &[&str]) -> Result<Self, Error> {
-        let mut map = BTreeMap::new();
+    /// errors, unless the flag is one of `repeated`, which may be given
+    /// again.
+    fn parse(
+        arguments: &'a [String],
+        command: &str,
+        taken: &[&str],
+        repeated: &[&str],
+    ) -> Result<Self, Error> {
+        let mut flags = BTreeMap::new();
+        let mut again = Vec::new();
         let mut rest = arguments;
         while let Some((flag, tail)) = rest.split_first() {
             rest = tail;
@@ -228,22 +239,75 @@ impl<'a> Options<'a> {
                     "`{flag}` needs a value, and `{value}` looks like a flag"
                 )));
             }
-            if map.insert(flag.as_str(), value.as_str()).is_some() {
+            if repeated.contains(&flag.as_str()) {
+                again.push((flag.as_str(), value.as_str()));
+            } else if flags.insert(flag.as_str(), value.as_str()).is_some() {
                 return Err(Error::usage(format!("`{flag}` is given twice")));
             }
         }
-        Ok(Self(map))
+        Ok(Self {
+            flags,
+            repeated: again,
+        })
     }
 
     /// The value of `flag`.
     fn get(&self, flag: &str) -> Option<&'a str> {
-        self.0.get(flag).copied()
+        self.flags.get(flag).copied()
+    }
+
+    /// The values of `flag`, a repeated one, in the order given.
+    fn all(&self, flag: &str) -> Vec<&'a str> {
+        self.repeated
+            .iter()
+            .filter(|(given, _)| *given == flag)
+            .map(|(_, value)| *value)
+            .collect()
     }
 
     /// The value of `flag`, a `<what>` that `command` needs.
     fn required(&self, flag: &str, what: &str, command: &str) -> Result<&'a str, Error> {
         self.get(flag)
             .ok_or_else(|| Error::usage(format!("`{command}` needs `{flag} <{what}>`")))
+    }
+
+    /// The ports to leave out of the comparison, each a `--ignore`.
+    fn ignored(&self) -> Vec<&'a str> {
+        self.all("--ignore")
+    }
+
+    /// The inputs to hold, each a `--hold <input>=<value>` or a
+    /// `--hold <input>[<bit>]=<value>`.
+    fn held(&self) -> Result<Vec<Held<&'a str>>, Error> {
+        self.all("--hold")
+            .into_iter()
+            .map(|hold| {
+                let needs = "`--hold` needs `<input>=<value>` or `<input>[<bit>]=<value>`";
+                let (input, value) = hold
+                    .split_once('=')
+                    .ok_or_else(|| Error::usage(format!("{needs}, not `{hold}`")))?;
+                let Some(open) = input.rfind('[') else {
+                    return Ok(Held {
+                        input,
+                        bit: None,
+                        value,
+                    });
+                };
+                let bit = input[open + 1..].strip_suffix(']').ok_or_else(|| {
+                    Error::usage(format!("{needs}, not `{hold}`: `[` has no `]`"))
+                })?;
+                let bit = bit.parse::<i32>().map_err(|_| {
+                    Error::usage(format!(
+                        "{needs}, not `{hold}`: a bit is named by its index, an integer"
+                    ))
+                })?;
+                Ok(Held {
+                    input: &input[..open],
+                    bit: Some(bit),
+                    value,
+                })
+            })
+            .collect()
     }
 
     /// The value of `flag` as a whole number, which `command` needs.
@@ -277,17 +341,24 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         "--top",
         "--max-witnesses",
         "--max-diagnostics",
+        "--hold",
+        "--ignore",
         "--drat",
         "--dimacs",
     ];
-    let options = Options::parse(arguments, "comb", TAKEN)?;
+    // The options settle the check before any file is read.
+    let options = Options::parse(arguments, "comb", TAKEN, REPEATED)?;
     let compared = Compared::read(&options, "comb")?;
     let defaults = lec::Limits::default();
+    let held = options.held()?;
+    let ignored = options.ignored();
     let settings = lec::Options {
         limits: lec::Limits {
             witnesses: options.count("--max-witnesses", defaults.witnesses)?,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
+        held: &held,
+        ignored: &ignored,
         ..lec::Options::default()
     };
     let sides = Sides::read(&compared)?;
@@ -296,6 +367,7 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
+                constraints: proof.constraints().clone(),
             },
             Some(proof),
         ),
@@ -360,18 +432,35 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         "--reset-cycles",
         "--max-cycles",
         "--max-diagnostics",
+        "--hold",
+        "--ignore",
         "--vcd",
         "--drat",
         "--dimacs",
     ];
-    let options = Options::parse(arguments, "seq", TAKEN)?;
     // The options settle the check before any file is read.
+    let options = Options::parse(arguments, "seq", TAKEN, REPEATED)?;
     let mode = mode(&options)?;
+    let held = options.held()?;
     let compared = Compared::read(&options, "seq")?;
+    let constraints = Constraints {
+        held,
+        ignored: options.ignored(),
+    };
     match mode {
-        None => bounded(&options, compared),
-        Some(max_k) => induction(&options, compared, max_k),
+        None => bounded(&options, compared, &constraints),
+        Some(max_k) => induction(&options, compared, &constraints, max_k),
     }
+}
+
+/// The options of `comb` and `seq` that may be given more than once.
+const REPEATED: &[&str] = &["--hold", "--ignore"];
+
+/// The holds and ignores of a `seq` run, read once for its check and for
+/// the trace of its witness.
+struct Constraints<'a> {
+    held: Vec<Held<&'a str>>,
+    ignored: Vec<&'a str>,
 }
 
 /// Which sequential check the options of `seq` ask for: `None` for the
@@ -397,7 +486,11 @@ fn mode(options: &Options<'_>) -> Result<Option<usize>, Error> {
 }
 
 /// The bounded sequential comparison, `formal_lec::seq::check`.
-fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Error> {
+fn bounded<'a>(
+    options: &Options<'a>,
+    compared: Compared<'a>,
+    constraints: &Constraints<'a>,
+) -> Result<Run, Error> {
     let defaults = Limits::default();
     let settings = seq::Options {
         depth: options.number("--depth", "n", "seq")?,
@@ -406,6 +499,8 @@ fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Err
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
         reset: reset(options)?,
+        held: &constraints.held,
+        ignored: &constraints.ignored,
     };
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
@@ -469,6 +564,7 @@ fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Err
 fn induction<'a>(
     options: &Options<'a>,
     compared: Compared<'a>,
+    constraints: &Constraints<'a>,
     max_k: usize,
 ) -> Result<Run, Error> {
     let defaults = induction::Limits::default();
@@ -482,6 +578,8 @@ fn induction<'a>(
             candidates: defaults.candidates,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
+        held: &constraints.held,
+        ignored: &constraints.ignored,
         ..induction::Options::default()
     };
     let sides = Sides::read(&compared)?;
@@ -587,6 +685,8 @@ fn witness_trace(
             diagnostics: settings.limits.diagnostics,
         },
         reset: settings.reset,
+        held: settings.held,
+        ignored: settings.ignored,
     };
     trace::vcd(gold, gate, &bounded, &report)
 }
@@ -607,7 +707,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         "--max-diagnostics",
         "--vcd",
     ];
-    let options = Options::parse(arguments, "sva", TAKEN)?;
+    let options = Options::parse(arguments, "sva", TAKEN, &[])?;
     let checked = Checked::read(&options)?;
     let depth = options.number("--depth", "n", "sva")?;
     let defaults = PropertyLimits::default();
@@ -1257,11 +1357,13 @@ assertions on one, and prints one JSON object.
 
 Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
+                  [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
                   [--drat <file>] [--dimacs <file>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   (--depth <n> | --induction <k>)
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
+                  [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
   formal-lec sva --netlist <file> --lib <file> --properties <file> --depth <n>
@@ -1305,6 +1407,17 @@ Options:
                             active-high, the default, or active-low.
   --reset-cycles <n>        (seq, sva) The cycles from the first in which the
                             reset is held. The default is 1.
+  --hold <input>=<value>    (comb, seq) Hold an input at a constant for the whole
+                            comparison: `scan_en=1'b0` the port, `d[2]=1'b1` one
+                            bit by its declared index. The value is a sized binary
+                            constant as wide as the port or the bit. Repeatable. A
+                            netlist after scan insertion equals the one it came from
+                            only while the scan enable is off. The report's
+                            `constraints` say what was held.
+  --ignore <port>           (comb, seq) Leave a port out of the comparison: an
+                            output is not compared, and an input is read by each
+                            netlist that has it as a free input of its own. For a
+                            port one netlist has alone, as `scan_out`. Repeatable.
   --max-witnesses <n>       (comb) The most witnesses printed. The default is {}.
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
