@@ -533,11 +533,15 @@ pub fn vcd(
     // The nets of each cycle at the active clock level, as the properties
     // read them.
     let mut sampled = Vec::with_capacity(needed);
+    // The latches of the clock gates at the edge that starts the cycle:
+    // those of the cycle before, whose value no witness gives before the
+    // first cycle.
+    let mut before: Vec<Value> = Vec::new();
     for (at, inputs) in witness.inputs.iter().enumerate() {
         let (aig, frame) = lower(&mut unrolling, at, &free, &witness, &mut assignment);
         let values = aig.evaluate(|lit| assignment[lit.node_id()]);
         let states = frame.state.iter().map(|lit| lit.eval(&values));
-        sampled.push(nets.evaluate(inputs, clock, states));
+        sampled.push(nets.evaluate(inputs, clock, states, &before));
         let begin = CYCLE * at as u64;
         dump.time(begin)?;
         if at == 0 {
@@ -555,9 +559,21 @@ pub fn vcd(
             // from it change; the register values are those of the cycle.
             dump.time(begin + CYCLE / 2)?;
             let states = frame.state.iter().map(|lit| lit.eval(&values));
-            let idle = nets.evaluate(inputs, Some(!active), states);
+            // While the clock is idle a latch is transparent, and shows the
+            // enable it holds at the next edge.
+            let held: Vec<Value> = frame
+                .latches
+                .iter()
+                .map(|lit| Value::from(lit.eval(&values)))
+                .collect();
+            let idle = nets.evaluate(inputs, Some(!active), states, &held);
             write(&mut dump, &net_variables, &nets, &register_variables, &idle)?;
         }
+        before = frame
+            .latches
+            .iter()
+            .map(|lit| Value::from(lit.eval(&values)))
+            .collect();
     }
 
     let mut trace = Trace::new(needed);
@@ -647,7 +663,7 @@ fn write(
         let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
         dump.change(*variable, &bits)?;
     }
-    for (variable, lit) in register_variables.iter().zip(&nets.states) {
+    for (variable, lit) in register_variables.iter().zip(&nets.registers) {
         dump.change(*variable, &[sample[lit.node_id()]])?;
     }
     Ok(())

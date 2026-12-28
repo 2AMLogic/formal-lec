@@ -106,8 +106,17 @@ Plan step 4, sequential LEC: landed (#61, #62).
   no equality at `k` was proved for. `formal-lec seq --induction <k>` runs it
   from the command line, and writes its certificate with `--drat` and
   `--dimacs`, one file per refutation.
-- The scope of the slice is the section below. Latches, clock gating,
-  retiming and more than one clock are outside it.
+- Flip-flops clocked through a clock gate are lowered as registers with a
+  load enable, the gate recognised by its cells' functions (#121): one
+  latch transparent while the clock is idle before the edge, and the clock
+  ANDed with the latch output, as one cell or as separate cells, and the
+  mirror for the other edge. Every other gate or latch is a diagnostic that
+  names the failed condition. The fixtures `enable_gold.v`,
+  `enable_gate.v`, `enable_icg.v`, `enable_bug.v` and `enable_fall_*.v` of
+  `formal-lec/fixtures/lec/` hold the pairs, with the cells of
+  `clock_gate_cells.lib`.
+- The scope of the slice is the section below. Latches other than the
+  latch of a clock gate, retiming and more than one clock are outside it.
 
 Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
 the requested depth. The writer of the VCD counterexample traces has landed,
@@ -202,8 +211,43 @@ halves.
   reads it, as `async2sync` models it in Yosys. A register whose `clear` and
   `preset` can be active together is a diagnostic, since its value is then
   undefined.
-- **Supported designs.** One clock port, one active edge, no latches, and a
-  clock port that nothing reads as data. A latch, a gated clock, two clocks
+- **Clock gates** (#121). One pattern, recognised by the functions of its
+  cells and never by their names, as one library cell or as separate cells:
+  a latch with neither a `clear` nor a `preset` whose enable is the clock
+  bit or its complement, and the flip-flop's clock the AND of the clock bit
+  and the latch output. With the latch transparent while the clock is low
+  the gate is for the rising edge; with the AND on the inverted clock bit
+  and the latch transparent while the clock is high, it is the mirror for
+  the falling edge. The structure is the one low-power synthesis inserts,
+  after Benini, Siegel and De Micheli, *Automatic Synthesis of Gated Clocks
+  for Power Reduction in Sequential Circuits* (IEEE Design & Test of
+  Computers, 1994). In the cycle model the latch is no register: it holds
+  the enable at the edge, so the flip-flop is a register with a load enable,
+  `next = E ? D : Q`, and its controls act as on any other. Every other
+  gate is a diagnostic that names the failed condition, distinct from the
+  others: an enable that no latch holds or a gate of another function is
+  `GatedClock` on the flip-flop; a latch with a `clear` or a `preset`, one
+  transparent on the other phase for the gate it feeds, one whose value is
+  read as data or one through which no flip-flop is clocked is `ClockGate`
+  on the latch; a gated clock read as data is `ClockAsData` on its reader;
+  and a latch enabled by an input no flip-flop is clocked by is `Latch`.
+  The fixtures are `enable_gold.v` against `enable_gate.v` and
+  `enable_icg.v`, and `enable_fall_gold.v` against `enable_fall_gate.v` and
+  `enable_fall_icg.v`, each proved `Equivalent` by induction at `k = 1` with
+  the certificate checked, and `enable_bug.v`, whose wrong enable term
+  parts from the reference in the second cycle after the reset with a
+  witness that replays on a simulator that models the latch and the gated
+  clock. The VCD trace of such a witness shows the latch output and the
+  gated clock. The Yosys oracle suites do not cover these pairs: `sat -seq`
+  gives every flip-flop an edge at each step, whatever its clock, so a
+  gated clock has no effect there. Observed on Yosys 0.67+post (git
+  b8e7da6f): the miter of `enable_gold.v` and `enable_gate.v`, read with
+  their libraries and passed through `async2sync` as in
+  `sequence_oracle.rs`, gives `sat -seq 5 -set-at 1 in_rst_n 0 -prove-asserts
+  m` a model.
+- **Supported designs.** One clock port, one active edge, no latches but
+  those of clock gates, and a clock port that nothing reads as data. A
+  clock gate of any other form, a latch that is no clock gate's, two clocks
   or edges, a clock read as data, and a reset port that is missing or wider
   than one bit are each a diagnostic; none is guessed at.
 - **Verdicts.** `BoundedEquivalent { depth }` is not `Equivalent`, and its
@@ -254,8 +298,9 @@ halves.
   lengths for a pair the checker proves at `k = 1`, since `async2sync`
   registers the controlled outputs; the two lengths are not comparable.
 - **Not there.** The distinctness constraints of the step grow with the
-  square of `k`, so a limit much above 16 is slow. Retimed and clock-gated
-  pipelines have no fixture yet.
+  square of `k`, so a limit much above 16 is slow. Retimed pipelines have
+  no fixture yet, and the clock-gated pairs have no Yosys oracle (see
+  Clock gates above).
 
 ## SVA checker scope
 
@@ -387,8 +432,9 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
 - **Sequential LEC (step 4), after #62.** "Latch/flip-flop state-correspondence
   unrolling, reset initialization, and invariant induction across retimed or
   clock-gated pipelines", by `k`-induction and bounded model checking. The
-  scope of what has landed and of #62 is written above; latches, retiming and
-  clock gating have neither an issue nor a scope.
+  scope of what has landed and of #62 is written above; flip-flops behind a
+  clock gate of the one recognised pattern landed with #121. Latches other
+  than a clock gate's and retiming have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
   is `formal_lec::sva::bounded`, with VCD counterexample traces (#114), a
   command-line tool, the `sva` command (#114), and a proof of each
@@ -427,8 +473,8 @@ Only what the repository already rules out.
 - **Within the current slices:** Liberty timing, power and other non-functional
   groups are skipped rather than modelled (#10), the structural Verilog
   reader rejects behavioural constructs (#9), and the sequential checker
-  stops at the scope above rather than guessing at a latch, a gated clock or
-  a second clock (#61).
+  stops at the scope above rather than guessing at a latch that is no clock
+  gate's, a clock gate of another form or a second clock (#61, #121).
 
 ## Open direction questions
 

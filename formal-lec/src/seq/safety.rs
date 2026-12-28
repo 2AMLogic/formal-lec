@@ -4,8 +4,10 @@
 //! value within a number of cycles. It unrolls the netlist by the rules of
 //! [`crate::seq`], which states what a cycle is, how the reset sets the
 //! registers, which registers start free, how an asynchronous `clear` or
-//! `preset` acts, and which designs are supported. The search is bounded
-//! model checking on one incremental solver, as there.
+//! `preset` acts, and which designs are supported: a flip-flop behind a
+//! clock gate of the recognised pattern is a register with a load enable,
+//! and a netlist with any other gate is a diagnostic, as there. The search
+//! is bounded model checking on one incremental solver, as there.
 //!
 //! # Conditions
 //!
@@ -287,6 +289,9 @@ pub(crate) struct Frame {
     /// The value each register holds at the start of the cycle, before its
     /// controls act, in register order: the state of the cycle.
     pub(crate) raw: Vec<Lit>,
+    /// The enable each clock gate's latch holds at the edge that ends the
+    /// cycle, per latch in state element order.
+    pub(crate) latches: Vec<Lit>,
     /// The value each register takes at the edge that ends the cycle.
     next: Vec<Lit>,
 }
@@ -521,6 +526,12 @@ impl<'a> Unrolling<'a> {
             return Some(self.watched.len());
         }
         let before = diagnostics.len();
+        // With the enable in place of a latch, a watched bit would read the
+        // enable of the edge to come and not the value the latch shows.
+        let gated = !self.system.gates.is_empty();
+        if gated {
+            self.system.restart_on_latches();
+        }
         let roots: Vec<_> = bits
             .iter()
             .map(|(name, bit)| {
@@ -532,6 +543,10 @@ impl<'a> Unrolling<'a> {
             })
             .collect();
         if let Some(clock) = self.system.clock {
+            if gated {
+                self.system
+                    .latch_reads(&self.aig, clock.port, &roots, diagnostics);
+            }
             self.system
                 .clock_as_data(&self.aig, clock.port, &roots, diagnostics);
         }
@@ -589,8 +604,9 @@ impl<'a> Unrolling<'a> {
         self.frames.push(Frame {
             inputs,
             watched,
-            state: self.system.lowering.state_lits.clone(),
+            state: self.system.shown(),
             raw: cycle.state,
+            latches: cycle.latches,
             next: cycle.next,
         });
         self.graph_and_frames()

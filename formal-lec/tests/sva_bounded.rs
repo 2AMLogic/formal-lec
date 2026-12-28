@@ -27,6 +27,10 @@ use formal_lec::sva::{
 use simulator::{digits, sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
+const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
+const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
@@ -203,16 +207,46 @@ struct Case {
     /// What [`RESET`] gives each register it sets, found once: the
     /// simulator looks it up by trying every input and state otherwise.
     reset_values: Values,
+    /// Whether the flip-flops are behind clock gates on `clk`, for the
+    /// simulator to step them.
+    clock_gated: bool,
 }
 
 impl Case {
     fn new(source: &str) -> Self {
+        Self::with_cells(
+            source,
+            Library::parse(CELLS).expect("the library parses"),
+            false,
+        )
+    }
+
+    /// One netlist clock-gated on the rising edge of `clk`, in the gold,
+    /// gate and clock-gate libraries of the fixtures.
+    fn clock_gated(source: &str) -> Self {
+        let body = |text: &str| {
+            text.split_once('{')
+                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+                .expect("a library group")
+                .to_owned()
+        };
+        let cells = Library::parse(&format!(
+            "library ( all ) {{{}\n{}\n{}}}",
+            body(GOLD_CELLS),
+            body(CELLS),
+            body(CLOCK_GATE_CELLS)
+        ))
+        .expect("the merged library parses");
+        Self::with_cells(source, cells, true)
+    }
+
+    fn with_cells(source: &str, cells: Library, clock_gated: bool) -> Self {
         let design = Design::parse(source).expect("the netlist parses");
-        let cells = Library::parse(CELLS).expect("the library parses");
         let case = Self {
             design,
             cells,
             reset_values: Values::new(),
+            clock_gated,
         };
         let values = case.reset_values_of(Some(("rst_n", false)));
         Self {
@@ -223,15 +257,15 @@ impl Case {
 
     /// The value the reset `level` gives each register it sets, by name.
     fn reset_values_of(&self, level: Option<(&str, bool)>) -> Values {
+        let Some(level) = level else {
+            return Values::new();
+        };
         let blank = self.simulator();
+        let set = blank.reset_values(level);
         blank
-            .registers()
+            .flip_flops()
             .into_iter()
-            .enumerate()
-            .filter_map(|(index, name)| {
-                let value = blank.reset_value(index, level?)?;
-                Some((name, sized(&[value])))
-            })
+            .filter_map(|(index, name)| Some((name, sized(&[set[index]?]))))
             .collect()
     }
 
@@ -273,7 +307,12 @@ impl Case {
     }
 
     fn simulator(&self) -> Simulator<'_> {
-        Simulator::new(self.module(), &self.cells)
+        let simulator = Simulator::new(self.module(), &self.cells);
+        if self.clock_gated {
+            simulator.on_clock("clk", false)
+        } else {
+            simulator
+        }
     }
 
     /// The values the items read over the witness.
@@ -2962,6 +3001,97 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
     assert_ne!(counts[6], 5);
 }
 
+#[test]
+fn a_clock_gated_netlist_is_judged_like_its_enable_multiplexers() {
+    // The clock-gated `enable_gate.v` and its reference `enable_gold.v`
+    // give the same verdict on the same properties, and every witness
+    // replays through the latch and the gated clock.
+    let gated = Case::clock_gated(ENABLE_GATE);
+    let reference = Case::clock_gated(ENABLE_GOLD);
+    for (body, expected) in [
+        // The reset clears the registers.
+        ("!rst_n |-> count == 4'd0 && held == 2'd0", Expected::Passed),
+        // Nothing loads while the enables are low, unless the reset clears.
+        (
+            "!en && rst_n |=> (!rst_n || count == $past(count))",
+            Expected::Passed,
+        ),
+        (
+            "!(en & count[0]) && rst_n |=> (!rst_n || held == $past(held))",
+            Expected::Passed,
+        ),
+        (
+            "en && count == 4'd0 && rst_n |=> (!rst_n || count == 4'd1)",
+            Expected::Passed,
+        ),
+        // The counter loads in the second cycle after the reset, and the
+        // register, whose enable needs the low bit of the counter, in the
+        // fourth: a change is found there and no earlier.
+        ("rst_n |=> count == $past(count)", Expected::Violated(2)),
+        ("rst_n |=> held == $past(held)", Expected::Violated(3)),
+    ] {
+        let source = format!("assert property (@(posedge clk) {body});");
+        assert_eq!(
+            shape(&gated.run(&source, Some(RESET), 6)),
+            expected,
+            "{body}"
+        );
+        assert_eq!(
+            shape(&reference.run(&source, Some(RESET), 6)),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_property_that_reads_a_latch_or_a_gated_clock_of_a_clock_gate_is_a_diagnostic() {
+    // The latch output read as data, and the gated clock, which reads the
+    // clock port: each is refused for the batch, with no side.
+    let read = ENABLE_GATE.replace("assign odd = count[3] ^ held[1];", "assign odd = en_q;");
+    let case = Case::clock_gated(&read);
+    let report = case.batch("assert property (@(posedge clk) odd |-> 1'b0);", None, 1);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&diagnostics[..], [diagnostic] if diagnostic.kind == DiagnosticKind::ClockGate
+        && diagnostic.name == "u_en"
+        && diagnostic.side.is_none()),
+        "{report:?}"
+    );
+
+    // A property that names the latch net: the latch holds the enable of
+    // the cycle before when it is sampled, which the model has no value for.
+    let case = Case::clock_gated(ENABLE_GATE);
+    for source in [
+        "assert property (@(posedge clk) en_q == en);",
+        "assert property (@(posedge clk) 1'b1 |=> en_q == $past(en));",
+    ] {
+        let Assertion::Unknown { diagnostics, .. } = case.run(source, None, 4) else {
+            panic!("the assertion reads a latch")
+        };
+        assert!(
+            matches!(&diagnostics[..], [diagnostic] if diagnostic.kind == DiagnosticKind::ClockGate
+            && diagnostic.name == "u_en"),
+            "{diagnostics:?}"
+        );
+    }
+
+    // The gated clock itself reads the clock port: the assertion is unknown.
+    let case = Case::clock_gated(ENABLE_GATE);
+    let source = "assert property (@(posedge clk) count_clk |-> 1'b0);";
+    let Assertion::Unknown { diagnostics, .. } = case.run(source, None, 1) else {
+        panic!("the assertion reads the clock as data")
+    };
+    assert!(
+        matches!(&diagnostics[..], [diagnostic] if diagnostic.kind == DiagnosticKind::ClockAsData
+        && diagnostic.name == "count_clk"
+        && diagnostic.side.is_none()),
+        "{diagnostics:?}"
+    );
+}
+
 // The proof by `k`-induction, `formal_lec::sva::induction`, on the same
 // simulator and exhaustive search.
 
@@ -3806,4 +3936,27 @@ fn the_report_of_a_proof_is_deterministic_and_round_trips() {
     );
     assert_eq!(induction::Options::default().max_k, 16);
     assert!(induction::Options::default().distinct);
+}
+
+#[test]
+fn induction_checks_gated_registers_against_their_enables() {
+    let case = Case::clock_gated(ENABLE_GATE);
+    let properties = items(
+        "assert property (@(posedge clk) !rst_n |-> count == 4'd0 && held == 2'd0);
+         assert property (@(posedge clk) !en && rst_n |=> (!rst_n || count == $past(count)));
+         assert property (@(posedge clk) count != 4'd1);",
+    );
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &properties,
+        &proving(3, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(checked(&summary), vec![0, 1]);
+    let results = results_of(&summary.report);
+    assert!(matches!(
+        results[2],
+        induction::Assertion::Violated { cycle: 2, .. }
+    ));
+    replay(&case, &results[2], &properties, Some(RESET));
 }
