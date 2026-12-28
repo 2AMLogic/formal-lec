@@ -421,6 +421,7 @@ impl Case {
             cycle,
             property,
             label,
+            property_name,
             start,
             initial,
             initial_truncated,
@@ -433,6 +434,7 @@ impl Case {
         assert!(!truncated && !initial_truncated, "{report:?}");
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
+        assert_eq!(property_name, &items[*property].property_name, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
         for (n, inputs) in cycles.iter().enumerate() {
             if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
@@ -1315,6 +1317,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: Some("a".to_owned()),
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1355,6 +1358,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 20,
             antecedent: Antecedent::Matches
         }
@@ -1390,6 +1394,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1425,6 +1430,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1442,6 +1448,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
         }
@@ -1466,6 +1473,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
         }
@@ -1490,6 +1498,7 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
     let vacuous = |depth| Assertion::BoundedPass {
         property: 0,
         label: None,
+        property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
     };
@@ -1598,6 +1607,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: None,
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1997,6 +2007,7 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
         }
@@ -2111,6 +2122,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2179,6 +2191,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2345,6 +2358,7 @@ fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 12,
             antecedent: Antecedent::None,
         }
@@ -2438,6 +2452,7 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
         Assertion::BoundedPass {
             property: 1,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2607,6 +2622,7 @@ fn assertions_have_independent_results_in_item_order() {
         Assertion::BoundedPass {
             property: 3,
             label: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None
         }
@@ -2627,6 +2643,7 @@ fn assertions_have_independent_results_in_item_order() {
             property: 1,
             cycle: 0,
             label: None,
+            property_name: None,
             start: 0,
             ..
         }
@@ -2653,6 +2670,7 @@ fn assertions_have_independent_results_in_item_order() {
                 Assertion::BoundedPass {
                     property: index + 1,
                     label: None,
+                    property_name: None,
                     depth,
                     antecedent
                 }
@@ -2674,6 +2692,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -2687,6 +2706,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -3030,6 +3050,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             Assertion::ContradictoryAssumptions {
                 property: 1,
                 label: Some("due".into()),
+                property_name: None,
                 cycle: 1,
             }
         );
@@ -3233,6 +3254,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     let Assertion::Unknown {
         property: 0,
         label: Some(label),
+        property_name: None,
         total: 2,
         truncated: false,
         diagnostics,

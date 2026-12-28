@@ -487,7 +487,6 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a disable iff (r)", DisableIff),
         ("(a, x = b) |-> c", LocalVariable),
         ("(a && b, x++) |-> c", LocalVariable),
-        ("s1(a) |-> b", NamedSequence),
         ("s_eventually a", Liveness),
         ("a |-> eventually b", Liveness),
         ("a until b", Liveness),
@@ -519,8 +518,8 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
     }
     let statements = [
         ("cover sequence (@(posedge clk) a);", Cover),
-        ("sequence s; a ##1 b; endsequence", NamedSequence),
-        ("property p; a; endproperty", NamedSequence),
+        ("endsequence", NamedSequence),
+        ("endproperty", NamedSequence),
         ("int x;", LocalVariable),
         ("restrict property (@(posedge clk) a);", Other),
         ("default disable iff (r);", Other),

@@ -3147,6 +3147,7 @@ fn a_constrained_comb_run_prints_its_constraints_and_exits_by_its_verdict() {
         serde_json::json!({
             "verdict": "equivalent",
             "endpoints": certificate.endpoints(),
+            "registers": certificate.registers(),
             "constraints": {"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]},
         })
     );
@@ -3436,4 +3437,23 @@ fn a_hold_that_cannot_be_applied_exits_with_2_and_names_the_input() {
     let json = run.json();
     assert_eq!(json["diagnostics"][0]["kind"], "held_input");
     assert_eq!(json["diagnostics"][0]["name"], "clk");
+}
+
+#[test]
+fn comb_takes_the_way_to_match_registers_and_the_most_pairs_to_list() {
+    let arguments = comparison("comb", "counter_gold.v", "counter_gate.v", "gate_cells.lib");
+    for way in ["net", "name"] {
+        let run = launch(
+            &arguments,
+            &["--match-registers", way, "--max-registers", "1"],
+        );
+        assert_eq!(run.code, 0, "{way}");
+        let registers = &run.json()["registers"];
+        assert_eq!(registers["total"], 4);
+        assert_eq!(registers["truncated"], true);
+        assert_eq!(registers["pairs"].as_array().unwrap().len(), 1);
+    }
+    let run = launch(&arguments, &["--match-registers", "nets"]);
+    assert_eq!(run.code, 3);
+    assert_eq!(run.json()["error"], "usage");
 }

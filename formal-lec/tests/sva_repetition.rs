@@ -411,3 +411,45 @@ fn the_evaluator_agrees_with_the_definitions_on_every_trace() {
         }
     }
 }
+
+/// A named sequence is one operand. It is written out only where that keeps
+/// its meaning.
+#[test]
+fn named_sequences_that_begin_with_an_empty_match_keep_their_meaning() {
+    let declared = "sequence s; b[*0:1] ##1 c; endsequence\n\
+                    sequence z; b[*0:2]; endsequence\n";
+    for (used, written) in [
+        ("s", "b[*0:1] ##1 c"),
+        ("a ##1 s", "a ##1 b[*0:1] ##1 c"),
+        ("##2 s", "##2 b[*0:1] ##1 c"),
+        ("s ##0 a", "b[*0:1] ##1 c ##0 a"),
+        ("a |-> s", "a |-> b[*0:1] ##1 c"),
+        ("z ##1 a", "b[*0:2] ##1 a"),
+        ("a ##0 z", "a ##0 b[*0:2]"),
+        ("z |=> a", "b[*0:2] |=> a"),
+    ] {
+        let source = format!("{declared}assert property (@(posedge clk) {used});");
+        let items = parse(&source).unwrap_or_else(|error| panic!("{used}: {error}"));
+        assert_eq!(items[0].property, property(written), "{used}");
+    }
+    for used in ["a ##0 s", "a ##[0:1] s"] {
+        let source = format!("{declared}assert property (@(posedge clk) {used});");
+        let error = parse(&source).expect_err(used);
+        assert_eq!(
+            error.kind,
+            ErrorKind::Unsupported(Construct::Repetition),
+            "{used}: {error}"
+        );
+    }
+    // An empty match inside the sequence followed by `##0` matches nothing
+    // as one operand, and something after a written delay.
+    let source = "sequence s; b[*0:1] ##0 c; endsequence\n\
+                  assert property (@(posedge clk) ##1 s);";
+    assert_eq!(
+        parse(source).unwrap_err().kind,
+        ErrorKind::Unsupported(Construct::Repetition)
+    );
+    // Alone, a named sequence that admits an empty match is no property.
+    let source = format!("{declared}assert property (@(posedge clk) z);");
+    assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::Syntax);
+}

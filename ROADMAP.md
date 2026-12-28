@@ -435,12 +435,19 @@ below.
   gives the 32 bits of an `int`. The operands of `&`, `|`, `^`, `==` and `!=`
   must have one width, which is stricter than the standard.
 
+**Named sequences and properties** (#155): `sequence ... endsequence` and
+`property ... endproperty` with untyped formal arguments are expanded as the
+property file is read, so the checker sees only the written-out property. The
+`formal_lec::sva` module documentation says where a name may stand.
+
 **Left out**, each a typed error at its line: a delay range or repetition
 without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
 `[*m:$]`, `[->m:$]`, `[=m:$]`), a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset), a repetition inside an
-expression or on a parenthesized sequence, local variables, named sequences
-and properties, `cover sequence`, `restrict`, liveness operators, the other
+expression or on a parenthesized sequence, a named sequence that can begin
+with an empty match where writing it out would change its meaning, local
+variables, typed or defaulted formal arguments, recursive sequences and
+properties, `cover sequence`, `restrict`, liveness operators, the other
 sequence and property operators, action blocks and other system functions.
 The product of the widths of every `##[m:n]`, `[*m:n]`, `[->m:n]` and
 `[=m:n]` of a property is at most 1024. VCD output and reading properties
