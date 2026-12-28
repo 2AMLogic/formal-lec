@@ -306,7 +306,8 @@ pub enum SequenceOutcome {
 /// The designs are renamed `gold` and `gate`, so they may share a name.
 ///
 /// `reset` names a one-bit input of the designs, the level that asserts it
-/// and for how many cycles from the first it is held. Like the bounded
+/// and for how many cycles from the first it is held, up to the last of the
+/// `steps`. Like the bounded
 /// check, the script leaves every register without a value to start from
 /// free, on each design separately, so a pair that needs a reset differs
 /// in the first cycle without one.
@@ -318,7 +319,7 @@ pub fn sequence_script(
 ) -> Result<String, ScriptError> {
     let mut script = library_miter(gold, gate, &["gold.lib"], &["gate.lib"], ASYNC_2_SYNC)?;
     script.push_str(&format!("sat -seq {steps}"));
-    held_reset(&mut script, reset, 1)?;
+    held_reset(&mut script, reset, 1, steps)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
@@ -366,15 +367,17 @@ fn library_miter(
 }
 
 /// Appends the `-set-at` options that hold `reset` for its cycles, `steps`
-/// of `sat -seq` to a cycle.
+/// of `sat -seq` to a cycle. No option is written for a step after
+/// `last_step`, so a reset held past the run adds nothing to the script.
 fn held_reset(
     script: &mut String,
     reset: Option<(&str, bool, usize)>,
     steps: usize,
+    last_step: usize,
 ) -> Result<(), ScriptError> {
     if let Some((input, active_high, cycles)) = reset {
         plain_identifier(input)?;
-        for step in 1..=cycles * steps {
+        for step in 1..=cycles.saturating_mul(steps).min(last_step) {
             script.push_str(&format!(
                 " -set-at {step} {MITER_INPUT_PREFIX}{input} {}",
                 u8::from(active_high)
@@ -425,18 +428,24 @@ impl Edge {
 /// are then one cycle of the bounded check: the registers first show the
 /// values of cycle `k` at the even step `2k`, the inputs of cycle `k` are
 /// those of the odd step `2k + 1`, and cycle 0 is step 1, where the
-/// registers start. So a check to depth `d` is `2d + 1` steps, and the
-/// oracle finds no difference over `2d + 1` steps exactly when the checker
-/// reports the pair bounded equivalent to depth `d`. A pair that first
-/// differs at cycle `N` has no difference over `2N - 1` steps and one over
-/// `2N + 1`; a difference in a register is first shown at the even step
-/// `2N`.
+/// registers start. So a check to depth `d` is `2d + 1` steps.
+///
+/// That the two agree (no difference over `2d + 1` steps when the checker
+/// reports the pair bounded equivalent to depth `d`, and for a first
+/// difference at cycle `N` none over `2N - 1` steps and one over `2N + 1`,
+/// a difference in a register first shown at the even step `2N`) is
+/// measured on the clock-gated fixtures, not claimed for every pair. The
+/// checker has one value of each input in a cycle, while here an input may
+/// change between the two steps. So an asynchronous clear or preset can
+/// pulse at an even step alone, a run the checker does not have, and a pair
+/// it reports bounded equivalent can then differ here.
 ///
 /// Every register starts at 0. The checker starts a register with neither a
 /// `clear` nor a `preset` free, so the two compare a pair with such a
 /// register alike only when the reset gives every register its value.
 /// `reset` names the one-bit input held for its cycles as in
-/// [`sequence_script`], here for both steps of each. Every other input is
+/// [`sequence_script`], here for both steps of each, as far as the run
+/// goes. Every other input is
 /// free at every step, so the enable a latch holds is read at another step
 /// than the data: a gate with no latch, or with its latch transparent on
 /// the other phase, is refuted.
@@ -460,7 +469,7 @@ pub fn clocked_sequence_script(
             " -set-at {step} {MITER_INPUT_PREFIX}{input} {level}"
         ));
     }
-    held_reset(&mut script, reset, 2)?;
+    held_reset(&mut script, reset, 2, steps)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
@@ -482,7 +491,7 @@ pub fn induction_script(
 ) -> Result<String, ScriptError> {
     let mut script = library_miter(gold, gate, &["gold.lib"], &["gate.lib"], ASYNC_2_SYNC)?;
     script.push_str(&format!("sat -tempinduct -seq 1 -maxsteps {max_steps}"));
-    held_reset(&mut script, reset, 1)?;
+    held_reset(&mut script, reset, 1, usize::MAX)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
@@ -832,9 +841,8 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
              sat -seq 21 -set-at 1 in_rst_n 0 -prove-asserts m\n"
         );
         let script = sequence_script("a", "b", 1, Some(("rst", true, 2))).unwrap();
-        assert!(
-            script.ends_with("sat -seq 1 -set-at 1 in_rst 1 -set-at 2 in_rst 1 -prove-asserts m\n")
-        );
+        // The second cycle of the reset is past the run.
+        assert!(script.ends_with("sat -seq 1 -set-at 1 in_rst 1 -prove-asserts m\n"));
         let script = sequence_script("a", "b", 4, None).unwrap();
         assert!(script.ends_with("sat -seq 4 -prove-asserts m\n"));
         assert!(sequence_script("a", "not a name", 4, None).is_err());
@@ -887,6 +895,20 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
         assert!(script.starts_with("read_verilog gold.v\nhierarchy -top a\nflatten\nclk2fflogic\n"));
         assert!(script.ends_with("sat -seq 1 -set-init-zero -set-at 1 in_ck 0 -prove-asserts m\n"));
         assert_ne!(rising.idle(), falling.idle());
+        // A reset held past the run is cut at its last step, also when twice
+        // its cycles does not fit in a `usize`.
+        for cycles in [10_000, usize::MAX / 2 + 1, usize::MAX] {
+            let reset = Some(("rst", true, cycles));
+            let script =
+                clocked_sequence_script("a", "b", &[], &[], 1, ("ck", rising), reset).unwrap();
+            assert!(
+                script.ends_with(
+                    "sat -seq 1 -set-init-zero -set-at 1 in_ck 0 -set-at 1 in_rst 1 \
+                     -prove-asserts m\n"
+                ),
+                "{cycles}: {script}"
+            );
+        }
 
         for (gate, clock, reset) in [
             ("not a name", ("ck", rising), None),

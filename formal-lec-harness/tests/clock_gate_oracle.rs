@@ -8,10 +8,12 @@
 //! through `clk2fflogic`, which makes the clock an ordinary input, and the
 //! script fixes the clock at every step: idle at each odd step, at its edge
 //! at each even one. Two steps are one cycle of the checker, so a check to
-//! depth `d` is `2d + 1` steps. The oracle finds no difference over `2d + 1`
-//! steps exactly when the checker reports the pair bounded equivalent to
-//! depth `d`, and one over `2N + 1` steps but not over `2N - 1` exactly when
-//! the checker reports a difference at cycle `N`. For `enable_bug.v`, whose
+//! depth `d` is `2d + 1` steps. On these pairs the oracle finds no
+//! difference over `2d + 1` steps when the checker reports the pair bounded
+//! equivalent to depth `d`, and one over `2N + 1` steps but not over
+//! `2N - 1` when the checker reports a difference at cycle `N`. That is not
+//! so for every pair, as inputs may change between the two steps of a cycle
+//! (see [`clocked_sequence_script`]). For `enable_bug.v`, whose
 //! difference is in a register, the oracle first shows it at the even step
 //! `2N`. Two gates the checker refuses, one with its latch on the wrong
 //! phase and one with no latch, are refuted by the oracle alone: with every
@@ -223,12 +225,16 @@ fn yosys(
         Some(("rst_n", false, 1)),
     )
     .expect("the fixture modules are plain identifiers");
-    let (_, log) = yosys_run::run(
+    let (status, log) = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &files(gold, gate),
         &script,
         format_args!("{name} over {steps} steps"),
+    );
+    assert!(
+        status.success(),
+        "{name} over {steps} steps: Yosys exited with {status}\n{script}{log}"
     );
     let outcome = parse_sequence_outcome(&log)
         .unwrap_or_else(|| panic!("{name} over {steps} steps: no sat result in the log:\n{log}"));
@@ -307,8 +313,8 @@ fn with_yosys_present_clock_gated_verdicts_agree_from_reset_to_the_depth() {
                     assert!(cycle <= depth, "{}", pair.name);
                     // The checker's depth `cycle - 1` is the oracle's
                     // `2 * cycle - 1` steps, which show no difference, and
-                    // the `steps(depth)` steps of every depth from the cycle
-                    // on show one.
+                    // its depth `cycle` is `steps(cycle)`, which show one, as
+                    // then do the steps of every depth from there on.
                     assert_eq!(
                         oracle(
                             &program,
@@ -328,13 +334,13 @@ fn with_yosys_present_clock_gated_verdicts_agree_from_reset_to_the_depth() {
                         pair.gold,
                         pair.gate,
                         pair.edge,
-                        steps(depth),
+                        steps(cycle),
                         pair.name,
                     );
                     assert_eq!(
                         found,
                         SequenceOutcome::Difference,
-                        "{} at depth {depth}",
+                        "{} at depth {depth}, cycle {cycle}",
                         pair.name
                     );
                     version = seen.or(version);

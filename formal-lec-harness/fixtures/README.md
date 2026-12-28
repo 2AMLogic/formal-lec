@@ -97,16 +97,24 @@ with `-set-at`: `in_clk` at the level before the edge at each odd step and
 at the other at each even step, so that the edge comes between each odd step
 and the even step after it (low then high for a rising-edge design, high then
 low for a falling-edge one). Every register starts at 0. The reset is held
-for both steps of its cycle, and every other input is free at every step.
+for both steps of its cycle, as far as the run goes, and every other input
+is free at every step.
 
 Two steps are one cycle of the checker: the registers first show the values
 of cycle `k` at the even step `2k` and keep them through the odd step
 `2k + 1`, whose inputs are those of the cycle, and cycle 0 is step 1, where
-the registers start. So a check to depth `d` is `sat -seq 2d+1`: the oracle
-finds no difference over `2d + 1` steps exactly when the checker reports
-`bounded_equivalent` at depth `d`, and finds one over `2N + 1` steps but not
-over `2N - 1` exactly when the checker reports a difference at cycle `N`. A
-difference in a register is first shown at the even step `2N`. The checker
+the registers start. So a check to depth `d` is `sat -seq 2d+1`. On the five
+pairs above, the oracle finds no difference over `2d + 1` steps when the
+checker reports `bounded_equivalent` at depth `d`, and finds one over
+`2N + 1` steps but not over `2N - 1` when the checker reports a difference at
+cycle `N`; a difference in a register is first shown at the even step `2N`.
+
+The agreement is measured on these fixtures and is not claimed for every
+pair. The checker has one value of each input in a cycle, while the script
+lets an input change between the two steps. So an asynchronous clear or
+preset can pulse at an even step alone, a run the checker does not have, and
+a pair it reports bounded equivalent can then differ in the oracle. The
+checker
 starts a register with neither a `clear` nor a `preset` free, where the
 script starts it at 0, so the two compare such a pair alike only when the
 reset gives every register its value, as the flip-flops of these fixtures

@@ -234,7 +234,8 @@ halves.
   `formal-lec-harness/tests/clock_gate_oracle.rs` compares them with
   `clk2fflogic`, which makes the clock an ordinary input, fixed at every
   step so that two steps of `sat -seq` are one cycle of the checker. On
-  Yosys 0.67+post (git b8e7da6f) the verdicts agree on the five pairs at
+  Yosys 0.67+post (git b8e7da6f) the verdicts agree on these five pairs (no
+  agreement is claimed for every pair) at
   each depth from 0 to 8 and at 20, `enable_bug.v` first differs at the even
   step of the cycle the checker names, and a gate with its latch on the wrong
   phase or with no latch, which the checker refuses, is refuted. The script,
