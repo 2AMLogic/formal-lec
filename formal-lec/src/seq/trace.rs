@@ -144,7 +144,7 @@ use std::fmt;
 use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::Sequential;
-use crate::frontend::verilog::{Bit, Net};
+use crate::frontend::verilog::{Bit, Module, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
 use crate::vcd::{Dump, Type, Value, Variable, Writer};
 
@@ -560,12 +560,55 @@ struct Trace<'a> {
     variables: [Variables; 2],
 }
 
-/// The variables of one side of the file.
-struct Variables {
+/// The VCD variables for one module scope.
+pub(crate) struct Variables {
     /// One per named net of the module, in declaration order.
     nets: Vec<Variable>,
     /// One per register, in register order.
     registers: Vec<Variable>,
+}
+
+impl Variables {
+    /// Declares the module's nets in declaration order, then its registers
+    /// in the order used by the samples.
+    pub(crate) fn declare<'a>(
+        writer: &mut Writer,
+        scope: &str,
+        module: &Module,
+        register_names: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, crate::vcd::Error> {
+        writer.scope(scope)?;
+        let nets = module
+            .nets()
+            .iter()
+            .map(|net| {
+                let range = net.range().map(|range| (range.msb(), range.lsb()));
+                writer.variable(Type::Wire, net.name(), range)
+            })
+            .collect::<Result<_, _>>()?;
+        let registers = register_names
+            .map(|name| writer.variable(Type::Reg, name, None))
+            .collect::<Result<_, _>>()?;
+        writer.upscope()?;
+        Ok(Self { nets, registers })
+    }
+
+    /// Writes the net and register values from one evaluation of `nets`.
+    pub(crate) fn write(
+        &self,
+        dump: &mut Dump,
+        nets: &Nets,
+        sample: &[Value],
+    ) -> Result<(), crate::vcd::Error> {
+        for (variable, lits) in self.nets.iter().zip(&nets.lits) {
+            let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
+            dump.change(*variable, &bits)?;
+        }
+        for (variable, lit) in self.registers.iter().zip(&nets.registers) {
+            dump.change(*variable, &[sample[lit.node_id()]])?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Trace<'a> {
@@ -604,27 +647,15 @@ impl<'a> Trace<'a> {
         }
 
         let mut writer = Writer::new();
-        let sides: [Result<Variables, Error>; 2] = std::array::from_fn(|side| {
-            let module = product.systems[side].lowering.module;
-            writer.scope(if side == 0 { "gold" } else { "gate" })?;
-            let nets = module
-                .nets()
-                .iter()
-                .map(|net| {
-                    let range = net.range().map(|range| (range.msb(), range.lsb()));
-                    writer.variable(Type::Wire, net.name(), range)
-                })
-                .collect::<Result<_, _>>()?;
-            let registers = product.systems[side]
+        let mut declare = |side: usize, scope| {
+            let system = &product.systems[side];
+            let names = system
                 .registers
                 .iter()
-                .map(|register| writer.variable(Type::Reg, &register.name, None))
-                .collect::<Result<_, _>>()?;
-            writer.upscope()?;
-            Ok(Variables { nets, registers })
-        });
-        let [gold_side, gate_side] = sides;
-        let variables = [gold_side?, gate_side?];
+                .map(|register| register.name.as_str());
+            Variables::declare(&mut writer, scope, system.lowering.module, names)
+        };
+        let variables = [declare(0, "gold")?, declare(1, "gate")?];
         let dump = writer.end_definitions()?;
         Ok(Self {
             product,
@@ -711,23 +742,17 @@ impl<'a> Trace<'a> {
         values: &[bool],
         held: [&[Lit]; 2],
     ) -> Result<(), Error> {
-        for side in 0..2 {
+        for (side, enables) in held.into_iter().enumerate() {
             let nets = &self.nets[side];
             let variables = &self.variables[side];
             let shown = self.product.systems[side].shown();
             let registers = shown.iter().map(|lit| lit.eval(values));
-            let latches: Vec<Value> = held[side]
+            let latches: Vec<Value> = enables
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
                 .collect();
             let sample = nets.evaluate(inputs, clock, registers, &latches);
-            for (variable, lits) in variables.nets.iter().zip(&nets.lits) {
-                let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, &sample)).collect();
-                self.dump.change(*variable, &bits)?;
-            }
-            for (variable, lit) in variables.registers.iter().zip(&nets.registers) {
-                self.dump.change(*variable, &[sample[lit.node_id()]])?;
-            }
+            variables.write(&mut self.dump, nets, &sample)?;
         }
         Ok(())
     }
