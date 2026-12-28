@@ -93,7 +93,9 @@
 //! another and proved together, with the correspondences taken from
 //! simulation and among nets as well as registers. The nets are the named
 //! nets of each side but its input ports, in declaration order and a bit of
-//! a bus at a time. A net that lowers in no cycle, that is a constant, that
+//! a bus at a time. A net that lowers in no cycle (its cone reads an
+//! undriven bit, a loop or a pin with no function, however much of the
+//! cone was lowered before), that is a constant, that
 //! reads the clock port, that stays at one value on every simulated trace,
 //! or that is the value a register of its side shows, directly or
 //! complemented, is no candidate: the last names that register, which the
@@ -298,8 +300,8 @@ pub enum Kind {
     /// A register, by state element name.
     #[default]
     Register,
-    /// A named net of the netlist that is no input port, by its name, a
-    /// bit of a bus with its declared index.
+    /// A named net of the netlist that is no input port, by its declared
+    /// name, a bit of a bus with its declared index beside it.
     Net,
 }
 
@@ -308,10 +310,18 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Equality {
     /// The register or net of the reference netlist, by state element name
-    /// or by net name.
+    /// or by declared net name.
     pub gold: String,
     /// The register or net of the netlist under test.
     pub gate: String,
+    /// The declared index of the bit, when `gold` names a net declared with
+    /// a range. It is apart from the name, since an escaped identifier may
+    /// hold brackets: the net `\\a[0] ` is not bit 0 of the bus `a`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gold_bit: Option<i32>,
+    /// The same for `gate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_bit: Option<i32>,
     /// Whether they are equal as complements: the gold term holds the
     /// complement of the gate term.
     pub complemented: bool,
@@ -396,7 +406,9 @@ pub enum Report {
         /// did not keep.
         dropped: usize,
         /// Whether [`Limits::candidates`] left candidates out before the
-        /// proof saw them.
+        /// proof saw them. A report without it, from before the limit,
+        /// says no.
+        #[serde(default)]
         candidates_cut: bool,
         /// The proofs, one per part. Left out of the JSON, so a report read
         /// back from JSON has none.
@@ -868,14 +880,18 @@ fn certificate(
     let mut parts = Vec::with_capacity(proved.len());
     for &index in proved {
         let equality = step.equality_name(index);
+        let named = match equality.gold_bit {
+            Some(bit) => format!("bit {bit} of `{}`", equality.gold),
+            None => format!("`{}`", equality.gold),
+        };
         let violated: Vec<Lit> = (0..base_cycles)
             .map(|cycle| !base.holds[index][cycle])
             .collect();
         let claim = disjunction(base, &violated);
         let base_proof = refute(&base.product.aig, &[], claim)
-            .map_err(|rejection| (format!("the base case for `{}`", equality.gold), rejection))?;
+            .map_err(|rejection| (format!("the base case for {named}"), rejection))?;
         let step_proof = refute(&step.product.aig, &assumptions, !step.holds[index][k])
-            .map_err(|rejection| (format!("the step for `{}`", equality.gold), rejection))?;
+            .map_err(|rejection| (format!("the step for {named}"), rejection))?;
         parts.push(Proved {
             equality,
             base: base_proof,
@@ -967,6 +983,8 @@ struct Candidate {
 struct Net {
     bit: Bit,
     name: String,
+    /// The declared index of the bit, of a net declared with a range.
+    index: Option<i32>,
 }
 
 /// The value of a term in each of the simulated cycles, one word of 64
@@ -1022,10 +1040,8 @@ impl<'a> Unrolling<'a> {
                 .flat_map(|net| {
                     net.bits().map(move |bit| Net {
                         bit,
-                        name: match flat.location(bit) {
-                            Some((_, Some(index))) => format!("{}[{index}]", net.name()),
-                            _ => net.name().to_owned(),
-                        },
+                        name: net.name().to_owned(),
+                        index: flat.location(bit).and_then(|(_, index)| index),
                     })
                 })
                 .collect()
@@ -1054,11 +1070,11 @@ impl<'a> Unrolling<'a> {
     }
 
     /// The names of the nets of each side.
-    fn net_names(&self) -> [Vec<&str>; 2] {
+    fn net_names(&self) -> [Vec<(&str, Option<i32>)>; 2] {
         std::array::from_fn(|side| {
             self.nets[side]
                 .iter()
-                .map(|net| net.name.as_str())
+                .map(|net| (net.name.as_str(), net.index))
                 .collect()
         })
     }
@@ -1096,9 +1112,10 @@ impl<'a> Unrolling<'a> {
             for side in 0..2 {
                 let lowering = &mut systems[side].lowering;
                 for (net, lits) in nets[side].iter().zip(&mut net_lits[side]) {
-                    diagnostics.clear();
+                    // Not the diagnostics of this call: a cone already
+                    // cached reports nothing a second time.
                     let lit = lowering.lower_bit(aig, &mut diagnostics, net.bit);
-                    lits.push(diagnostics.is_empty().then_some(lit));
+                    lits.push((!lowering.tainted(net.bit)).then_some(lit));
                 }
             }
         }
@@ -1151,20 +1168,31 @@ impl<'a> Unrolling<'a> {
         !self.product.aig.xor(gold, gate)
     }
 
-    /// The name of `term` of `side`, as a report gives it.
-    fn term_name(&self, side: usize, term: Term) -> String {
+    /// The name of `term` of `side` and, of a bit of a bus, its index, as a
+    /// report gives them.
+    fn term_name(&self, side: usize, term: Term) -> (String, Option<i32>) {
         match term {
-            Term::Register(index) => self.product.systems[side].registers[index].name.clone(),
-            Term::Net(index) => self.nets[side][index].name.clone(),
+            Term::Register(index) => (
+                self.product.systems[side].registers[index].name.clone(),
+                None,
+            ),
+            Term::Net(index) => {
+                let net = &self.nets[side][index];
+                (net.name.clone(), net.index)
+            }
         }
     }
 
     /// The [`Equality`] that `candidate` is, by name.
     fn equality_name(&self, index: usize) -> Equality {
         let candidate = self.candidates[index];
+        let (gold, gold_bit) = self.term_name(0, candidate.gold);
+        let (gate, gate_bit) = self.term_name(1, candidate.gate);
         Equality {
-            gold: self.term_name(0, candidate.gold),
-            gate: self.term_name(1, candidate.gate),
+            gold,
+            gold_bit,
+            gate,
+            gate_bit,
             complemented: candidate.complemented,
             gold_kind: candidate.gold.kind(),
             gate_kind: candidate.gate.kind(),

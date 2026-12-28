@@ -206,6 +206,8 @@ fn equality(gold: &str, gate: &str, complemented: bool) -> Equality {
     Equality {
         gold: gold.to_owned(),
         gate: gate.to_owned(),
+        gold_bit: None,
+        gate_bit: None,
         complemented,
         gold_kind: Kind::Register,
         gate_kind: Kind::Register,
@@ -217,6 +219,8 @@ fn terms(gold: &str, gold_kind: Kind, gate: &str, gate_kind: Kind, complemented:
     Equality {
         gold: gold.to_owned(),
         gate: gate.to_owned(),
+        gold_bit: None,
+        gate_bit: None,
         complemented,
         gold_kind,
         gate_kind,
@@ -1340,4 +1344,110 @@ fn proves_a_pair_by_the_complement_of_a_net() {
         equalities.last(),
         Some(&terms("any", Kind::Net, "rn_reg", Kind::Register, true))
     );
+}
+
+/// Every net name of the reference netlist that an equality of `report` has.
+fn gold_nets(report: &Report) -> Vec<(String, Option<i32>)> {
+    let (_, equalities, _) = proved(report);
+    equalities
+        .into_iter()
+        .filter(|equality| equality.gold_kind == Kind::Net)
+        .map(|equality| (equality.gold, equality.gold_bit))
+        .collect()
+}
+
+#[test]
+fn a_net_that_reads_an_undriven_bit_or_a_loop_is_in_no_equality() {
+    // `claimed` is `both` only if the bit it mixes in is taken for 0. That
+    // bit is lowered and cached before `claimed` when it is declared first,
+    // and its diagnostic is not reported a second time.
+    let declared = "wire       ra, rb, both, load, next_o;";
+    for (before, after) in [
+        ("wire floating, claimed;", ""),
+        ("wire claimed, floating;", ""),
+        (
+            "wire looped, claimed;",
+            "assign looped = looped & x; assign claimed = both ^ looped;",
+        ),
+        (
+            "wire claimed, looped;",
+            "assign looped = looped & x; assign claimed = both ^ looped;",
+        ),
+    ] {
+        let after = if after.is_empty() {
+            "assign claimed = both ^ floating;"
+        } else {
+            after
+        };
+        assert!(RETIME_FWD_GOLD.contains(declared));
+        let gold = RETIME_FWD_GOLD.replace(declared, &format!("{before}\n{declared}\n{after}"));
+        let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove();
+        assert_eq!(
+            gold_nets(&report),
+            [("both".to_owned(), None)],
+            "{before} {after}"
+        );
+    }
+}
+
+#[test]
+fn a_bit_of_a_bus_and_an_escaped_name_with_brackets_are_told_apart() {
+    let gold = r"
+        module names (input wire clk, input wire rst_n, input wire go,
+                      input wire x, input wire y, output wire p, output wire q);
+            wire ra, rb;
+            wire [0:0] pair;
+            wire \pair[0] ;
+            DFFR ra_reg (.D(x), .CK(clk), .RN(rst_n), .Q(ra));
+            DFFR rb_reg (.D(y), .CK(clk), .RN(rst_n), .Q(rb));
+            AND2 u_and (.A(ra), .B(rb), .Y(pair[0]));
+            OR2 u_or (.A(ra), .B(rb), .Y(\pair[0] ));
+            AND2 u_p (.A(go), .B(pair[0]), .Y(p));
+            AND2 u_q (.A(go), .B(\pair[0] ), .Y(q));
+        endmodule
+    ";
+    let gate = r"
+        module names (input wire clk, input wire rst_n, input wire go,
+                      input wire x, input wire y, output wire p, output wire q);
+            wire both, either, rp, rq;
+            AND2 u_and (.A(x), .B(y), .Y(both));
+            OR2 u_or (.A(x), .B(y), .Y(either));
+            DFFR rp_reg (.D(both), .CK(clk), .RN(rst_n), .Q(rp));
+            DFFR rq_reg (.D(either), .CK(clk), .RN(rst_n), .Q(rq));
+            AND2 u_p (.A(go), .B(rp), .Y(p));
+            AND2 u_q (.A(go), .B(rq), .Y(q));
+        endmodule
+    ";
+    let report = Case::gold_cells(gold, gate).prove();
+    assert_eq!(
+        gold_nets(&report),
+        [("pair".to_owned(), Some(0)), ("pair[0]".to_owned(), None)]
+    );
+    let json = report.to_json();
+    assert!(
+        json.contains(r#""gold":"pair","gate":"rp_reg","gold_bit":0,"#),
+        "{json}"
+    );
+    let Report::Equivalent { certificate, .. } = &report else {
+        unreachable!("proved above")
+    };
+    let certificate = certificate.to_json();
+    assert!(certificate.contains(r#""gold_bit":0"#), "{certificate}");
+    assert!(certificate.contains(r#""gold":"pair[0]""#), "{certificate}");
+}
+
+#[test]
+fn an_equivalent_report_without_the_later_fields_still_reads() {
+    let old = r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"r0","gate":"r0","complemented":false}],"truncated":false,"dropped":0}"#;
+    let report: Report = serde_json::from_str(old).expect("the older report reads");
+    let Report::Equivalent {
+        equalities,
+        candidates_cut,
+        ..
+    } = report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert!(!candidates_cut);
+    assert_eq!(equalities, [equality("r0", "r0", false)]);
 }

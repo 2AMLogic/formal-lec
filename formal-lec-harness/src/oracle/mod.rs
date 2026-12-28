@@ -17,7 +17,9 @@
 //! and take the replay of a witness as a parameter ([`mapped`]).
 //!
 //! The sequence oracle applies it to the bounded sequential checker: Yosys
-//! proves or refutes the same bounded claim on the same pair of netlists.
+//! proves or refutes the same bounded claim on the same pair of netlists,
+//! and [`clocked_sequence_script`] does so with the clock for an ordinary
+//! input on a pair clocked through a clock gate.
 
 mod abc;
 mod mapped;
@@ -34,8 +36,8 @@ pub use sat::{
     SatOutcome, SatReport, SatVerdict,
 };
 pub use yosys::{
-    induction_script, parse_induction_outcome, parse_sequence_outcome, parse_version,
-    sequence_script, InductionOutcome, SequenceOutcome,
+    clocked_sequence_script, induction_script, parse_induction_outcome, parse_sequence_outcome,
+    parse_version, sequence_script, Edge, InductionOutcome, SequenceOutcome,
 };
 
 use std::collections::BTreeMap;

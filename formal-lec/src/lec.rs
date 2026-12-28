@@ -1619,6 +1619,9 @@ struct Pass<'p> {
     /// Whether building this function read a state symbol, even if the AIG
     /// simplified away that operand for the current register values.
     reads_state: bool,
+    /// Whether building this function reported a diagnostic, or read a bit
+    /// that has no sound function, so that it has none either.
+    tainted: bool,
     diagnostics: &'p mut Vec<Diagnostic>,
 }
 
@@ -1642,6 +1645,7 @@ impl Pass<'_> {
 
     fn report(&mut self, diagnostic: Diagnostic) {
         if self.reads.is_none() {
+            self.tainted = true;
             self.diagnostics.push(diagnostic);
         }
     }
@@ -1674,6 +1678,10 @@ pub(crate) struct Lowering<'a> {
     reads_state: Vec<bool>,
     /// Cached bits to discard when a register changes within a cycle.
     cached_state_bits: Vec<Bit>,
+    /// Whether each bit's function rests on a stand-in for something that
+    /// was diagnosed: a diagnostic is reported once, so a later reader of the
+    /// cached function learns of it only here.
+    tainted: Vec<bool>,
     /// The bits whose function is being lowered: a bit that reads one of
     /// them closes a loop.
     visiting: Vec<bool>,
@@ -1793,6 +1801,7 @@ impl<'a> Lowering<'a> {
             values: vec![None; bits],
             reads_state: vec![false; bits],
             cached_state_bits: Vec::new(),
+            tainted: vec![false; bits],
             visiting: vec![false; bits],
         })
     }
@@ -1835,6 +1844,7 @@ impl<'a> Lowering<'a> {
     pub(crate) fn restart(&mut self, mut input: impl FnMut(Bit) -> Lit) {
         self.values.fill(None);
         self.cached_state_bits.clear();
+        self.tainted.fill(false);
         for net in self.flat.inputs() {
             for bit in net.bits() {
                 self.values[bit.index() as usize] = Some(input(bit));
@@ -1919,6 +1929,7 @@ impl<'a> Lowering<'a> {
                     aig,
                     reads: Some(Vec::new()),
                     reads_state: false,
+                    tainted: false,
                     diagnostics,
                 };
                 self.driven(&mut pass, bit);
@@ -1950,11 +1961,13 @@ impl<'a> Lowering<'a> {
                 aig,
                 reads: None,
                 reads_state: false,
+                tainted: false,
                 diagnostics,
             };
             let lit = self.driven(&mut pass, bit);
             self.values[index] = Some(lit);
             self.reads_state[index] = pass.reads_state;
+            self.tainted[index] = pass.tainted;
             if pass.reads_state {
                 self.cached_state_bits.push(bit);
             }
@@ -1962,6 +1975,13 @@ impl<'a> Lowering<'a> {
             stack.pop();
         }
         self.values[root.index() as usize].expect("the walk ends with its root lowered")
+    }
+
+    /// Whether the function lowered for `bit` rests on something that was
+    /// diagnosed, in its own cone or in a cached part of it: an undriven
+    /// bit, a loop, or a pin with no function.
+    pub(crate) fn tainted(&self, bit: Bit) -> bool {
+        self.tainted[bit.index() as usize]
     }
 
     /// The function of one expression of a cell instance.
@@ -1976,6 +1996,7 @@ impl<'a> Lowering<'a> {
             aig,
             reads: Some(Vec::new()),
             reads_state: false,
+            tainted: false,
             diagnostics,
         };
         self.cell_expr(&mut pass, instance, expr, 0);
@@ -1986,6 +2007,7 @@ impl<'a> Lowering<'a> {
             aig,
             reads: None,
             reads_state: false,
+            tainted: false,
             diagnostics,
         };
         self.cell_expr(&mut pass, instance, expr, 0)
@@ -2088,6 +2110,7 @@ impl<'a> Lowering<'a> {
             None => {
                 let index = bit.index() as usize;
                 pass.reads_state |= self.reads_state[index];
+                pass.tainted |= self.tainted[index] || self.values[index].is_none();
                 self.values[index].unwrap_or(Lit::ZERO)
             }
         }
