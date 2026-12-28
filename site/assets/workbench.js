@@ -709,17 +709,26 @@ function renderResponse(resp, wallMs) {
     els.verdictBanner.className = "verdict-bar verdict-error";
     const err = resp.error || {};
     const loc = err.line ? ` (L${err.line})` : "";
+    const rejected = Array.isArray(err.diagnostics)
+      && err.diagnostics.some((d) => d.kind === "certificate_rejected");
     els.verdictStamp.textContent = resp.status;
     els.verdictHeadline.textContent = resp.status === "PARSE_ERROR"
       ? `SYNTAX / MODEL PARSE ERROR${loc}`
-      : "NETLIST KEY-POINT MISMATCH";
-    els.verdictDetail.textContent = err.message || "Unable to build equivalence miter.";
+      : rejected
+        ? "PROOF CHECKER REJECTED THE CERTIFICATE"
+        : "NETLIST KEY-POINT MISMATCH";
+    els.verdictDetail.textContent = err.message
+      || (rejected ? "The DRAT refutation of the miter failed RUP verification." : "Unable to build equivalence miter.");
     els.statPorts.textContent = "--";
     els.statAig.textContent = "--";
     els.statSweep.textContent = "--";
     els.statCdcl.textContent = "--";
     els.statRup.className = "tele-val";
     els.statRup.textContent = "--";
+    if (s.rup_verdict === "REJECTED") {
+      els.statRup.textContent = "REJECTED";
+      els.statRup.classList.add("is-red");
+    }
     renderErrorInspector(err);
     renderEmptySchematic(err.message || "Fix parse or port mismatch to render AIG miter.");
     switchTab("proof");
@@ -736,8 +745,11 @@ function renderResponse(resp, wallMs) {
     els.verdictBanner.className = "verdict-bar verdict-equivalent";
     els.verdictStamp.textContent = s.rup_verdict === "VERIFIED" ? "RUP VERIFIED" : "EQUIVALENT";
     els.verdictHeadline.textContent = `EQUIVALENT (${eqEndpoints}/${s.compared_endpoints} ENDPOINTS)`;
+    const cnfText = s.cnf_variables != null && s.cnf_clauses != null
+      ? ` (${s.cnf_variables}v / ${s.cnf_clauses}c Tseitin CNF)`
+      : "";
     els.verdictDetail.textContent =
-      `All ${s.compared_endpoints} compared endpoints (${s.compared_output_bits} output bits) proved identical across ${spaceText} in ${wallMs.toFixed(2)} ms (${s.cnf_variables}v / ${s.cnf_clauses}c Tseitin CNF).`;
+      `All ${s.compared_endpoints} compared endpoints (${s.compared_output_bits} output bits) proved identical across ${spaceText} in ${wallMs.toFixed(2)} ms${cnfText}.`;
   } else {
     const diffCount = resp.outputs.filter((o) => !o.equivalent).length;
     els.verdictBanner.className = "verdict-bar verdict-non-equivalent";
@@ -750,7 +762,9 @@ function renderResponse(resp, wallMs) {
   els.statPorts.textContent = `${s.primary_input_ports}in (${s.primary_input_bits}b) / ${s.compared_endpoints}out (${s.compared_output_bits}b)`;
   els.statAig.textContent = `${s.aig_and_before_hashing}->${s.aig_and_after_hashing}->${s.aig_and_after_sweeping}`;
   els.statSweep.textContent = `${s.sweep_merged_nodes} merged`;
-  els.statCdcl.textContent = `${s.cdcl_conflicts}c / ${s.cdcl_decisions}d / ${s.cdcl_propagations.toLocaleString()}p`;
+  els.statCdcl.textContent = s.cdcl_conflicts != null
+    ? `${s.cdcl_conflicts}c / ${s.cdcl_decisions}d / ${s.cdcl_propagations.toLocaleString()}p`
+    : "--";
 
   els.statRup.className = "tele-val";
   if (s.rup_verdict === "VERIFIED") {
@@ -883,9 +897,10 @@ function renderCertificateOrWitness(resp) {
 }
 
 function renderErrorInspector(err) {
+  const certificate = err.stage === "certificate";
   els.outputsSummaryLabel.textContent = "0 endpoints compared";
-  els.outputsTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">Comparison halted before miter solve.</td></tr>`;
-  els.certTitle.textContent = "ELABORATION & PARSER DIAGNOSTICS";
+  els.outputsTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">${certificate ? "No verdict: the proof checker rejected the certificate." : "Comparison halted before miter solve."}</td></tr>`;
+  els.certTitle.textContent = certificate ? "CERTIFICATE DIAGNOSTICS" : "ELABORATION & PARSER DIAGNOSTICS";
   els.certSub.textContent = err.stage || "diagnostic";
   const diags = Array.isArray(err.diagnostics) && err.diagnostics.length > 0
     ? err.diagnostics.map((d) =>

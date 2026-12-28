@@ -2,9 +2,11 @@
 //!
 //! Reads a [`SolveRequest`] containing Golden Verilog, Revised Verilog, and an
 //! optional Liberty cell library, runs the `formal-lec` lowering, structural
-//! hashing, FRAIG SAT sweeping, Tseitin CNF encoding, CDCL SAT search, and
-//! independent RUP DRAT proof verification passes, and returns a bounded,
-//! deterministic [`SolveResponse`] with an SVG-ready miter graph.
+//! hashing, FRAIG SAT sweeping and CDCL SAT search, and, when `verify_rup` is
+//! set, proves the miter before the sweep with `formal_lec::lec::certify`.
+//! That call checks its own DRAT refutation with `formal_lec::rup` before it
+//! returns a certificate, and the response carries it. The result is a
+//! bounded, deterministic [`SolveResponse`] with an SVG-ready miter graph.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -13,12 +15,10 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::{Design, Module};
 use formal_lec::lec::sweep;
 use formal_lec::lec::{
-    check_with, Diagnostic, Endpoint, EndpointKind, Limits, Miter, Netlist, Options, Report,
-    Witness,
+    certify, check_with, Basis, Diagnostic, Endpoint, EndpointKind, Limits, Miter, Netlist,
+    Options, Report, Witness,
 };
-use formal_lec::rup;
-use formal_lec::sat::{Cnf, Proof, ProofStep, SolveResult, Solver};
-use formal_lec::tseitin::Encoder;
+use formal_lec::sat::{Cnf, Proof, ProofStep};
 use serde::{Deserialize, Serialize};
 
 /// Upper bound on internal AIG AND nodes returned in [`MiterGraph`].
@@ -70,7 +70,9 @@ pub struct ErrorDetail {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Counts collected across the lowering, hashing, sweeping, SAT, and RUP passes.
+/// Counts collected across the lowering, hashing, sweeping, SAT, and RUP
+/// passes. The formula and search counts are `None` when no certificate was
+/// built: a pair that differs, or `verify_rup` off.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineStats {
     pub primary_input_ports: usize,
@@ -82,17 +84,23 @@ pub struct PipelineStats {
     pub aig_and_before_hashing: usize,
     pub aig_and_after_hashing: usize,
     pub aig_and_after_sweeping: usize,
-    pub aig_and_with_miter: usize,
     pub structurally_identical_bits: usize,
     pub sweep_merged_nodes: usize,
     pub sweep_refuted_candidates: usize,
     pub swept_identical_bits: usize,
-    pub cnf_variables: usize,
-    pub cnf_clauses: usize,
-    pub cdcl_conflicts: u64,
-    pub cdcl_decisions: u64,
-    pub cdcl_propagations: u64,
-    pub rup_proof_clauses: usize,
+    /// Variables of the certified formula, the miter before the sweep.
+    pub cnf_variables: Option<usize>,
+    /// Clauses of the certified formula.
+    pub cnf_clauses: Option<usize>,
+    /// Conflicts of the solver that refuted the certified formula.
+    pub cdcl_conflicts: Option<u64>,
+    /// Decisions of the solver that refuted the certified formula.
+    pub cdcl_decisions: Option<u64>,
+    /// Propagations of the solver that refuted the certified formula.
+    pub cdcl_propagations: Option<u64>,
+    /// Steps of the checked DRAT refutation.
+    pub rup_proof_clauses: Option<usize>,
+    /// `"VERIFIED"`, `"SKIPPED"`, `"NOT_APPLICABLE"`, or `"REJECTED"`.
     pub rup_verdict: String,
 }
 
@@ -138,11 +146,13 @@ pub struct OutputStatus {
     pub counterexample: Option<OutputCounterexample>,
 }
 
-/// Independent RUP DRAT proof certificate summary.
+/// Summary of the certificate of an `Equivalent` verdict, a
+/// [`formal_lec::lec::Certificate`]: the formula and the RUP-checked DRAT
+/// refutation that `formal_lec::lec::certify` returned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RupCertificate {
     pub verdict: String,
-    pub proof_basis: String,
+    pub proof_basis: Basis,
     pub dimacs_header: String,
     pub cnf_variables: usize,
     pub cnf_clauses: usize,
@@ -247,7 +257,15 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
     let miter = match Miter::build(&gold_netlist, &gate_netlist) {
         Ok(miter) => miter,
         Err(diagnostics) => {
-            return SolveResponse::incomparable(diagnostics, liberty_cells);
+            return SolveResponse::incomparable(
+                "elaboration",
+                diagnostics,
+                PipelineStats {
+                    liberty_cells,
+                    rup_verdict: "NOT_APPLICABLE".to_owned(),
+                    ..PipelineStats::default()
+                },
+            );
         }
     };
 
@@ -306,46 +324,41 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         },
         sweep: req.sweep.then_some(0),
     };
-    let engine_report = check_with(&gold_netlist, &gate_netlist, &options);
-
-    // Sweep merges have no DRAT proof, so encode the original hashed miter.
-    let mut proof_aig = miter.aig().clone();
-    let mut miter_root = AigLit::ZERO;
-    for probe in miter.probes() {
-        for (&g_lit, &r_lit) in probe.gold.iter().zip(&probe.gate).rev() {
-            let diff = proof_aig.xor(g_lit, r_lit);
-            miter_root = proof_aig.or(miter_root, diff);
-        }
-    }
-    let aig_and_with_miter = count_ands(&proof_aig);
-
-    let mut cnf = Cnf::new();
-    let mut encoder = Encoder::new();
-    let goal = encoder.encode(&proof_aig, miter_root, &mut cnf);
-    cnf.add_clause(&[goal]);
-
-    let mut solver = Solver::from(&cnf);
-    let mut proof = Proof::new();
-    let sat_result = solver.solve_with_sink(&[], |lemma| proof.add(lemma));
-    let solver_stats = solver.stats();
-
-    let (rup_verdict, rup_proof_clauses, rup_certificate) = match (&engine_report, &sat_result) {
-        (Report::Equivalent { .. }, SolveResult::Unsat) => {
-            let total_steps = proof.steps().len();
-            if req.verify_rup {
-                match rup::check(&cnf, &proof) {
-                    Ok(()) => {
-                        let cert = build_rup_certificate(&cnf, &proof);
-                        ("VERIFIED".to_owned(), total_steps, Some(cert))
-                    }
-                    Err(_) => ("REJECTED".to_owned(), total_steps, None),
-                }
-            } else {
-                ("SKIPPED".to_owned(), total_steps, None)
+    // `certify` returns `Equivalent` only with a certificate that
+    // `rup::check` accepted; without `verify_rup` the checker alone decides.
+    let (engine_report, certificate) = if req.verify_rup {
+        match certify(&gold_netlist, &gate_netlist, &options) {
+            Ok(certificate) => (
+                Report::Equivalent {
+                    endpoints: certificate.endpoints(),
+                },
+                Some(certificate),
+            ),
+            Err(Report::Unknown { diagnostics, .. }) => {
+                // An error, not a verdict: the checker rejected the proof.
+                return SolveResponse::incomparable(
+                    "certificate",
+                    diagnostics,
+                    PipelineStats {
+                        liberty_cells,
+                        rup_verdict: "REJECTED".to_owned(),
+                        ..PipelineStats::default()
+                    },
+                );
             }
+            Err(report) => (report, None),
         }
-        _ => ("NOT_APPLICABLE".to_owned(), 0, None),
+    } else {
+        (check_with(&gold_netlist, &gate_netlist, &options), None)
     };
+    let rup_verdict = match &certificate {
+        Some(_) => "VERIFIED",
+        None if req.verify_rup => "NOT_APPLICABLE",
+        None => "SKIPPED",
+    };
+    let rup_certificate = certificate
+        .as_ref()
+        .map(|cert| build_rup_certificate(cert.cnf(), cert.proof(), cert.basis()));
 
     let mut inputs_summary = Vec::with_capacity(primary_input_ports + state_key_points);
     for (name, word) in miter.inputs() {
@@ -407,18 +420,17 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
             aig_and_before_hashing,
             aig_and_after_hashing,
             aig_and_after_sweeping,
-            aig_and_with_miter,
             structurally_identical_bits,
             sweep_merged_nodes,
             sweep_refuted_candidates,
             swept_identical_bits,
-            cnf_variables: cnf.num_vars(),
-            cnf_clauses: cnf.clauses().len(),
-            cdcl_conflicts: solver_stats.conflicts,
-            cdcl_decisions: solver_stats.decisions,
-            cdcl_propagations: solver_stats.propagations,
-            rup_proof_clauses,
-            rup_verdict,
+            cnf_variables: certificate.as_ref().map(|cert| cert.cnf().num_vars()),
+            cnf_clauses: certificate.as_ref().map(|cert| cert.cnf().clauses().len()),
+            cdcl_conflicts: certificate.as_ref().map(|cert| cert.stats().conflicts),
+            cdcl_decisions: certificate.as_ref().map(|cert| cert.stats().decisions),
+            cdcl_propagations: certificate.as_ref().map(|cert| cert.stats().propagations),
+            rup_proof_clauses: certificate.as_ref().map(|cert| cert.proof().steps().len()),
+            rup_verdict: rup_verdict.to_owned(),
         },
         inputs: inputs_summary,
         outputs,
@@ -451,7 +463,7 @@ impl SolveResponse {
         }
     }
 
-    fn incomparable(diagnostics: Vec<Diagnostic>, liberty_cells: usize) -> Self {
+    fn incomparable(stage: &str, diagnostics: Vec<Diagnostic>, stats: PipelineStats) -> Self {
         let total = diagnostics.len();
         let mut bounded = diagnostics;
         bounded.truncate(32);
@@ -469,16 +481,12 @@ impl SolveResponse {
             status: "INCOMPARABLE".to_owned(),
             verdict: "unknown".to_owned(),
             error: Some(ErrorDetail {
-                stage: "elaboration".to_owned(),
+                stage: stage.to_owned(),
                 line: None,
                 message,
                 diagnostics: bounded,
             }),
-            stats: PipelineStats {
-                liberty_cells,
-                rup_verdict: "NOT_APPLICABLE".to_owned(),
-                ..PipelineStats::default()
-            },
+            stats,
             inputs: Vec::new(),
             outputs: Vec::new(),
             rup_certificate: None,
@@ -495,7 +503,7 @@ fn count_ands(aig: &Aig) -> usize {
         .count()
 }
 
-fn build_rup_certificate(cnf: &Cnf, proof: &Proof) -> RupCertificate {
+fn build_rup_certificate(cnf: &Cnf, proof: &Proof, basis: Basis) -> RupCertificate {
     let steps = proof.steps();
     let total_steps = steps.len();
     let learned_lemmas = steps
@@ -518,7 +526,7 @@ fn build_rup_certificate(cnf: &Cnf, proof: &Proof) -> RupCertificate {
     }
     RupCertificate {
         verdict: "VERIFIED".to_owned(),
-        proof_basis: "hashed_miter_cnf".to_owned(),
+        proof_basis: basis,
         dimacs_header: format!("p cnf {} {}", cnf.num_vars(), cnf.clauses().len()),
         cnf_variables: cnf.num_vars(),
         cnf_clauses: cnf.clauses().len(),
@@ -1291,9 +1299,14 @@ endmodule
         assert!(resp.stats.aig_and_after_sweeping < resp.stats.aig_and_after_hashing);
         assert!(resp.stats.sweep_merged_nodes > 0);
         assert_eq!(resp.stats.rup_verdict, "VERIFIED");
-        assert!(resp.stats.rup_proof_clauses > 1);
+        assert!(resp.stats.rup_proof_clauses > Some(1));
         let cert = resp.rup_certificate.expect("RUP certificate present");
+        assert_eq!(resp.stats.cnf_variables, Some(cert.cnf_variables));
+        assert_eq!(resp.stats.cnf_clauses, Some(cert.cnf_clauses));
+        assert_eq!(resp.stats.rup_proof_clauses, Some(cert.total_steps));
+        assert!(resp.stats.cdcl_conflicts.is_some());
         assert_eq!(cert.verdict, "VERIFIED");
+        assert_eq!(cert.proof_basis, Basis::Solver);
         assert_eq!(cert.drat_preview.last().map(String::as_str), Some("0"));
         assert!(resp.outputs.iter().all(|o| o.equivalent));
         let graph = resp.miter_graph.expect("miter graph present");
@@ -1332,8 +1345,91 @@ endmodule
         );
         assert_eq!(resp.stats.rup_verdict, "VERIFIED");
         let cert = resp.rup_certificate.unwrap();
-        assert_eq!(cert.proof_basis, "hashed_miter_cnf");
+        assert_eq!(cert.proof_basis, Basis::Solver);
         assert!(cert.total_steps > 1);
+
+        // The certificate is the one `lec::certify` gives for the same pair,
+        // so the badge rests on the library's proof and not a second one.
+        let library = Library::parse("library ( empty ) {}").unwrap();
+        let gold = Design::parse(&adder("(a & b) | ((a ^ b) & c[63:0])")).unwrap();
+        let gate = Design::parse(&adder("(a & b) | (a & c[63:0]) | (b & c[63:0])")).unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &library,
+            top: None,
+        };
+        let options = Options {
+            limits: Limits {
+                witnesses: 64,
+                diagnostics: 32,
+            },
+            sweep: Some(0),
+        };
+        let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
+        assert_eq!(
+            cert.dimacs_header,
+            expected.dimacs().lines().next().unwrap()
+        );
+        assert_eq!(cert.cnf_variables, expected.cnf().num_vars());
+        assert_eq!(cert.cnf_clauses, expected.cnf().clauses().len());
+        assert_eq!(cert.total_steps, expected.proof().steps().len());
+        let stats = expected.stats();
+        assert_eq!(resp.stats.cnf_variables, Some(expected.cnf().num_vars()));
+        assert_eq!(resp.stats.cnf_clauses, Some(expected.cnf().clauses().len()));
+        assert_eq!(resp.stats.cdcl_conflicts, Some(stats.conflicts));
+        assert_eq!(resp.stats.cdcl_decisions, Some(stats.decisions));
+        assert_eq!(resp.stats.cdcl_propagations, Some(stats.propagations));
+        assert_eq!(resp.stats.rup_proof_clauses, Some(cert.total_steps));
+        assert!(stats.conflicts > 0);
+    }
+
+    #[test]
+    fn a_netlist_against_itself_certifies_on_structural_hashing_alone() {
+        let verilog = "module m (input a, input b, output y); assign y = a & b; endmodule";
+        let resp = solve(&SolveRequest {
+            golden_verilog: verilog.to_owned(),
+            revised_verilog: verilog.to_owned(),
+            liberty: String::new(),
+            verify_rup: true,
+            sweep: true,
+        });
+        assert_eq!(resp.status, "EQUIVALENT");
+        assert_eq!(resp.stats.rup_verdict, "VERIFIED");
+        let cert = resp.rup_certificate.unwrap();
+        assert_eq!(cert.proof_basis, Basis::StructuralHashing);
+        assert_eq!(cert.dimacs_header, "p cnf 1 2");
+        // The proof adds the unit lemma that the constant is false, then
+        // the empty clause.
+        assert_eq!(cert.drat_preview, ["-1 0", "0"]);
+        assert_eq!(cert.total_steps, 2);
+        assert_eq!(cert.learned_lemmas, 1);
+        // No bit has two sides, so the solver was asked nothing.
+        assert_eq!(resp.stats.cdcl_conflicts, Some(0));
+        assert_eq!(resp.stats.cdcl_decisions, Some(0));
+        assert_eq!(resp.stats.cdcl_propagations, Some(0));
+    }
+
+    #[test]
+    fn without_verify_rup_the_checker_decides_and_no_proof_is_counted() {
+        let verilog = "module m (input a, input b, input c, output y); assign y = (a & b) | (a & c); endmodule";
+        let other =
+            "module m (input a, input b, input c, output y); assign y = a & (b | c); endmodule";
+        let resp = solve(&SolveRequest {
+            golden_verilog: verilog.to_owned(),
+            revised_verilog: other.to_owned(),
+            liberty: String::new(),
+            verify_rup: false,
+            sweep: true,
+        });
+        assert_eq!(resp.status, "EQUIVALENT");
+        assert_eq!(resp.stats.rup_verdict, "SKIPPED");
+        assert!(resp.rup_certificate.is_none());
+        assert_eq!(resp.stats.cnf_variables, None);
+        assert_eq!(resp.stats.cnf_clauses, None);
+        assert_eq!(resp.stats.cdcl_conflicts, None);
+        assert_eq!(resp.stats.cdcl_decisions, None);
+        assert_eq!(resp.stats.cdcl_propagations, None);
+        assert_eq!(resp.stats.rup_proof_clauses, None);
     }
 
     fn one_literal_proof(len: usize) -> Proof {
@@ -1347,7 +1443,7 @@ endmodule
     #[test]
     fn drat_preview_keeps_every_line_of_a_short_proof() {
         let proof = one_literal_proof(MAX_DRAT_PREVIEW_LINES);
-        let cert = build_rup_certificate(&Cnf::new(), &proof);
+        let cert = build_rup_certificate(&Cnf::new(), &proof, Basis::Solver);
         assert_eq!(cert.total_steps, MAX_DRAT_PREVIEW_LINES);
         assert!(!cert.truncated);
         let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES)
@@ -1359,7 +1455,7 @@ endmodule
     #[test]
     fn drat_preview_keeps_the_head_and_tail_of_a_long_proof() {
         let len = MAX_DRAT_PREVIEW_LINES + 1;
-        let cert = build_rup_certificate(&Cnf::new(), &one_literal_proof(len));
+        let cert = build_rup_certificate(&Cnf::new(), &one_literal_proof(len), Basis::Solver);
         assert_eq!(cert.total_steps, len);
         assert!(cert.truncated);
         let expected: Vec<String> = (1..=MAX_DRAT_PREVIEW_LINES - 4)
@@ -1376,7 +1472,7 @@ endmodule
         proof.add(&[a, !a]);
         proof.delete(&[!a]);
         proof.add(&[]);
-        let cert = build_rup_certificate(&Cnf::new(), &proof);
+        let cert = build_rup_certificate(&Cnf::new(), &proof, Basis::Solver);
         assert_eq!(cert.drat_preview, ["1 -1 0", "d -1 0", "0"]);
         assert_eq!(cert.total_steps, 3);
         assert!(!cert.truncated);
@@ -1441,6 +1537,14 @@ endmodule
         assert_eq!(resp.status, "NON_EQUIVALENT");
         assert_eq!(resp.verdict, "non_equivalent");
         assert_eq!(resp.stats.rup_verdict, "NOT_APPLICABLE");
+        // No certificate, so no formula or search counts to show.
+        assert!(resp.rup_certificate.is_none());
+        assert_eq!(resp.stats.cnf_variables, None);
+        assert_eq!(resp.stats.cnf_clauses, None);
+        assert_eq!(resp.stats.cdcl_conflicts, None);
+        assert_eq!(resp.stats.cdcl_decisions, None);
+        assert_eq!(resp.stats.cdcl_propagations, None);
+        assert_eq!(resp.stats.rup_proof_clauses, None);
 
         let sum_out = resp.outputs.iter().find(|o| o.name == "sum").unwrap();
         assert!(!sum_out.equivalent);
@@ -1547,7 +1651,10 @@ endmodule
             sweep: true,
         });
         assert_eq!(mismatch.status, "INCOMPARABLE");
-        assert!(!mismatch.error.unwrap().diagnostics.is_empty());
+        assert_eq!(mismatch.stats.rup_verdict, "NOT_APPLICABLE");
+        let err = mismatch.error.unwrap();
+        assert_eq!(err.stage, "elaboration");
+        assert!(!err.diagnostics.is_empty());
     }
 
     #[test]
