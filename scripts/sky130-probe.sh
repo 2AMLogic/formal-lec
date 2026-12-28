@@ -191,6 +191,7 @@ equiv_proved reduced-yosys || ok=0
 lec_stage reduced-seq seq --gold reduced_a.v --gate reduced_b.v --depth 2 "${reset[@]}"
 lec_stage reduced-induction seq --gold reduced_a.v --gate reduced_b.v --induction 2 "${reset[@]}"
 lec_stage reduced-unnamed comb --gold reduced_a.unnamed.v --gate reduced_b.unnamed.v
+[[ $(verdict reduced-unnamed) == equivalent ]] || ok=0
 
 echo
 echo "== mutant: one nand2 of mapping B made a nor2"
