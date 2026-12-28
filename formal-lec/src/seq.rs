@@ -417,9 +417,10 @@ enum Initial {
 /// One flip-flop of one side.
 struct Register {
     /// Its name: the instance, or `instance.symbol` when the cell holds
-    /// several groups. No two share one: the reader rejects a repeated
-    /// instance name and an escaped identifier, so no instance is named
-    /// with a `.`.
+    /// several groups. Below the compared module the instance is named by
+    /// its path, joined with a dot. No two share one: the reader rejects a
+    /// repeated name, and the flattening reports a path that an escaped
+    /// identifier of the compared module already spells the same way.
     name: String,
     /// Its state element.
     state: usize,
@@ -1032,7 +1033,7 @@ impl<'a> System<'a> {
         free: &[Option<Lit>],
         start: Start,
     ) {
-        let mut given = vec![None; self.lowering.module.bit_count() as usize];
+        let mut given = vec![None; self.lowering.flat.bit_count() as usize];
         for (net, lits) in inputs {
             for (bit, lit) in net.bits().zip(lits) {
                 given[bit.index() as usize] = Some(*lit);
@@ -1295,7 +1296,7 @@ impl<'a> System<'a> {
             let model = lowering.states[state].model;
             let instance = lowering.states[state].instance;
             let cell_name = lowering.instances[instance].cell_name;
-            let instance_name = lowering.instances[instance].name;
+            let instance_name = lowering.instances[instance].name.clone();
             let name = lowering.states[state].name.clone();
             let Sequential::FlipFlop { clocked_on, .. } = model else {
                 // A latch clocks nothing.
@@ -1377,7 +1378,7 @@ impl<'a> System<'a> {
                         diagnostics.push(Diagnostic::new(
                             DiagnosticKind::UnsupportedCell,
                             Some(side),
-                            instance_name,
+                            instance_name.as_str(),
                             format!(
                                 "the `{attribute}` of cell `{cell_name}` reads the state of its own cell"
                             ),
@@ -1969,7 +1970,7 @@ fn derive<'a>(
 /// Gives every input port bit of `lowering` a fresh placeholder variable,
 /// and returns them by bit index.
 fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> {
-    let bits = lowering.module.bit_count() as usize;
+    let bits = lowering.flat.bit_count() as usize;
     let mut placeholders = vec![None; bits];
     lowering.restart(|bit| {
         let lit = aig.new_input();
@@ -2073,8 +2074,8 @@ fn dependency_order(
 
 /// The pin the clock expression of a flip-flop reads, and the net it is
 /// tied to, when the expression is a pin alone that reads a net.
-fn clock_pin<'b>(
-    lowering: &Lowering<'b>,
+fn clock_pin<'a, 'b>(
+    lowering: &'b Lowering<'a>,
     instance: usize,
     expr: &'b Expr,
 ) -> Option<(&'b str, &'b str)> {
@@ -2086,7 +2087,7 @@ fn clock_pin<'b>(
     let Signal::Net(bit) = instance.pins.get(name)? else {
         return None;
     };
-    let (net, _) = lowering.module.location(*bit)?;
+    let (net, _) = lowering.flat.location(*bit)?;
     Some((name, net.name()))
 }
 
@@ -2102,7 +2103,7 @@ fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String
                 "the clock pin `{name}` of cell `{cell}` is tied to the constant 1'b{}",
                 u8::from(*value)
             ),
-            Some(Signal::Net(bit)) => match lowering.module.location(*bit) {
+            Some(Signal::Net(bit)) => match lowering.flat.location(*bit) {
                 Some((net, Some(index))) => format!(
                     "the clock pin `{name}` of cell `{cell}` reads `{net}[{index}]`, and only a \
                      primary input or a clock gate can clock a flip-flop",

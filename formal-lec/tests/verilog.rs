@@ -1472,24 +1472,20 @@ fn diagnostics_are_deterministic() {
             "the pin `A` is connected twice on instance `u`",
         ),
         (
-            vec![header, "  INV u (.A(), .Y(y));", "endmodule"],
-            2,
-            "the pin `A` of instance `u` has no connection",
-        ),
-        (
             vec![header, "  INV u (.*);", "endmodule"],
             2,
             "the wildcard connection `.*` is not supported",
         ),
+        // An escaped identifier names something, and white space ends it.
         (
-            vec![header, "  INV u (y, a);", "endmodule"],
+            vec![header, "  wire \\ ;", "endmodule"],
             2,
-            "a cell instance needs named pin connections",
+            "an escaped identifier has no name",
         ),
         (
-            vec![header, "  INV u ();", "endmodule"],
+            vec![header, "  wire \\a"],
             2,
-            "the instance `u` has no pin connections",
+            "an escaped identifier is not ended by white space",
         ),
         (
             vec![header, "  INV u (.A(a), .Y(w));", "endmodule"],
@@ -1989,11 +1985,6 @@ fn diagnostics_are_deterministic() {
             "a compiler directive is not supported",
         ),
         (
-            vec![header, "  wire \\a ;", "endmodule"],
-            2,
-            "an escaped identifier is not supported",
-        ),
-        (
             vec![header, "  wire 'b0;", "endmodule"],
             2,
             "unexpected character U+0027",
@@ -2339,4 +2330,209 @@ fn diagnostics_display_their_line() {
             message: "unresolved reference to net `b`".to_owned(),
         }
     );
+}
+
+#[test]
+fn reads_escaped_identifiers_by_their_names() {
+    // A backslash, the name, and the white space that ends it (IEEE Std
+    // 1364-2005, 3.7.1). The name is what stands between, so a dot, a
+    // bracket or a reserved word can be part of it, and the backslash and
+    // the space are not. This is how Yosys writes a flattened hierarchy.
+    let source = "module \\top  (\\a , \\b , \\out );
+  input \\a ;
+  input [1:0] \\b ;
+  output \\out ;
+  wire \\n.x , \\n.y , \\module , \\begin ;
+  assign \\n.x  = \\a  & \\b [1];
+  assign \\n.y  = \\n.x ;
+  INV \\u.i  (.A(\\n.y ), .Y(\\module ));
+  assign \\begin  = \\module ;
+  BUF \\u.j  (\\begin , \\out );
+endmodule";
+    let top = module(source, "top");
+    let m = &top;
+    assert_eq!(
+        names(m.nets().iter()),
+        ["a", "b", "out", "n.x", "n.y", "module", "begin"]
+    );
+    let instances: Vec<&Connection> = m
+        .connections()
+        .iter()
+        .filter(|connection| {
+            matches!(
+                connection,
+                Connection::Instance { .. } | Connection::Positional { .. }
+            )
+        })
+        .collect();
+    // By name, and by position: each instance under its path, each pin
+    // and term the net it is tied to.
+    let pin_names = ["A", "Y"];
+    let described: Vec<NameRow> = instances
+        .iter()
+        .map(|connection| match connection {
+            Connection::Instance { name, cell, pins } => (
+                name.as_str(),
+                cell.as_str(),
+                pins.iter()
+                    .map(|pin| (pin.pin.as_str(), net_name(m, &pin.bits)))
+                    .collect(),
+            ),
+            Connection::Positional { name, cell, ports } => (
+                name.as_str(),
+                cell.as_str(),
+                ports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bits)| (pin_names[index], net_name(m, bits.as_deref().unwrap())))
+                    .collect(),
+            ),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        described,
+        [
+            ("u.i", "INV", vec![("A", "n.y"), ("Y", "module")]),
+            ("u.j", "BUF", vec![("A", "begin"), ("Y", "out")]),
+        ]
+    );
+    // A plain header whose first port is escaped is not an ANSI one.
+    let escaped = module("module m (\\input ); input \\input ; endmodule", "m");
+    assert_eq!(names(escaped.inputs()), ["input"]);
+
+    // The ending white space is part of the token: a line end after an
+    // escaped name ends the line, and what follows is read on the next.
+    let error =
+        Design::parse("module m (input a, output y);\n  wire \\w\n  @;\nendmodule").unwrap_err();
+    assert_eq!(
+        (error.line, error.message.as_str()),
+        (3, "unexpected character U+0040")
+    );
+    // A carriage return, with or without a line feed, ends it the same way.
+    for end in ["\r", "\r\n"] {
+        let error = Design::parse(&format!(
+            "module m (input a, output y);{end}  wire \\w{end}  @;{end}endmodule"
+        ))
+        .unwrap_err();
+        assert_eq!(error.line, 3);
+    }
+    // Anything but white space continues the name.
+    let dotted = module("module m; wire \\a;b ; endmodule", "m");
+    assert!(dotted.net("a;b").is_some());
+    // A name that nothing follows is not ended.
+    let error = Design::parse("module m; wire \\a").unwrap_err();
+    assert_eq!(
+        error.message,
+        "an escaped identifier is not ended by white space"
+    );
+}
+
+/// An instance with its cell and, per pin or term, the net it is tied to.
+type NameRow<'s> = (&'s str, &'s str, Vec<(&'s str, &'s str)>);
+
+/// The name of the one net a connection holds, or `constant`.
+fn net_name<'m>(module: &'m Module, bits: &[Signal]) -> &'m str {
+    match bits {
+        [Signal::Net(bit)] => module.location(*bit).expect("a bit of the module").0.name(),
+        [Signal::Const(_)] => "constant",
+        _ => panic!("one bit, {bits:?}"),
+    }
+}
+
+#[test]
+fn keeps_connections_by_position_in_source_order() {
+    // The ports a positional connection stands for are the module's to
+    // say, so the reader keeps the terms as written: an empty term is
+    // `None`, and a constant or a concatenation is a term like any other.
+    let source = "module t (input a, input b, output y, output z);
+  INV u (y, a, , 1'b0, {a, b});
+  INV v (), w (.A(a), .Y(z));
+  BUF x (.A(), .Y());
+endmodule";
+    let t = module(source, "t");
+    let m = &t;
+    let described: Vec<&Connection> = m.connections().iter().collect();
+    let a = scalar(m, "a");
+    let b = scalar(m, "b");
+    let y = scalar(m, "y");
+    let z = scalar(m, "z");
+    assert_eq!(
+        described[0],
+        &Connection::Positional {
+            name: "u".to_owned(),
+            cell: "INV".to_owned(),
+            ports: vec![
+                Some(vec![Signal::Net(y)]),
+                Some(vec![Signal::Net(a)]),
+                None,
+                Some(vec![Signal::Const(false)]),
+                Some(vec![Signal::Net(a), Signal::Net(b)]),
+            ],
+        }
+    );
+    // An instance with empty brackets connects no pin, and a pin with
+    // empty brackets is unconnected: it holds no bit.
+    assert_eq!(
+        described[1],
+        &Connection::Instance {
+            name: "v".to_owned(),
+            cell: "INV".to_owned(),
+            pins: vec![],
+        }
+    );
+    assert_eq!(
+        described[2],
+        &Connection::Instance {
+            name: "w".to_owned(),
+            cell: "INV".to_owned(),
+            pins: vec![
+                PinConnection {
+                    pin: "A".to_owned(),
+                    bits: vec![Signal::Net(a)]
+                },
+                PinConnection {
+                    pin: "Y".to_owned(),
+                    bits: vec![Signal::Net(z)]
+                },
+            ],
+        }
+    );
+    assert_eq!(
+        described[3],
+        &Connection::Instance {
+            name: "x".to_owned(),
+            cell: "BUF".to_owned(),
+            pins: vec![
+                PinConnection {
+                    pin: "A".to_owned(),
+                    bits: vec![]
+                },
+                PinConnection {
+                    pin: "Y".to_owned(),
+                    bits: vec![]
+                },
+            ],
+        }
+    );
+    // The instance names are apart from the nets, and a pin named twice is
+    // still an error, written with empty brackets or not.
+    for (statement, message) in [
+        (
+            "  INV y (a, a);",
+            "the instance `y` is already declared as a net",
+        ),
+        (
+            "  INV u (.A(), .A());",
+            "the pin `A` is connected twice on instance `u`",
+        ),
+        (
+            "  INV u (.*);",
+            "the wildcard connection `.*` is not supported",
+        ),
+    ] {
+        let source = format!("module t (input a, output y);\n{statement}\nendmodule");
+        let error = Design::parse(&source).unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (2, message));
+    }
 }

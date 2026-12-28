@@ -9,9 +9,11 @@
 //!
 //! One scope per side, `gold` and `gate`. Each holds every named net of its
 //! module, in declaration order, as a `wire`: the input ports, the clock, the
-//! outputs and the internal wires. Then every register, as a `reg` named as
-//! the reports name it: by its instance, or `instance.symbol` when its cell
-//! holds several state groups. A bus keeps its declared range, `[3:0]` or
+//! outputs and the internal wires. A netlist with a hierarchy is read as
+//! [`crate::lec`] reads it, with every instance of a module expanded, so a
+//! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! Then every register, as a `reg` named as the reports name it: by its
+//! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. The inputs are the same nets on both sides and carry the same
 //! values. The latch of a clock gate is no register and has no `reg`: its
@@ -605,7 +607,7 @@ impl<'a> Trace<'a> {
 
         let mut writer = Writer::new();
         let sides: [Result<Variables, Error>; 2] = std::array::from_fn(|side| {
-            let module = product.systems[side].lowering.module;
+            let module = &product.systems[side].lowering.flat;
             writer.scope(if side == 0 { "gold" } else { "gate" })?;
             let nets = module
                 .nets()
@@ -818,12 +820,9 @@ impl Nets {
                 Sequential::Latch { .. } => latches.push(lit),
             }
         }
-        let lits = lowering
-            .module
-            .nets()
-            .iter()
-            .map(|net| lowering.lower_net(&mut aig, diagnostics, net))
-            .collect();
+        // Every net of the flattened module, those below the compared
+        // module included, named by their path.
+        let lits = lowering.lower_nets(&mut aig, diagnostics);
         Some(Self {
             aig,
             inputs,

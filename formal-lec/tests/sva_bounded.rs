@@ -32,6 +32,10 @@ const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+/// A two-bit enabled shift register kept as a hierarchy of three modules,
+/// and the same register as Yosys writes it after `flatten`.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -3088,4 +3092,63 @@ fn a_property_that_reads_a_latch_or_a_gated_clock_of_a_clock_gate_is_a_diagnosti
         && diagnostic.side.is_none()),
         "{diagnostics:?}"
     );
+}
+
+fn in_cells<'a>(design: &'a Design, cells: &'a Library) -> Netlist<'a> {
+    Netlist {
+        design,
+        library: cells,
+        top: None,
+    }
+}
+
+#[test]
+fn judges_a_property_on_a_hierarchical_netlist_as_on_its_flattened_form() {
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| in_cells(design, &cells);
+    let (hier, flat) = (
+        Design::parse(SHIFT_HIER).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+    );
+    let options = Options {
+        depth: 6,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    // The reset is a free input once released, so the properties of the
+    // register are disabled while it is asserted.
+    for (body, holds) in [
+        // The register holds while the enable is low.
+        ("disable iff (!rst_n) en == 1'b0 |=> q == $past(q)", true),
+        ("disable iff (!rst_n) en == 1'b0 |=> q != $past(q)", false),
+        // It takes the input on the cycle the enable is high.
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b1 |=> q[0] == 1'b1",
+            true,
+        ),
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b0 |=> q[0] == 1'b1",
+            false,
+        ),
+        ("disable iff (!rst_n) both |-> q == 2'b11", true),
+        // The reset is asynchronous, and clears within the cycle.
+        ("!rst_n |-> q == 2'b00", true),
+        ("!rst_n |-> q == 2'b01", false),
+    ] {
+        let items = one(body);
+        let on_hier = single(check(&side(&hier), &items, &options));
+        let on_flat = single(check(&side(&flat), &items, &options));
+        assert_eq!(on_hier, on_flat, "{body}");
+        assert_eq!(
+            matches!(on_hier, Assertion::BoundedPass { .. }),
+            holds,
+            "{body}: {on_hier:?}"
+        );
+    }
+    // A name that is no net of the top module is still a diagnostic.
+    let report = check(&side(&hier), &one("nxt == 1'b1"), &options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("a net that does not exist is bound");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
 }

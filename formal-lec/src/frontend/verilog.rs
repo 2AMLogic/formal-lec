@@ -5,17 +5,38 @@
 //! Std 1364: the module declaration with an ANSI or a plain port list, the
 //! `input`, `output` and `wire` declarations and their `[msb:lsb]` ranges,
 //! the built-in gate primitives `and`, `or`, `nand`, `nor`, `xor`, `xnor`,
-//! `not` and `buf`, module instances with named port connections, sized
-//! constants, and continuous assignments over the bitwise Boolean operators
-//! `~`, `&`, `^`, `^~` and `|`, which bind in that order, and parentheses).
-//! One `assign`, gate or instance statement may list several items apart by
-//! commas. A line ends at a line feed, a carriage return or the two together.
+//! `not` and `buf`, module instances with named or positional port
+//! connections, sized constants, and continuous assignments over the bitwise
+//! Boolean operators `~`, `&`, `^`, `^~` and `|`, which bind in that order,
+//! and parentheses). One `assign`, gate or instance statement may list
+//! several items apart by commas. A line ends at a line feed, a carriage
+//! return or the two together.
+//!
+//! An escaped identifier (IEEE Std 1364-2005, 3.7.1) is a
+//! backslash, one or more characters that are not white space, and the
+//! white space that ends it. The name is the characters between the two, so
+//! `\a.n ` names `a.n`, and a dot or a bracket may be part of a name. A
+//! reserved word after a backslash is a name, not the word. Yosys names the
+//! nets and instances of a flattened hierarchy this way (`write_verilog`
+//! after `flatten`), which is how a netlist with `a.b` in it is read.
 //!
 //! The reader keeps what equivalence checking needs: module, port, net and
 //! instance names; the declared range of every bus, ascending or descending;
 //! and, for every connection, the single bits it joins in source order. A
-//! cell instance keeps its cell type and named pin bindings unresolved, so
-//! that a later stage can bind them to a library model.
+//! cell instance keeps its cell type and pin bindings unresolved, so that a
+//! later stage can bind them to a library model. A pin may be left
+//! unconnected, written `.p()`, and so may every pin of an instance, written
+//! `()`; the reader keeps the pin without bits, and the model decides what
+//! an unconnected pin means. A connection by position is kept in the order
+//! of the instance, as the reader meets it before the module it names.
+//!
+//! A design with more than one module has a hierarchy, and
+//! [`Design::flattened`] expands it: every instance of a module of the
+//! design is replaced by the contents of that module, with its nets and its
+//! instances named by the path to them, joined with a dot, as Yosys names
+//! them. The ports of the expanded module are joined to the bits the
+//! instance connects, so a port connected to a part select or to a constant
+//! reads that, and a port left unconnected keeps a net of its own.
 //!
 //! Every bit of a module is one [`Bit`]. Bits are numbered per module: each
 //! net takes the next bits in declaration order, from its left range bound
@@ -273,9 +294,10 @@ pub struct Assignment {
 pub struct PinConnection {
     /// The pin name of the cell.
     pub pin: String,
-    /// The bits connected to the pin, from the most significant end. The
-    /// direction of the pin is unknown here, so a constant on an output pin
-    /// is for the library model to reject.
+    /// The bits connected to the pin, from the most significant end, or
+    /// none when the pin is left unconnected, written `.p()`. The direction
+    /// of the pin is unknown here, so a constant on an output pin is for
+    /// the library model to reject.
     pub bits: Vec<Signal>,
 }
 
@@ -296,13 +318,28 @@ pub enum Connection {
         /// the last terminal alone for a `not` or a `buf`.
         inputs: Vec<Signal>,
     },
-    /// An instance of a named cell, its pins bound by name.
+    /// An instance of a named cell, its pins bound by name, each connected
+    /// or left unconnected.
     Instance {
         name: String,
         /// The cell type, left for a library model to resolve.
         cell: String,
-        /// The pin connections in source order.
+        /// The pin connections in source order. A pin that is not listed is
+        /// unconnected.
         pins: Vec<PinConnection>,
+    },
+    /// An instance of a named cell, its ports bound by position (IEEE Std
+    /// 1364-2005, 12.2.2): one entry per connection in source order, each
+    /// with the bits it connects or `None` for an empty connection. Only a
+    /// module of the design has its ports in a known order, so a later
+    /// stage resolves the entries against the module it names, or reports
+    /// an instance it cannot.
+    Positional {
+        name: String,
+        /// The cell type, left for a later stage to resolve.
+        cell: String,
+        /// The connections in source order.
+        ports: Vec<Option<Vec<Signal>>>,
     },
     /// A continuous assignment, one entry per driven bit from its most
     /// significant end.
@@ -400,6 +437,459 @@ impl Design {
     /// The module declared with `name`.
     pub fn module(&self, name: &str) -> Option<&Module> {
         self.modules.iter().find(|module| module.name == name)
+    }
+
+    /// The module `top` with every instance of a module of this design
+    /// expanded into it, the one module a checker lowers.
+    ///
+    /// The nets of `top` come first with their bits unchanged, so a
+    /// [`Bit`] of `top` is the same bit here. Each instance of a module of
+    /// the design is replaced by the contents of that module, whatever a
+    /// library cell of the same name computes: its nets and its instances
+    /// are named by the path to them, joined with a dot, as `flatten` in
+    /// Yosys names them, so an instance `r` of module `b` in an instance
+    /// `a` of `top` is `a.r` once `b` is expanded into `a`, and `a` into
+    /// `top`. Each port of an expanded module is joined to the bits the
+    /// instance connects, most significant end first: a part select, a
+    /// concatenation or a constant. A port that the instance leaves
+    /// unconnected, or that it connects to something the port cannot take,
+    /// keeps a net of its own under its path, so an input nothing drives
+    /// reads as undriven. A connection by position is resolved against the
+    /// port list of the module it names. An instance of a cell that is no
+    /// module of the design is kept as it is, under its path.
+    ///
+    /// A module expanded within itself, a connection to a port the module
+    /// lacks or wider than the port, an output tied to a constant, a name
+    /// two nets or instances share once expanded (an escaped instance
+    /// `\a.b ` beside an instance `b` in an instance `a`) and an expansion
+    /// past [`MAX_FLAT_BITS`] bits are errors, all of them, and nothing is
+    /// returned. The names of gate primitives are not part of the rule:
+    /// nothing reads them.
+    pub(crate) fn flattened<'d>(&'d self, top: &'d Module) -> Result<Module, Vec<FlattenError>> {
+        let identity: Vec<Signal> = (0..top.bit_count())
+            .map(|index| Signal::Net(Bit(index)))
+            .collect();
+        let mut flattener = Flattener::new(self, top);
+        flattener.expand(top, "", &identity);
+        match flattener.errors.is_empty() {
+            true => Ok(Module {
+                name: top.name().to_owned(),
+                nets: flattener.nets,
+                ports: top.ports.clone(),
+                connections: flattener.connections,
+                bits: flattener.bits,
+            }),
+            false => Err(flattener.errors),
+        }
+    }
+}
+
+/// The most bits a flattened module may declare. Expanding a hierarchy can
+/// grow with its depth, each level instantiating the next twice, so the
+/// expansion stops at this size with a [`FlattenErrorKind::Bound`] error.
+pub(crate) const MAX_FLAT_BITS: u32 = 1 << 22;
+
+/// Why [`Design::flattened`] cannot expand a design into one module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlattenErrorKind {
+    /// A module instantiated within itself.
+    Recursive,
+    /// A connection to a port the module lacks, or more connections by
+    /// position than the module has ports.
+    UnknownPort,
+    /// A connection wider or narrower than the port of the module.
+    Width,
+    /// Two nets or instances with one name once expanded.
+    Ambiguous,
+    /// An expansion past [`MAX_FLAT_BITS`] bits.
+    Bound,
+    /// An output port connected to a constant.
+    ConstantOutput,
+}
+
+/// One reason a design cannot be flattened, with what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlattenError {
+    pub(crate) kind: FlattenErrorKind,
+    /// The instance path, or the name that two nets or instances share.
+    pub(crate) name: String,
+    pub(crate) detail: String,
+}
+
+/// The pin connections of an instance as the reader kept them.
+enum Pins<'p> {
+    Named(&'p [PinConnection]),
+    Positional(&'p [Option<Vec<Signal>>]),
+}
+
+/// Assembles the flattened module of a design: the nets and connections
+/// expanded so far, the names they took, and the errors found.
+struct Flattener<'d> {
+    design: &'d Design,
+    nets: Vec<Net>,
+    connections: Vec<Connection>,
+    bits: u32,
+    /// What each name of the flattened module stands for, for the error of
+    /// a name that two nets or instances share.
+    names: BTreeMap<String, String>,
+    /// The modules being expanded, the compared module first.
+    stack: Vec<&'d str>,
+    errors: Vec<FlattenError>,
+    /// Whether the size bound was reported, after which no module instance
+    /// is expanded: one error says it.
+    exhausted: bool,
+}
+
+/// The path of `name` below `path`: the two joined with a dot, or `name`
+/// alone at the compared module.
+fn under(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+impl<'d> Flattener<'d> {
+    fn new(design: &'d Design, top: &'d Module) -> Self {
+        // The reader already gives the nets and instances of a module one
+        // name space, so the names of the compared module are taken.
+        let mut names = BTreeMap::new();
+        for net in top.nets() {
+            names.insert(net.name().to_owned(), format!("the net `{}`", net.name()));
+        }
+        for connection in top.connections() {
+            let name = match connection {
+                Connection::Instance { name, .. } | Connection::Positional { name, .. } => name,
+                _ => continue,
+            };
+            names.insert(name.clone(), format!("the instance `{name}`"));
+        }
+        Self {
+            design,
+            nets: top.nets.to_vec(),
+            connections: Vec::new(),
+            bits: top.bits,
+            names,
+            stack: vec![top.name()],
+            errors: Vec::new(),
+            exhausted: false,
+        }
+    }
+
+    fn error(&mut self, kind: FlattenErrorKind, name: impl Into<String>, detail: String) {
+        self.errors.push(FlattenError {
+            kind,
+            name: name.into(),
+            detail,
+        });
+    }
+
+    /// Takes the name of a net or instance of the flattened module for
+    /// `what`, or reports that something else has it.
+    fn claim(&mut self, name: &str, what: impl Into<String>) {
+        let what = what.into();
+        match self.names.get(name) {
+            None => {
+                self.names.insert(name.to_owned(), what);
+            }
+            Some(other) => self.error(
+                FlattenErrorKind::Ambiguous,
+                name,
+                format!("{what} and {other} are both named `{name}` once expanded"),
+            ),
+        }
+    }
+
+    /// Copies the connections of `module` into the flattened module under
+    /// `path`, each bit of the module read through `map`: a [`Signal::Net`]
+    /// of the flattened module for a net the module keeps, or the bit or
+    /// constant an instance joins to a port of the module. An instance of a
+    /// module of the design is expanded in place.
+    fn expand(&mut self, module: &Module, path: &str, map: &[Signal]) {
+        for connection in module.connections() {
+            match connection {
+                Connection::Gate {
+                    name,
+                    gate,
+                    outputs,
+                    inputs,
+                } => {
+                    self.connections.push(Connection::Gate {
+                        name: name.clone(),
+                        gate: *gate,
+                        outputs: outputs.iter().map(|&bit| self.bit(bit, map)).collect(),
+                        inputs: inputs
+                            .iter()
+                            .map(|&signal| Self::signal(signal, map))
+                            .collect(),
+                    });
+                }
+                Connection::Assign { assignments } => {
+                    self.connections.push(Connection::Assign {
+                        assignments: assignments
+                            .iter()
+                            .map(|assignment| Assignment {
+                                target: self.bit(assignment.target, map),
+                                source: self.expr(&assignment.source, map),
+                            })
+                            .collect(),
+                    });
+                }
+                Connection::Instance { name, cell, pins } => {
+                    self.instance(path, map, name, cell, Pins::Named(pins));
+                }
+                Connection::Positional { name, cell, ports } => {
+                    self.instance(path, map, name, cell, Pins::Positional(ports));
+                }
+            }
+        }
+    }
+
+    /// The bit of the flattened module that `map` gives a driven bit of an
+    /// expanded module. Only a port joined to a constant maps to one, and
+    /// an output joined to a constant is reported and keeps a net, so a
+    /// driver never meets a constant.
+    fn bit(&self, bit: Bit, map: &[Signal]) -> Bit {
+        match map[bit.index() as usize] {
+            Signal::Net(bit) => bit,
+            Signal::Const(_) => unreachable!("a driver of a module targets a net"),
+        }
+    }
+
+    /// `map` applied to a connection bit of an expanded module.
+    fn signal(signal: Signal, map: &[Signal]) -> Signal {
+        match signal {
+            Signal::Const(value) => Signal::Const(value),
+            Signal::Net(bit) => map[bit.index() as usize],
+        }
+    }
+
+    fn expr(&self, expr: &BitExpr, map: &[Signal]) -> BitExpr {
+        match expr {
+            BitExpr::Const(value) => BitExpr::Const(*value),
+            BitExpr::Net(bit) => match map[bit.index() as usize] {
+                Signal::Const(value) => BitExpr::Const(value),
+                Signal::Net(bit) => BitExpr::Net(bit),
+            },
+            BitExpr::Not(operand) => BitExpr::Not(Box::new(self.expr(operand, map))),
+            BitExpr::And(lhs, rhs) => {
+                BitExpr::And(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+            BitExpr::Or(lhs, rhs) => {
+                BitExpr::Or(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+            BitExpr::Xor(lhs, rhs) => {
+                BitExpr::Xor(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+        }
+    }
+
+    /// Copies or expands the instance `name` of `cell` in the module at
+    /// `path`, its connections read through `map`.
+    fn instance(&mut self, path: &str, map: &[Signal], name: &str, cell: &str, pins: Pins<'_>) {
+        let full = under(path, name);
+        let Some(module) = self.design.module(cell) else {
+            // A library cell, or a cell the library lacks: kept under its
+            // path for the binding to resolve.
+            self.connections.push(match pins {
+                Pins::Named(pins) => Connection::Instance {
+                    name: full,
+                    cell: cell.to_owned(),
+                    pins: pins
+                        .iter()
+                        .map(|pin| PinConnection {
+                            pin: pin.pin.clone(),
+                            bits: pin.bits.iter().map(|&bit| Self::signal(bit, map)).collect(),
+                        })
+                        .collect(),
+                },
+                Pins::Positional(ports) => Connection::Positional {
+                    name: full,
+                    cell: cell.to_owned(),
+                    ports: ports
+                        .iter()
+                        .map(|port| {
+                            port.as_ref().map(|bits| {
+                                bits.iter().map(|&bit| Self::signal(bit, map)).collect()
+                            })
+                        })
+                        .collect(),
+                },
+            });
+            return;
+        };
+        // The compared module's own names are the reader's, already apart.
+        if !path.is_empty() {
+            self.claim(
+                &full,
+                format!("the instance `{full}` of module `{}`", module.name()),
+            );
+        }
+        if self.stack.contains(&module.name()) {
+            self.error(
+                FlattenErrorKind::Recursive,
+                full,
+                format!("module `{cell}` is instantiated within itself"),
+            );
+            return;
+        }
+        if self.exhausted {
+            return;
+        }
+        let ports = self.ports(module, &full, map, pins);
+        // A bit of the module as the flattened module holds it: the bits a
+        // port is joined to, or a new net under the path of the instance.
+        let mut inner = vec![Signal::Const(false); module.bit_count() as usize];
+        let mut joined: Vec<bool> = vec![false; module.nets().len()];
+        for (index, bits) in ports.iter().enumerate() {
+            let Some(bits) = bits else {
+                continue;
+            };
+            let net = &module.nets()[module.ports[index] as usize];
+            joined[module.ports[index] as usize] = true;
+            for (bit, signal) in net.bits().zip(bits) {
+                inner[bit.index() as usize] = *signal;
+            }
+        }
+        for (net, joined) in module.nets().iter().zip(&joined) {
+            if *joined {
+                continue;
+            }
+            let width = u32::try_from(net.width()).expect("a net width fits in u32");
+            let Some(next) = self
+                .bits
+                .checked_add(width)
+                .filter(|bits| *bits <= MAX_FLAT_BITS)
+            else {
+                self.exhausted = true;
+                self.error(
+                    FlattenErrorKind::Bound,
+                    &full,
+                    format!("expanding it takes the flattened module past {MAX_FLAT_BITS} bits"),
+                );
+                return;
+            };
+            let name = under(&full, net.name());
+            self.claim(&name, format!("the net `{name}` of instance `{full}`"));
+            let first = self.bits;
+            self.bits = next;
+            // A port of the expanded module is a wire of the flattened one.
+            self.nets.push(Net {
+                name,
+                direction: None,
+                range: net.range,
+                first,
+            });
+            for (offset, bit) in net.bits().enumerate() {
+                inner[bit.index() as usize] = Signal::Net(Bit(first + offset as u32));
+            }
+        }
+        self.stack.push(module.name());
+        self.expand(module, &full, &inner);
+        self.stack.pop();
+    }
+
+    /// The bits each port of `module` is connected to on the instance
+    /// `instance`, in port-list order and most significant end first, or
+    /// `None` for a port left unconnected or connected in a way reported.
+    /// The connections are read through `map`, the map of the module the
+    /// instance stands in, so that a nested instance joins its ports to the
+    /// bits of the flattened module.
+    fn ports(
+        &mut self,
+        module: &Module,
+        instance: &str,
+        map: &[Signal],
+        pins: Pins<'_>,
+    ) -> Vec<Option<Vec<Signal>>> {
+        let joined = |bits: &[Signal]| bits.iter().map(|&bit| Self::signal(bit, map)).collect();
+        let mut ports: Vec<Option<Vec<Signal>>> = match pins {
+            Pins::Named(pins) => {
+                for pin in pins {
+                    if module
+                        .net(&pin.pin)
+                        .is_none_or(|net| net.direction().is_none())
+                    {
+                        self.error(
+                            FlattenErrorKind::UnknownPort,
+                            instance,
+                            format!("module `{}` has no port `{}`", module.name(), pin.pin),
+                        );
+                    }
+                }
+                module
+                    .ports()
+                    .map(|port| {
+                        pins.iter()
+                            .find(|pin| pin.pin == port.name())
+                            .filter(|pin| !pin.bits.is_empty())
+                            .map(|pin| joined(&pin.bits))
+                    })
+                    .collect()
+            }
+            Pins::Positional(connections) => {
+                let count = module.ports().count();
+                if connections.len() > count {
+                    self.error(
+                        FlattenErrorKind::UnknownPort,
+                        instance,
+                        format!(
+                            "module `{}` has {count} ports and the instance has {} connections by position",
+                            module.name(),
+                            connections.len()
+                        ),
+                    );
+                }
+                module
+                    .ports()
+                    .enumerate()
+                    .map(|(index, _)| {
+                        connections
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|bits| joined(bits))
+                    })
+                    .collect()
+            }
+        };
+        for (index, port) in module.ports().enumerate() {
+            let Some(bits) = ports[index].as_ref() else {
+                continue;
+            };
+            // A connection the port cannot take is reported, and the port
+            // is left unconnected.
+            let problem = if bits.len() != port.width() {
+                Some((
+                    FlattenErrorKind::Width,
+                    format!(
+                        "port `{}` of module `{}` is {} bits wide and its connection holds {}",
+                        port.name(),
+                        module.name(),
+                        port.width(),
+                        bits.len()
+                    ),
+                ))
+            } else if port.direction() == Some(Direction::Output)
+                && bits.iter().any(|bit| matches!(bit, Signal::Const(_)))
+            {
+                Some((
+                    FlattenErrorKind::ConstantOutput,
+                    format!(
+                        "the output port `{}` of module `{}` is connected to a constant, and a constant cannot be driven",
+                        port.name(),
+                        module.name()
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((kind, detail)) = problem {
+                self.error(kind, instance, detail);
+                ports[index] = None;
+            }
+        }
+        ports
     }
 }
 
@@ -807,10 +1297,16 @@ enum TokenKind {
 struct Token<'a> {
     kind: TokenKind,
     /// The text of an identifier, number, operator or punctuation; of a
-    /// based token, its source from the apostrophe to the last digit.
+    /// based token, its source from the apostrophe to the last digit. An
+    /// escaped identifier is its name, without the backslash and the white
+    /// space that ends it.
     text: &'a str,
     /// The one-based line the token starts on.
     line: usize,
+    /// Whether an identifier was escaped (IEEE Std 1364-2005, 3.7.1): a
+    /// backslash, its name and a white space. A reserved word so written
+    /// is a name, and not the word.
+    escaped: bool,
 }
 
 fn is_identifier_start(byte: u8) -> bool {
@@ -870,6 +1366,7 @@ impl<'a> Lexer<'a> {
                         kind: TokenKind::Eof,
                         text: "",
                         line: self.line,
+                        escaped: false,
                     })
                 }
                 Some(byte) if byte.is_ascii_whitespace() => {
@@ -918,9 +1415,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     return Ok(self.token(TokenKind::Punct, start));
                 }
-                Some(b'\\') => {
-                    return Err(error(self.line, "an escaped identifier is not supported"))
-                }
+                Some(b'\\') => return self.escaped(),
                 Some(b'`') => {
                     return Err(error(self.line, "a compiler directive is not supported"))
                 }
@@ -959,7 +1454,45 @@ impl<'a> Lexer<'a> {
             kind,
             text: &self.text[start..self.pos],
             line: self.line,
+            escaped: false,
         }
+    }
+
+    /// Reads an escaped identifier (IEEE Std 1364-2005, 3.7.1) at its
+    /// backslash: the characters up to the white space that ends it are its
+    /// name, without the backslash and without that space, which is read as
+    /// part of the token. The name may hold any character but white space,
+    /// a dot or a bracket included. A backslash that white space or the end
+    /// of the source follows at once names nothing.
+    fn escaped(&mut self) -> Result<Token<'a>, VerilogError> {
+        let start = self.pos + 1;
+        self.pos = start;
+        while matches!(self.bytes.get(self.pos), Some(&byte) if !byte.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(error(self.line, "an escaped identifier has no name"));
+        }
+        let token = Token {
+            kind: TokenKind::Ident,
+            text: &self.text[start..self.pos],
+            line: self.line,
+            escaped: true,
+        };
+        match self.bytes.get(self.pos) {
+            None => {
+                return Err(error(
+                    self.line,
+                    "an escaped identifier is not ended by white space",
+                ))
+            }
+            Some(byte) if byte.is_ascii_whitespace() => {
+                self.line += usize::from(self.at_line_end());
+                self.pos += 1;
+            }
+            Some(_) => unreachable!("the name stops at the first white space"),
+        }
+        Ok(token)
     }
 
     /// Reads an unsigned decimal number.
@@ -994,6 +1527,7 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::Based,
             text: &self.text[start..self.pos],
             line,
+            escaped: false,
         }
     }
 }
@@ -1308,7 +1842,7 @@ impl<'a> Parser<'a> {
 
     /// The current token when it is the identifier `keyword`.
     fn at_keyword(&self, keyword: &str) -> bool {
-        self.token.kind == TokenKind::Ident && self.token.text == keyword
+        self.token.kind == TokenKind::Ident && !self.token.escaped && self.token.text == keyword
     }
 
     /// Consumes `text` when it is the current token.
@@ -1334,7 +1868,7 @@ impl<'a> Parser<'a> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error(message));
         }
-        if is_reserved(self.token.text) {
+        if !self.token.escaped && is_reserved(self.token.text) {
             return Err(self.error(format!(
                 "the reserved word `{}` cannot be used as a name",
                 self.token.text
@@ -1397,6 +1931,7 @@ impl<'a> Parser<'a> {
             Ok(Token {
                 kind: TokenKind::Ident,
                 text: "input" | "output" | "inout",
+                escaped: false,
                 ..
             })
         )
@@ -1453,17 +1988,16 @@ impl<'a> Parser<'a> {
 
     fn is_direction(&self) -> bool {
         self.token.kind == TokenKind::Ident
+            && !self.token.escaped
             && matches!(self.token.text, "input" | "output" | "inout")
     }
 
     fn direction(&mut self) -> Result<Direction, VerilogError> {
         let token = self.advance()?;
         match token.text {
-            "input" if token.kind == TokenKind::Ident => Ok(Direction::Input),
-            "output" if token.kind == TokenKind::Ident => Ok(Direction::Output),
-            "inout" if token.kind == TokenKind::Ident => {
-                Err(error(token.line, "`inout` ports are not supported"))
-            }
+            "input" if !token.escaped => Ok(Direction::Input),
+            "output" if !token.escaped => Ok(Direction::Output),
+            "inout" if !token.escaped => Err(error(token.line, "`inout` ports are not supported")),
             _ => Err(error(token.line, "expected `input` or `output`")),
         }
     }
@@ -1485,7 +2019,8 @@ impl<'a> Parser<'a> {
     /// ends or goes on to its next name.
     fn other_type(&self) -> Result<(), VerilogError> {
         let word = self.token.text;
-        if self.token.kind != TokenKind::Ident || !BEHAVIORAL.contains(&word) {
+        if self.token.kind != TokenKind::Ident || self.token.escaped || !BEHAVIORAL.contains(&word)
+        {
             return Ok(());
         }
         let next = self.lexer.clone().next();
@@ -1556,6 +2091,12 @@ impl<'a> Parser<'a> {
     fn item(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error("expected a declaration, an instance or `assign`"));
+        }
+        // An escaped identifier is a name, and at the start of an item it
+        // names a cell.
+        if self.token.escaped {
+            let cell = self.advance()?.text;
+            return self.cell_instance(builder, cell);
         }
         match self.token.text {
             "input" | "output" | "inout" => self.port_declaration(builder),
@@ -1924,7 +2465,12 @@ impl<'a> Parser<'a> {
         self.expect(";").map(|_| ())
     }
 
-    /// Reads one instance of a cell statement: its name and pin connections.
+    /// Reads one instance of a cell statement: its name and its
+    /// connections, by name or by position. Every pin may be left
+    /// unconnected, written `()`, and a pin named with empty brackets is
+    /// unconnected too (IEEE Std 1364-2005, 12.2.2). A connection by
+    /// position is one entry per term in the parentheses, an empty term
+    /// included; the port each stands for is the module's to say.
     fn named_instance(
         &mut self,
         builder: &mut ModuleBuilder<'a>,
@@ -1939,17 +2485,30 @@ impl<'a> Parser<'a> {
             return Err(self.error("instance arrays are not supported"));
         }
         self.instance_parameters()?;
-        let line = self.token.line;
         self.expect("(")?;
-        if self.at(")") {
-            return Err(error(
-                line,
-                format!("the instance `{name}` has no pin connections"),
-            ));
+        if self.eat(")")? {
+            builder.connections.push(Connection::Instance {
+                name: name.to_owned(),
+                cell: cell.to_owned(),
+                pins: Vec::new(),
+            });
+            return Ok(());
         }
-        if !self.at(".") {
-            return Err(self.error("a cell instance needs named pin connections"));
+        if self.at(".") {
+            self.named_pins(builder, name, cell)
+        } else {
+            self.positional_pins(builder, name, cell)
         }
+    }
+
+    /// Reads the named pin connections of instance `name` of `cell`, up to
+    /// the closing bracket.
+    fn named_pins(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        name: &str,
+        cell: &str,
+    ) -> Result<(), VerilogError> {
         let mut pins: Vec<PinConnection> = Vec::new();
         loop {
             self.expect(".")?;
@@ -1959,13 +2518,12 @@ impl<'a> Parser<'a> {
             let pin_line = self.token.line;
             let pin = self.identifier("expected a pin name after `.`")?;
             self.expect("(")?;
-            if self.at(")") {
-                return Err(error(
-                    self.token.line,
-                    format!("the pin `{pin}` of instance `{name}` has no connection"),
-                ));
-            }
-            let bits = self.connection(builder)?;
+            // A pin with empty brackets is unconnected: it holds no bit.
+            let bits = if self.at(")") {
+                Vec::new()
+            } else {
+                self.connection(builder)?
+            };
             self.expect(")")?;
             if pins.iter().any(|binding| binding.pin == pin) {
                 return Err(error(
@@ -1986,6 +2544,37 @@ impl<'a> Parser<'a> {
             name: name.to_owned(),
             cell: cell.to_owned(),
             pins,
+        });
+        Ok(())
+    }
+
+    /// Reads the connections by position of instance `name` of `cell`, in
+    /// the order they are written, up to the closing bracket.
+    fn positional_pins(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        name: &str,
+        cell: &str,
+    ) -> Result<(), VerilogError> {
+        let mut ports: Vec<Option<Vec<Signal>>> = Vec::new();
+        loop {
+            // An empty term, a comma or a closing bracket right after
+            // another, connects nothing.
+            let term = if self.at(",") || self.at(")") {
+                None
+            } else {
+                Some(self.connection(builder)?)
+            };
+            ports.push(term);
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect(")")?;
+        builder.connections.push(Connection::Positional {
+            name: name.to_owned(),
+            cell: cell.to_owned(),
+            ports,
         });
         Ok(())
     }

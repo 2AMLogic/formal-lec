@@ -529,7 +529,12 @@ impl<'a> Simulator<'a> {
                             }
                         }
                     }
+                    // The state elements drive their pins below, in
+                    // instance order.
                     Connection::Instance { .. } => {}
+                    Connection::Positional { .. } => {
+                        unreachable!("a fixture connects a cell by name")
+                    }
                 }
             }
             for (instance, (cell, pins)) in self.instances.iter().enumerate() {

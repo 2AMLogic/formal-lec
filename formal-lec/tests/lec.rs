@@ -14,7 +14,7 @@ use formal_lec::frontend::verilog::{
 };
 use formal_lec::lec::{
     certify, check, check_with, Basis, Certificate, Diagnostic, DiagnosticKind, Endpoint,
-    EndpointKind, Limits, Netlist, Options, Report, Side, Witness,
+    EndpointKind, Limits, Miter, Netlist, Options, Report, Side, Witness,
 };
 use formal_lec::rup::{self, Rejection};
 use formal_lec::sat::{Cnf, Proof, ProofStep};
@@ -33,6 +33,12 @@ const SELECT4_GATE: &str = include_str!("../fixtures/lec/select4_gate.v");
 const COUNTER_GOLD: &str = include_str!("../fixtures/lec/counter_gold.v");
 const COUNTER_GATE: &str = include_str!("../fixtures/lec/counter_gate.v");
 const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+const SHIFT_HIER_BUG: &str = include_str!("../fixtures/lec/shift_hier_bug.v");
+/// `SHIFT_HIER` as Yosys 0.67+post writes it after `flatten`, unedited.
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// `SHIFT_HIER_BUG`, flattened the same way.
+const SHIFT_FLAT_BUG: &str = include_str!("../fixtures/lec/shift_flat_bug.v");
 
 /// Named values as a report writes them: sized binary constants.
 type Values = BTreeMap<String, String>;
@@ -332,6 +338,9 @@ fn settle(module: &Module, cells: &Library, inputs: &Values, state: &Values) -> 
                             bits[target.index() as usize] = Some(value);
                         }
                     }
+                }
+                Connection::Positional { .. } => {
+                    unreachable!("a fixture connects a cell by name")
                 }
             }
         }
@@ -772,9 +781,7 @@ fn reports_unresolved_cells_by_instance() {
         MYSTERY u7 (.A(a), .Y(n));
         AND2 u5 (.A(n), .B(k), .Y(y));
         MYSTERY u3 (.A(b), .Y(k));
-        child u9 (.i(a));
-    endmodule
-    module child (input i); endmodule";
+    endmodule";
     let unresolved = |name: &str, detail: &str| {
         diagnostic(
             DiagnosticKind::UnresolvedCell,
@@ -784,14 +791,7 @@ fn reports_unresolved_cells_by_instance() {
         )
     };
     let missing = "`MYSTERY` is not a cell of library `lec_gold_cells`";
-    let expected = [
-        unresolved("u3", missing),
-        unresolved("u7", missing),
-        unresolved(
-            "u9",
-            "`child` is a module of the design, and hierarchy is not flattened",
-        ),
-    ];
+    let expected = [unresolved("u3", missing), unresolved("u7", missing)];
     let case = Case::gold_cells(gold, gate);
     assert_eq!(diagnostics(case.check()), expected);
 
@@ -1564,8 +1564,9 @@ fn reports_flip_flops_with_clocked_on_also() {
 #[test]
 fn never_binds_an_instance_of_a_design_module_to_a_library_cell() {
     let gold = "module m (input a, output y); assign y = a; endmodule";
+    let inverted = "module m (input a, output y); assign y = ~a; endmodule";
     // The design says `BUF1` inverts. The library has a cell of that name
-    // that does not, and under it the instance would equal the wire.
+    // that does not. The instance is the module, whatever the cell computes.
     let instance = "module m (input a, output y);
         BUF1 u0 (.A(a), .Y(y));
     endmodule";
@@ -1576,24 +1577,33 @@ fn never_binds_an_instance_of_a_design_module_to_a_library_cell() {
     pin ( Y ) { direction : output; function : "A"; }
   }
 }"#;
-    let hierarchy = |side: Side| {
-        diagnostic(
-            DiagnosticKind::UnresolvedCell,
-            Some(side),
-            "u0",
-            "`BUF1` is a module of the design, and hierarchy is not flattened: \
-             the cell of that name in library `lec_shadow_cells` does not stand in for it",
-        )
-    };
+    // Under the cell the instance would be a wire, and equal to the gold.
+    // The module is expanded, and the pair differs. The evaluator of this
+    // file reads no hierarchy, so the witness is not replayed here.
     let case = Case::new(gold, cells, &gate, cells);
-    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gate)]);
+    let Report::NonEquivalent {
+        endpoints,
+        differing,
+        witnesses,
+        ..
+    } = case.check()
+    else {
+        panic!("the module inverts, and the gold does not");
+    };
+    assert_eq!((endpoints, differing), (1, 1));
+    let [witness] = &witnesses[..] else {
+        panic!("one endpoint differs");
+    };
+    assert_eq!(witness.endpoint.name, "y");
+    assert_ne!(witness.gold, witness.gate);
+    // Equal to a gold that inverts: the instance is the module and not the
+    // cell. Named explicitly, the compared module is still the top one.
+    let case = Case::new(inverted, cells, &gate, cells);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
     assert_eq!(
-        diagnostics(case.check_tops(Some("m"), Some("m"), &Limits::default())),
-        [hierarchy(Side::Gate)]
+        case.check_tops(Some("m"), Some("m"), &Limits::default()),
+        Report::Equivalent { endpoints: 1 }
     );
-    let case = Case::new(&gate, cells, gold, cells);
-    assert_eq!(diagnostics(case.check()), [hierarchy(Side::Gold)]);
-
     // With no module of that name in the design, the instance is the cell.
     let case = Case::new(gold, cells, instance, cells);
     assert_eq!(case.check(), Report::Equivalent { endpoints: 1 });
@@ -2143,4 +2153,513 @@ fn equal_netlists_give_byte_identical_certificate_files() {
         }
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+// The hierarchy: a design of more than one module is expanded into the
+// compared module, and matched with its flattened form by the path of each
+// register.
+
+/// The endpoints of the two-bit shift register: the two outputs, and the
+/// next state, the clock and the clear of its two flip-flops.
+const SHIFT_ENDPOINTS: usize = 8;
+
+#[test]
+fn matches_a_hierarchy_with_its_flattened_form_and_names_each_register_by_its_path() {
+    // The register kept as `shift`, `stage` and `bit_cell`, against the
+    // register as Yosys flattens it: the registers `\u0.c.r ` and
+    // `\u1.c.r ` are the instances `c` of the instances `u0` and `u1`,
+    // named by their path.
+    let case = Case::gold_cells(SHIFT_HIER, SHIFT_FLAT);
+    assert_eq!(
+        case.check(),
+        Report::Equivalent {
+            endpoints: SHIFT_ENDPOINTS
+        }
+    );
+    let same = Case::gold_cells(SHIFT_FLAT, SHIFT_FLAT);
+    assert_eq!(
+        same.check(),
+        Report::Equivalent {
+            endpoints: SHIFT_ENDPOINTS
+        }
+    );
+    // The flattened form only adds wires that stand for others, so both
+    // sides lower to one graph and the certificate rests on that alone.
+    let certificate = case.certify().unwrap();
+    assert_eq!(certificate.basis(), Basis::StructuralHashing);
+    assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+    // The key points: the ports by name, and the flip-flops by path.
+    let gold = Netlist {
+        design: &case.gold,
+        library: &case.gold_cells,
+        top: None,
+    };
+    let gate = Netlist {
+        design: &case.gate,
+        library: &case.gate_cells,
+        top: None,
+    };
+    let miter = Miter::build(&gold, &gate).unwrap();
+    let inputs: Vec<(&str, usize)> = miter
+        .inputs()
+        .iter()
+        .map(|(name, word)| (*name, word.len()))
+        .collect();
+    assert_eq!(inputs, [("clk", 1), ("rst_n", 1), ("en", 1), ("d", 1)]);
+    let registers: Vec<&str> = miter
+        .states()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(registers, ["u0.c.r", "u1.c.r"]);
+    let compared: Vec<(&str, usize)> = miter
+        .probes()
+        .iter()
+        .map(|probe| (probe.endpoint.name.as_str(), probe.gold.len()))
+        .collect();
+    assert_eq!(
+        compared,
+        [
+            ("q", 2),
+            ("both", 1),
+            ("u0.c.r", 1),
+            ("u0.c.r", 1),
+            ("u0.c.r", 1),
+            ("u1.c.r", 1),
+            ("u1.c.r", 1),
+            ("u1.c.r", 1),
+        ]
+    );
+}
+
+#[test]
+fn finds_a_fault_two_levels_down_with_a_witness_that_replays_on_the_flattened_forms() {
+    // In `bit_cell` the register loads whatever the enable. The instance
+    // is two levels below the compared module, and the flattened form is
+    // the reference.
+    let case = Case::gold_cells(SHIFT_HIER_BUG, SHIFT_FLAT);
+    let Report::NonEquivalent {
+        endpoints,
+        differing,
+        truncated,
+        witnesses,
+    } = case.check()
+    else {
+        panic!("the registers differ in their next state");
+    };
+    assert_eq!((endpoints, truncated), (SHIFT_ENDPOINTS, false));
+    assert_eq!(differing, 2, "the next state of each register");
+    let reported: Vec<(EndpointKind, &str)> = witnesses
+        .iter()
+        .map(|witness| (witness.endpoint.kind, witness.endpoint.name.as_str()))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            (EndpointKind::NextState, "u0.c.r"),
+            (EndpointKind::NextState, "u1.c.r")
+        ]
+    );
+    // The witness names each register by its path, and replays on the
+    // flattened forms in the evaluator of this file, which reads no
+    // hierarchy: the one Yosys flattened from the faulty design for gold,
+    // and the reference for gate. The evaluator reads no hierarchy, so
+    // the witness is not replayed on the hierarchical netlist itself.
+    let flat = Case::gold_cells(SHIFT_FLAT_BUG, SHIFT_FLAT);
+    for witness in &witnesses {
+        let registers: Vec<&str> = witness.state.keys().map(String::as_str).collect();
+        assert_eq!(registers, ["u0.c.r", "u1.c.r"]);
+        flat.replay(witness);
+    }
+    assert_eq!(
+        flat.differing(&[
+            (EndpointKind::NextState, "u0.c.r"),
+            (EndpointKind::NextState, "u1.c.r")
+        ])
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn flattens_with_yosys_as_an_external_program_and_reads_what_it_writes() {
+    // Yosys flattens the hierarchy, run as an external program, and the
+    // checker reads what it writes with no edit to the names. Without
+    // Yosys, the fixture that it wrote stands for this test.
+    let Ok(version) = std::process::Command::new("yosys").arg("-V").output() else {
+        eprintln!("yosys is not installed: the committed fixture stands");
+        return;
+    };
+    assert!(version.status.success());
+    let root = std::env::temp_dir().join(format!("formal-lec-flatten-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("shift_hier.v"), SHIFT_HIER).unwrap();
+    let script = "read_verilog shift_hier.v; hierarchy -top shift; flatten; opt_clean; \
+                  write_verilog -noattr flat.v";
+    let output = std::process::Command::new("yosys")
+        .args(["-q", "-p", script])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let written = std::fs::read_to_string(root.join("flat.v"));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let flat = Design::parse(&written.unwrap()).expect("the output of Yosys parses");
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    let hier = Design::parse(SHIFT_HIER).unwrap();
+    assert_eq!(
+        check(&side(&hier), &side(&flat), &Limits::default()),
+        Report::Equivalent {
+            endpoints: SHIFT_ENDPOINTS
+        }
+    );
+}
+
+#[test]
+fn joins_each_port_of_an_expanded_module_as_the_instance_connects_it() {
+    // `pair` is instantiated by position, in the order of its port list,
+    // with a part select, a constant, an empty term and an output; and by
+    // name, with a part select, a constant on an input, a pin written with
+    // empty brackets and a pin left out.
+    let hier = "module top (input [3:0] a, input en, output [1:0] y, output [1:0] s, output z);
+        pair u (a[1:0], en, 1'b1, , y);
+        pair v (.p(a[3:2]), .e(1'b0), .c(en), .r(), .q(s));
+        assign z = a[0];
+    endmodule
+    module pair (input [1:0] p, input e, input c, output [1:0] r, output [1:0] q);
+        assign q[0] = p[0] & e;
+        assign q[1] = p[1] | c;
+        assign r = p;
+    endmodule";
+    let flat = "module top (input [3:0] a, input en, output [1:0] y, output [1:0] s, output z);
+        assign y[0] = a[0] & en;
+        assign y[1] = 1'b1;
+        assign s[0] = 1'b0;
+        assign s[1] = a[3] | en;
+        assign z = a[0];
+    endmodule";
+    let case = Case::gold_cells(flat, hier);
+    assert_eq!(case.check(), Report::Equivalent { endpoints: 3 });
+    // The constants fold, and the two sides lower to one graph.
+    let certificate = case.certify().unwrap();
+    assert_eq!(certificate.basis(), Basis::StructuralHashing);
+}
+
+#[test]
+fn an_input_left_unconnected_reads_as_undriven() {
+    // Nothing drives `b` of the expanded module, so the cone of `y` reads
+    // a bit that nothing drives, named by its path.
+    let case = Case::gold_cells(
+        "module m (input a, output y); assign y = a; endmodule",
+        "module m (input a, output y); child u (.a(a), .b(), .y(y)); endmodule
+         module child (input a, input b, output y); assign y = a | b; endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::UndrivenNet,
+            Some(Side::Gate),
+            "u.b",
+            "a compared cone reads this bit and nothing drives it"
+        )]
+    );
+    // A pin left out is the same, and so is a positional term left empty.
+    let case = Case::gold_cells(
+        "module m (input a, output y); assign y = a; endmodule",
+        "module m (input a, output y); child u (.a(a), .y(y)); endmodule
+         module child (input a, input b, output y); assign y = a | b; endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::UndrivenNet,
+            Some(Side::Gate),
+            "u.b",
+            "a compared cone reads this bit and nothing drives it"
+        )]
+    );
+}
+
+#[test]
+fn a_library_cell_with_positional_connections_is_reported() {
+    // Only a module of the design has its ports in a known order.
+    let case = Case::gold_cells(
+        "module m (input a, output y); assign y = a; endmodule",
+        "module m (input a, output y); BUF u (y, a); endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            "u",
+            "`BUF` is not a module of the design, and a cell instance needs named pin connections"
+        )]
+    );
+}
+
+#[test]
+fn a_library_cell_may_leave_pins_unconnected() {
+    // An instance with empty brackets connects nothing, and a pin with
+    // empty brackets is unconnected: each is a diagnostic once a compared
+    // function reads it, and not before.
+    let whole = "module m (input a, input b, output y); AND2 u (); assign y = a; endmodule";
+    assert_eq!(
+        Case::gold_cells(
+            "module m (input a, input b, output y); assign y = a; endmodule",
+            whole
+        )
+        .check(),
+        Report::Equivalent { endpoints: 1 }
+    );
+    let read = "module m (input a, input b, output y); AND2 u (.A(), .B(b), .Y(y)); endmodule";
+    assert_eq!(
+        diagnostics(
+            Case::gold_cells(
+                "module m (input a, input b, output y); assign y = a & b; endmodule",
+                read
+            )
+            .check()
+        ),
+        [diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            "u",
+            "input pin `A` of cell `AND2` is not connected"
+        )]
+    );
+}
+
+#[test]
+fn reports_a_module_instantiated_within_itself() {
+    // Directly: `m` holds an instance of `m`.
+    let direct = "module top (input a, output y); m u (.a(a), .y(y)); endmodule
+        module m (input a, output y); m v (.a(a), .y(y)); endmodule";
+    assert_eq!(
+        diagnostics(
+            Case::gold_cells(
+                "module m (input a, output y); assign y = a; endmodule",
+                direct
+            )
+            .check()
+        ),
+        [diagnostic(
+            DiagnosticKind::RecursiveModule,
+            Some(Side::Gate),
+            "u.v",
+            "module `m` is instantiated within itself"
+        )]
+    );
+    // Indirectly: `m` holds `n`, and `n` holds `m`.
+    let indirect = "module top (input a, output y); m u (.a(a), .y(y)); endmodule
+        module m (input a, output y); n v (.a(a), .y(y)); endmodule
+        module n (input a, output y); m v (.a(a), .y(y)); endmodule";
+    assert_eq!(
+        diagnostics(
+            Case::gold_cells(
+                indirect,
+                "module m (input a, output y); assign y = a; endmodule"
+            )
+            .check()
+        ),
+        [diagnostic(
+            DiagnosticKind::RecursiveModule,
+            Some(Side::Gold),
+            "u.v.v",
+            "module `m` is instantiated within itself"
+        )]
+    );
+}
+
+#[test]
+fn reports_a_connection_to_a_port_the_module_lacks() {
+    let gold = "module m (input a, output y); assign y = a; endmodule";
+    let named = "module m (input a, output y); child u (.a(a), .w(a), .y(y)); endmodule
+        module child (input a, output y); assign y = a; endmodule";
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, named).check()),
+        [diagnostic(
+            DiagnosticKind::UnknownPort,
+            Some(Side::Gate),
+            "u",
+            "module `child` has no port `w`"
+        )]
+    );
+    // A net of the module that is not a port is not a port.
+    let wire = "module m (input a, output y); child u (.a(a), .n(a), .y(y)); endmodule
+        module child (input a, output y); wire n; assign y = a; endmodule";
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, wire).check()),
+        [diagnostic(
+            DiagnosticKind::UnknownPort,
+            Some(Side::Gate),
+            "u",
+            "module `child` has no port `n`"
+        )]
+    );
+    // More connections by position than the module has ports.
+    let positional = "module m (input a, output y); child u (a, y, a); endmodule
+        module child (input a, output y); assign y = a; endmodule";
+    assert_eq!(
+        diagnostics(Case::gold_cells(gold, positional).check()),
+        [diagnostic(
+            DiagnosticKind::UnknownPort,
+            Some(Side::Gate),
+            "u",
+            "module `child` has 2 ports and the instance has 3 connections by position"
+        )]
+    );
+}
+
+#[test]
+fn reports_a_connection_wider_or_narrower_than_the_port() {
+    let case = Case::gold_cells(
+        "module m (input [1:0] a, output y); assign y = a[0]; endmodule",
+        "module m (input [1:0] a, output y); child u (.a(a), .y(y)); endmodule
+         module child (input a, output y); assign y = a; endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::ConnectionWidth,
+            Some(Side::Gate),
+            "u",
+            "port `a` of module `child` is 1 bits wide and its connection holds 2"
+        )]
+    );
+    let case = Case::gold_cells(
+        "module m (input [1:0] a, output y); assign y = a[0]; endmodule",
+        "module m (input [1:0] a, output y); child u (a[0], y); endmodule
+         module child (input [1:0] a, output y); assign y = a[0]; endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::ConnectionWidth,
+            Some(Side::Gate),
+            "u",
+            "port `a` of module `child` is 2 bits wide and its connection holds 1"
+        )]
+    );
+}
+
+#[test]
+fn reports_an_output_port_connected_to_a_constant() {
+    let case = Case::gold_cells(
+        "module m (input a); endmodule",
+        "module m (input a); child u (.a(a), .y(1'b0)); endmodule
+         module child (input a, output y); assign y = a; endmodule",
+    );
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            "u",
+            "the output port `y` of module `child` is connected to a constant, and a constant cannot be driven"
+        )]
+    );
+}
+
+#[test]
+fn reports_two_nets_or_instances_with_one_name_once_expanded() {
+    // An escaped instance `\u.v ` beside an instance `v` in an instance
+    // `u`: both are `u.v` once the hierarchy is expanded, and a register
+    // under either could not be told from the other.
+    let instances = "module top (input i, output y, output z);
+        m u (.i(i), .o(y));
+        n \\u.v  (.i(i), .o(z));
+    endmodule
+    module m (input i, output o); n v (.i(i), .o(o)); endmodule
+    module n (input i, output o); assign o = i; endmodule";
+    assert_eq!(
+        diagnostics(Case::gold_cells("module m (input i, output y); assign y = i; endmodule", instances).check()),
+        [diagnostic(
+            DiagnosticKind::AmbiguousName,
+            Some(Side::Gate),
+            "u.v",
+            "the instance `u.v` of module `n` and the instance `u.v` are both named `u.v` once expanded"
+        )]
+    );
+    // An escaped net beside a net of an instance.
+    let nets = "module top (input i, output y);
+        wire \\u.n ;
+        m u (.i(i), .o(y));
+        assign \\u.n  = i;
+    endmodule
+    module m (input i, output o); wire n; assign n = i; assign o = n; endmodule";
+    assert_eq!(
+        diagnostics(
+            Case::gold_cells(
+                "module m (input i, output y); assign y = i; endmodule",
+                nets
+            )
+            .check()
+        ),
+        [diagnostic(
+            DiagnosticKind::AmbiguousName,
+            Some(Side::Gate),
+            "u.n",
+            "the net `u.n` of instance `u` and the net `u.n` are both named `u.n` once expanded"
+        )]
+    );
+    // Apart from each other, the same escaped names are read.
+    let apart = "module top (input i, output y, output z);
+        m u (.i(i), .o(y));
+        n \\v.w  (.i(i), .o(z));
+    endmodule
+    module m (input i, output o); n v (.i(i), .o(o)); endmodule
+    module n (input i, output o); assign o = i; endmodule";
+    assert_eq!(
+        Case::gold_cells(
+            "module top (input i, output y, output z); assign y = i; assign z = i; endmodule",
+            apart
+        )
+        .check(),
+        Report::Equivalent { endpoints: 2 }
+    );
+}
+
+#[test]
+fn stops_expanding_at_a_stated_size() {
+    // Each `leaf` declares 2^20 bits, the widest bus. Four of them are
+    // 2^22 bits, the bound; the fifth takes the flattened module past it.
+    let wide = "module leaf (); wire [1048575:0] w; endmodule";
+    let mid = "module mid (); leaf a (); leaf b (); endmodule";
+    let four = format!("module top (); mid a (); mid b (); endmodule\n{mid}\n{wide}");
+    let five = format!("module top (); mid a (); mid b (); leaf c (); endmodule\n{mid}\n{wide}");
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    let (four, five) = (Design::parse(&four).unwrap(), Design::parse(&five).unwrap());
+    assert_eq!(
+        check(&side(&four), &side(&four), &Limits::default()),
+        Report::Equivalent { endpoints: 0 }
+    );
+    assert_eq!(
+        check(&side(&four), &side(&five), &Limits::default()),
+        Report::Unknown {
+            total: 1,
+            truncated: false,
+            diagnostics: vec![diagnostic(
+                DiagnosticKind::HierarchyBound,
+                Some(Side::Gate),
+                "c",
+                "expanding it takes the flattened module past 4194304 bits"
+            )],
+        }
+    );
 }

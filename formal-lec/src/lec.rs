@@ -56,11 +56,26 @@
 //! * **The compared module.** [`Netlist::top`] names it. Without a name, it
 //!   is the one module of the design that no other module instantiates. A
 //!   design with none or several such modules is a diagnostic.
-//! * **Hierarchy.** Instances resolve against the Liberty library only. An
-//!   instance of another module of the design is not flattened: it is an
-//!   [`DiagnosticKind::UnresolvedCell`] diagnostic that says so. The design
-//!   is asked first, so a library cell that shares the name of a module of
-//!   the design never stands in for that module.
+//! * **Hierarchy.** An instance of a module of the design is expanded into
+//!   the compared module before anything is lowered, on either side alike,
+//!   whatever a library cell of the same name computes: the module wins
+//!   over the cell. The nets and instances below the compared module are
+//!   named by the path to them, joined with a dot, as Yosys names them
+//!   after `flatten`, so a state element of an instance `r` in an instance
+//!   `a` is `a.r` and matches the register `\a.r ` of a flattened
+//!   netlist. A port of an expanded module is joined to the bits the
+//!   instance connects, by name or by position: a net, a part select or a
+//!   constant. A port left unconnected keeps a net of its own, which
+//!   nothing drives. A module instantiated within itself is a
+//!   [`DiagnosticKind::RecursiveModule`] diagnostic, a connection to a port
+//!   the module lacks or more connections by position than it has ports a
+//!   [`DiagnosticKind::UnknownPort`] diagnostic, a connection wider or
+//!   narrower than the port a [`DiagnosticKind::ConnectionWidth`] one, two
+//!   nets or instances with one name once expanded (an escaped instance
+//!   `\a.b ` beside an instance `b` in an instance `a`) a
+//!   [`DiagnosticKind::AmbiguousName`] one, and an expansion past 2^22
+//!   bits a [`DiagnosticKind::HierarchyBound`] one. A module that needs
+//!   more is flattened by another tool first.
 //! * **Clock, enable, clear and preset.** They are compared, as endpoints of
 //!   their own. A control that one side lacks is the constant 0 there, so a
 //!   flip-flop without `clear` matches one whose `clear` is tied off. A
@@ -245,7 +260,7 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit};
 use crate::frontend::liberty::{self, Cell, Expr, Library, Reference, Sequential};
 use crate::frontend::verilog::{
-    Bit, BitExpr, Connection, Design, Gate, Module, Net, PinConnection, Signal,
+    Bit, BitExpr, Connection, Design, FlattenErrorKind, Gate, Module, Net, PinConnection, Signal,
 };
 use crate::rup;
 use crate::sat::{self, Cnf, Proof, ProofStep, SolveResult, Solver};
@@ -378,9 +393,29 @@ pub enum DiagnosticKind {
     /// A state element that is a flip-flop on one side and a latch on the
     /// other.
     StateKind,
-    /// An instance whose cell the library does not hold, or whose type is a
-    /// module of the design. `name` is the instance.
+    /// An instance whose cell the library does not hold. `name` is the
+    /// instance. An instance of a module of the design is never one: it is
+    /// expanded before the cells are bound.
     UnresolvedCell,
+    /// A module instantiated within itself, directly or through other
+    /// modules. `name` is the instance path at which the module is met
+    /// again. Only a design with a hierarchy gives it.
+    RecursiveModule,
+    /// A connection to a port that a module of the design lacks, or more
+    /// connections by position than the module has ports. `name` is the
+    /// instance path.
+    UnknownPort,
+    /// A connection to a port of a module of the design that is wider or
+    /// narrower than the port. `name` is the instance path.
+    ConnectionWidth,
+    /// Two nets or instances with one name once the hierarchy is expanded:
+    /// the path joined with a dot is the name, and an escaped instance
+    /// `\a.b ` beside an instance `b` in an instance `a` gives two.
+    /// `name` is that name.
+    AmbiguousName,
+    /// An expansion of the hierarchy past 2^22 bits. `name` is the
+    /// instance path at which the flattened module outgrew the bound.
+    HierarchyBound,
     /// An instance that the library model cannot give a function. `name` is
     /// the instance.
     UnsupportedCell,
@@ -1240,7 +1275,11 @@ pub(crate) fn top_module<'a>(
     let instantiated = |module: &Module| {
         modules.iter().any(|other| {
             other.connections().iter().any(|connection| {
-                matches!(connection, Connection::Instance { cell, .. } if cell == module.name())
+                matches!(
+                    connection,
+                    Connection::Instance { cell, .. } | Connection::Positional { cell, .. }
+                        if cell == module.name()
+                )
             })
         })
     };
@@ -1367,7 +1406,10 @@ fn match_states(
 
 /// A cell instance bound to its library model.
 pub(crate) struct Instance<'a> {
-    pub(crate) name: &'a str,
+    /// The instance as the flattened module names it: its path, joined
+    /// with a dot.
+    pub(crate) name: String,
+    /// The name of its cell in the library.
     pub(crate) cell_name: &'a str,
     cell: &'a Cell,
     /// The bit tied to each connected pin.
@@ -1382,6 +1424,156 @@ pub(crate) struct StateElement<'a> {
     pub(crate) name: String,
     pub(crate) instance: usize,
     pub(crate) model: &'a Sequential,
+}
+
+/// What binds the instances of a flattened module to their cells, on the
+/// way into a [`Lowering`]: what drives each bit, the instances and their
+/// state elements. The flattened module is borrowed apart from them, so
+/// that an instance is read from it while another is bound.
+struct Bound<'a, 'm> {
+    /// The flattened module, whose nets name the bits in diagnostics.
+    flat: &'m Module,
+    /// The side the diagnostics belong to.
+    side: Side,
+    drivers: Vec<Option<Driver<'a>>>,
+    instances: Vec<Instance<'a>>,
+    states: Vec<StateElement<'a>>,
+}
+
+impl<'a, 'm> Bound<'a, 'm> {
+    fn new(flat: &'m Module, side: Side) -> Self {
+        Self {
+            flat,
+            side,
+            drivers: vec![None; flat.bit_count() as usize],
+            instances: Vec::new(),
+            states: Vec::new(),
+        }
+    }
+
+    /// Records what drives `bit`, or that a second thing does.
+    fn drive(&mut self, bit: Bit, driver: Driver<'a>, diagnostics: &mut Vec<Diagnostic>) {
+        let slot = &mut self.drivers[bit.index() as usize];
+        if slot.is_some() {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::MultipleDrivers,
+                Some(self.side),
+                Lowering::bit_name(self.flat, bit),
+                "more than one gate, assignment, cell output or input port drives this bit",
+            ));
+        } else {
+            *slot = Some(driver);
+        }
+    }
+
+    /// Binds the instance `name` of the library cell `cell` and records what
+    /// its pins drive. A cell the library lacks is a diagnostic, and the
+    /// instance drives nothing.
+    fn bind(
+        &mut self,
+        netlist: &Netlist<'a>,
+        side: Side,
+        name: &str,
+        cell_name: &str,
+        connections: &[PinConnection],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        // A module of the design was expanded into the flattened module
+        // before this binding, so an instance whose type names one never
+        // comes here: a library cell of that name never stands in for it.
+        let Some((key, cell)) = netlist.library.cell_entry(cell_name) else {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnresolvedCell,
+                Some(side),
+                name,
+                format!(
+                    "`{cell_name}` is not a cell of library `{}`",
+                    netlist.library.name()
+                ),
+            ));
+            return;
+        };
+        // The cell's name in the library outlives the lowering.
+        let cell_name: &str = key;
+        let mut unsupported = |detail: String| {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnsupportedCell,
+                Some(side),
+                name,
+                detail,
+            ));
+        };
+        if cell.sequential().iter().any(|group| {
+            matches!(
+                group,
+                Sequential::FlipFlop {
+                    clocked_on_also: Some(_),
+                    ..
+                }
+            )
+        }) {
+            unsupported(format!(
+                "cell `{cell_name}` uses `clocked_on_also`, and slave clocks are not modelled"
+            ));
+        }
+        let instance = self.instances.len();
+        let mut pins = BTreeMap::new();
+        let mut driven = Vec::new();
+        for connection in connections {
+            // A pin's name too is the library's, not the flattened module's.
+            let Some((pin_name, pin)) = cell.pin_entry(&connection.pin) else {
+                unsupported(format!(
+                    "cell `{cell_name}` has no pin `{}`",
+                    connection.pin
+                ));
+                continue;
+            };
+            let [signal] = connection.bits[..] else {
+                // A pin left unconnected reads nothing and drives nothing;
+                // the function that reads it says so.
+                if !connection.bits.is_empty() {
+                    unsupported(format!(
+                        "pin `{pin_name}` of cell `{cell_name}` is one bit and is connected to {}",
+                        connection.bits.len()
+                    ));
+                }
+                continue;
+            };
+            pins.insert(pin_name, signal);
+            // Every pin but a plain input drives the net it is tied to.
+            if pin.function().is_some() || pin.direction() != Some(liberty::Direction::Input) {
+                match signal {
+                    Signal::Net(bit) => driven.push((bit, pin_name)),
+                    Signal::Const(_) => unsupported(format!(
+                        "pin `{pin_name}` of cell `{cell_name}` drives a constant"
+                    )),
+                }
+            }
+        }
+        for (bit, pin_name) in driven {
+            self.drive(bit, Driver::Pin(instance, pin_name), diagnostics);
+        }
+        let first_state = self.states.len();
+        let groups = cell.sequential();
+        for model in groups {
+            let state = match groups.len() {
+                1 => name.to_owned(),
+                _ => format!("{name}.{}", model.symbols()[0]),
+            };
+            self.states.push(StateElement {
+                name: state,
+                instance,
+                model,
+            });
+        }
+        self.instances.push(Instance {
+            name: name.to_owned(),
+            cell_name,
+            cell,
+            pins,
+            first_state,
+        });
+    }
 }
 
 /// What drives one bit of a module.
@@ -1437,8 +1629,16 @@ impl Pass<'_> {
 
 /// One side on its way into the shared graph.
 pub(crate) struct Lowering<'a> {
+    /// The compared module as the design declares it. Its ports are the key
+    /// points, and their names are the design's.
     pub(crate) module: &'a Module,
-    /// The cell instances of the compared module, each bound to its cell.
+    /// The compared module with every instance of a module of the design
+    /// expanded ([`Design::flattened`]): what is lowered. Its own nets come
+    /// first with their bits unchanged, so a [`Bit`] of `module` is the
+    /// same bit here, and each net and instance below is named by its path.
+    /// It is counted, so that a caller may read it while it lowers.
+    pub(crate) flat: Rc<Module>,
+    /// The cell instances of the flattened module, each bound to its cell.
     pub(crate) instances: Vec<Instance<'a>>,
     /// The `ff` and `latch` groups of those instances, in instance order.
     pub(crate) states: Vec<StateElement<'a>>,
@@ -1468,169 +1668,82 @@ impl<'a> Lowering<'a> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let module = top_module(netlist, side, diagnostics)?;
-        let bits = module.bit_count() as usize;
-        let mut lowering = Self {
-            side,
-            module,
-            instances: Vec::new(),
-            states: Vec::new(),
-            state_lits: Vec::new(),
-            drivers: vec![None; bits],
-            values: vec![None; bits],
-            reads_state: vec![false; bits],
-            cached_state_bits: Vec::new(),
-            visiting: vec![false; bits],
+        // The hierarchy is expanded first, so that an instance of a module
+        // of the design is never bound to a library cell of that name.
+        let flat = match netlist.design.flattened(module) {
+            Ok(flat) => flat,
+            Err(errors) => {
+                for error in errors {
+                    let kind = match error.kind {
+                        FlattenErrorKind::Recursive => DiagnosticKind::RecursiveModule,
+                        FlattenErrorKind::UnknownPort => DiagnosticKind::UnknownPort,
+                        FlattenErrorKind::Width => DiagnosticKind::ConnectionWidth,
+                        FlattenErrorKind::Ambiguous => DiagnosticKind::AmbiguousName,
+                        FlattenErrorKind::Bound => DiagnosticKind::HierarchyBound,
+                        FlattenErrorKind::ConstantOutput => DiagnosticKind::UnsupportedCell,
+                    };
+                    diagnostics.push(Diagnostic::new(kind, Some(side), error.name, error.detail));
+                }
+                return None;
+            }
         };
-        for net in module.inputs() {
+        let mut bound = Bound::new(&flat, side);
+        for net in flat.inputs() {
             for bit in net.bits() {
-                lowering.drivers[bit.index() as usize] = Some(Driver::Port);
+                bound.drivers[bit.index() as usize] = Some(Driver::Port);
             }
         }
-        for (index, connection) in module.connections().iter().enumerate() {
+        for (index, connection) in flat.connections().iter().enumerate() {
             match connection {
                 Connection::Gate { outputs, .. } => {
                     for &bit in outputs {
-                        lowering.drive(bit, Driver::Gate(index), diagnostics);
+                        bound.drive(bit, Driver::Gate(index), diagnostics);
                     }
                 }
                 Connection::Assign { assignments } => {
                     for (position, assignment) in assignments.iter().enumerate() {
                         let driver = Driver::Assign(index, position);
-                        lowering.drive(assignment.target, driver, diagnostics);
+                        bound.drive(assignment.target, driver, diagnostics);
                     }
                 }
                 Connection::Instance { name, cell, pins } => {
-                    lowering.bind(netlist, name, cell, pins, diagnostics);
+                    bound.bind(netlist, side, name, cell, pins, diagnostics);
                 }
-            }
-        }
-        lowering.state_lits = vec![Lit::ZERO; lowering.states.len()];
-        Some(lowering)
-    }
-
-    fn drive(&mut self, bit: Bit, driver: Driver<'a>, diagnostics: &mut Vec<Diagnostic>) {
-        let slot = &mut self.drivers[bit.index() as usize];
-        if slot.is_some() {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::MultipleDrivers,
-                Some(self.side),
-                self.bit_name(bit),
-                "more than one gate, assignment, cell output or input port drives this bit",
-            ));
-        } else {
-            *slot = Some(driver);
-        }
-    }
-
-    fn bind(
-        &mut self,
-        netlist: &Netlist<'a>,
-        name: &'a str,
-        cell_name: &'a str,
-        connections: &'a [PinConnection],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        // The design is asked before the library. A module of the design is
-        // what its instance means, whatever a library cell of the same name
-        // computes, and binding the cell would compare the wrong function.
-        let cell = match (
-            netlist.design.module(cell_name),
-            netlist.library.cell(cell_name),
-        ) {
-            (None, Some(cell)) => cell,
-            (module, cell) => {
-                let library = netlist.library.name();
-                let detail = match (module, cell) {
-                    (Some(_), Some(_)) => format!(
-                        "`{cell_name}` is a module of the design, and hierarchy is not flattened: \
-                         the cell of that name in library `{library}` does not stand in for it"
-                    ),
-                    (Some(_), None) => format!(
-                        "`{cell_name}` is a module of the design, and hierarchy is not flattened"
-                    ),
-                    (None, _) => format!("`{cell_name}` is not a cell of library `{library}`"),
-                };
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::UnresolvedCell,
-                    Some(self.side),
+                // A connection by position names a module of the design,
+                // which the flattening expanded and resolved. What is left
+                // is a library cell, whose pins have no order to resolve
+                // it against.
+                Connection::Positional { name, cell, .. } => diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::UnsupportedCell,
+                    Some(side),
                     name,
-                    detail,
-                ));
-                return;
-            }
-        };
-        let side = self.side;
-        let mut unsupported = |detail: String| {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::UnsupportedCell,
-                Some(side),
-                name,
-                detail,
-            ));
-        };
-        if cell.sequential().iter().any(|group| {
-            matches!(
-                group,
-                Sequential::FlipFlop {
-                    clocked_on_also: Some(_),
-                    ..
-                }
-            )
-        }) {
-            unsupported(format!(
-                "cell `{cell_name}` uses `clocked_on_also`, and slave clocks are not modelled"
-            ));
-        }
-        let instance = self.instances.len();
-        let mut pins = BTreeMap::new();
-        let mut driven = Vec::new();
-        for connection in connections {
-            let pin_name = connection.pin.as_str();
-            let Some(pin) = cell.pin(pin_name) else {
-                unsupported(format!("cell `{cell_name}` has no pin `{pin_name}`"));
-                continue;
-            };
-            let [signal] = connection.bits[..] else {
-                unsupported(format!(
-                    "pin `{pin_name}` of cell `{cell_name}` is one bit and is connected to {}",
-                    connection.bits.len()
-                ));
-                continue;
-            };
-            pins.insert(pin_name, signal);
-            // Every pin but a plain input drives the net it is tied to.
-            if pin.function().is_some() || pin.direction() != Some(liberty::Direction::Input) {
-                match signal {
-                    Signal::Net(bit) => driven.push((bit, pin_name)),
-                    Signal::Const(_) => unsupported(format!(
-                        "pin `{pin_name}` of cell `{cell_name}` drives a constant"
-                    )),
-                }
+                    format!(
+                        "`{cell}` is not a module of the design, and a cell instance needs named pin connections"
+                    ),
+                )),
             }
         }
-        for (bit, pin_name) in driven {
-            self.drive(bit, Driver::Pin(instance, pin_name), diagnostics);
-        }
-        let first_state = self.states.len();
-        let groups = cell.sequential();
-        for model in groups {
-            let state = match groups.len() {
-                1 => name.to_owned(),
-                _ => format!("{name}.{}", model.symbols()[0]),
-            };
-            self.states.push(StateElement {
-                name: state,
-                instance,
-                model,
-            });
-        }
-        self.instances.push(Instance {
-            name,
-            cell_name,
-            cell,
-            pins,
-            first_state,
-        });
+        let bits = flat.bit_count() as usize;
+        let Bound {
+            drivers,
+            instances,
+            states,
+            ..
+        } = bound;
+        let state_lits = vec![Lit::ZERO; states.len()];
+        Some(Self {
+            side,
+            module,
+            flat: Rc::new(flat),
+            instances,
+            states,
+            state_lits,
+            drivers,
+            values: vec![None; bits],
+            reads_state: vec![false; bits],
+            cached_state_bits: Vec::new(),
+            visiting: vec![false; bits],
+        })
     }
 
     /// The state elements by name. A name that two of them share is
@@ -1650,8 +1763,10 @@ impl<'a> Lowering<'a> {
         names
     }
 
-    fn bit_name(&self, bit: Bit) -> String {
-        match self.module.location(bit) {
+    /// The name of a bit of the flattened module: its net, and its index
+    /// in a bus.
+    fn bit_name(module: &Module, bit: Bit) -> String {
+        match module.location(bit) {
             Some((net, Some(index))) => format!("{}[{index}]", net.name()),
             Some((net, None)) => net.name().to_owned(),
             None => format!("bit {}", bit.index()),
@@ -1662,7 +1777,7 @@ impl<'a> Lowering<'a> {
         Diagnostic::new(
             DiagnosticKind::UnsupportedCell,
             Some(self.side),
-            self.instances[instance].name,
+            self.instances[instance].name.as_str(),
             detail,
         )
     }
@@ -1677,7 +1792,7 @@ impl<'a> Lowering<'a> {
     pub(crate) fn restart(&mut self, mut input: impl FnMut(Bit) -> Lit) {
         self.values.fill(None);
         self.cached_state_bits.clear();
-        for net in self.module.inputs() {
+        for net in self.flat.inputs() {
             for bit in net.bits() {
                 self.values[bit.index() as usize] = Some(input(bit));
             }
@@ -1714,6 +1829,28 @@ impl<'a> Lowering<'a> {
     ) -> Vec<Lit> {
         net.bits()
             .map(|bit| self.lower_bit(aig, diagnostics, bit))
+            .collect()
+    }
+
+    /// The function of every net of the flattened module, most significant
+    /// bit first, in declaration order.
+    pub(crate) fn lower_nets(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Vec<Vec<Lit>> {
+        let bits: Vec<Vec<Bit>> = self
+            .flat
+            .nets()
+            .iter()
+            .map(|net| net.bits().collect())
+            .collect();
+        bits.into_iter()
+            .map(|bits| {
+                bits.into_iter()
+                    .map(|bit| self.lower_bit(aig, diagnostics, bit))
+                    .collect()
+            })
             .collect()
     }
 
@@ -1754,7 +1891,7 @@ impl<'a> Lowering<'a> {
                         diagnostics.push(Diagnostic::new(
                             DiagnosticKind::CombinationalLoop,
                             Some(self.side),
-                            self.bit_name(read),
+                            Self::bit_name(&self.flat, read),
                             "the bit depends on itself through no state element",
                         ));
                     } else {
@@ -1915,7 +2052,7 @@ impl<'a> Lowering<'a> {
 
     /// The function that the driver of `bit` gives it.
     fn driven(&self, pass: &mut Pass<'_>, bit: Bit) -> Lit {
-        let connections = self.module.connections();
+        let connections = self.flat.connections();
         match self.drivers[bit.index() as usize] {
             // An input port holds its variable from the start.
             Some(Driver::Port) => self.values[bit.index() as usize].unwrap_or(Lit::ZERO),
@@ -1948,7 +2085,7 @@ impl<'a> Lowering<'a> {
                 pass.report(Diagnostic::new(
                     DiagnosticKind::UndrivenNet,
                     Some(self.side),
-                    self.bit_name(bit),
+                    Self::bit_name(&self.flat, bit),
                     "a compared cone reads this bit and nothing drives it",
                 ));
                 Lit::ZERO

@@ -9,6 +9,10 @@
 //! the unrolled cycles, with the meaning that [`super`] states and
 //! [`super::Property::evaluate`] judges a trace by.
 //!
+//! The netlist is read as [`crate::lec`] reads it, with every instance of a
+//! module of the design expanded into the compared module, so a property
+//! may name a net of the top module and, by its path, one below it.
+//!
 //! # Compilation
 //!
 //! The attempt that starts at cycle `s` reads each of its terms at a cycle
@@ -166,7 +170,7 @@ use super::{
 };
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
-use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
+use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist};
 use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
@@ -427,15 +431,16 @@ enum Detail {
 
 fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
     let mut diagnostics = Vec::new();
-    let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
-        return unknown(diagnostics, options.limits);
-    };
     let first_clock = items.first().map(sampling_clock);
     let Some(mut unrolling) =
         Unrolling::build(netlist, options.reset, &[], first_clock, &mut diagnostics)
     else {
         return unknown(diagnostics, options.limits);
     };
+    // The netlist with its hierarchy expanded: a property may name a net
+    // below the compared module by its path.
+    let module = unrolling.module();
+    let module: &Module = &module;
     let clock = unrolling.clock().or(first_clock);
     let total = items
         .iter()
