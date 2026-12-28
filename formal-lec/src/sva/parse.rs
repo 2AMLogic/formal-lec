@@ -359,6 +359,8 @@ impl<'a> Parser<'a> {
             Directive::Assert
         } else if self.eat("assume") {
             Directive::Assume
+        } else if self.eat("cover") {
+            Directive::Cover
         } else if self.peek().text == "property" {
             return Err(error(
                 self.peek().line,
@@ -366,8 +368,15 @@ impl<'a> Parser<'a> {
                 "a named property is not supported",
             ));
         } else {
-            return Err(self.unexpected("`assert` or `assume`"));
+            return Err(self.unexpected("`assert`, `assume` or `cover`"));
         };
+        if directive == Directive::Cover && self.peek().text == "sequence" {
+            return Err(error(
+                self.peek().line,
+                ErrorKind::Unsupported(Construct::Cover),
+                "`cover sequence` is not supported: write `cover property`",
+            ));
+        }
         self.expect("property")?;
         self.expect("(")?;
         self.expect("@")?;

@@ -12,7 +12,7 @@
 //! A list of items, with `//` and `/* */` comments (16.14.1, 16.14.2):
 //!
 //! ```text
-//! item     = [ label ":" ] ("assert" | "assume") "property"
+//! item     = [ label ":" ] ("assert" | "assume" | "cover") "property"
 //!            "(" "@" "(" ("posedge" | "negedge") clock ")"
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
 //! body       = sequence [ ("|->" | "|=>") sequence ]
@@ -42,7 +42,7 @@
 //! expression or on a parenthesized sequence, `disable iff` anywhere but
 //! right after the clock and
 //! `default disable iff`, local variables, named sequences and properties,
-//! `cover` and `restrict`, liveness operators, the other sequence and
+//! `cover sequence`, `restrict`, liveness operators, the other sequence and
 //! property operators, parenthesized sequences, action blocks and every
 //! other system function. Labels must be distinct.
 //!
@@ -146,8 +146,8 @@
 //!
 //! # Disable condition
 //!
-//! `disable iff (d)` stands right after the clock, on `assert` and `assume`
-//! alike (16.12.12). One attempt of the body starts at every tick as
+//! `disable iff (d)` stands right after the clock, on `assert`, `assume` and
+//! `cover` alike (16.12.12). One attempt of the body starts at every tick as
 //! before; the condition decides whether its verdict counts:
 //!
 //! - `d` true at the tick an attempt starts at: the attempt is disabled,
@@ -191,8 +191,10 @@
 //!   vacuous. A pending attempt is neither a failure nor a pass: a sequence
 //!   used as a property of `assert` or `assume` is weak (16.12.2).
 //!
-//! `assert` and `assume` items are judged alike; what an assumption restricts
-//! is for [`bounded`], which chooses the traces.
+//! `assert`, `assume` and `cover` items are judged alike. What an assumption
+//! restricts, and what reaches a cover (an attempt that is
+//! [`Verdict::Holds`], never a vacuous or a pending one), is for [`bounded`],
+//! which chooses the traces.
 //!
 //! # Limits
 //!
@@ -262,11 +264,13 @@ use std::fmt;
 pub use eval::{Trace, TraceError, Verdict};
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
 
-/// Whether an item states a property to check or one to take as given.
+/// Whether an item states a property to check, one to take as given, or one
+/// to reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Directive {
     Assert,
     Assume,
+    Cover,
 }
 
 /// The clock edge a property names.
@@ -276,7 +280,7 @@ pub enum Edge {
     Negedge,
 }
 
-/// One `assert property` or `assume property` statement.
+/// One `assert property`, `assume property` or `cover property` statement.
 ///
 /// Two items are equal when they say the same thing; their lines are not
 /// compared. Printing a parsed item and reading it again gives an equal one.
@@ -676,6 +680,7 @@ impl fmt::Display for Item {
         let directive = match self.directive {
             Directive::Assert => "assert",
             Directive::Assume => "assume",
+            Directive::Cover => "cover",
         };
         write!(f, "{directive} property ({});", self.property)
     }

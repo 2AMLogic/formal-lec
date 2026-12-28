@@ -27,7 +27,9 @@
 //!
 //! `sva` checks each assertion up to the requested depth. A pass is
 //! `bounded_pass`. With `--vcd`, the checker writes the trace of the
-//! first violated assertion in file order. Each command prints the library
+//! first violated assertion in file order, or with no violation that of the
+//! first reached cover. A cover that is reached or not changes no exit code.
+//! Each command prints the library
 //! report as JSON, followed by the inputs and requested files. Bounded
 //! lists indicate when they were cut.
 //!
@@ -53,7 +55,7 @@ use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
 use formal_lec::sva::{
     self,
-    bounded::{self, Antecedent, Assertion, Limits as PropertyLimits},
+    bounded::{self, Antecedent, Assertion, Cover, Limits as PropertyLimits},
     Directive,
 };
 use serde::Serialize;
@@ -76,6 +78,8 @@ const NO_CERTIFICATE: &str = "only an `equivalent` verdict has a certificate";
 const NO_TRACE: &str = "only a `non_equivalent` verdict has a trace";
 /// Why a requested trace of a violated assertion was not written.
 const NO_ASSERTION_TRACE: &str = "only a `violated` result has a trace";
+/// The same, for a file that holds covers.
+const NO_PROPERTY_TRACE: &str = "only a `violated` assertion or a `reached` cover has a trace";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -666,9 +670,14 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         })
         .collect();
 
+    let no_trace = if items.iter().any(|item| item.directive == Directive::Cover) {
+        NO_PROPERTY_TRACE
+    } else {
+        NO_ASSERTION_TRACE
+    };
     let mut trace = None;
     let vcd = path.map(|path| {
-        let Some(
+        let text = if let Some(
             witness @ Assertion::Violated {
                 cycle,
                 property,
@@ -677,17 +686,38 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 ..
             },
         ) = &summary.first_violation
-        else {
-            return (File::missing(path, NO_ASSERTION_TRACE), false);
+        {
+            trace = Some(Traced {
+                directive: None,
+                property: *property,
+                label: label.as_deref(),
+                cycle: *cycle,
+                start: *start,
+            });
+            bounded::trace::vcd(&netlist, &items, &settings, witness)
+        } else if let Some(
+            witness @ Cover::Reached {
+                cycle,
+                property,
+                label,
+                start,
+                ..
+            },
+        ) = &summary.first_reached
+        {
+            trace = Some(Traced {
+                directive: Some("cover"),
+                property: *property,
+                label: label.as_deref(),
+                cycle: *cycle,
+                start: *start,
+            });
+            bounded::trace::cover_vcd(&netlist, &items, &settings, witness)
+        } else {
+            return (File::missing(path, no_trace), false);
         };
-        trace = Some(Traced {
-            property: *property,
-            label: label.as_deref(),
-            cycle: *cycle,
-            start: *start,
-        });
-        match bounded::trace::vcd(&netlist, &items, &settings, witness) {
-            Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
+        match text {
+            Ok(text) => save(path, Some(text), no_trace),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
                 true,
@@ -1064,15 +1094,18 @@ struct NeverTriggered<'a> {
     antecedent: Antecedent,
 }
 
-/// The violated assertion a trace is of.
+/// The violated assertion or reached cover a trace is of.
 #[derive(Serialize)]
 struct Traced<'a> {
+    /// `cover` for a cover, and left out for an assertion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directive: Option<&'static str>,
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
-    /// The cycle in which the attempt fails.
+    /// The cycle in which the attempt fails, or succeeds for a cover.
     cycle: usize,
-    /// The cycle the failing attempt starts at.
+    /// The cycle that attempt starts at.
     start: usize,
 }
 
@@ -1275,9 +1308,10 @@ Commands:
   seq   The sequential checker: the outputs of every trace from reset. With
         --depth, up to and including cycle <n>: a pass is no proof. With
         --induction, for all time: a pass is a proof with a certificate.
-  sva   The bounded property checker: every assert property of the file, under
-        the assume properties, on every trace from reset up to and including
-        cycle <n>. A pass is no proof.
+  sva   The bounded property checker: every assert property of the file, and a
+        search for every cover property, under the assume properties, on every
+        trace from reset up to and including cycle <n>. A pass is no proof, and
+        a cover that is not reached may be reached later.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -1288,8 +1322,8 @@ Options:
                             instantiates.
   --netlist <file>          (sva) The netlist to check, structural Verilog.
   --lib <file>              (sva) The Liberty library of its cells.
-  --properties <file>       (sva) The assert and assume properties, one per
-                            statement.
+  --properties <file>       (sva) The assert, assume and cover properties, one
+                            per statement.
   --top <module>            The module to check or compare. Without it, the one
                             module that no other module of its design
                             instantiates.
@@ -1308,9 +1342,10 @@ Options:
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
-  --max-results <n>         (sva) The most entries in each of results, assumptions
-                            and never_triggered, in item order. Default {}.
-                            Totals and trace selection cover all items.
+  --max-results <n>         (sva) The most entries in each of results,
+                            covers.results, assumptions and never_triggered, in
+                            item order. Default {}. Totals and trace selection
+                            cover all items.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
                             (seq --induction) One DRAT file per refutation of the
                             certificate, each named <stem>.<part>.<ext> after it.
@@ -1319,14 +1354,24 @@ Options:
                             named like the DRAT files.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD
                             trace of both netlists. (sva) The witness of the first
-                            violated assertion, as a VCD trace of the netlist.
+                            violated assertion, or with none violated that of the
+                            first reached cover, as a VCD trace of the netlist.
+
+Cover results (sva):
+  A file with a cover has a `covers` object: `total`, `reached`, `unknown`,
+  `truncated` and `results`, in item order. Each result has `property` (the
+  item index), `label` and `verdict`: `reached`, with the earliest completion
+  `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
+  `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
+  `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
-     no assertion violated, undecided or vacuous up to the depth.
+     no assertion violated, undecided or vacuous up to the depth. A cover
+     that is reached or not changes no exit code.
   1  non_equivalent, or a violated assertion.
   2  unknown, including an inconclusive induction check, an assertion that
-     could not be bound, or contradictory assumptions.
+     or a cover that could not be bound, or contradictory assumptions.
   3  A usage error, a file that could not be read, or an output file that could
      not be written.
   4  (sva) Every assertion holds up to the depth, and at least one is vacuous: its
