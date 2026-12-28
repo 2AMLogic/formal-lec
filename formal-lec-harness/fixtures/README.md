@@ -134,6 +134,47 @@ each latch enabled by the clock itself, transparent on the wrong phase (a
 wire (a `GatedClock` diagnostic). The file takes 5 to 7 seconds. Without
 Yosys the live checks print `skipping: ...` and pass.
 
+### Clock-gate induction oracle
+
+With Yosys installed, `tests/clock_gate_induction_oracle.rs` checks the
+induction checker (`formal_lec::seq::induction`) on the same five pairs by
+an unbounded method. The miter is the clock-gate oracle's, with the clock
+an input, and `sat -tempinduct -seq 1 -maxsteps 40` proves it by induction
+or fails its base case. A `-set-at` option reaches only the base case of
+that pass, and the base case of a length `k` runs the steps `1` to `k + 1`.
+So the script fixes the clock, with a `-set-at` for each of the steps `1`
+to `41`, in the base case only, and the base case and the step cover
+different clock behaviours:
+
+- **Base case.** The clock makes the pattern of the clock-gate oracle, two
+  steps to a cycle, and the base case is that oracle's run, as long as the
+  induction needs. It covers the cycle model of the checker, with the same
+  caveat as the clock-gate oracle: an input may change between the two
+  steps of a cycle, a run the checker does not have.
+- **Step.** The state at the first step and every input at every step are
+  free, the clock included. A proven step holds for every clock behaviour:
+  a clock that stays at a level for several steps, glitches or never ticks,
+  besides the pattern.
+
+A proof therefore covers every run from reset under the clock pattern, and
+a base-case failure is a difference in such a run. The induction length
+Yosys reports is its own and is not compared with the `k` of the checker.
+Run it with:
+
+    cargo test -p formal-lec-harness --test clock_gate_induction_oracle -- --nocapture
+
+Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
+on the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset), with that
+command: the four equivalent pairs are proved at induction length 1, where
+the checker proves them at `k = 1`; `enable_gold.v` against `enable_bug.v`
+fails the base case at length 3, the steps `1` to `4`, where the checker
+reports a difference at cycle 2; and the two gates the checker refuses,
+with the latch on the wrong phase and with no latch, fail the base case at
+length 3 too, the refusal and the refutation asserted as such and not as
+two equal verdicts. A limit reached or a log without a result fails the
+test. The file takes under a second. Without Yosys the live checks print
+`skipping: ...` and pass.
+
 ## ABC oracle
 
 With both an ABC executable and Yosys, `tests/abc_oracle.rs` adds a second,
