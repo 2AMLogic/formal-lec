@@ -12,7 +12,7 @@ use std::process::Command;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{self, Netlist};
+use formal_lec::lec::{self, Held, Netlist};
 use formal_lec::rup;
 use formal_lec::sat::{Cnf, Proof};
 use formal_lec::seq::induction::{self, Refutation};
@@ -2874,4 +2874,375 @@ fn two_property_checks_give_the_same_bytes() {
         ));
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+/// The scan pins of the scan-inserted bank held off, and its scan output
+/// left out, as the library takes them.
+const SCAN_HELD: [Held<&str>; 2] = [
+    Held {
+        input: "scan_en",
+        bit: None,
+        value: "1'b0",
+    },
+    Held {
+        input: "scan_in",
+        bit: None,
+        value: "1'b0",
+    },
+];
+const SCAN_IGNORED: [&str; 1] = ["scan_out"];
+
+/// The options of a `seq` run on the scan bank `gate`.
+fn scan_bank(gate: &str) -> Vec<String> {
+    comparison("seq", "regbank_gold.v", gate, "gate_cells.lib")
+}
+
+/// The options of a bounded check of the scan bank from the reset, under
+/// the constraints of [`SCAN_HELD`] and [`SCAN_IGNORED`].
+fn scan_reset(depth: usize) -> Options<'static> {
+    Options {
+        depth,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        held: &SCAN_HELD,
+        ignored: &SCAN_IGNORED,
+        ..Options::default()
+    }
+}
+
+/// The words of `--hold` and `--ignore` that give the constraints of
+/// [`SCAN_HELD`] and [`SCAN_IGNORED`] on the command line.
+fn scan_off() -> Vec<&'static str> {
+    vec![
+        "--hold",
+        "scan_en=1'b0",
+        "--hold",
+        "scan_in=1'b0",
+        "--ignore",
+        "scan_out",
+    ]
+}
+
+#[test]
+fn a_constrained_comb_run_prints_its_constraints_and_exits_by_its_verdict() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    assert_eq!(json["certificate"]["basis"], "structural_hashing");
+    // It is the report of the library under the same options.
+    let case = Case::read("regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let (gold, gate) = case.netlists();
+    let certificate = lec::certify(
+        &gold,
+        &gate,
+        &lec::Options {
+            held: &SCAN_HELD,
+            ignored: &SCAN_IGNORED,
+            ..lec::Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report_of(&json),
+        serde_json::json!({
+            "verdict": "equivalent",
+            "endpoints": certificate.endpoints(),
+            "constraints": {"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]},
+        })
+    );
+    // Without the constraints the pair cannot be compared, and the report
+    // says nothing about constraints.
+    let run = launch(&arguments, &[]);
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "unknown");
+    assert_eq!(json["total"], 3);
+    assert!(json.get("constraints").is_none());
+}
+
+#[test]
+fn a_constrained_comb_run_of_the_faulty_bank_exits_with_1_and_holds_its_witnesses() {
+    let arguments = comparison(
+        "comb",
+        "regbank_gold.v",
+        "regbank_scan_bug.v",
+        "gate_cells.lib",
+    );
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(json["differing"], 4);
+    for witness in json["witnesses"].as_array().unwrap() {
+        assert_eq!(witness["inputs"]["gate.scan_en"], "1'b0");
+        assert_eq!(witness["inputs"]["gate.scan_in"], "1'b0");
+    }
+    assert_eq!(
+        json["constraints"]["ignored"],
+        serde_json::json!(["scan_out"])
+    );
+}
+
+#[test]
+fn constrained_seq_runs_print_their_constraints_and_trace_under_them() {
+    // Bounded: the bank holds to the depth with its scan enable off.
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--depth",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "bounded_equivalent");
+    assert_eq!(json["depth"], 8);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    // The trace of the faulty bank is written under the same constraints.
+    let dir = scratch("scan-trace");
+    let vcd = dir.join("scan.vcd");
+    let run = launch(
+        &scan_bank("regbank_scan_bug.v"),
+        &[
+            "--depth",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            vcd.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["cycle"], 2);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    for cycle in json["cycles"].as_array().unwrap() {
+        assert_eq!(cycle["gate.scan_en"], "1'b0");
+        assert_eq!(cycle["gate.scan_in"], "1'b0");
+    }
+    assert_eq!(
+        json["files"],
+        serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
+    );
+    let text = fs::read_to_string(&vcd).unwrap();
+    let trace = vcd::Vcd::parse(&text);
+    for name in ["gate.scan_en", "gate.scan_in"] {
+        let variable = trace.find(name);
+        for time in trace.times() {
+            assert_eq!(trace.value(variable, *time), "0", "{name} at {time}");
+        }
+    }
+    // It is what the library writes for the same report.
+    let case = Case::read("regbank_gold.v", "regbank_scan_bug.v", "gate_cells.lib");
+    let (gold, gate) = case.netlists();
+    let options = scan_reset(8);
+    let report = seq::check(&gold, &gate, &options);
+    assert_eq!(text, trace::vcd(&gold, &gate, &options, &report).unwrap());
+}
+
+#[test]
+fn a_constrained_proof_prints_its_constraints_and_certificates_under_them() {
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--induction",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(json["k"], 1);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    assert_eq!(
+        json["equalities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|equality| equality["gate"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["r0", "r1", "r2", "r3"]
+    );
+    // The faulty bank is refuted from reset, with the constraints on the
+    // witness.
+    let run = launch(
+        &scan_bank("regbank_scan_bug.v"),
+        &[
+            "--induction",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(json["cycle"], 2);
+    assert_eq!(json["constraints"]["held"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_hold_or_an_ignore_the_command_line_cannot_read_is_a_usage_error() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let cases: Vec<(&[&str], &str)> = vec![
+        (
+            &["--hold", "scan_en"],
+            "`--hold` needs `<input>=<value>` or `<input>[<bit>]=<value>`",
+        ),
+        (&["--hold", "scan_en[0"], "`--hold` needs `<input>=<value>`"),
+        (
+            &["--hold", "scan_en[x]=1'b0"],
+            "a bit is named by its index, an integer",
+        ),
+        (&["--ignore"], "`--ignore` needs a value"),
+        (
+            &["--holds", "scan_en=1'b0"],
+            "unknown option `--holds` for `comb`",
+        ),
+    ];
+    for (more, expected) in cases {
+        let run = launch(&arguments, more);
+        assert_eq!(run.code, 3, "{more:?}");
+        let json = run.json();
+        assert_eq!(json["error"], "usage", "{more:?}");
+        assert!(
+            json["message"].as_str().unwrap().contains(expected),
+            "{more:?}"
+        );
+        assert!(run.stderr.contains("--hold <input>=<value>"), "{more:?}");
+    }
+    // The two flags may be repeated; a flag given once may not.
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 0);
+    let run = launch(
+        &arguments,
+        &[
+            "--top", "regbank", "--top", "regbank", "--ignore", "scan_out",
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("`--top` is given twice"));
+}
+
+#[test]
+fn a_hold_that_cannot_be_applied_exits_with_2_and_names_the_input() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let cases: Vec<(&[&str], &str, &str)> = vec![
+        (
+            &[
+                "--hold",
+                "scan_en=2'b00",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+            ],
+            "held_input",
+            "`scan_en` is 1 bit wide and the value has 2",
+        ),
+        (
+            &[
+                "--hold",
+                "nope=1'b0",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+            ],
+            "held_input",
+            "no netlist has an input port of this name",
+        ),
+        (
+            &[
+                "--hold",
+                "scan_en=1'b0",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+                "--ignore",
+                "scan_en",
+            ],
+            "ignored_port",
+            "an ignored port cannot be held",
+        ),
+    ];
+    for (more, kind, detail) in cases {
+        let run = launch(&arguments, more);
+        assert_eq!(run.code, 2, "{more:?}");
+        let json = run.json();
+        assert_eq!(json["verdict"], "unknown", "{more:?}");
+        let diagnostics = json["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{more:?}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["kind"], kind, "{more:?}");
+        assert!(
+            diagnostics[0]["detail"].as_str().unwrap().contains(detail),
+            "{more:?}"
+        );
+    }
+    // The clock of `seq` is neither held nor ignored.
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--depth",
+            "4",
+            "--hold",
+            "clk=1'b0",
+            "--hold",
+            "scan_en=1'b0",
+            "--hold",
+            "scan_in=1'b0",
+            "--ignore",
+            "scan_out",
+        ],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["diagnostics"][0]["kind"], "held_input");
+    assert_eq!(json["diagnostics"][0]["name"], "clk");
 }

@@ -92,6 +92,62 @@
 //!   unknown value (`x_function`) gives the same diagnostic when a compared
 //!   cone reads it, as does a cell output without a `function`.
 //!
+//! # Held inputs and ignored ports
+//!
+//! A netlist after scan insertion equals the one it came from only while
+//! the scan enable is low, and it has ports the other lacks: `scan_in`,
+//! `scan_out`, a test mode or a bypass pin. [`Options::held`] holds input
+//! bits, or whole inputs, at a constant for the whole comparison, and
+//! [`Options::ignored`] leaves ports out of it. A held input is a constant on
+//! every side that has the port, so it is compared under that value alone: a
+//! verdict made with a hold is a statement about the netlists with the hold,
+//! and says [`Constraints`] so in its JSON. An ignored output is not
+//! compared, and an ignored input is matched by nothing: each side that has
+//! it reads a free variable of its own. A held input may exist on one side
+//! alone. An input or output that one side has alone, and that is neither
+//! held at every bit nor ignored, is a diagnostic as before.
+//!
+//! A port that is matched by nothing, a held input one side has alone or an
+//! ignored input, is named in a witness and in the JSON of a certificate by
+//! its side and its name, `gate.scan_en`, so that the two values of an
+//! ignored input on the two sides are told apart. A witness gives a held
+//! input its constant.
+//!
+//! A hold that names no input port of either netlist, a bit or a value that
+//! does not fit the port, a bit held twice, a port both held and ignored, or
+//! an ignored port that no netlist has, is a [`DiagnosticKind::HeldInput`] or
+//! [`DiagnosticKind::IgnoredPort`] diagnostic that names it.
+//!
+//! ```
+//! use formal_lec::lec::{certify, Held, Options};
+//! # use formal_lec::frontend::liberty::Library;
+//! # use formal_lec::frontend::verilog::Design;
+//! # use formal_lec::lec::Netlist;
+//! # let library = Library::parse("library ( empty ) { }").unwrap();
+//! // The netlist under test has a mode pin the reference lacks, and a
+//! // bypass output that mirrors the mode.
+//! let gold = Design::parse("module m (input a, output y); assign y = a; endmodule").unwrap();
+//! let gate = Design::parse(
+//!     "module m (input a, input mode, output y, output bypass);
+//!         assign y = a & (~mode);
+//!         assign bypass = mode;
+//!     endmodule",
+//! )
+//! .unwrap();
+//! # let side = |design| Netlist { design, library: &library, top: None };
+//! // With the mode held low, and the bypass output left out, they agree.
+//! let options = Options {
+//!     held: &[Held { input: "mode", bit: None, value: "1'b0" }],
+//!     ignored: &["bypass"],
+//!     ..Options::default()
+//! };
+//! let certificate = certify(&side(&gold), &side(&gate), &options).unwrap();
+//! assert_eq!(
+//!     certificate.to_json(),
+//!     r#"{"verdict":"equivalent","basis":"structural_hashing","endpoints":1,"variables":1,"clauses":2,"steps":2,"inputs":[{"name":"a","variables":[null]},{"name":"gate.mode","variables":[null]}],"states":[],"compared":[{"kind":"output","name":"y","bits":1,"differs":[]}],"constraints":{"held":[{"input":"mode","value":"1'b0"}],"ignored":["bypass"]}}"#
+//! );
+//! ```
+//!
 //! # Sweeping
 //!
 //! The two sides of an endpoint may be equal for a reason that shows lower
@@ -194,7 +250,7 @@
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
-//! use formal_lec::lec::{check, Limits, Netlist, Report};
+//! use formal_lec::lec::{check, Constraints, Limits, Netlist, Report};
 //!
 //! let library = Library::parse(
 //!     r#"library ( demo ) {
@@ -218,7 +274,7 @@
 //! .unwrap();
 //! let side = |design| Netlist { design, library: &library, top: None };
 //! let report = check(&side(&gold), &side(&gate), &Limits::default());
-//! assert_eq!(report, Report::Equivalent { endpoints: 1 });
+//! assert_eq!(report, Report::Equivalent { endpoints: 1, constraints: Constraints::default() });
 //! assert_eq!(report.to_json(), r#"{"verdict":"equivalent","endpoints":1}"#);
 //! ```
 //!
@@ -307,7 +363,7 @@ impl Default for Limits {
 
 /// How [`check_with`] runs a comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Options {
+pub struct Options<'a> {
     /// The bounds of the report.
     pub limits: Limits,
     /// The seed of the simulation that proposes merges to the sweeping pass
@@ -315,17 +371,302 @@ pub struct Options {
     /// queried on the graph as it was lowered. [`certify`] takes its verdict
     /// under this seed as well, but builds its certificate without the pass.
     pub sweep: Option<u64>,
+    /// The inputs held at a constant for the whole comparison, as
+    /// [`Held`] gives them. A held input is compared under its value alone.
+    pub held: &'a [Held<&'a str>],
+    /// The ports left out of the comparison, by name: an output that is not
+    /// compared, and an input that each side reads as its own.
+    pub ignored: &'a [&'a str],
 }
 
-impl Default for Options {
-    /// The options of [`check`]: the default [`Limits`], and sweeping under
-    /// seed 0.
+impl Default for Options<'_> {
+    /// The options of [`check`]: the default [`Limits`], sweeping under
+    /// seed 0, nothing held and nothing ignored.
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             sweep: Some(0),
+            held: &[],
+            ignored: &[],
         }
     }
+}
+
+/// An input held at a constant for a whole comparison: a whole input port,
+/// or one bit of one, with its value as a sized binary constant such as
+/// `1'b0`, most significant bit first, as wide as the port or the bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Held<S> {
+    /// The input port.
+    pub input: S,
+    /// The bit by its declared index. `None`, left out of the JSON, holds
+    /// every bit of the port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<i32>,
+    /// The constant, as a sized binary constant.
+    pub value: S,
+}
+
+impl<S> Held<S> {
+    /// The port, with the bit in brackets: `d` or `d[3]`.
+    pub(crate) fn named(&self) -> String
+    where
+        S: AsRef<str>,
+    {
+        match self.bit {
+            Some(bit) => format!("{}[{bit}]", self.input.as_ref()),
+            None => self.input.as_ref().to_owned(),
+        }
+    }
+}
+
+/// What a verdict was made under: the inputs held at a constant and the
+/// ports left out of the comparison, as they were given. Both lists are
+/// empty for an unconstrained comparison, and then neither is in the JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Constraints {
+    /// The inputs held, in the order given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held<String>>,
+    /// The ports ignored, in the order given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+}
+
+impl Constraints {
+    /// Whether nothing is held and nothing is ignored.
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.ignored.is_empty()
+    }
+
+    /// The holds and ignores as they were given.
+    pub(crate) fn given(held: &[Held<&str>], ignored: &[&str]) -> Self {
+        Self {
+            held: held
+                .iter()
+                .map(|held| Held {
+                    input: held.input.to_owned(),
+                    bit: held.bit,
+                    value: held.value.to_owned(),
+                })
+                .collect(),
+            ignored: ignored.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+}
+
+/// The holds and ignores of a comparison once its two modules are known.
+#[derive(Debug, Default)]
+pub(crate) struct Resolved<'a> {
+    /// The ignored ports, by the name the modules declare, in the order
+    /// given.
+    pub(crate) ignored: Vec<&'a str>,
+    /// The held input ports by name, and for each bit from the most
+    /// significant end the constant it is held at, or `None` when it is free.
+    held: BTreeMap<&'a str, Vec<Option<bool>>>,
+    /// The holds and ignores as they were given.
+    pub(crate) given: Constraints,
+}
+
+impl<'a> Resolved<'a> {
+    /// Whether the port `name` is ignored.
+    pub(crate) fn is_ignored(&self, name: &str) -> bool {
+        self.ignored.contains(&name)
+    }
+
+    /// Whether any bit of the input `name` is held.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.held.contains_key(name)
+    }
+
+    /// The constant of the bit `position` bits from the most significant end
+    /// of the input `name`, when it is held.
+    pub(crate) fn constant(&self, name: &str, position: usize) -> Option<bool> {
+        self.held
+            .get(name)
+            .and_then(|bits| bits.get(position).copied().flatten())
+    }
+
+    /// Whether every bit of the input `name` is held.
+    pub(crate) fn fully_held(&self, name: &str) -> bool {
+        self.held
+            .get(name)
+            .is_some_and(|bits| bits.iter().all(Option::is_some))
+    }
+}
+
+/// The name a report gives a port that is matched by nothing, the port
+/// `name` of the side `side`: `gold.x` or `gate.x`.
+pub(crate) fn solo_name(side: Side, name: &str) -> String {
+    format!("{}.{}", side.name(), name)
+}
+
+/// The bits of a sized binary constant such as `8'b00010110`, most
+/// significant bit first, with its size: `None` unless the text is one.
+pub(crate) fn sized(value: &str) -> Option<(usize, Vec<bool>)> {
+    let (size, digits) = value.split_once("'b")?;
+    let size = size.parse::<usize>().ok()?;
+    (digits.len() == size && digits.bytes().all(|byte| byte == b'0' || byte == b'1'))
+        .then(|| (size, digits.bytes().map(|byte| byte == b'1').collect()))
+}
+
+/// Resolves the holds and ignores of a comparison against the compared
+/// module of each netlist, and reports those that cannot be. `reserved`
+/// names a port the caller holds itself, the reset of [`crate::seq`], which
+/// a hold may not name. `None` leaves at least one diagnostic.
+pub(crate) fn resolve<'a>(
+    held: &[Held<&str>],
+    ignored: &[&str],
+    gold: &'a Module,
+    gate: &'a Module,
+    reserved: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Resolved<'a>> {
+    let before = diagnostics.len();
+    let port = |name: &str| {
+        [gold, gate]
+            .into_iter()
+            .find_map(|module| module.ports().find(|net| net.name() == name))
+    };
+    let mut ignored_ports = Vec::new();
+    for name in ignored {
+        match port(name) {
+            Some(net) => {
+                if ignored_ports.contains(&net.name()) {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::IgnoredPort,
+                        None,
+                        *name,
+                        "the port is ignored twice",
+                    ));
+                } else {
+                    ignored_ports.push(net.name());
+                }
+            }
+            None => diagnostics.push(Diagnostic::new(
+                DiagnosticKind::IgnoredPort,
+                None,
+                *name,
+                "no netlist has a port of this name",
+            )),
+        }
+    }
+    let mut taken: BTreeMap<&'a str, Vec<Option<bool>>> = BTreeMap::new();
+    for held in held {
+        let name = held.named();
+        let ports = [gold, gate].map(|module| module.inputs().find(|net| net.name() == held.input));
+        let (side, net) = match ports {
+            [Some(net), Some(_)] => (None, net),
+            [Some(net), None] => (Some(Side::Gold), net),
+            [None, Some(net)] => (Some(Side::Gate), net),
+            [None, None] => {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::HeldInput,
+                    None,
+                    name,
+                    "no netlist has an input port of this name",
+                ));
+                continue;
+            }
+        };
+        let report = |diagnostics: &mut Vec<Diagnostic>, detail: String| {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::HeldInput,
+                side,
+                name.as_str(),
+                detail,
+            ));
+        };
+        if reserved == Some(held.input) {
+            report(
+                diagnostics,
+                "it is the reset input, which the reset options hold for their cycles".to_owned(),
+            );
+            continue;
+        }
+        let Some((size, bits)) = sized(held.value) else {
+            report(
+                diagnostics,
+                format!(
+                    "`{}` is not a sized binary constant such as 1'b0",
+                    held.value
+                ),
+            );
+            continue;
+        };
+        let width = if held.bit.is_some() { 1 } else { net.width() };
+        if size != width {
+            report(
+                diagnostics,
+                format!(
+                    "`{}` is {} bit{} wide and the value has {size}",
+                    net.name(),
+                    net.width(),
+                    if net.width() == 1 { "" } else { "s" }
+                ),
+            );
+            continue;
+        }
+        let first = net.bits().next().map(Bit::index).unwrap_or(0);
+        let positions: Vec<usize> = match held.bit {
+            None => (0..net.width()).collect(),
+            Some(bit) => match net.bit(bit) {
+                Some(bit) => vec![(bit.index() - first) as usize],
+                None => match net.range() {
+                    Some(range) => {
+                        report(
+                            diagnostics,
+                            format!(
+                                "`{}` is [{}:{}], and it has no bit {bit}",
+                                net.name(),
+                                range.msb(),
+                                range.lsb()
+                            ),
+                        );
+                        continue;
+                    }
+                    None => {
+                        report(
+                            diagnostics,
+                            format!("`{}` is one bit wide, and it has no bit {bit}", net.name()),
+                        );
+                        continue;
+                    }
+                },
+            },
+        };
+        if ignored_ports.contains(&net.name()) {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::IgnoredPort,
+                None,
+                net.name(),
+                "the port is ignored, and an ignored port cannot be held",
+            ));
+            continue;
+        }
+        let entry = taken
+            .entry(net.name())
+            .or_insert_with(|| vec![None; net.width()]);
+        for (position, bit) in positions.into_iter().zip(bits.iter().cycle()) {
+            if entry[position].is_some() {
+                report(
+                    diagnostics,
+                    if held.bit.is_some() {
+                        "the bit is held twice".to_owned()
+                    } else {
+                        "a bit of the port is held twice".to_owned()
+                    },
+                );
+            } else {
+                entry[position] = Some(*bit);
+            }
+        }
+    }
+    (diagnostics.len() == before).then_some(Resolved {
+        ignored: ignored_ports,
+        held: taken,
+        given: Constraints::given(held, ignored),
+    })
 }
 
 /// Which of the two netlists a diagnostic is about.
@@ -334,6 +675,24 @@ impl Default for Options {
 pub enum Side {
     Gold,
     Gate,
+}
+
+impl Side {
+    /// The name of the side as the JSON gives it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Side::Gold => "gold",
+            Side::Gate => "gate",
+        }
+    }
+
+    /// The side as the index the sequential checker numbers sides by.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Side::Gold => 0,
+            Side::Gate => 1,
+        }
+    }
 }
 
 /// What an endpoint compares.
@@ -371,7 +730,9 @@ pub struct Endpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Witness {
     pub endpoint: Endpoint,
-    /// A value for every primary input, by port name.
+    /// A value for every primary input, by port name: the held inputs at
+    /// their constants, those one netlist has alone included, after the
+    /// matched ports.
     pub inputs: BTreeMap<String, String>,
     /// A value for every state element, by state element name.
     pub state: BTreeMap<String, String>,
@@ -458,6 +819,16 @@ pub enum DiagnosticKind {
     /// The reset input is not a one-bit input port of both netlists. `name`
     /// is the port. Only [`crate::seq`] reports it.
     ResetPort,
+    /// An input that cannot be held at its constant: no netlist has an
+    /// input port of that name, the bit or the value does not fit the port,
+    /// a bit is held twice, or it is the reset or the clock port. `name` is
+    /// the input, with its bit in brackets. Reported by [`crate::lec`] and
+    /// [`crate::seq`].
+    HeldInput,
+    /// An ignored port that no netlist has, that is ignored twice, or that
+    /// is held as well. `name` is the port. Reported by [`crate::lec`] and
+    /// [`crate::seq`].
+    IgnoredPort,
     /// A flip-flop whose clear and preset can be active together. `name` is
     /// the state element. Only [`crate::seq`] reports it.
     ClearAndPreset,
@@ -525,12 +896,18 @@ impl Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Report {
-    /// Every endpoint was proved equal.
+    /// Every endpoint was proved equal, under the constraints the report
+    /// names: for every assignment to the inputs not held and to the state
+    /// elements.
     Equivalent {
         /// The number of endpoints compared.
         endpoints: usize,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
-    /// At least one endpoint differs.
+    /// At least one endpoint differs, under the constraints the report names.
     NonEquivalent {
         /// The number of endpoints compared.
         endpoints: usize,
@@ -539,8 +916,13 @@ pub enum Report {
         /// Whether `witnesses` leaves out some differing endpoints.
         truncated: bool,
         /// One witness for each of the first differing endpoints, outputs
-        /// in port order before state elements in name order.
+        /// in port order before state elements in name order. A held input
+        /// has its constant in every one of them.
         witnesses: Vec<Witness>,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// The netlists could not be compared.
     Unknown {
@@ -575,10 +957,11 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, limits: &Limits) -> Report 
 pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> Report {
     let limits = &options.limits;
     let mut diagnostics = Vec::new();
-    match Product::build(gold, gate, &mut diagnostics) {
+    match Product::build(gold, gate, options.held, options.ignored, &mut diagnostics) {
         Some(product) if product.probes.iter().all(|probe| probe.gold == probe.gate) => {
             Report::Equivalent {
                 endpoints: product.probes.len(),
+                constraints: product.constraints.given.clone(),
             }
         }
         Some(mut product) => {
@@ -613,11 +996,11 @@ pub fn certify(
     // The product gave a verdict above, so it builds again without one of
     // its own to report.
     let mut diagnostics = Vec::new();
-    let product = Product::build(gold, gate, &mut diagnostics)
+    let product = Product::build(gold, gate, options.held, options.ignored, &mut diagnostics)
         .expect("a product that gave a verdict builds again");
     let mut proof = Proof::new();
     let (report, miter) = product.decide(&options.limits, Some(&mut proof));
-    let Report::Equivalent { endpoints } = report else {
+    let Report::Equivalent { endpoints, .. } = report else {
         return Err(report);
     };
     checked(
@@ -697,6 +1080,12 @@ impl Certificate {
         self.endpoints
     }
 
+    /// The inputs held and the ports ignored, as they were given. Empty
+    /// for an unconstrained comparison.
+    pub fn constraints(&self) -> &Constraints {
+        &self.map.constraints
+    }
+
     /// The formula, whose last clause is the miter.
     pub fn cnf(&self) -> &Cnf {
         &self.cnf
@@ -729,11 +1118,14 @@ impl Certificate {
     /// the formula and the proof, and the map of its variables. `inputs`
     /// lists the input ports in port order, each with the variable of its
     /// bits, most significant first, or `null` for a bit the formula does not
-    /// hold. `states` lists the state elements by name with their variable.
-    /// `compared` lists the endpoints in the order they were compared, each
-    /// with the literal of the last clause that says its bit differs, by bit
-    /// from the least significant end; a bit whose two sides are one literal
-    /// has none.
+    /// hold: a held bit. A port one netlist has alone, held or ignored, is
+    /// listed after the matched ones as `gold.x` or `gate.x`. `states` lists
+    /// the state elements by name with their variable. `compared` lists the
+    /// endpoints in the order they were compared, each with the literal of
+    /// the last clause that says its bit differs, by bit from the least
+    /// significant end; a bit whose two sides are one literal has none.
+    /// `constraints` names the inputs held and the ports ignored, and is
+    /// left out when there are none.
     pub fn to_json(&self) -> String {
         serde_json::to_string(&self.map).expect("a certificate always serializes")
     }
@@ -773,6 +1165,18 @@ impl Certificate {
                 .lit(aig_lit)
                 .map(|lit| lit.to_dimacs() as usize)
         };
+        let inputs = miter
+            .inputs
+            .iter()
+            .map(|(name, word)| Port {
+                name: (*name).to_owned(),
+                variables: word.iter().map(|&lit| variable(lit)).collect(),
+            })
+            .chain(miter.solo.iter().map(|solo| Port {
+                name: solo_name(solo.side, solo.net.name()),
+                variables: solo.lits.iter().map(|&lit| variable(lit)).collect(),
+            }))
+            .collect();
         let map = Map {
             verdict: "equivalent",
             basis,
@@ -780,14 +1184,7 @@ impl Certificate {
             variables: cnf.num_vars(),
             clauses: cnf.clauses().len(),
             steps: proof.steps().len(),
-            inputs: miter
-                .inputs
-                .iter()
-                .map(|(name, word)| Port {
-                    name: (*name).to_owned(),
-                    variables: word.iter().map(|&lit| variable(lit)).collect(),
-                })
-                .collect(),
+            inputs,
             states: miter
                 .states
                 .iter()
@@ -813,6 +1210,7 @@ impl Certificate {
                         .collect(),
                 })
                 .collect(),
+            constraints: miter.constraints.given,
         };
         Self {
             basis,
@@ -862,6 +1260,9 @@ struct Map {
     inputs: Vec<Port>,
     states: Vec<Element>,
     compared: Vec<Compared>,
+    /// The inputs held and the ports ignored, left out when there are none.
+    #[serde(skip_serializing_if = "Constraints::is_empty")]
+    constraints: Constraints,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -917,7 +1318,7 @@ impl<'a> Miter<'a> {
     /// diagnostics when the two sides cannot be compared.
     pub fn build(gold: &Netlist<'a>, gate: &Netlist<'a>) -> Result<Self, Vec<Diagnostic>> {
         let mut diagnostics = Vec::new();
-        match Product::build(gold, gate, &mut diagnostics) {
+        match Product::build(gold, gate, &[], &[], &mut diagnostics) {
             Some(product) => Ok(Self {
                 aig: product.aig,
                 inputs: product.inputs,
@@ -955,13 +1356,29 @@ impl<'a> Miter<'a> {
     }
 }
 
+/// An input port that is matched by nothing: one netlist has it alone and
+/// holds it at a constant, or it is ignored and each side that has it reads
+/// a variable of its own.
+#[derive(Debug)]
+pub(crate) struct Solo<'a> {
+    /// The side whose netlist has the port.
+    pub(crate) side: Side,
+    /// The port.
+    pub(crate) net: &'a Net,
+    /// Its literals: a constant per held bit, or a variable per bit of an
+    /// ignored port, most significant bit first.
+    pub(crate) lits: Vec<Lit>,
+}
+
 /// Both sides in one graph: the shared variables by name, most significant
 /// bit first, and the endpoints to compare over them.
 struct Product<'a> {
     aig: Aig,
     inputs: Vec<(&'a str, Vec<Lit>)>,
+    solo: Vec<Solo<'a>>,
     states: Vec<(String, Lit)>,
     probes: Vec<Probe>,
+    constraints: Resolved<'a>,
 }
 
 /// The input and state values of one satisfying assignment.
@@ -978,11 +1395,14 @@ struct Difference {
 }
 
 impl<'a> Product<'a> {
-    /// Matches the key points of the two sides and lowers every endpoint.
+    /// Matches the key points of the two sides and lowers every endpoint,
+    /// under the inputs `held` and the ports `ignored` ([`resolve`]).
     /// `None` leaves at least one diagnostic.
     fn build(
         gold: &Netlist<'a>,
         gate: &Netlist<'a>,
+        held: &[Held<&str>],
+        ignored: &[&str],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
@@ -992,35 +1412,69 @@ impl<'a> Product<'a> {
         let (mut gold, mut gate) = (gold?, gate?);
         let (gold_module, gate_module) = (gold.module, gate.module);
 
+        // A hold or an ignore that cannot be applied is the whole report:
+        // the ports it names are then not matched, and to report them
+        // would hide the reason.
+        let constraints = resolve(held, ignored, gold_module, gate_module, None, diagnostics)?;
+        let mut solo = Vec::new();
         let inputs = match_ports(
             DiagnosticKind::UnmatchedInput,
             gold_module.inputs(),
             gate_module.inputs(),
+            &constraints,
             diagnostics,
+            &mut solo,
         );
         let outputs = match_ports(
             DiagnosticKind::UnmatchedOutput,
             gold_module.outputs(),
             gate_module.outputs(),
+            &constraints,
             diagnostics,
+            &mut Vec::new(),
         );
         let states = match_states(&gold, &gate, diagnostics);
         if !diagnostics.is_empty() {
             return None;
         }
 
-        // One variable per matched input bit and per matched state element.
+        // One variable per matched input bit and per matched state element,
+        // and the constant of every held bit.
         let mut aig = Aig::new();
         let mut input_words: Vec<(&'a str, Vec<Lit>)> = Vec::new();
         for (gold_net, gate_net) in &inputs {
             let mut word = Vec::new();
-            for (gold_bit, gate_bit) in gold_net.bits().zip(gate_net.bits()) {
-                let lit = aig.new_input();
+            for (position, (gold_bit, gate_bit)) in gold_net.bits().zip(gate_net.bits()).enumerate()
+            {
+                let lit = constraints
+                    .constant(gold_net.name(), position)
+                    .map_or_else(|| aig.new_input(), literal);
                 gold.values[gold_bit.index() as usize] = Some(lit);
                 gate.values[gate_bit.index() as usize] = Some(lit);
                 word.push(lit);
             }
             input_words.push((gold_net.name(), word));
+        }
+        // A held input one side has alone is a constant there, and an
+        // ignored input a variable of that side's own.
+        for solo in &mut solo {
+            let lowering = match solo.side {
+                Side::Gold => &mut gold,
+                Side::Gate => &mut gate,
+            };
+            for (position, bit) in solo.net.bits().enumerate() {
+                let lit = if constraints.is_ignored(solo.net.name()) {
+                    aig.new_input()
+                } else {
+                    literal(
+                        constraints
+                            .constant(solo.net.name(), position)
+                            .expect("an input one side has alone is held at every bit, or ignored"),
+                    )
+                };
+                lowering.values[bit.index() as usize] = Some(lit);
+                solo.lits.push(lit);
+            }
         }
         let mut state_words = Vec::new();
         for &(gold_state, gate_state) in &states {
@@ -1062,8 +1516,10 @@ impl<'a> Product<'a> {
         diagnostics.is_empty().then_some(Self {
             aig,
             inputs: input_words,
+            solo,
             states: state_words,
             probes,
+            constraints,
         })
     }
 
@@ -1076,6 +1532,7 @@ impl<'a> Product<'a> {
         let probes = self.probes.iter_mut();
         let words = probes.flat_map(|probe| [&mut probe.gold, &mut probe.gate]);
         let words = words.chain(self.inputs.iter_mut().map(|(_, word)| word));
+        let words = words.chain(self.solo.iter_mut().map(|solo| &mut solo.lits));
         let states = self.states.iter_mut().map(|(_, lit)| lit);
         for lit in words.flatten().chain(states) {
             *lit = swept.image(*lit);
@@ -1093,8 +1550,10 @@ impl<'a> Product<'a> {
         let Self {
             mut aig,
             inputs: input_words,
+            solo,
             states: state_words,
             probes,
+            constraints,
         } = self;
 
         // The miter: one XOR per pair of corresponding bits, taken from the
@@ -1146,6 +1605,12 @@ impl<'a> Product<'a> {
                     inputs: input_words
                         .iter()
                         .map(|(name, word)| ((*name).to_owned(), constant(word, &values)))
+                        .chain(solo.iter().map(|solo| {
+                            (
+                                solo_name(solo.side, solo.net.name()),
+                                constant(&solo.lits, &values),
+                            )
+                        }))
                         .collect(),
                     state: state_words
                         .iter()
@@ -1177,7 +1642,10 @@ impl<'a> Product<'a> {
         let report = if differing == 0 {
             // Every disjunct is false, so the clause of them all is.
             record(&[]);
-            Report::Equivalent { endpoints }
+            Report::Equivalent {
+                endpoints,
+                constraints: constraints.given.clone(),
+            }
         } else {
             let witnesses: Vec<Witness> = probes
                 .iter()
@@ -1199,6 +1667,7 @@ impl<'a> Product<'a> {
                 differing,
                 truncated: differing > witnesses.len(),
                 witnesses,
+                constraints: constraints.given.clone(),
             }
         };
         (
@@ -1209,9 +1678,11 @@ impl<'a> Product<'a> {
                 encoder,
                 differs,
                 inputs: input_words,
+                solo,
                 states: state_words,
                 probes,
                 stats: solver.stats(),
+                constraints,
             },
         )
     }
@@ -1229,9 +1700,12 @@ struct Formula<'a> {
     // Per endpoint, the bit and the literal that is true when it differs.
     differs: Vec<Vec<(usize, sat::Lit)>>,
     inputs: Vec<(&'a str, Vec<Lit>)>,
+    solo: Vec<Solo<'a>>,
     states: Vec<(String, Lit)>,
     probes: Vec<Probe>,
     stats: sat::Stats,
+    /// The constraints the comparison was made under.
+    constraints: Resolved<'a>,
 }
 
 pub(crate) fn literal(value: bool) -> Lit {
@@ -1332,23 +1806,67 @@ pub(crate) fn top_module<'a>(
 }
 
 /// Pairs the ports of one direction by name, and reports those that have no
-/// partner of the same width.
+/// partner of the same width. An ignored port ([`Resolved::is_ignored`]) is
+/// left out on both sides, and added to `solo` for each side that has it. An
+/// input that one side has alone is no diagnostic when every bit of it is
+/// held ([`Resolved::fully_held`]): it is added to `solo` for that side.
+/// Anything else on one side alone is reported.
 pub(crate) fn match_ports<'a>(
     unmatched: DiagnosticKind,
     gold: impl Iterator<Item = &'a Net>,
     gate: impl Iterator<Item = &'a Net>,
+    constraints: &Resolved<'a>,
     diagnostics: &mut Vec<Diagnostic>,
+    solo: &mut Vec<Solo<'a>>,
 ) -> Vec<(&'a Net, &'a Net)> {
     let mut gate: BTreeMap<&str, &Net> = gate.map(|net| (net.name(), net)).collect();
-    let mut pairs = Vec::new();
-    for gold_net in gold {
-        let Some(gate_net) = gate.remove(gold_net.name()) else {
+    // A port one side has alone: a held input goes to `solo` for that side,
+    // and anything else is reported.
+    fn alone<'a>(
+        net: &'a Net,
+        side: Side,
+        unmatched: DiagnosticKind,
+        constraints: &Resolved<'a>,
+        diagnostics: &mut Vec<Diagnostic>,
+        solo: &mut Vec<Solo<'a>>,
+    ) {
+        if constraints.fully_held(net.name()) {
+            solo.push(Solo {
+                side,
+                net,
+                lits: Vec::new(),
+            });
+        } else {
             diagnostics.push(Diagnostic::new(
                 unmatched,
-                Some(Side::Gold),
-                gold_net.name(),
-                "the gate netlist has no such port",
+                Some(side),
+                net.name(),
+                match side {
+                    Side::Gold => "the gate netlist has no such port",
+                    Side::Gate => "the gold netlist has no such port",
+                },
             ));
+        }
+    }
+    let mut pairs = Vec::new();
+    for gold_net in gold {
+        if constraints.is_ignored(gold_net.name()) {
+            solo.push(Solo {
+                side: Side::Gold,
+                net: gold_net,
+                lits: Vec::new(),
+            });
+            continue;
+        }
+        let Some(gate_net) = gate.remove(gold_net.name()) else {
+            alone(
+                gold_net,
+                Side::Gold,
+                unmatched,
+                constraints,
+                diagnostics,
+                solo,
+            );
             continue;
         };
         if gold_net.width() == gate_net.width() {
@@ -1366,13 +1884,23 @@ pub(crate) fn match_ports<'a>(
             ));
         }
     }
-    for name in gate.into_keys() {
-        diagnostics.push(Diagnostic::new(
-            unmatched,
-            Some(Side::Gate),
-            name,
-            "the gold netlist has no such port",
-        ));
+    for gate_net in gate.into_values() {
+        if constraints.is_ignored(gate_net.name()) {
+            solo.push(Solo {
+                side: Side::Gate,
+                net: gate_net,
+                lits: Vec::new(),
+            });
+        } else {
+            alone(
+                gate_net,
+                Side::Gate,
+                unmatched,
+                constraints,
+                diagnostics,
+                solo,
+            );
+        }
     }
     pairs
 }
@@ -2276,7 +2804,7 @@ mod tests {
         };
         let (gold, gate) = (side(gold, gold_cells), side(gate, gate_cells));
         let mut diagnostics = Vec::new();
-        let product = Product::build(&gold, &gate, &mut diagnostics);
+        let product = Product::build(&gold, &gate, &[], &[], &mut diagnostics);
         product.unwrap_or_else(|| panic!("{diagnostics:?}"))
     }
 
@@ -2361,7 +2889,13 @@ mod tests {
         };
         SWEEP_CALLS.set(0);
         let report = check(&side(&gold), &side(&identical), &Limits::default());
-        assert_eq!(report, Report::Equivalent { endpoints: 2 });
+        assert_eq!(
+            report,
+            Report::Equivalent {
+                endpoints: 2,
+                constraints: Constraints::default()
+            }
+        );
         assert_eq!(SWEEP_CALLS.get(), 0);
 
         // Only the low bit of the second endpoint differs.
@@ -2507,7 +3041,10 @@ mod tests {
         // the checker is now that the pair is equivalent.
         assert_eq!(
             check(&side(&gold), &side(&gate), &limits),
-            Report::Equivalent { endpoints: 1 }
+            Report::Equivalent {
+                endpoints: 1,
+                constraints: Constraints::default()
+            }
         );
         // The certificate is built on the graph before the sweep. It finds
         // the difference, so the call gives no certificate and no verdict of
