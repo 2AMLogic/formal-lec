@@ -93,12 +93,12 @@
 //! another and proved together, with the correspondences taken from
 //! simulation and among nets as well as registers. The nets are the named
 //! nets of each side but its input ports, in declaration order and a bit of
-//! a bus at a time. A net that lowers in no cycle (its cone reads an
-//! undriven bit, a loop or a pin with no function, however much of the
-//! cone was lowered before), that is a constant, that
-//! reads the clock port, that stays at one value on every simulated trace,
-//! or that is the value a register of its side shows, directly or
-//! complemented, is no candidate: the last names that register, which the
+//! a bus at a time. Candidate cones are checked with distinct clock-port
+//! bits and latch state before unrolling. Nets that depend on either, or
+//! have an undriven bit, a loop or a pin with no function, are excluded.
+//! So are constants, nets that stay at one value on every simulated trace,
+//! and nets that carry the value a register of their side shows, directly
+//! or complemented. The last case names that register, which the
 //! register equalities already pair. A net that is an earlier net or its
 //! complement is left out the same way.
 //!
@@ -212,10 +212,11 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Formula, InitialState, Product, Reset, Start};
+use super::{placeholders, Formula, InitialState, Product, Reset, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Direction};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
@@ -628,7 +629,8 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         reset: options.reset,
     };
     let mut diagnostics = Vec::new();
-    let Some(from_reset) = Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
+    let Some(mut from_reset) =
+        Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
     else {
         let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
         return Report::Unknown {
@@ -645,19 +647,20 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
     let from_any = Product::build(gold, gate, &bounded, Start::AnyState, &mut diagnostics)
         .expect("a pair that unrolls from reset unrolls from any state");
 
-    let mut base = Unrolling::new(from_reset);
-    base.nets_wanted = options.strengthen;
+    let nets = if options.strengthen {
+        candidate_nets(&mut from_reset)
+    } else {
+        [Vec::new(), Vec::new()]
+    };
+    let mut base = Unrolling::new(from_reset, nets.clone());
     let (candidates, candidates_cut) = if options.strengthen {
         base.candidates(options.limits.candidates)
     } else {
         (Vec::new(), false)
     };
     base.watch(&candidates);
-    let mut step = Unrolling::new(from_any);
-    step.nets_wanted = options.strengthen;
+    let mut step = Unrolling::new(from_any, nets);
     step.distinct = options.strengthen;
-    // Both unrollings lower the same nets of each side in the same order.
-    debug_assert_eq!(base.net_names(), step.net_names());
     step.watch(&candidates);
     // The candidates no trace from reset has refuted.
     let mut kept: Vec<usize> = (0..candidates.len()).collect();
@@ -939,7 +942,7 @@ fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Reje
 }
 
 /// A register or a named net of one side that an equality can name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Term {
     /// A register of the side, by index.
     Register(usize),
@@ -987,6 +990,70 @@ struct Net {
     index: Option<i32>,
 }
 
+/// The named bits that can be read in both the base and step, in declaration
+/// order and most significant bit first.
+fn candidate_nets(product: &mut Product<'_>) -> [Vec<Net>; 2] {
+    let clock = product.clock;
+    std::array::from_fn(|side| {
+        let system = &mut product.systems[side];
+        let lowering = &mut system.lowering;
+        let flat = Rc::clone(&lowering.flat);
+        // Give each input bit and state element its own placeholder. Cycle
+        // lowering aliases the omitted clock-port bits and replaces a clock
+        // gate latch with the enable it holds at the upcoming edge.
+        let mut aig = Aig::new();
+        let ports = placeholders(lowering, &mut aig);
+        lowering.state_lits = (0..lowering.states.len())
+            .map(|_| aig.new_input())
+            .collect();
+        let mut diagnostics = Vec::new();
+        let mut lowered = Vec::new();
+        for net in flat
+            .nets()
+            .iter()
+            .filter(|net| net.direction() != Some(Direction::Input))
+        {
+            for bit in net.bits() {
+                let lit = lowering.lower_bit(&mut aig, &mut diagnostics, bit);
+                // Shared invalid cones may have been diagnosed at an earlier net.
+                if !lowering.tainted(bit) {
+                    lowered.push((net, bit, lit));
+                }
+                diagnostics.clear();
+            }
+        }
+
+        let clock_bits = clock
+            .map(|clock| {
+                flat.net(clock.port.name())
+                    .expect("a clock port is matched")
+            })
+            .into_iter()
+            .flat_map(|port| port.bits())
+            .map(|bit| ports[bit.index() as usize].expect("a port bit has a placeholder"));
+        let latches = system.gates.iter().map(|&state| lowering.state_lits[state]);
+        let mut depends_on_excluded = vec![false; aig.nodes().len()];
+        for lit in clock_bits.chain(latches) {
+            depends_on_excluded[lit.node_id()] = true;
+        }
+        for (id, node) in aig.nodes().iter().enumerate() {
+            if let Node::And(lhs, rhs) = node {
+                depends_on_excluded[id] =
+                    depends_on_excluded[lhs.node_id()] || depends_on_excluded[rhs.node_id()];
+            }
+        }
+        lowered
+            .into_iter()
+            .filter(|(_, _, lit)| !depends_on_excluded[lit.node_id()])
+            .map(|(net, bit, _)| Net {
+                bit,
+                name: net.name().to_owned(),
+                index: flat.location(bit).and_then(|(_, index)| index),
+            })
+            .collect()
+    })
+}
+
 /// The value of a term in each of the simulated cycles, one word of 64
 /// traces per cycle.
 type Signature = [u64; SIMULATED_CYCLES];
@@ -999,12 +1066,8 @@ struct Unrolling<'a> {
     candidates: Vec<Candidate>,
     /// Per side: the named nets the candidates may pair.
     nets: [Vec<Net>; 2],
-    /// Per side, per net, per cycle: the literal that is 1 when the net is
-    /// high, when it lowered in that cycle.
-    net_lits: [Vec<Vec<Option<Lit>>>; 2],
-    /// Whether each cycle lowers the nets, which only the candidates read:
-    /// plain induction seeks none and lowers none.
-    nets_wanted: bool,
+    /// Per side, per net, per cycle: the literal that is 1 when the net is high.
+    net_lits: [Vec<Vec<Lit>>; 2],
     /// Whether the step assumes distinct states.
     distinct: bool,
     /// Per cycle: per matched output, the literal that is 1 when it differs.
@@ -1028,24 +1091,7 @@ struct Unrolling<'a> {
 }
 
 impl<'a> Unrolling<'a> {
-    fn new(product: Product<'a>) -> Self {
-        // The named nets of each side but its input ports, in declaration
-        // order and most significant bit first, as the flattened module
-        // names them.
-        let nets: [Vec<Net>; 2] = std::array::from_fn(|side| {
-            let flat = &product.systems[side].lowering.flat;
-            flat.nets()
-                .iter()
-                .filter(|net| net.direction() != Some(Direction::Input))
-                .flat_map(|net| {
-                    net.bits().map(move |bit| Net {
-                        bit,
-                        name: net.name().to_owned(),
-                        index: flat.location(bit).and_then(|(_, index)| index),
-                    })
-                })
-                .collect()
-        });
+    fn new(product: Product<'a>, nets: [Vec<Net>; 2]) -> Self {
         let net_lits = std::array::from_fn(|side| vec![Vec::new(); nets[side].len()]);
         Self {
             product,
@@ -1053,7 +1099,6 @@ impl<'a> Unrolling<'a> {
             candidates: Vec::new(),
             nets,
             net_lits,
-            nets_wanted: false,
             distinct: false,
             differs: Vec::new(),
             any: Vec::new(),
@@ -1067,16 +1112,6 @@ impl<'a> Unrolling<'a> {
     /// The cycles lowered so far.
     fn cycles(&self) -> usize {
         self.states.len()
-    }
-
-    /// The names of the nets of each side.
-    fn net_names(&self) -> [Vec<(&str, Option<i32>)>; 2] {
-        std::array::from_fn(|side| {
-            self.nets[side]
-                .iter()
-                .map(|net| (net.name.as_str(), net.index))
-                .collect()
-        })
     }
 
     /// Lowers the cycle after those lowered so far.
@@ -1098,27 +1133,17 @@ impl<'a> Unrolling<'a> {
             .flat_map(|side| self.product.systems[side].shown())
             .collect();
         self.shown.push(shown);
-        if self.nets_wanted {
-            // The named nets of the cycle, read as the outputs read them. A
-            // net whose cone does not lower is no candidate and withholds
-            // no verdict: nothing compared reads it.
-            let Self {
-                product,
-                nets,
-                net_lits,
-                ..
-            } = self;
-            let Product { aig, systems, .. } = &mut *product;
-            for side in 0..2 {
-                let lowering = &mut systems[side].lowering;
-                for (net, lits) in nets[side].iter().zip(&mut net_lits[side]) {
-                    // Not the diagnostics of this call: a cone already
-                    // cached reports nothing a second time.
-                    let lit = lowering.lower_bit(aig, &mut diagnostics, net.bit);
-                    lits.push((!lowering.tainted(net.bit)).then_some(lit));
-                }
+        // Read the validated nets as the outputs read them in this cycle.
+        let Product { aig, systems, .. } = &mut self.product;
+        for (side, system) in systems.iter_mut().enumerate() {
+            for (net, lits) in self.nets[side].iter().zip(&mut self.net_lits[side]) {
+                lits.push(system.lowering.lower_bit(aig, &mut diagnostics, net.bit));
             }
         }
+        debug_assert!(
+            diagnostics.is_empty(),
+            "validated nets lower: {diagnostics:?}"
+        );
         let cycle = self.cycles() - 1;
         let candidates = self.candidates.clone();
         let holds: Vec<Lit> = candidates
@@ -1133,8 +1158,8 @@ impl<'a> Unrolling<'a> {
 
     /// The value `term` of `side` in `cycle`: of a register, what it shows
     /// once its controls have acted with `output`, and otherwise what it
-    /// holds at the start. A net that did not lower in the cycle has none.
-    fn literal(&self, side: usize, term: Term, cycle: usize, output: bool) -> Option<Lit> {
+    /// holds at the start.
+    fn literal(&self, side: usize, term: Term, cycle: usize, output: bool) -> Lit {
         match term {
             Term::Register(index) => {
                 let offset = if side == 0 {
@@ -1147,7 +1172,7 @@ impl<'a> Unrolling<'a> {
                 } else {
                     &self.states[cycle]
                 };
-                Some(values[offset + index])
+                values[offset + index]
             }
             Term::Net(index) => self.net_lits[side][index][cycle],
         }
@@ -1160,10 +1185,6 @@ impl<'a> Unrolling<'a> {
         let output = candidate.gold.is_net() || candidate.gate.is_net();
         let gold = self.literal(0, candidate.gold, cycle, output);
         let gate = self.literal(1, candidate.gate, cycle, output);
-        let (gold, gate) = (
-            gold.expect("a register shows a value"),
-            gate.expect("a candidate's net lowered in every cycle"),
-        );
         let gate = if candidate.complemented { !gate } else { gate };
         !self.product.aig.xor(gold, gate)
     }
@@ -1216,33 +1237,12 @@ impl<'a> Unrolling<'a> {
         }
     }
 
-    /// Per side: whether each node of the graph reads the bit the model
-    /// gives the clock port of that side, which is no input of a trace.
-    fn reads_clock(&self) -> [Vec<bool>; 2] {
-        let aig = &self.product.aig;
-        let mut reads: [Vec<bool>; 2] = std::array::from_fn(|side| {
-            let clock = self.product.systems[side].idle_clock.node_id();
-            (0..aig.nodes().len()).map(|id| id == clock).collect()
-        });
-        for (id, node) in aig.nodes().iter().enumerate() {
-            if let Node::And(lhs, rhs) = node {
-                for reads in &mut reads {
-                    reads[id] = reads[lhs.node_id()] || reads[rhs.node_id()];
-                }
-            }
-        }
-        reads
-    }
-
     /// The terms of `side` that the candidates pair: its registers, then
-    /// its named nets in declaration order, less a net that lowered in no
-    /// simulated cycle, is a constant, reads the clock port, is at one
-    /// value on every simulated trace, or is what a register or an earlier
-    /// net of the side shows in every simulated cycle, directly or
-    /// complemented. Such a net names that term, which the candidates pair
-    /// already. `word` gives the value of a literal on the simulated
-    /// traces.
-    fn terms(&self, side: usize, reads_clock: &[bool], word: &impl Fn(Lit) -> u64) -> Vec<Term> {
+    /// its validated nets in declaration order. Skip nets that are constant
+    /// in the simulated cycles, stay at one value on every simulated trace,
+    /// or duplicate a register or an earlier net up to complementation.
+    /// `word` gives the value of a literal on the simulated traces.
+    fn terms(&self, side: usize, word: &impl Fn(Lit) -> u64) -> Vec<Term> {
         let registers = self.product.systems[side].registers.len();
         // The terms so far by the node each cycle shows, with the polarity
         // of the first of them.
@@ -1255,31 +1255,22 @@ impl<'a> Unrolling<'a> {
             } else {
                 Term::Net(index - registers)
             };
-            let lowered: Option<Vec<Lit>> = (0..SIMULATED_CYCLES)
-                .map(|cycle| self.literal(side, term, cycle, true))
-                .collect();
-            let Some(lowered) = lowered else {
-                continue;
-            };
+            let lowered: [Lit; SIMULATED_CYCLES] =
+                std::array::from_fn(|cycle| self.literal(side, term, cycle, true));
             if term.is_net() {
                 if lowered.iter().all(|lit| lit.node_id() == 0) {
                     continue;
                 }
-                if lowered.iter().any(|lit| reads_clock[lit.node_id()]) {
-                    continue;
-                }
                 // A net at one value on every simulated trace would pair
                 // with every register as quiet as it.
-                let values: Vec<u64> = lowered.iter().map(|&lit| word(lit)).collect();
+                let values = lowered.map(word);
                 if values.iter().all(|&value| value == 0) || values.iter().all(|&value| value == !0)
                 {
                     continue;
                 }
             }
-            let nodes: [usize; SIMULATED_CYCLES] =
-                std::array::from_fn(|cycle| lowered[cycle].node_id());
-            let polarity: [bool; SIMULATED_CYCLES] =
-                std::array::from_fn(|cycle| lowered[cycle].is_complemented());
+            let nodes = lowered.map(Lit::node_id);
+            let polarity = lowered.map(Lit::is_complemented);
             if let Some(first) = seen.get(&nodes) {
                 let same = polarity == *first;
                 let opposite = polarity.iter().zip(first).all(|(a, b)| a != b);
@@ -1311,16 +1302,17 @@ impl<'a> Unrolling<'a> {
                 word
             }
         };
-        let clocks = self.reads_clock();
-        let terms: [Vec<Term>; 2] =
-            std::array::from_fn(|side| self.terms(side, &clocks[side], &word));
-        let signature = |side: usize, term: Term, output: bool| -> Signature {
-            std::array::from_fn(|cycle| {
-                word(
-                    self.literal(side, term, cycle, output)
-                        .expect("a term lowered in every cycle"),
-                )
-            })
+        let terms: [Vec<Term>; 2] = std::array::from_fn(|side| self.terms(side, &word));
+        let signature = |side, term, output| {
+            let words: Signature =
+                std::array::from_fn(|cycle| word(self.literal(side, term, cycle, output)));
+            // Orient every signature so its first bit is 0. A term and its
+            // complement use the same key, with opposite polarities.
+            if words[0] & 1 == 0 {
+                (words, false)
+            } else {
+                (words.map(|word| !word), true)
+            }
         };
         let mut candidates = Vec::new();
         let mut cut = false;
@@ -1328,27 +1320,14 @@ impl<'a> Unrolling<'a> {
             // The registers are read by what they hold at the start of a
             // cycle between themselves, and by what they show beside a net.
             let output = gold_nets || gate_nets;
-            let mut gate: BTreeMap<u64, Vec<(Term, Signature)>> = BTreeMap::new();
-            for term in terms[1].iter().filter(|term| term.is_net() == gate_nets) {
-                let signature = signature(1, *term, output);
-                gate.entry(signature[0])
-                    .or_default()
-                    .push((*term, signature));
+            let mut gate_terms: BTreeMap<Signature, Vec<(Term, bool)>> = BTreeMap::new();
+            for &gate in terms[1].iter().filter(|term| term.is_net() == gate_nets) {
+                let (key, inverted) = signature(1, gate, output);
+                gate_terms.entry(key).or_default().push((gate, inverted));
             }
             for &gold in terms[0].iter().filter(|term| term.is_net() == gold_nets) {
-                let mine = signature(0, gold, output);
-                let mut matches = Vec::new();
-                for complemented in [false, true] {
-                    let wanted: Signature =
-                        std::array::from_fn(|c| if complemented { !mine[c] } else { mine[c] });
-                    for (term, theirs) in gate.get(&wanted[0]).into_iter().flatten() {
-                        if *theirs == wanted {
-                            matches.push((*term, complemented));
-                        }
-                    }
-                }
-                matches.sort();
-                for (gate, complemented) in matches {
+                let (key, inverted) = signature(0, gold, output);
+                for &(gate, gate_inverted) in gate_terms.get(&key).into_iter().flatten() {
                     if candidates.len() == limit {
                         cut = true;
                         break 'search;
@@ -1356,7 +1335,7 @@ impl<'a> Unrolling<'a> {
                     candidates.push(Candidate {
                         gold,
                         gate,
-                        complemented,
+                        complemented: inverted ^ gate_inverted,
                     });
                 }
             }

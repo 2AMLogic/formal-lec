@@ -1356,6 +1356,13 @@ fn gold_nets(report: &Report) -> Vec<(String, Option<i32>)> {
         .collect()
 }
 
+fn net_equalities(report: &Report) -> (usize, Vec<Equality>) {
+    let (k, mut equalities, _) = proved(report);
+    equalities
+        .retain(|equality| equality.gold_kind == Kind::Net || equality.gate_kind == Kind::Net);
+    (k, equalities)
+}
+
 #[test]
 fn a_net_that_reads_an_undriven_bit_or_a_loop_is_in_no_equality() {
     // `claimed` is `both` only if the bit it mixes in is taken for 0. That
@@ -1391,10 +1398,9 @@ fn a_net_that_reads_an_undriven_bit_or_a_loop_is_in_no_equality() {
 }
 
 #[test]
-fn a_net_that_reads_a_clock_gate_latch_reads_the_enable_of_the_cycle() {
-    // `claimed` is `both` only if the latch is taken for 0. The masked term
-    // of its `data_in` has the latch lowered and cached before it is
-    // settled to `en`.
+fn a_net_that_reads_a_clock_gate_latch_is_excluded_even_if_the_latch_is_cached() {
+    // The masked term in the latch's data expression visits its output
+    // before settling it. The candidate still depends on the latch.
     let declared = "wire       ra, rb, both, load, next_o;";
     let gated = "
         wire claimed, en_q, inv_clk, gated_clk, latch_d, spare;
@@ -1412,6 +1418,62 @@ fn a_net_that_reads_a_clock_gate_latch_reads_the_enable_of_the_cycle() {
     let nets = gold_nets(&report);
     assert!(nets.contains(&("both".to_owned(), None)), "{nets:?}");
     assert!(!nets.contains(&("claimed".to_owned(), None)), "{nets:?}");
+}
+
+#[test]
+fn separate_clock_bus_bits_cannot_cancel_in_a_candidate() {
+    let declared = "    wire       ra, rb, both, load, next_o;";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let on_bus = |design: &str| {
+        design
+            .replace("input  wire       clk,", "input  wire [2:0] clk,")
+            .replace(".CK(clk)", ".CK(clk[0])")
+    };
+    let gold = on_bus(RETIME_FWD_GOLD).replace(
+        declared,
+        "    wire claimed;
+         wire       ra, rb, both, load, next_o;
+         assign claimed = both ^ (clk[2] ^ clk[1]);",
+    );
+    let gate = on_bus(RETIME_FWD_GATE);
+    for (left, right, expected) in [
+        (
+            gold.as_str(),
+            gate.as_str(),
+            terms("both", Kind::Net, "rp_reg", Kind::Register, false),
+        ),
+        (
+            gate.as_str(),
+            gold.as_str(),
+            terms("rp_reg", Kind::Register, "both", Kind::Net, false),
+        ),
+    ] {
+        let report = Case::gold_cells(left, right).prove_with(1, true);
+        assert_eq!(net_equalities(&report), (1, vec![expected]));
+    }
+}
+
+#[test]
+fn a_clock_gate_latch_is_not_a_candidate_for_its_input() {
+    let declared = "    wire       ra, rb, both, load, next_o;";
+    assert!(RETIME_FWD_GOLD.contains(declared));
+    let gold = RETIME_FWD_GOLD.replace(
+        declared,
+        "    wire claimed, nclk, gclk, spare;
+         wire       ra, rb, both, load, next_o;
+         assign nclk = ~clk;
+         LATCH l (.D(both), .G(nclk), .Q(claimed));
+         assign gclk = clk & claimed;
+         DFFR spare_reg (.D(x), .CK(gclk), .RN(rst_n), .Q(spare));",
+    );
+    let report = Case::gold_cells(&gold, RETIME_FWD_GATE).prove_with(1, true);
+    assert_eq!(
+        net_equalities(&report),
+        (
+            1,
+            vec![terms("both", Kind::Net, "rp_reg", Kind::Register, false)]
+        )
+    );
 }
 
 #[test]

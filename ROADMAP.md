@@ -115,8 +115,8 @@ Plan step 4, sequential LEC: landed (#61, #62).
   `enable_gate.v`, `enable_icg.v`, `enable_bug.v` and `enable_fall_*.v` of
   `formal-lec/fixtures/lec/` hold the pairs, with the cells of
   `clock_gate_cells.lib`.
-- The scope of the slice is the section below. Latches other than the
-  latch of a clock gate, retiming and more than one clock are outside it.
+- The scope below covers single-clock designs, including the supported
+  clock gates and retiming proved by register-to-net equalities (#132).
 
 Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
 the requested depth. The writer of the VCD counterexample traces has landed,
@@ -280,9 +280,10 @@ halves.
   State Space Traversal* (DATE 1998): correspondences are assumed of one
   another and proved together. Simulation from reset proposes candidates,
   over 16 cycles on 64 pseudorandom traces, among the registers and then
-  among the named nets of each side but its input ports; a net that is a
-  constant, reads the clock port, never moves on the simulated traces, or
-  is the output of a register of its side is none. At each `k` only the
+  among the named nets of each side but its input ports. A net is eligible
+  if its cone lowers without depending on the clock port or a clock-gate
+  latch. Simulation skips constants, nets that never move on the simulated
+  traces, and duplicates of registers or earlier nets. At each `k` only the
   candidates that hold from reset and that their own step proves under the
   whole set are kept. A candidate that a reachable trace refutes, or that
   no step proves, is dropped and counted. At most 1024 candidates are kept,
