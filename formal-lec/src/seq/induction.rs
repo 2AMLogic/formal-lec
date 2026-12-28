@@ -70,6 +70,15 @@
 //!   `k + r` cycles finds it. The assumption may be unsatisfiable, when
 //!   there are fewer than `k + 1` states: then no shortest run reaches cycle
 //!   `k + r`, and the base case alone is the proof.
+//!
+//!   The solver is not given all `k (k + 1) / 2` pairs at once. A step is
+//!   first solved without any. When its model repeats a state, the pairs of
+//!   cycles that repeat in that model are assumed distinct and the step is
+//!   solved again, until it has no model or one whose states are all
+//!   different. A pair once assumed stays assumed in the later steps. Each
+//!   answer is the one the full set of pairs would give, since a model with
+//!   distinct states satisfies all of them and a formula with no model has
+//!   none with more assumed.
 //! - **Equalities.** A register of the reference netlist and a register of
 //!   the netlist under test that hold the same value, or complementary
 //!   values, in every cycle of every trace from reset, or such a register
@@ -161,7 +170,9 @@
 //! a CNF whose last clause is the negation of what it shows, with a DRAT
 //! refutation that [`rup::check`] accepted before the report was returned.
 //! The step of every part assumes the same things: no difference and every
-//! reported equality in the cycles before the last, and distinct states. So
+//! reported equality in the cycles before the last, and distinct states for
+//! the pairs of cycles the search assumed distinct
+//! ([`Certificate::state_pairs`]), which may be none. So
 //! each equality the proof assumes is itself proved from reset and by its
 //! own step. A refutation that the checker rejects is an error and not a
 //! verdict: [`Report::Unknown`] with a [`DiagnosticKind::CertificateRejected`]
@@ -562,6 +573,7 @@ pub struct Certificate {
     base: Refutation,
     step: Refutation,
     equalities: Vec<Proved>,
+    state_pairs: Vec<(usize, usize)>,
     constraints: Constraints,
 }
 
@@ -575,6 +587,7 @@ impl Default for Certificate {
             base: Refutation::default(),
             step: Refutation::default(),
             equalities: Vec::new(),
+            state_pairs: Vec::new(),
             constraints: Constraints::default(),
         }
     }
@@ -610,6 +623,14 @@ impl Certificate {
     /// the report. Every one of them is assumed by [`Certificate::step`].
     pub fn equalities(&self) -> &[Proved] {
         &self.equalities
+    }
+
+    /// The pairs of cycles `(earlier, later)` whose states every step
+    /// formula assumes distinct, ordered by `later`, then `earlier`. These
+    /// are the pairs that a model of some step repeated during the search, at
+    /// most `k (k + 1) / 2` of them. Empty without strengthening.
+    pub fn state_pairs(&self) -> &[(usize, usize)] {
+        &self.state_pairs
     }
 
     /// The inputs held and the ports ignored, as they were given. Every
@@ -770,7 +791,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         // What the whole set proves together with the outputs.
         proved = step.inductive(k, &kept, true);
         let assumptions = step.assumptions(k, &proved);
-        if let SolveResult::Unsat = step.query(&assumptions, step.any[k]) {
+        if let SolveResult::Unsat = step.step_query(k, &assumptions, step.any[k]) {
             return equivalent(
                 (k, checked),
                 &proved,
@@ -947,7 +968,14 @@ fn certificate(
     base: &mut Unrolling<'_>,
     step: &mut Unrolling<'_>,
 ) -> Result<Certificate, (String, Rejection)> {
-    let assumptions = step.assumptions(k, proved);
+    let mut assumptions = step.assumptions(k, proved);
+    // The search refuted every part under these pairs or some of them.
+    let state_pairs: Vec<(usize, usize)> = step
+        .apart
+        .keys()
+        .map(|&(later, earlier)| (earlier, later))
+        .collect();
+    assumptions.extend(step.apart.values().copied());
     let constraints = step.product.constraints.given.clone();
     // What a base refutation rules out, over the cycles of the base case.
     let disjunction = |unrolling: &mut Unrolling<'_>, lits: &[Lit]| {
@@ -988,6 +1016,7 @@ fn certificate(
         base: base_proof,
         step: step_proof,
         equalities: parts,
+        state_pairs,
         constraints,
     })
 }
@@ -1170,9 +1199,13 @@ struct Unrolling<'a> {
     shown: Vec<Vec<Lit>>,
     /// Per candidate, per cycle: the literal that is 1 when it holds.
     holds: Vec<Vec<Lit>>,
-    /// Per cycle, per earlier cycle: the literal that is 1 when the states
-    /// of the two cycles differ.
-    apart: Vec<Vec<Option<Lit>>>,
+    /// The pairs of cycles the step assumes distinct, keyed by the later
+    /// cycle, then the earlier: the literal that is 1 when their states
+    /// differ.
+    apart: BTreeMap<(usize, usize), Lit>,
+    /// Per cycle, as far as a step has asked: the variables of the formula
+    /// that hold its state.
+    state_vars: Vec<Vec<sat::Lit>>,
 }
 
 impl<'a> Unrolling<'a> {
@@ -1190,7 +1223,8 @@ impl<'a> Unrolling<'a> {
             states: Vec::new(),
             shown: Vec::new(),
             holds: Vec::new(),
-            apart: Vec::new(),
+            apart: BTreeMap::new(),
+            state_vars: Vec::new(),
         }
     }
 
@@ -1238,7 +1272,6 @@ impl<'a> Unrolling<'a> {
         for (holds, lit) in self.holds.iter_mut().zip(holds) {
             holds.push(lit);
         }
-        self.apart.push(vec![None; self.cycles()]);
     }
 
     /// The value `term` of `side` in `cycle`: of a register, what it shows
@@ -1404,36 +1437,70 @@ impl<'a> Unrolling<'a> {
     /// The literal that is 1 when the states of cycles `earlier` and
     /// `later` differ. With no register on either side it is the constant
     /// 0, and no two cycles have distinct states.
-    fn apart(&mut self, earlier: usize, later: usize) -> Lit {
-        if let Some(lit) = self.apart[later][earlier] {
-            return lit;
-        }
-        let lit = self.states[earlier].iter().zip(&self.states[later]).fold(
-            Lit::ZERO,
-            |any, (&a, &b)| {
+    fn differ(&mut self, earlier: usize, later: usize) -> Lit {
+        self.states[earlier]
+            .iter()
+            .zip(&self.states[later])
+            .fold(Lit::ZERO, |any, (&a, &b)| {
                 let differs = self.product.aig.xor(a, b);
                 self.product.aig.or(any, differs)
-            },
-        );
-        self.apart[later][earlier] = Some(lit);
-        lit
+            })
     }
 
-    /// What the step of depth `k` assumes with the equalities `kept`: no
-    /// difference and every kept equality in cycles `0` to `k - 1` and,
-    /// when the step is strengthened, `k + 1` pairwise distinct states.
-    fn assumptions(&mut self, k: usize, kept: &[usize]) -> Vec<Lit> {
+    /// Assumes distinct every pair of cycles up to `k` whose states `model`
+    /// gives the same value, and says whether there was such a pair. The
+    /// state variables of those cycles must be in `state_vars`.
+    fn separate(&mut self, k: usize, model: &sat::Model) -> bool {
+        let mut seen: BTreeMap<Vec<bool>, Vec<usize>> = BTreeMap::new();
+        let mut repeated = BTreeSet::new();
+        for (later, state) in self.state_vars[..=k].iter().enumerate() {
+            let value = state.iter().map(|&var| model.value(var)).collect();
+            let cycles = seen.entry(value).or_default();
+            repeated.extend(cycles.iter().map(|&earlier| (later, earlier)));
+            cycles.push(later);
+        }
+        for &(later, earlier) in &repeated {
+            let lit = self.differ(earlier, later);
+            let known = self.apart.insert((later, earlier), lit);
+            // A model of the formula keeps every pair it assumes, so each
+            // retry adds a pair and the retries end.
+            assert!(known.is_none(), "a model repeats a pair assumed distinct");
+        }
+        !repeated.is_empty()
+    }
+
+    /// Whether the step of depth `k` has a model that sets `assumptions` and
+    /// `target` and, when the step is strengthened, has `k + 1` pairwise
+    /// distinct states. The pairs are assumed only as models repeat them.
+    fn step_query(&mut self, k: usize, assumptions: &[Lit], target: Lit) -> SolveResult {
+        if !self.distinct {
+            return self.query(assumptions, target);
+        }
+        while self.state_vars.len() <= k {
+            let cycle = self.state_vars.len();
+            let vars = self.states[cycle]
+                .iter()
+                .map(|&lit| self.formula.push(&self.product.aig, lit))
+                .collect();
+            self.state_vars.push(vars);
+        }
+        loop {
+            let mut assumed = assumptions.to_vec();
+            assumed.extend(self.apart.values().copied());
+            match self.query(&assumed, target) {
+                SolveResult::Sat(model) if self.separate(k, &model) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// What every query of the step of depth `k` assumes with the equalities
+    /// `kept`: no difference and every kept equality in cycles `0` to
+    /// `k - 1`. The distinct states are [`Unrolling::step_query`]'s to add.
+    fn assumptions(&self, k: usize, kept: &[usize]) -> Vec<Lit> {
         let mut assumptions: Vec<Lit> = self.any[..k].iter().map(|any| !*any).collect();
         for &index in kept {
             assumptions.extend(self.holds[index][..k].iter().copied());
-        }
-        if !self.distinct {
-            return assumptions;
-        }
-        for later in 1..=k {
-            for earlier in 0..later {
-                assumptions.push(self.apart(earlier, later));
-            }
         }
         assumptions
     }
@@ -1454,7 +1521,8 @@ impl<'a> Unrolling<'a> {
             }
             let mut failing = Vec::new();
             for &index in &proved {
-                if let SolveResult::Sat(_) = self.query(&assumptions, !self.holds[index][k]) {
+                let broken = !self.holds[index][k];
+                if let SolveResult::Sat(_) = self.step_query(k, &assumptions, broken) {
                     failing.push(index);
                 }
             }

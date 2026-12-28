@@ -496,8 +496,8 @@ impl<'a> Simulator<'a> {
                 bits[bit.index() as usize] = Some(level);
             }
         }
-        // An acyclic module settles in as many rounds as it has statements.
-        for _ in 0..=self.module.connections().len() + self.elements.len() {
+        // Every round but the last learns a bit, so their number bounds them.
+        for _ in 0..=bits.len() {
             let known = bits.iter().flatten().count();
             for connection in self.module.connections() {
                 match connection {
