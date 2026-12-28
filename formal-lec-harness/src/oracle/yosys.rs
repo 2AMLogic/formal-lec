@@ -14,6 +14,8 @@
 //! flip-flops are clocked through a clock gate. [`induction_script`] makes
 //! that miter for `sat -tempinduct`, which proves the assertion for all
 //! time or gives up at a limit: the second opinion on the induction checker.
+//! [`clocked_induction_script`] makes the clocked miter for the same pass,
+//! with the clock fixed in the base case and free in the step.
 //! The readers accept only the summary lines those passes print; anything
 //! else is left unparsed, so an unrecognized log can never be mistaken for
 //! a proof.
@@ -462,16 +464,23 @@ pub fn clocked_sequence_script(
     script.push_str(&format!("sat -seq {steps} -set-init-zero"));
     let (input, edge) = clock;
     plain_identifier(input)?;
-    let idle = edge.idle();
-    for step in 1..=steps {
+    clock_pattern(&mut script, input, edge.idle(), steps);
+    held_reset(&mut script, reset, 2, steps)?;
+    script.push_str(" -prove-asserts m\n");
+    Ok(script)
+}
+
+/// Appends the `-set-at` options that give the clock its pattern over steps
+/// `1` to `last_step`: at the level before the edge at each odd step and at
+/// the other at each even one, so that the edge comes between each odd step
+/// and the even step after it.
+fn clock_pattern(script: &mut String, input: &str, idle: u8, last_step: usize) {
+    for step in 1..=last_step {
         let level = if step % 2 == 1 { idle } else { 1 - idle };
         script.push_str(&format!(
             " -set-at {step} {MITER_INPUT_PREFIX}{input} {level}"
         ));
     }
-    held_reset(&mut script, reset, 2, steps)?;
-    script.push_str(" -prove-asserts m\n");
-    Ok(script)
 }
 
 /// The script that proves or refutes the equivalence of two designs for
@@ -492,6 +501,60 @@ pub fn induction_script(
     let mut script = library_miter(gold, gate, &["gold.lib"], &["gate.lib"], ASYNC_2_SYNC)?;
     script.push_str(&format!("sat -tempinduct -seq 1 -maxsteps {max_steps}"));
     held_reset(&mut script, reset, 1, usize::MAX)?;
+    script.push_str(" -prove-asserts m\n");
+    Ok(script)
+}
+
+/// The script that proves or refutes the equivalence of two designs for
+/// all time by temporal induction, with the clock for an ordinary input,
+/// as a black-box second opinion on the induction checker of this crate
+/// for a design whose flip-flops are clocked through a clock gate.
+///
+/// The miter is that of [`clocked_sequence_script`]: each side read with
+/// the libraries of its list and passed through `clk2fflogic`, so that a
+/// gated clock has its effect. `sat -tempinduct` then proves its assertion
+/// by induction from `-seq 1`, trying lengths up to `max_steps`, and ends
+/// as [`induction_script`] does: proven, the base case failed or the limit
+/// reached. The base case of a length `k` runs the steps `1` to `k + 1`.
+///
+/// The base case and the step treat the clock differently, as a `-set-at`
+/// option reaches only the base case of `sat -tempinduct`:
+///
+/// - **Base case.** Every register starts at 0, the reset is held for both
+///   steps of its cycle, as in [`clocked_sequence_script`], and the clock
+///   makes its pattern: at the level before the edge at each odd step and
+///   at the other at each even one, fixed with a `-set-at` for each of the
+///   steps `1` to `max_steps + 1`. No step of any base case of the run
+///   leaves the clock free. The base case is then the run of
+///   [`clocked_sequence_script`], as long as the induction needs, and what
+///   it shows is what is measured there: an input may change between the
+///   two steps of a cycle, and a register starts at 0 where the checker
+///   starts one without a `clear` or a `preset` free.
+/// - **Step.** The state at the first step and every input at every step
+///   are free, the clock included, so a proven step holds for every clock
+///   behaviour, the pattern above among them.
+///
+/// A proof therefore covers every run from reset under the clock pattern,
+/// which is the cycle model of the checker, and a base-case failure is a
+/// difference in such a run. `clock` and `reset` are as in
+/// [`clocked_sequence_script`].
+pub fn clocked_induction_script(
+    gold: &str,
+    gate: &str,
+    gold_libraries: &[&str],
+    gate_libraries: &[&str],
+    max_steps: usize,
+    clock: (&str, Edge),
+    reset: Option<(&str, bool, usize)>,
+) -> Result<String, ScriptError> {
+    let mut script = library_miter(gold, gate, gold_libraries, gate_libraries, CLK_2_FFLOGIC)?;
+    script.push_str(&format!(
+        "sat -tempinduct -seq 1 -maxsteps {max_steps} -set-init-zero"
+    ));
+    let (input, edge) = clock;
+    plain_identifier(input)?;
+    clock_pattern(&mut script, input, edge.idle(), max_steps + 1);
+    held_reset(&mut script, reset, 2, usize::MAX)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
@@ -1019,6 +1082,70 @@ Reached maximum number of time steps -> proof failed.
         assert!(script.ends_with("sat -tempinduct -seq 1 -maxsteps 4 -prove-asserts m\n"));
         assert!(induction_script("a", "not a name", 4, None).is_err());
         assert!(induction_script("a", "b", 4, Some(("in rst", true, 1))).is_err());
+    }
+
+    #[test]
+    fn the_clocked_induction_script_fixes_the_clock_in_the_base_case_only() {
+        let (rising, falling) = (Edge::Rising, Edge::Falling);
+        let libraries = ["gold_cells.lib", "gate_cells.lib", "clock_gate_cells.lib"];
+        let script = clocked_induction_script(
+            "enable",
+            "enable",
+            &libraries,
+            &libraries,
+            3,
+            ("clk", rising),
+            Some(("rst_n", false, 1)),
+        )
+        .unwrap();
+        assert_eq!(
+            script,
+            "read_liberty gold_cells.lib\nread_liberty gate_cells.lib\n\
+             read_liberty clock_gate_cells.lib\nread_verilog gold.v\nhierarchy -top enable\n\
+             flatten\nclk2fflogic\ndesign -stash gold_side\nread_liberty gold_cells.lib\n\
+             read_liberty gate_cells.lib\nread_liberty clock_gate_cells.lib\nread_verilog gate.v\n\
+             hierarchy -top enable\nflatten\nclk2fflogic\ndesign -stash gate_side\n\
+             design -copy-from gold_side -as gold enable\n\
+             design -copy-from gate_side -as gate enable\n\
+             miter -equiv -flatten -make_assert gold gate m\n\
+             sat -tempinduct -seq 1 -maxsteps 3 -set-init-zero -set-at 1 in_clk 0 \
+             -set-at 2 in_clk 1 -set-at 3 in_clk 0 -set-at 4 in_clk 1 -set-at 1 in_rst_n 0 \
+             -set-at 2 in_rst_n 0 -prove-asserts m\n"
+        );
+        // The base case of the last length runs one step past the limit, so
+        // the clock is fixed one step past it too; the mirror for the
+        // falling edge starts at the other level.
+        let script =
+            clocked_induction_script("a", "b", &["g.lib"], &["t.lib"], 2, ("ck", falling), None)
+                .unwrap();
+        assert!(script.ends_with(
+            "sat -tempinduct -seq 1 -maxsteps 2 -set-init-zero -set-at 1 in_ck 1 \
+             -set-at 2 in_ck 0 -set-at 3 in_ck 1 -prove-asserts m\n"
+        ));
+        let script = clocked_induction_script("a", "b", &[], &[], 1, ("ck", rising), None).unwrap();
+        assert!(script.starts_with("read_verilog gold.v\nhierarchy -top a\nflatten\nclk2fflogic\n"));
+        assert!(script.ends_with(
+            "sat -tempinduct -seq 1 -maxsteps 1 -set-init-zero -set-at 1 in_ck 0 \
+             -set-at 2 in_ck 1 -prove-asserts m\n"
+        ));
+        assert_ne!(rising.idle(), falling.idle());
+        for (gate, clock, reset) in [
+            ("not a name", ("ck", rising), None),
+            ("b", ("in ck", rising), None),
+            ("b", ("ck", rising), Some(("in rst", true, 1))),
+        ] {
+            assert!(
+                clocked_induction_script("a", gate, &["g.lib"], &["t.lib"], 4, clock, reset)
+                    .is_err(),
+                "{gate} {clock:?} {reset:?}"
+            );
+        }
+        assert_eq!(
+            clocked_induction_script("a", "b", &["../g.lib"], &[], 4, ("ck", rising), None),
+            Err(ScriptError::NotAFileName {
+                name: "../g.lib".to_string()
+            })
+        );
     }
 
     #[test]
