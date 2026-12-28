@@ -839,3 +839,61 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
     assert!(!hallucinated.passed);
     assert!(hallucinated.failures()[0].starts_with("adder8: disagree"));
 }
+
+#[test]
+fn with_yosys_present_an_open_state_output_replays_as_an_omitted_one() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    // `.QN()` leaves the pin as open as omitting it does, so the witness of
+    // either spelling is confirmed.
+    let cells = r#"library (l) {
+        cell (DFF) {
+            ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+            pin (D) { direction : input; }
+            pin (CK) { direction : input; clock : true; }
+            pin (Q) { direction : output; function : "IQ"; }
+            pin (QN) { direction : output; function : "IQN"; }
+        }
+        cell (AND2) {
+            pin (A) { direction : input; } pin (B) { direction : input; }
+            pin (Y) { direction : output; function : "A & B"; }
+        }
+        cell (OR2) {
+            pin (A) { direction : input; } pin (B) { direction : input; }
+            pin (Y) { direction : output; function : "A | B"; }
+        }
+    }"#;
+    let pairs: Vec<MappedPair> = ["", ", .QN()"]
+        .into_iter()
+        .map(|open| {
+            let side = |gate: &str| Side {
+                module: "m".to_owned(),
+                source: format!(
+                    "module m (input d, input clk, output y);\n  wire q;\n  \
+                     DFF r (.D(d), .CK(clk), .Q(q){open});\n  \
+                     {gate} g (.A(q), .B(d), .Y(y));\nendmodule\n"
+                ),
+                liberty: cells.to_owned(),
+            };
+            MappedPair {
+                name: format!("open{open}"),
+                gold: side("AND2"),
+                gate: side("OR2"),
+            }
+        })
+        .collect();
+    let report = lec::check(
+        &pairs,
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+        assert_eq!(entry.witness_replay, Some(WitnessReplay::Confirmed));
+    }
+}

@@ -12,7 +12,9 @@
 //! # Conditions
 //!
 //! A [`Condition`] is one bit of a net of the top module, an internal net or
-//! a port, with a value. [`Options::require`] lists those that must hold in
+//! a port, with a value. The netlist is read as [`crate::lec`] reads it,
+//! with every instance of a module expanded, so a net below the compared
+//! module is named by its path. [`Options::require`] lists those that must hold in
 //! every cycle and [`Options::assume`] those that are taken to hold in every
 //! cycle. A condition reads the value the net has within its cycle.
 //!
@@ -74,6 +76,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -332,11 +335,12 @@ impl<'a> Unrolling<'a> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let lowering = Lowering::new(netlist, Side::Gold, diagnostics)?;
-        let module: &'a Module = lowering.module;
+        // A net below the compared module is watched by its path.
         let watched: Vec<(String, Bit)> = watch
             .iter()
-            .filter_map(|&(net, bit)| find_bit(module, net, bit, diagnostics))
+            .filter_map(|&(net, bit)| find_bit(&lowering.flat, net, bit, diagnostics))
             .collect();
+        let module: &'a Module = lowering.module;
         let mut inputs: Vec<&'a Net> = module.inputs().collect();
         let reset = reset.and_then(|reset| {
             let port = inputs
@@ -437,6 +441,11 @@ impl<'a> Unrolling<'a> {
     }
 
     /// The input ports but the clock, in port order.
+    /// The netlist with its hierarchy expanded, as the unrolling lowers it.
+    pub(crate) fn module(&self) -> Rc<Module> {
+        Rc::clone(&self.system.lowering.flat)
+    }
+
     pub(crate) fn inputs(&self) -> &[&'a Net] {
         &self.inputs
     }

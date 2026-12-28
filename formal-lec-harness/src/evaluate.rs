@@ -44,6 +44,10 @@ pub enum EvalError {
     StateElements { instance: String, count: usize },
     /// A pin a connection names that the cell lacks.
     UnknownPin { instance: String, pin: String },
+    /// A cell instance whose pins are connected by position, which the
+    /// evaluator does not read: only a module of the design has its ports
+    /// in a known order.
+    Positional { instance: String },
 }
 
 impl fmt::Display for EvalError {
@@ -64,6 +68,9 @@ impl fmt::Display for EvalError {
                     f,
                     "instance `{instance}` names pin `{pin}`, which its cell lacks"
                 )
+            }
+            EvalError::Positional { instance } => {
+                write!(f, "instance `{instance}` connects its pins by position")
             }
         }
     }
@@ -106,24 +113,33 @@ impl<'a> Evaluator<'a> {
     pub fn state_elements(&self) -> Result<Vec<StateElement<'a>>, EvalError> {
         let mut elements = Vec::new();
         for connection in self.module.connections() {
-            if let Connection::Instance { name, cell, pins } = connection {
-                let cell = self.library.cell(cell).ok_or(EvalError::UnknownCell {
-                    instance: name.clone(),
-                })?;
-                match cell.sequential() {
-                    [] => continue,
-                    [sequential] => elements.push(StateElement {
-                        instance: name.as_str(),
-                        cell,
-                        pins,
-                        sequential,
-                    }),
-                    many => {
-                        return Err(EvalError::StateElements {
-                            instance: name.clone(),
-                            count: many.len(),
-                        })
-                    }
+            let (name, cell, pins) = match connection {
+                Connection::Instance { name, cell, pins } => (name, cell, pins),
+                // Which pins these connect is unknown, so whether the
+                // instance holds state cannot be said either.
+                Connection::Positional { name, .. } => {
+                    return Err(EvalError::Positional {
+                        instance: name.clone(),
+                    })
+                }
+                Connection::Gate { .. } | Connection::Assign { .. } => continue,
+            };
+            let cell = self.library.cell(cell).ok_or(EvalError::UnknownCell {
+                instance: name.clone(),
+            })?;
+            match cell.sequential() {
+                [] => continue,
+                [sequential] => elements.push(StateElement {
+                    instance: name.as_str(),
+                    cell,
+                    pins,
+                    sequential,
+                }),
+                many => {
+                    return Err(EvalError::StateElements {
+                        instance: name.clone(),
+                        count: many.len(),
+                    })
                 }
             }
         }
@@ -253,6 +269,11 @@ impl<'a> Evaluator<'a> {
                                 bits[target.index() as usize] = Some(value);
                             }
                         }
+                    }
+                    Connection::Positional { name, .. } => {
+                        return Err(EvalError::Positional {
+                            instance: name.clone(),
+                        });
                     }
                 }
             }
@@ -648,6 +669,17 @@ mod tests {
             side.settle(&short, &state),
             Err(EvalError::Inputs { .. })
         ));
+    }
+
+    #[test]
+    fn a_connection_by_position_is_an_error_wherever_state_is_asked_for() {
+        let side =
+            evaluator("module m (input d, input ck, output q); DFF r0 (d, ck, q); endmodule");
+        let error = EvalError::Positional {
+            instance: "r0".to_owned(),
+        };
+        assert_eq!(side.sequential(), Err(error.clone()));
+        assert_eq!(side.endpoints().unwrap_err(), error);
     }
 
     #[test]

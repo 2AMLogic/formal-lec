@@ -1204,3 +1204,57 @@ fn a_trace_of_a_clock_gated_difference_shows_the_latch_and_the_gated_clock() {
         &["en_q", "count_clk", "load_q", "held_clk"],
     );
 }
+
+#[test]
+fn a_register_name_the_format_cannot_hold_is_spelled_after_a_backslash() {
+    let source = "module m (input d, input clk, input rst_n, output y);
+        stage \\$stage  (.d(d), .clk(clk), .y(y));
+    endmodule
+    module stage (input d, input clk, output y); DFF r (.D(d), .CK(clk), .Q(y)); endmodule";
+    let case = Case::gold_cells(source, source);
+    let (options, report) = case.witness(0, 1);
+    let file = case.trace(&options, &report);
+    assert_eq!(file.variables()[file.find("gold.\\$stage.r")].kind, "reg");
+}
+
+#[test]
+fn two_state_elements_with_one_name_stop_the_sequential_check() {
+    // The second state group of `u` is `u.IQ2`, the name of the other cell.
+    let source = "module m (input d, input clk, input rst_n, output q, output q2, output y);
+        DFF2 u (.D(d), .E(d), .CK(clk), .RN(rst_n), .Q(q), .Q2(q2));
+        DFFR \\u.IQ2  (.D(d), .CK(clk), .RN(rst_n), .Q(y));
+    endmodule";
+    let case = Case::two_groups(source, source);
+    let (gold, gate) = case.netlists();
+    let report = seq::check(&gold, &gate, &Case::options(1));
+    assert!(
+        format!("{report:?}").contains("AmbiguousName"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_net_with_the_name_of_a_state_element_stops_both_checkers() {
+    // The second state group of `u` in `s` is `s.u.IQ2`, the name of the
+    // wire: a waveform could not declare the two apart.
+    let source = "module m (input d, input clk, input rst_n, output q, output q2, output y);
+        wire \\s.u.IQ2 ;
+        stage s (.d(d), .clk(clk), .rst_n(rst_n), .q(q), .q2(q2));
+        assign \\s.u.IQ2  = ~q2;
+        assign y = \\s.u.IQ2 ;
+    endmodule
+    module stage (input d, input clk, input rst_n, output q, output q2);
+        DFF2 u (.D(d), .E(d), .CK(clk), .RN(rst_n), .Q(q), .Q2(q2));
+    endmodule";
+    let case = Case::two_groups(source, source);
+    let (gold, gate) = case.netlists();
+    let report = format!("{:?}", seq::check(&gold, &gate, &Case::options(1)));
+    assert!(report.contains("AmbiguousName"), "{report}");
+    let items = formal_lec::sva::parse("assert property (@(posedge clk) y == 1'b0);").unwrap();
+    let options = formal_lec::sva::bounded::Options::default();
+    let report = format!(
+        "{:?}",
+        formal_lec::sva::bounded::check(&gold, &items, &options)
+    );
+    assert!(report.contains("AmbiguousName"), "{report}");
+}

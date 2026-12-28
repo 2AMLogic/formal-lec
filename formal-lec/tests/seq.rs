@@ -12,7 +12,7 @@ mod simulator;
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{
-    check as check_combinational, DiagnosticKind, Limits as CombinationalLimits,
+    check as check_combinational, DiagnosticKind, Limits as CombinationalLimits, Netlist,
     Report as CombinationalReport, Side,
 };
 use formal_lec::seq::{check, Limits, Options, Polarity, Report, Reset};
@@ -22,6 +22,15 @@ use pair::{
     ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
 };
 use simulator::{Simulator, Values};
+
+/// A two-bit enabled shift register kept as a hierarchy of three modules.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+/// `SHIFT_HIER` as Yosys writes it after `flatten`, unedited.
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// `SHIFT_HIER` with a fault in the register, two levels down.
+const SHIFT_HIER_BUG: &str = include_str!("../fixtures/lec/shift_hier_bug.v");
+/// `SHIFT_HIER_BUG` flattened the same way.
+const SHIFT_FLAT_BUG: &str = include_str!("../fixtures/lec/shift_flat_bug.v");
 
 /// A library beside the gold one: a flip-flop that sets, one that clears
 /// from a pin, one with both controls, one whose clear reads its own state,
@@ -1362,4 +1371,119 @@ fn reports_every_fault_of_the_outputs_of_a_design_without_a_clock_gate() {
         (4, 2, 2),
         "{found:?}"
     );
+}
+
+fn in_cells<'a>(design: &'a Design, cells: &'a Library) -> Netlist<'a> {
+    Netlist {
+        design,
+        library: cells,
+        top: None,
+    }
+}
+
+#[test]
+fn unrolls_a_hierarchy_whose_clock_and_reset_pass_through_two_levels_of_ports() {
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| in_cells(design, &cells);
+    let (hier, flat, bug) = (
+        Design::parse(SHIFT_HIER).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+        Design::parse(SHIFT_HIER_BUG).unwrap(),
+    );
+    // The clock and the reset reach each flip-flop through the ports of
+    // `stage` and `bit_cell`: every flip-flop is clocked by `clk` itself,
+    // and `rst_n` clears them. No `GatedClock`, `MultipleClocks` or
+    // `ResetPort` diagnostic stands in the way.
+    let reset = Options {
+        depth: 8,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        ..Options::default()
+    };
+    assert_eq!(
+        check(&side(&hier), &side(&flat), &reset),
+        Report::BoundedEquivalent { depth: 8 }
+    );
+    assert_eq!(
+        check(&side(&flat), &side(&hier), &reset),
+        Report::BoundedEquivalent { depth: 8 }
+    );
+    // Without a reset every register starts free, on each side apart, and
+    // the witness names each one by its path: the two sides part at once
+    // on the free values, as any pair with a free register does.
+    let free = Options {
+        depth: 8,
+        ..Options::default()
+    };
+    let report = check(&side(&hier), &side(&flat), &free);
+    let Report::NonEquivalent {
+        cycle: 0,
+        initial_gold,
+        initial_gate,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}");
+    };
+    let registers = ["u0.c.r", "u1.c.r"];
+    assert_eq!(initial_gold.keys().collect::<Vec<_>>(), registers);
+    assert_eq!(initial_gate.keys().collect::<Vec<_>>(), registers);
+    assert_ne!(
+        initial_gold, initial_gate,
+        "the free values are the solver's, apart"
+    );
+
+    // The faulty register loads without the enable. The reset releases
+    // into a cycle with the enable low and data at the input, and the
+    // outputs part in the next cycle.
+    let report = check(&side(&bug), &side(&flat), &reset);
+    let Report::NonEquivalent {
+        cycle,
+        output,
+        cycles,
+        truncated,
+        initial_gold,
+        initial_gate,
+        ..
+    } = &report
+    else {
+        panic!("{report:?} carries no witness");
+    };
+    assert_eq!((output.as_str(), *truncated), ("q", false));
+    assert_eq!(cycles.len(), cycle + 1);
+    assert!(
+        initial_gold.is_empty() && initial_gate.is_empty(),
+        "the reset sets every register"
+    );
+    // The witness replays on the flattened forms in the simulator, which
+    // reads no hierarchy: the one Yosys flattened from the faulty design
+    // for gold, and the reference for gate.
+    let (flat_bug, flat_good) = (
+        Design::parse(SHIFT_FLAT_BUG).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+    );
+    let mut both = [
+        Simulator::new(&flat_bug.modules()[0], &cells)
+            .on_clock("clk", false)
+            .started(initial_gold, Some(("rst_n", false))),
+        Simulator::new(&flat_good.modules()[0], &cells)
+            .on_clock("clk", false)
+            .started(initial_gate, Some(("rst_n", false))),
+    ];
+    assert_eq!(
+        both[0].registers(),
+        ["u0.c.r", "u1.c.r"],
+        "the registers are named by their path"
+    );
+    for (n, inputs) in cycles.iter().enumerate() {
+        let values: Vec<Values> = both.iter_mut().map(|s| s.step(inputs)).collect();
+        if n == *cycle {
+            assert_ne!(values[0][output], values[1][output]);
+        } else {
+            assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
+        }
+    }
 }

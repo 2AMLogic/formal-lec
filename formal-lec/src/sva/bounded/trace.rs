@@ -11,9 +11,15 @@
 //!
 //! One scope, named as the module. It holds every named net of the module,
 //! in declaration order, as a `wire`: the input ports, the clock, the
-//! outputs and the internal wires. Then every register, as a `reg` named as
-//! the reports name it: by its instance, or `instance.symbol` when its cell
-//! holds several state groups. A bus keeps its declared range, `[3:0]` or
+//! outputs and the internal wires. A netlist with a hierarchy is read as
+//! [`crate::lec`] reads it, with every instance of a module expanded, so a
+//! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! A name the format cannot hold, such as the escaped identifier `$a`, or
+//! one that starts with a backslash, is written after a backslash, with `%`
+//! and any byte that is not printable ASCII as `%` and two hexadecimal digits.
+//!
+//! Then every register, as a `reg` named as the reports name it: by its
+//! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. Each register shows the value it holds in the cycle, after its
 //! `clear` or `preset` has acted, as [`crate::seq`] models it.
@@ -149,7 +155,8 @@ use std::fmt;
 
 use super::{bind, sampling_clock, Assertion, Options};
 use crate::aig::{Aig, Lit};
-use crate::lec::{self, Diagnostic, Netlist, Side};
+use crate::frontend::verilog::Module;
+use crate::lec::{Diagnostic, Netlist, Side};
 use crate::seq::safety::{Frame, Unrolling};
 use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
@@ -459,9 +466,6 @@ pub fn vcd(
             property: *property,
         })?;
     let mut diagnostics = Vec::new();
-    let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
-        return Err(unknown(diagnostics, options.limits.diagnostics));
-    };
     // On a combinational netlist the first item supplies the clock for the batch,
     // even if a different assertion is being replayed.
     let first_clock = sampling_clock(&items[0]);
@@ -474,6 +478,9 @@ pub fn vcd(
     ) else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
+    // The netlist with its hierarchy expanded, whose nets the trace names.
+    let module = unrolling.module();
+    let module: &Module = &module;
     let clock = unrolling.clock().unwrap_or(first_clock);
     let mut watched = vec![None; module.bit_count() as usize];
     for (index, candidate) in items.iter().enumerate() {
