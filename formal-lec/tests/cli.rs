@@ -2393,8 +2393,50 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
     let words = |list: &[&str]| list.iter().map(|word| (*word).to_owned()).collect();
     let cases: Vec<(Vec<String>, &str)> = vec![
         (
-            words(&["sva", "--induction", "2"]),
-            "unknown option `--induction` for `sva`",
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--induction",
+                "many",
+            ]),
+            "`--induction` needs a whole number, not `many`",
+        ),
+        (
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--depth",
+                "3",
+                "--induction",
+                "2",
+            ]),
+            "`--depth <n>` bounds a check and `--induction <k>` proves the properties",
+        ),
+        (
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--depth",
+                "3",
+                "--drat",
+                "proof.drat",
+            ]),
+            "`--drat` writes the certificate of a proof, and needs `--induction <k>`",
         ),
         (
             words(&["sva", "--netlist", "a.v"]),
@@ -2805,6 +2847,580 @@ fn two_property_checks_give_the_same_bytes() {
         outputs.push((
             run.stdout.replace(path.to_str().unwrap(), "<vcd>"),
             fs::read_to_string(&path).unwrap(),
+        ));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+/// The options of a property proof by induction with `k` up to `max_k`,
+/// `rst_n` low for `held` cycles.
+fn proving_properties(max_k: usize, held: usize) -> sva::induction::Options<'static> {
+    sva::induction::Options {
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: held,
+        }),
+        max_k,
+        ..sva::induction::Options::default()
+    }
+}
+
+/// The arguments of a proof of `source` on the netlist `netlist`, in the
+/// gate cells, with `k` up to `max_k`, `rst_n` low for `held` cycles when
+/// `reset`, and `more` after them.
+fn proof(
+    netlist: &str,
+    name: &str,
+    source: &str,
+    max_k: &str,
+    reset: bool,
+    held: &str,
+    more: &[&str],
+) -> Vec<String> {
+    let arguments = checking(netlist, "gate_cells.lib", &properties(name, source));
+    let mut options = vec!["--induction", max_k];
+    let reset_options;
+    if reset {
+        reset_options = [
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--reset-cycles",
+            held,
+        ];
+        options.extend(reset_options);
+    }
+    joined(&joined(&arguments, &options), more)
+}
+
+/// The JSON of an `sva --induction` run without the keys the program adds
+/// around the report of the library.
+fn proved_report_of(json: &Value) -> Value {
+    let mut report = json.clone();
+    for key in [
+        "max_k",
+        "checked",
+        "files",
+        "certificate",
+        "trace",
+        "assumptions",
+        "assumptions_total",
+        "assumptions_truncated",
+    ] {
+        report.as_object_mut().unwrap().remove(key);
+    }
+    report
+}
+
+/// The JSON of the sizes of a refutation, as the program prints them.
+fn sizes(refutation: &Refutation) -> Value {
+    serde_json::json!({
+        "variables": refutation.cnf().num_vars(),
+        "clauses": refutation.cnf().clauses().len(),
+        "steps": refutation.proof().steps().len(),
+    })
+}
+
+#[test]
+fn a_property_proof_prints_proved_with_its_certificate_and_writes_one_file_per_formula() {
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    let dir = fresh("sva-proof");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-holds",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    assert!(run.stderr.is_empty());
+    let json = run.json();
+    // Every assertion is proved: the result names `k` and the cycles of its
+    // base case, and the report is the one the library gives.
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["violated"], 0);
+    assert_eq!(json["unknown"], 0);
+    assert_eq!(json["truncated"], false);
+    assert_eq!(
+        json["results"],
+        serde_json::json!([{"verdict": "proved", "property": 0, "label": "h", "k": 2, "base_cycles": 3}])
+    );
+    assert_eq!(json["max_k"], 4);
+    assert!(json.get("depth").is_none());
+    let (design, library) = read_side("hold_gate.v", "gate_cells.lib");
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let summary =
+        sva::induction::check_with_summary(&netlist, &items, &proving_properties(4, 1), false);
+    let library = serde_json::from_str::<Value>(&summary.report.to_json()).unwrap();
+    assert_eq!(proved_report_of(&json), library);
+    // The command adds the assumptions, what was checked, and the sizes of
+    // the two formulas and refutations of each proved assertion it lists.
+    assert_eq!(json["assumptions"], serde_json::json!([]));
+    assert_eq!(json["assumptions_total"], 0);
+    assert_eq!(json["assumptions_truncated"], false);
+    assert!(json.get("never_triggered").is_none());
+    assert_eq!(
+        json["checked"],
+        serde_json::json!({
+            "netlist": fixture("hold_gate.v"),
+            "library": fixture("gate_cells.lib"),
+            "properties": properties("proof-holds", source),
+            "top": null,
+        })
+    );
+    assert!(json.get("trace").is_none());
+    let certificate = &summary.proofs[0].certificate;
+    assert_eq!(
+        json["certificate"],
+        serde_json::json!([{
+            "property": 0,
+            "base": sizes(certificate.base()),
+            "step": sizes(certificate.step()),
+        }])
+    );
+    // The certificate is written as one file per formula, named for the
+    // property and its part, and the library's checker accepts each pair.
+    let family = |path: &str| {
+        let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+        serde_json::json!({
+            "path": path,
+            "written": true,
+            "total": 2,
+            "parts": [
+                {"part": "property-0.base", "path": format!("{stem}.property-0.base.drat"), "written": true},
+                {"part": "property-0.step", "path": format!("{stem}.property-0.step.drat"), "written": true},
+            ],
+        })
+    };
+    let (drat, dimacs) = (drat.to_str().unwrap(), dimacs.to_str().unwrap());
+    let (drat_family, mut cnf_family) = (family(drat), family(dimacs));
+    for part in cnf_family["parts"].as_array_mut().unwrap() {
+        part["path"] = Value::String(part["path"].as_str().unwrap().replace(".drat", ".cnf"));
+    }
+    assert_eq!(json["files"]["drat"], drat_family);
+    assert_eq!(json["files"]["dimacs"], cnf_family);
+    assert!(json.get("files").unwrap().get("vcd").is_none());
+    let (cnf_stem, drat_stem) = (
+        dimacs.trim_end_matches(".cnf"),
+        drat.trim_end_matches(".drat"),
+    );
+    for part in ["property-0.base", "property-0.step"] {
+        let cnf = fs::read_to_string(format!("{cnf_stem}.{part}.cnf")).unwrap();
+        let proof = fs::read_to_string(format!("{drat_stem}.{part}.drat")).unwrap();
+        assert_eq!(
+            rup::check(
+                &Cnf::parse_dimacs(&cnf).unwrap(),
+                &Proof::parse_drat(&proof).unwrap()
+            ),
+            Ok(())
+        );
+    }
+    // The DIMACS files end with the negation of what their DRAT file
+    // refutes, and the units of the step are what it assumes.
+    let step = fs::read_to_string(format!("{cnf_stem}.property-0.step.cnf")).unwrap();
+    let lines: Vec<&str> = step.lines().collect();
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    assert_eq!(header[..2], ["p", "cnf"]);
+    assert_eq!(header[3].parse::<usize>().unwrap(), lines.len() - 1);
+    // A unit clause is a literal and the clause end.
+    let units = |line: &str| line.split_whitespace().count() == 2;
+    assert!(lines[1..].iter().any(|line| units(line)));
+    assert!(units(lines.last().unwrap()));
+    // A larger limit stops at the first depth that proves it, and without
+    // the reset the registers start free: the count can be 3 in cycle 0.
+    let run = launch(
+        &proof("hold_gate.v", "proof-holds", source, "16", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["results"][0]["k"], 2);
+    let run = launch(
+        &proof("hold_gate.v", "proof-holds", source, "4", false, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["results"][0]["verdict"], "violated");
+    assert_eq!(json["results"][0]["cycle"], 0);
+    assert_eq!(json["results"][0]["initial"].as_object().unwrap().len(), 2);
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 0);
+    assert!(json.get("files").is_none());
+}
+
+#[test]
+fn a_property_proof_reports_unknown_at_its_limit() {
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    // One transition does not do: `unknown` names the limit and the cycles
+    // the base case covered, and no certificate is written.
+    let dir = fresh("sva-proof-unknown");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-limit",
+            source,
+            "1",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["unknown"], 1);
+    assert_eq!(
+        json["results"],
+        serde_json::json!([{
+            "verdict": "unknown",
+            "property": 0,
+            "label": "h",
+            "k": 1,
+            "base_cycles": 2,
+            "total": 0,
+            "truncated": false,
+            "diagnostics": [],
+        }])
+    );
+    assert_eq!(json["certificate"], serde_json::json!([]));
+    for family in ["drat", "dimacs"] {
+        let file = &json["files"][family];
+        assert_eq!(file["written"], false);
+        assert_eq!(
+            file["reason"],
+            "only an `equivalent` verdict has a certificate"
+        );
+    }
+    assert!(!drat.with_extension("property-0.base.drat").exists());
+    // A limit of 0 tries no depth.
+    let run = launch(
+        &proof("hold_gate.v", "proof-limit", source, "0", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["results"][0]["k"], 0);
+    assert_eq!(run.json()["results"][0]["base_cycles"], 0);
+    // An assertion that cannot be bound keeps its diagnostics.
+    let source = "u: assert property (@(posedge clk) absent);\n";
+    let run = launch(
+        &proof("hold_gate.v", "proof-unbound", source, "4", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["unknown"], 1);
+    assert_eq!(json["results"][0]["diagnostics"][0]["kind"], "property");
+    // An assumption that cannot be bound gives no result at all.
+    let source = "assume property (@(posedge clk) absent);\n\
+                  h: assert property (@(posedge clk) count != 2'b11);\n";
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-unbound-assumption",
+            source,
+            "4",
+            true,
+            "1",
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "unknown");
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["diagnostics"][0]["kind"], "property");
+}
+
+#[test]
+fn a_property_proof_keeps_a_violation_with_its_witness_and_trace() {
+    let source = "assume property (@(posedge clk) req |-> ##3 !req);\n\
+                  held: assert property (@(posedge clk) req |-> ##3 !req);\n\
+                  soon: assert property (@(posedge clk) req |-> ##1 !req);\n";
+    let dir = fresh("sva-proof-violated");
+    let path = dir.join("request.vcd");
+    let run = launch(
+        &proof(
+            "request_gate.v",
+            "proof-requests",
+            source,
+            "4",
+            false,
+            "1",
+            &["--vcd", path.to_str().unwrap()],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    // The assumption excludes the failure of the first assertion, which is
+    // proved with its certificate; the second keeps its violation.
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["total"], 2);
+    assert_eq!(json["violated"], 1);
+    assert_eq!(json["unknown"], 0);
+    assert_eq!(
+        json["results"][0],
+        serde_json::json!({"verdict": "proved", "property": 1, "label": "held", "k": 1, "base_cycles": 4})
+    );
+    assert_eq!(json["results"][1]["verdict"], "violated");
+    assert_eq!(json["results"][1]["cycle"], 1);
+    assert_eq!(json["results"][1]["start"], 0);
+    assert_eq!(json["results"][1]["label"], "soon");
+    assert_eq!(
+        json["results"][1]["cycles"],
+        serde_json::json!([{"req": "1'b1"}, {"req": "1'b1"}])
+    );
+    assert_eq!(json["results"][1]["initial"]["constant"], "1'b0");
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 1);
+    assert_eq!(json["certificate"][0]["property"], 1);
+    assert_eq!(
+        json["assumptions"],
+        serde_json::json!([{
+            "property": 0,
+            "line": 1,
+            "label": null,
+            "source": "assume property (@(posedge clk) req |-> ##3 !req);",
+        }])
+    );
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 2, "label": "soon", "cycle": 1, "start": 0})
+    );
+    assert_eq!(
+        json["files"]["vcd"],
+        serde_json::json!({"path": path.to_str().unwrap(), "written": true})
+    );
+    // The report is the one the library gives, and the trace replays.
+    let (design, library) = read_side("request_gate.v", "gate_cells.lib");
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let mut settings = proving_properties(4, 1);
+    settings.reset = None;
+    let summary = sva::induction::check_with_summary(&netlist, &items, &settings, true);
+    let library = serde_json::from_str::<Value>(&summary.report.to_json()).unwrap();
+    assert_eq!(proved_report_of(&json), library);
+    replays(
+        &fs::read_to_string(&path).unwrap(),
+        &design,
+        source,
+        &json["trace"],
+    );
+}
+
+#[test]
+fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_twice() {
+    let source = "a: assert property (@(posedge clk) count != 2'b11);\n\
+                  b: assert property (@(posedge clk) count != 2'b10);\n\
+                  c: assert property (@(posedge clk) count != 2'b00 |-> count != 2'b11);\n";
+    let dir = fresh("sva-proof-cut");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-three",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--max-results",
+                "2",
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["results"].as_array().unwrap().len(), 2);
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 2);
+    for family in ["drat", "dimacs"] {
+        let file = &json["files"][family];
+        assert_eq!(file["total"], 6);
+        assert_eq!(file["truncated"], true);
+        assert_eq!(file["parts"].as_array().unwrap().len(), 4);
+        assert!(file["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|part| part["written"] == true));
+    }
+    // Every proved assertion has its two files.
+    for property in 0..3 {
+        for part in ["base", "step"] {
+            assert!(dir
+                .join(format!("proof.property-{property}.{part}.drat"))
+                .is_file());
+            assert!(dir
+                .join(format!("proof.property-{property}.{part}.cnf"))
+                .is_file());
+        }
+    }
+    // Two families that would name one file write nothing.
+    let dir = fresh("sva-proof-clash");
+    let same = dir.join("proof");
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-three",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                same.to_str().unwrap(),
+                "--dimacs",
+                same.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    for family in ["drat", "dimacs"] {
+        assert_eq!(json["files"][family]["written"], false);
+        assert!(json["files"][family]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("would be written twice"));
+    }
+    assert!(!dir.join("proof.property-0.base").exists());
+}
+
+#[test]
+fn an_external_drat_checker_accepts_the_written_property_certificates() {
+    let Some(checker) = drat_checker() else {
+        return;
+    };
+    let dir = scratch("sva-induction-oracle");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-oracle",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    let parts = json["files"]["drat"]["parts"].as_array().unwrap();
+    let formulas = json["files"]["dimacs"]["parts"].as_array().unwrap();
+    for (part, formula) in parts.iter().zip(formulas) {
+        assert_eq!(part["part"], formula["part"]);
+        assert!(verified(
+            &checker,
+            Path::new(formula["path"].as_str().unwrap()),
+            Path::new(part["path"].as_str().unwrap()),
+        ));
+    }
+    // The step formula minus its claim has a model, so the checker does
+    // not verify the proof of the claim against it.
+    let formula = fs::read_to_string(formulas[1]["path"].as_str().unwrap()).unwrap();
+    let lines: Vec<&str> = formula.lines().collect();
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    let without_claim = dir.join("step.without-claim.cnf");
+    fs::write(
+        &without_claim,
+        format!(
+            "p cnf {} {}\n{}\n",
+            header[2],
+            header[3].parse::<usize>().unwrap() - 1,
+            lines[1..lines.len() - 1].join("\n")
+        ),
+    )
+    .unwrap();
+    assert!(!verified(
+        &checker,
+        &without_claim,
+        Path::new(parts[1]["path"].as_str().unwrap())
+    ));
+}
+
+#[test]
+fn two_property_proofs_give_the_same_bytes() {
+    let source = "assume property (@(posedge clk) req |-> ##3 !req);\n\
+                  held: assert property (@(posedge clk) req |-> ##3 !req);\n\
+                  soon: assert property (@(posedge clk) req |-> ##1 !req);\n";
+    let mut outputs = Vec::new();
+    for round in ["first", "second"] {
+        let dir = scratch(&format!("sva-proof-determinism-{round}"));
+        let (drat, dimacs, vcd) = (
+            dir.join("proof.drat"),
+            dir.join("proof.cnf"),
+            dir.join("request.vcd"),
+        );
+        let run = launch(
+            &proof(
+                "request_gate.v",
+                "proof-determinism",
+                source,
+                "4",
+                false,
+                "1",
+                &[
+                    "--vcd",
+                    vcd.to_str().unwrap(),
+                    "--drat",
+                    drat.to_str().unwrap(),
+                    "--dimacs",
+                    dimacs.to_str().unwrap(),
+                ],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 1);
+        let dir = dir.to_str().unwrap();
+        outputs.push((
+            run.stdout.replace(dir, "<dir>"),
+            fs::read_to_string(&vcd).unwrap(),
+            fs::read_to_string(dir.to_owned() + "/proof.property-1.base.drat").unwrap(),
+            fs::read_to_string(dir.to_owned() + "/proof.property-1.step.cnf").unwrap(),
         ));
     }
     assert_eq!(outputs[0], outputs[1]);

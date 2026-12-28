@@ -17,8 +17,10 @@ use std::collections::BTreeSet;
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
+use formal_lec::rup;
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
+use formal_lec::sva::induction;
 use formal_lec::sva::{
     parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
 };
@@ -2958,4 +2960,767 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
     }
     assert_eq!(counts[4], 3);
     assert_ne!(counts[6], 5);
+}
+
+// The proof by `k`-induction, `formal_lec::sva::induction`, on the same
+// simulator and exhaustive search.
+
+const HOLD: &str = include_str!("../fixtures/lec/hold_gate.v");
+const REQUEST: &str = include_str!("../fixtures/lec/request_gate.v");
+const ISLAND: &str = include_str!("../fixtures/lec/island_gate.v");
+
+/// The options of a proof with `k` up to `max_k`, distinct states as
+/// `distinct` says, and the given reset.
+fn proving(max_k: usize, distinct: bool, reset: Option<Reset<'_>>) -> induction::Options<'_> {
+    induction::Options {
+        max_k,
+        distinct,
+        max_results: 100,
+        limits: limits(),
+        reset,
+    }
+}
+
+/// The `Violated` result of a proof as the result of the bounded check.
+fn bounded(result: &induction::Assertion) -> Assertion {
+    let induction::Assertion::Violated {
+        cycle,
+        property,
+        label,
+        start,
+        initial,
+        initial_truncated,
+        cycles,
+        truncated,
+    } = result
+    else {
+        panic!("{result:?} carries no witness");
+    };
+    Assertion::Violated {
+        cycle: *cycle,
+        property: *property,
+        label: label.clone(),
+        start: *start,
+        initial: initial.clone(),
+        initial_truncated: *initial_truncated,
+        cycles: cycles.clone(),
+        truncated: *truncated,
+    }
+}
+
+/// Replays the witness of a violated result of a proof on the simulator,
+/// with the reset the proof ran with.
+fn replay(case: &Case, result: &induction::Assertion, items: &[Item], reset: Option<Reset<'_>>) {
+    let induction::Assertion::Violated { cycle, .. } = result else {
+        panic!("{result:?} carries no witness");
+    };
+    let options = Options {
+        depth: *cycle,
+        max_results: 100,
+        limits: limits(),
+        reset,
+    };
+    case.replay(&bounded(result), items, &options);
+}
+
+/// The one result of a checked report.
+fn the_result(report: &induction::Report) -> induction::Assertion {
+    results_of(report).pop().expect("a result")
+}
+
+/// The results of a checked report.
+fn results_of(report: &induction::Report) -> Vec<induction::Assertion> {
+    match report {
+        induction::Report::Checked { results, .. }
+        | induction::Report::ContradictoryAssumptions { results, .. } => results.clone(),
+        induction::Report::Unknown { .. } => panic!("{report:?}"),
+    }
+}
+
+/// Every refutation of the proofs, checked by `rup::check`, and the
+/// properties they certify.
+fn checked(summary: &induction::Summary) -> Vec<usize> {
+    summary
+        .proofs
+        .iter()
+        .map(|proof| {
+            let certificate = &proof.certificate;
+            for refutation in [certificate.base(), certificate.step()] {
+                assert_eq!(
+                    rup::check(refutation.cnf(), refutation.proof()),
+                    Ok(()),
+                    "a refutation the checker rejects"
+                );
+                assert_eq!(
+                    refutation.proof().steps().last(),
+                    Some(&formal_lec::sat::ProofStep::Add(Vec::new())),
+                    "a refutation ends with the empty lemma"
+                );
+            }
+            // The base formula assumes nothing: its one unit clause is its
+            // claim, the last clause. The step assumes its premise as unit
+            // clauses before its claim.
+            let last = |refutation: &formal_lec::seq::induction::Refutation| {
+                refutation.cnf().clauses().len() - 1
+            };
+            let units = |refutation: &formal_lec::seq::induction::Refutation| {
+                refutation
+                    .cnf()
+                    .clauses()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, clause)| clause.len() == 1)
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>()
+            };
+            // The constant node, when the formula reaches it, is pinned by
+            // the first clause.
+            let pinned = usize::from(certificate.base().cnf().clauses()[0].len() == 1);
+            assert!(units(certificate.base())
+                .iter()
+                .all(|&at| at < pinned || at == last(certificate.base())));
+            assert!(units(certificate.step()).len() >= 2);
+            proof.property
+        })
+        .collect()
+}
+
+/// The `Unknown` result of an assertion the step did not prove at `max_k`.
+fn unproved(
+    property: usize,
+    label: Option<&str>,
+    max_k: usize,
+    base_cycles: usize,
+) -> induction::Assertion {
+    induction::Assertion::Unknown {
+        property,
+        label: label.map(str::to_owned),
+        k: max_k,
+        base_cycles,
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+    }
+}
+
+#[test]
+fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
+    let case = Case::new(HOLD);
+    let items = one("count != 2'b11");
+    // Nothing reaches 2 or 3 from the reset, and the step holds once two
+    // transitions are assumed: from 2 the count is 3 one cycle later, but
+    // no state reaches 2. The base case covers the two cycles of the step
+    // and the one the reset is held in.
+    for max_k in [2, 4, 16] {
+        let summary = induction::check_with_summary(
+            &case.netlist(),
+            &items,
+            &proving(max_k, true, Some(RESET)),
+            false,
+        );
+        assert_eq!(
+            summary.report,
+            induction::Report::Checked {
+                total: 1,
+                violated: 0,
+                unknown: 0,
+                truncated: false,
+                results: vec![induction::Assertion::Proved {
+                    property: 0,
+                    label: None,
+                    k: 2,
+                    base_cycles: 3
+                }]
+            }
+        );
+        assert_eq!(checked(&summary), [0]);
+        let certificate = &summary.proofs[0].certificate;
+        assert_eq!((certificate.k(), certificate.base_cycles()), (2, 3));
+        assert!(summary.first_violation.is_none());
+    }
+    // Plain induction proves it at the same depth: the step needs no
+    // distinct states here, and its base case needs no reset hold.
+    let report = induction::check(&case.netlist(), &items, &proving(4, false, Some(RESET)));
+    assert_eq!(
+        the_result(&report),
+        induction::Assertion::Proved {
+            property: 0,
+            label: None,
+            k: 2,
+            base_cycles: 2
+        }
+    );
+    // One transition does not do: the limit is named, with the cycles the
+    // base case covered.
+    let report = induction::check(&case.netlist(), &items, &proving(1, true, Some(RESET)));
+    assert_eq!(
+        report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 1,
+            truncated: false,
+            results: vec![unproved(0, None, 1, 2)]
+        }
+    );
+    // Without the reset the registers start free, and the count can be 3 in
+    // cycle 0: a violation from the base case, with a witness that replays.
+    let summary =
+        induction::check_with_summary(&case.netlist(), &items, &proving(4, true, None), true);
+    let result = the_result(&summary.report);
+    assert!(matches!(
+        result,
+        induction::Assertion::Violated {
+            property: 0,
+            label: None,
+            cycle: 0,
+            start: 0,
+            ..
+        }
+    ));
+    assert!(summary.proofs.is_empty());
+    replay(&case, &result, &items, None);
+    replay(
+        &case,
+        &summary.first_violation.clone().unwrap(),
+        &items,
+        None,
+    );
+    // The exhaustive search agrees: no trace from the reset fails within
+    // eight cycles, and some trace without the reset fails in cycle 0.
+    for trace in case.judge(&items, Some(RESET), 8) {
+        assert!(trace.fails[0].iter().all(|&fails| !fails));
+    }
+    assert!(case
+        .judge(&items, None, 1)
+        .iter()
+        .any(|trace| trace.fails[0][0]));
+}
+
+#[test]
+fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
+    let case = Case::new(REQUEST);
+    let body = "req |-> ##3 !req";
+    let source = format!("assert property (@(posedge clk) {body});");
+    // The register is the same in every cycle, so the states of the window
+    // would all be equal: distinct states would refute the step at once,
+    // and wrongly. A request in cycle 0 and another in cycle 3 fail the
+    // attempt that starts in 0, which the base case of every limit reaches.
+    let items = one(body);
+    for max_k in 1..=6 {
+        let summary = induction::check_with_summary(
+            &case.netlist(),
+            &items,
+            &proving(max_k, true, None),
+            true,
+        );
+        assert!(matches!(
+            summary.report,
+            induction::Report::Checked {
+                total: 1,
+                violated: 1,
+                unknown: 0,
+                truncated: false,
+                ..
+            }
+        ));
+        assert!(summary.proofs.is_empty(), "limit {max_k}");
+        let result = the_result(&summary.report);
+        assert!(matches!(
+            result,
+            induction::Assertion::Violated {
+                property: 0,
+                label: None,
+                cycle: 3,
+                start: 0,
+                truncated: false,
+                initial_truncated: false,
+                ..
+            }
+        ));
+        replay(&case, &result, &items, None);
+        let full = summary.first_violation.clone().unwrap();
+        assert!(matches!(
+            full,
+            induction::Assertion::Violated {
+                property: 0,
+                cycle: 3,
+                start: 0,
+                truncated: false,
+                initial_truncated: false,
+                ..
+            }
+        ));
+        replay(&case, &full, &items, None);
+    }
+    // The bounded check passes up to the cycle before the failure, with
+    // the attempt pending, and finds the failure at the same cycle.
+    assert_eq!(
+        case.run(&source, None, 2),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            depth: 2,
+            antecedent: Antecedent::Matches
+        }
+    );
+    let Assertion::Violated { cycle, start, .. } = case.run(&source, None, 3) else {
+        unreachable!()
+    };
+    assert_eq!((cycle, start), (3, 0));
+    // The exhaustive search agrees on the first failing cycle.
+    let judged = case.judge(&items, None, 4);
+    assert!(judged
+        .iter()
+        .all(|trace| !trace.fails[0][..3].iter().any(|&f| f)));
+    assert!(judged.iter().any(|trace| trace.fails[0][3]));
+}
+
+#[test]
+fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_assertion() {
+    let case = Case::new(REQUEST);
+    let source = "assume property (@(posedge clk) req |-> ##3 !req);
+        held: assert property (@(posedge clk) req |-> ##3 !req);
+        soon: assert property (@(posedge clk) req |-> ##1 !req);
+        chained: assert property (@(posedge clk) req ##1 req |-> ##2 !req);";
+    let items = items(source);
+    // The assumption removes the trace the first assertion fails on, and the
+    // trace the chained one would fail on: a request two and three cycles
+    // back is one three cycles back. The step sees the attempts that start
+    // in its history. The assertion that fails on a request one cycle back
+    // keeps its own violation.
+    let summary =
+        induction::check_with_summary(&case.netlist(), &items, &proving(4, true, None), true);
+    let results = results_of(&summary.report);
+    assert!(matches!(
+        summary.report,
+        induction::Report::Checked {
+            total: 3,
+            violated: 1,
+            unknown: 0,
+            truncated: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        results[0],
+        induction::Assertion::Proved {
+            property: 1,
+            label: Some("held".into()),
+            k: 1,
+            base_cycles: 4
+        }
+    );
+    assert!(matches!(
+        &results[1],
+        induction::Assertion::Violated {
+            property: 2,
+            label: Some(_),
+            cycle: 1,
+            start: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        results[2],
+        induction::Assertion::Proved {
+            property: 3,
+            label: Some("chained".into()),
+            k: 1,
+            base_cycles: 4
+        }
+    );
+    assert_eq!(checked(&summary), [1, 3]);
+    replay(&case, &results[1], &items, None);
+    let full = summary.first_violation.clone().unwrap();
+    assert!(matches!(
+        full,
+        induction::Assertion::Violated {
+            property: 2,
+            cycle: 1,
+            start: 0,
+            ..
+        }
+    ));
+    replay(&case, &full, &items, None);
+    // The bounded check agrees on the violation, and passes the others up
+    // to cycle 2: the attempt of `held` is pending and the antecedent of
+    // `chained` has matched.
+    let report = case.batch(source, None, 2);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(
+        &results[..],
+        [
+            Assertion::BoundedPass {
+                property: 1,
+                label: Some(_),
+                depth: 2,
+                antecedent: Antecedent::Matches
+            },
+            Assertion::Violated {
+                property: 2,
+                cycle: 1,
+                start: 0,
+                ..
+            },
+            Assertion::BoundedPass {
+                property: 3,
+                depth: 2,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn distinct_states_prove_what_plain_induction_cannot() {
+    let case = Case::new(ISLAND);
+    let items = one("count != 2'b11");
+    // From the reset the count stays 0. The island of states 1 and 2 loops
+    // and leads to 3, so a step of any length finds a path that stays out
+    // of 3 until its last cycle: plain induction fails at every limit. No
+    // such path has more than two distinct states before 3, so three
+    // distinct states rule it out, and the base case covers the three
+    // cycles and the reset hold.
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(4, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(
+        summary.report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 0,
+            truncated: false,
+            results: vec![induction::Assertion::Proved {
+                property: 0,
+                label: None,
+                k: 3,
+                base_cycles: 4
+            }]
+        }
+    );
+    assert_eq!(checked(&summary), [0]);
+    // Two transitions do not do.
+    let report = induction::check(&case.netlist(), &items, &proving(2, true, Some(RESET)));
+    assert_eq!(
+        report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 1,
+            truncated: false,
+            results: vec![unproved(0, None, 2, 3)]
+        }
+    );
+    // Without distinct states, the step fails at the limit, and the base
+    // case needs no reset hold.
+    let report = induction::check(&case.netlist(), &items, &proving(4, false, Some(RESET)));
+    assert_eq!(
+        report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 1,
+            truncated: false,
+            results: vec![unproved(0, None, 4, 4)]
+        }
+    );
+    // The exhaustive search agrees: no trace from the reset fails within
+    // eight cycles.
+    for trace in case.judge(&items, Some(RESET), 8) {
+        assert!(trace.fails[0].iter().all(|&fails| !fails));
+    }
+}
+
+#[test]
+fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
+    let case = Case::new(PIPE);
+    // From cycle 1 on, `q` is `r0` one cycle before, and cycle 0 is
+    // vacuous. The step reads `$past(r0)` one cycle into its history.
+    let items = one("$past(r0) |-> q == $past(r0)");
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(4, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(
+        summary.report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 0,
+            truncated: false,
+            results: vec![induction::Assertion::Proved {
+                property: 0,
+                label: None,
+                k: 1,
+                base_cycles: 2
+            }]
+        }
+    );
+    assert_eq!(checked(&summary), [0]);
+    // `q` need not hold its value when `r0` changes: `r0` first leaves 0
+    // in cycle 2, so `q` changes in cycle 3, where the attempt that reads
+    // `$past(r0)` fails. The base case of every limit reaches cycle 3.
+    let items = one("$past(r0) |-> q == $past(q)");
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(4, true, Some(RESET)),
+        true,
+    );
+    let result = the_result(&summary.report);
+    assert!(matches!(
+        result,
+        induction::Assertion::Violated {
+            property: 0,
+            label: None,
+            cycle: 3,
+            start: 3,
+            ..
+        }
+    ));
+    assert!(summary.proofs.is_empty());
+    replay(&case, &result, &items, Some(RESET));
+    // A disable condition is read from the start of the attempt on, through
+    // the history of the window.
+    let items = one("disable iff (rst_n) r0 |-> ##1 q");
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(4, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(
+        summary.report,
+        induction::Report::Checked {
+            total: 1,
+            violated: 0,
+            unknown: 0,
+            truncated: false,
+            results: vec![induction::Assertion::Proved {
+                property: 0,
+                label: None,
+                k: 1,
+                base_cycles: 2
+            }]
+        }
+    );
+    assert_eq!(checked(&summary), [0]);
+    // With a reset the sampled value of `$past(count)` on the hold counter
+    // is one of the two states a trace from the reset passes through.
+    let case = Case::new(HOLD);
+    let items = one("count == 2'b01 |-> $past(count) != 2'b10 && $past(count) != 2'b11");
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(4, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(
+        the_result(&summary.report),
+        induction::Assertion::Proved {
+            property: 0,
+            label: None,
+            k: 1,
+            base_cycles: 2
+        }
+    );
+    assert_eq!(checked(&summary), [0]);
+    // From the island, which can sit in 2 before it reads 1, the step
+    // would find a failure: but 2 is on no trace from the reset, and the
+    // exhaustive search agrees that none fails within eight cycles.
+    for trace in case.judge(&items, Some(RESET), 8) {
+        assert!(trace.fails[0].iter().all(|&fails| !fails));
+    }
+}
+
+#[test]
+fn a_proof_with_no_depth_to_try_and_a_cut_result_list_say_so() {
+    let case = Case::new(HOLD);
+    let source = "a: assert property (@(posedge clk) count != 2'b11);
+        b: assert property (@(posedge clk) count != 2'b11);
+        c: assert property (@(posedge clk) count != 2'b11);";
+    let all = items(source);
+    // A limit of 0 tries no `k`: every assertion is unknown, and nothing
+    // is checked.
+    let report = induction::check(&case.netlist(), &all, &proving(0, true, Some(RESET)));
+    assert_eq!(
+        report,
+        induction::Report::Checked {
+            total: 3,
+            violated: 0,
+            unknown: 3,
+            truncated: false,
+            results: vec![
+                unproved(0, Some("a"), 0, 0),
+                unproved(1, Some("b"), 0, 0),
+                unproved(2, Some("c"), 0, 0)
+            ]
+        }
+    );
+    // The result limit cuts the list, and the counts and the certificates
+    // cover every assertion.
+    for max_results in 0..=3 {
+        let mut options = proving(4, true, Some(RESET));
+        options.max_results = max_results;
+        let summary = induction::check_with_summary(&case.netlist(), &all, &options, false);
+        let induction::Report::Checked {
+            total,
+            violated,
+            unknown,
+            truncated,
+            results,
+        } = &summary.report
+        else {
+            panic!("{:?}", summary.report)
+        };
+        assert_eq!((total, violated, unknown), (&3, &0, &0));
+        assert_eq!(results.len(), max_results);
+        assert_eq!(*truncated, max_results < 3);
+        assert_eq!(checked(&summary), [0, 1, 2]);
+    }
+    // A violated assertion and an unproved one count beyond the cut.
+    let source = "a: assert property (@(posedge clk) count != 2'b11);
+        v: assert property (@(posedge clk) count == 2'b00 |-> ##1 count == 2'b11);
+        u: assert property (@(posedge clk) $past(count) == 2'b01 |-> count == 2'b11);";
+    let all = items(source);
+    let mut options = proving(1, true, Some(RESET));
+    options.max_results = 1;
+    let report = induction::check(&case.netlist(), &all, &options);
+    let induction::Report::Checked {
+        violated,
+        unknown,
+        truncated,
+        results,
+        ..
+    } = report
+    else {
+        panic!("{report:?}")
+    };
+    // The first assertion needs two transitions, so it is unknown at 1 too.
+    assert_eq!((violated, unknown, truncated), (1, 2, true));
+    assert_eq!(results.len(), 1);
+    assert!(matches!(
+        results[0],
+        induction::Assertion::Unknown { k: 1, .. }
+    ));
+}
+
+#[test]
+fn a_contradiction_in_the_base_case_keeps_the_earlier_violations() {
+    let case = Case::new(REQUEST);
+    let source = "assume property (@(posedge clk) ##1 1'b0);
+        due: assert property (@(posedge clk) ##1 1'b0);
+        now: assert property (@(posedge clk) 1'b0);";
+    let all = items(source);
+    // The assumptions hold in cycle 0 and fail in cycle 1: the assertion
+    // that fails in cycle 0 keeps its violation, and the one due in cycle 1
+    // reports the contradiction instead of a proof.
+    let summary =
+        induction::check_with_summary(&case.netlist(), &all, &proving(2, true, None), true);
+    let results = results_of(&summary.report);
+    assert_eq!(
+        summary.report,
+        induction::Report::ContradictoryAssumptions {
+            cycle: 1,
+            total: 2,
+            violated: 1,
+            unknown: 1,
+            truncated: false,
+            results: results.clone()
+        }
+    );
+    assert_eq!(
+        results[0],
+        induction::Assertion::ContradictoryAssumptions {
+            property: 1,
+            label: Some("due".into()),
+            cycle: 1
+        }
+    );
+    assert!(matches!(
+        &results[1],
+        induction::Assertion::Violated {
+            property: 2,
+            label: Some(_),
+            cycle: 0,
+            start: 0,
+            ..
+        }
+    ));
+    assert!(summary.proofs.is_empty());
+    replay(&case, &results[1], &all, None);
+}
+
+#[test]
+fn an_assertion_a_proof_cannot_bind_is_unknown_with_its_diagnostics() {
+    let case = Case::new(REQUEST);
+    let source = "u: assert property (@(posedge clk) absent);
+        h: assert property (@(posedge clk) req |-> ##1 req || !req);";
+    let report = induction::check(&case.netlist(), &items(source), &proving(4, true, None));
+    let results = results_of(&report);
+    assert!(matches!(
+        &results[0],
+        induction::Assertion::Unknown {
+            property: 0,
+            label: Some(_),
+            k: 0,
+            base_cycles: 0,
+            total: 1,
+            truncated: false,
+            diagnostics
+        } if diagnostics[0].kind == DiagnosticKind::Property
+    ));
+    assert_eq!(
+        results[1],
+        induction::Assertion::Proved {
+            property: 1,
+            label: Some("h".into()),
+            k: 1,
+            base_cycles: 2
+        }
+    );
+    // An assumption the netlist cannot bind withholds every result.
+    let source = "assume property (@(posedge clk) absent);
+        assert property (@(posedge clk) req |-> ##1 req || !req);";
+    let report = induction::check(&case.netlist(), &items(source), &proving(4, true, None));
+    assert!(matches!(
+        report,
+        induction::Report::Unknown {
+            total: 1,
+            truncated: false,
+            diagnostics
+        } if diagnostics[0].kind == DiagnosticKind::Property
+    ));
+}
+
+#[test]
+fn the_report_of_a_proof_is_deterministic_and_round_trips() {
+    let case = Case::new(HOLD);
+    let items = items("h: assert property (@(posedge clk) count != 2'b11);");
+    let options = proving(4, true, Some(RESET));
+    let report = induction::check(&case.netlist(), &items, &options);
+    let json = report.to_json();
+    assert_eq!(
+        json,
+        r#"{"verdict":"checked","total":1,"violated":0,"unknown":0,"truncated":false,"results":[{"verdict":"proved","property":0,"label":"h","k":2,"base_cycles":3}]}"#
+    );
+    assert_eq!(
+        induction::check(&case.netlist(), &items, &options).to_json(),
+        json
+    );
+    assert_eq!(
+        serde_json::from_str::<induction::Report>(&json).unwrap(),
+        report
+    );
+    assert_eq!(induction::Options::default().max_k, 16);
+    assert!(induction::Options::default().distinct);
 }

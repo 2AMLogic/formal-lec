@@ -385,7 +385,7 @@ struct Frame {
 
 /// Where the first cycle of an unrolling starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Start {
+pub(crate) enum Start {
     /// From the initial state: the reset sets some registers and the others
     /// start free.
     FromReset,

@@ -795,7 +795,7 @@ fn certificate(
 /// `assumptions` and `claim`, `assumptions` as unit clauses, and `claim` as
 /// the last clause. It is solved once with every lemma kept, and the proof
 /// is returned only if [`rup::check`] accepts it as a refutation.
-fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Rejection> {
+pub(crate) fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Rejection> {
     let mut cnf = Cnf::new();
     let mut encoder = Encoder::new();
     let mut encode = |root: Lit, cnf: &mut Cnf| encoder.encode(aig, root, cnf);

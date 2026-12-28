@@ -77,7 +77,9 @@
 //! A bounded pass is no proof: a longer trace may still fail an attempt, or
 //! show that the assumptions cannot be met. The witness lists at most
 //! [`Limits::cycles`] cycles and [`Limits::registers`] free registers, and
-//! the report says when it was cut.
+//! the report says when it was cut. The proof for all time is
+//! [`super::induction`], which runs this check as its base case and compiles
+//! the step with the same plans and compiler.
 //!
 //! # Traces
 //!
@@ -703,7 +705,7 @@ fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     }
 }
 
-fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize {
+pub(super) fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize {
     // There is one netlist, so no diagnostic is about a side.
     for diagnostic in diagnostics.iter_mut() {
         diagnostic.side = None;
@@ -713,17 +715,17 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
 
 /// A property laid out for the compiler: its disable condition, and its
 /// sequences with the cycles their terms can be read at.
-struct Plan<'p> {
+pub(super) struct Plan<'p> {
     /// The condition of `disable iff`.
-    disable: Option<&'p Expr>,
+    pub(super) disable: Option<&'p Expr>,
     /// The antecedent and whether its match starts the consequent in the same tick.
-    antecedent: Option<(Seq<'p>, bool)>,
+    pub(super) antecedent: Option<(Seq<'p>, bool)>,
     /// The consequent, or the whole of a sequence property.
-    consequent: Seq<'p>,
+    pub(super) consequent: Seq<'p>,
 }
 
 impl<'p> Plan<'p> {
-    fn new(property: &'p Property) -> Self {
+    pub(super) fn new(property: &'p Property) -> Self {
         match &property.body {
             Body::Sequence(sequence) => Self {
                 disable: property.disable.as_ref(),
@@ -753,8 +755,38 @@ impl<'p> Plan<'p> {
     }
 }
 
+impl Plan<'_> {
+    /// The latest cycle, counted from the start of an attempt, at which the
+    /// attempt can fail: the longest match of the antecedent, one cycle for
+    /// `|=>`, and the longest match of the consequent. An attempt that fails
+    /// does so by then, and one that is undecided there never fails.
+    pub(super) fn span(&self) -> usize {
+        let (antecedent, overlapping) = self
+            .antecedent
+            .as_ref()
+            .map_or((0, true), |(seq, over)| (seq.last_term().last, *over));
+        let consequent = self.consequent.last_term().last;
+        let span = antecedent + i64::from(!overlapping) + consequent;
+        usize::try_from(span).expect("a span counts cycles")
+    }
+}
+
+/// The furthest cycle before the one an expression is read at that a
+/// sampled-value function of it can read: `$past(e, n)` reads `n` cycles
+/// back, `$rose` and `$fell` one, through every nesting.
+pub(super) fn lookback(expr: &Expr) -> usize {
+    match expr.kind() {
+        ExprKind::Net { .. } | ExprKind::Const(_) => 0,
+        ExprKind::LogicalNot(a) | ExprKind::BitNot(a) => lookback(a),
+        ExprKind::Past(a, back) => lookback(a)
+            .saturating_add(usize::try_from(back.unwrap_or(1)).expect("a delay is below 2^32")),
+        ExprKind::Rose(a) | ExprKind::Fell(a) => lookback(a).saturating_add(1),
+        ExprKind::Binary(_, a, b) => lookback(a).max(lookback(b)),
+    }
+}
+
 /// The term columns in dependency order.
-struct Seq<'p> {
+pub(super) struct Seq<'p> {
     terms: Vec<TermColumn<'p>>,
 }
 
@@ -789,22 +821,22 @@ impl<'p> Seq<'p> {
         Self { terms }
     }
 
-    fn last_term(&self) -> &TermColumn<'p> {
+    pub(super) fn last_term(&self) -> &TermColumn<'p> {
         self.terms
             .last()
             .expect("every compiled sequence has a column")
     }
 }
 
-struct TermColumn<'p> {
+pub(super) struct TermColumn<'p> {
     delay: Delay,
     /// An empty sequence has a single unconditional column.
     expr: Option<&'p Expr>,
     /// Earliest possible sequence start, also the origin of the prefix rows.
-    first_start: i64,
+    pub(super) first_start: i64,
     /// Inclusive offsets from the start at which this term can be read.
     first: i64,
-    last: i64,
+    pub(super) last: i64,
     prefixes: Prefixes,
 }
 
@@ -856,7 +888,7 @@ impl TermColumn<'_> {
 }
 
 /// The disable condition and the terms of the sequences of a property.
-fn expressions(property: &Property) -> Vec<&Expr> {
+pub(super) fn expressions(property: &Property) -> Vec<&Expr> {
     property
         .disable
         .iter()
@@ -872,7 +904,7 @@ fn expressions(property: &Property) -> Vec<&Expr> {
 
 /// Checks the clock, names, selects and widths of one item and registers
 /// the bits it reads. Each bit has one column shared by all valid items.
-fn bind(
+pub(super) fn bind(
     module: &Module,
     unrolling: &mut Unrolling<'_>,
     watched: &mut [Option<usize>],
@@ -953,13 +985,13 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
 }
 
 /// The name a diagnostic about `item` carries: its label, or its line.
-fn name_of(item: &Item) -> String {
+pub(super) fn name_of(item: &Item) -> String {
     item.label
         .clone()
         .unwrap_or_else(|| format!("line {}", item.line))
 }
 
-fn sampling_clock(item: &Item) -> (&str, bool) {
+pub(super) fn sampling_clock(item: &Item) -> (&str, bool) {
     (&item.property.clock, item.property.edge == Edge::Negedge)
 }
 
@@ -1061,7 +1093,7 @@ fn one_width(op: BinaryOp, a: usize, b: usize) -> Result<usize, String> {
 /// of their disjunctions: entry `t` of level `k` is the disjunction of the
 /// `2^k` entries from `t`, of those so far.
 #[derive(Default)]
-struct Disjunctions {
+pub(super) struct Disjunctions {
     levels: Vec<Vec<Lit>>,
 }
 
@@ -1104,16 +1136,16 @@ impl Disjunctions {
 }
 
 /// Compiles the terms of the properties over the cycles lowered so far.
-struct Compiler<'a> {
-    cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
+pub(super) struct Compiler<'a> {
+    pub(super) cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
     /// Disjunctions of each disable condition over windows of lowered ticks.
-    disables: &'a mut BTreeMap<*const Expr, Disjunctions>,
-    aig: &'a mut Aig,
-    frames: &'a [Frame],
-    module: &'a Module,
+    pub(super) disables: &'a mut BTreeMap<*const Expr, Disjunctions>,
+    pub(super) aig: &'a mut Aig,
+    pub(super) frames: &'a [Frame],
+    pub(super) module: &'a Module,
     /// Where each bit of the module that a property reads is in
     /// [`Frame::watched`]: the `index` of [`Watched`].
-    watched: &'a [Option<usize>],
+    pub(super) watched: &'a [Option<usize>],
 }
 
 impl Compiler<'_> {
@@ -1162,7 +1194,7 @@ impl Compiler<'_> {
     }
 
     /// The failing attempts due at this tick, in start order.
-    fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+    pub(super) fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
         if let Some((antecedent, _)) = &mut plan.antecedent {
             self.advance(antecedent, tick, false);
         }
@@ -1456,7 +1488,7 @@ impl Compiler<'_> {
 /// value when it is. The value of an unknown bit is arbitrary, and nothing
 /// may read it without its `known`.
 #[derive(Clone, Copy)]
-struct Sample {
+pub(super) struct Sample {
     known: Lit,
     value: Lit,
 }

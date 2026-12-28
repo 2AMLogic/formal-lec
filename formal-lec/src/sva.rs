@@ -2,7 +2,8 @@
 //! ([`parse`]) and an evaluator that judges a property on one finite trace
 //! ([`Property::evaluate`]). No solver and no netlist is involved here: this
 //! is the meaning that [`bounded`], which compiles the properties onto the
-//! bounded check of a netlist, is tested against.
+//! bounded check of a netlist, and [`induction`], which proves them for all
+//! time over the same compilation, are tested against.
 //!
 //! Written from IEEE Std 1800-2017. The clause numbers below say where each
 //! rule comes from.
@@ -197,6 +198,7 @@
 
 pub mod bounded;
 mod eval;
+pub mod induction;
 mod parse;
 
 use std::fmt;

@@ -25,19 +25,23 @@
 //! its certificate that `--drat` and `--dimacs` write, one file per
 //! formula. `--vcd` writes the trace of a difference.
 //!
-//! `sva` checks each assertion up to the requested depth. A pass is
-//! `bounded_pass`. With `--vcd`, the checker writes the trace of the
-//! first violated assertion in file order. Each command prints the library
-//! report as JSON, followed by the inputs and requested files. Bounded
-//! lists indicate when they were cut.
+//! `sva` checks each assertion. With `--depth`, it is the bounded check,
+//! `formal_lec::sva::bounded::check`, up to the requested depth, and a pass
+//! is `bounded_pass`. With `--induction`, it is the proof by `k`-induction,
+//! `formal_lec::sva::induction::check`, and a pass is `proved`, with the
+//! checked DRAT refutations of its certificate that `--drat` and `--dimacs`
+//! write, one file per formula. With `--vcd`, the checker writes the trace
+//! of the first violated assertion in file order. Each command prints the
+//! library report as JSON, followed by the inputs and requested files.
+//! Bounded lists indicate when they were cut.
 //!
 //! The exit code is 0 when no difference was found, 1 for `non_equivalent`
 //! or a `violated` assertion, 2 for `unknown` and 3 for a usage error, a
 //! file that could not be read, or an output file that could not be
 //! written. For `sva` it is 2 as well when an assertion could not be bound
-//! or the assumptions are contradictory, and 4 when every assertion holds
-//! up to the depth but one is vacuous. The README of the crate documents
-//! the commands, the JSON and the exit codes.
+//! or proved or the assumptions are contradictory, and 4 when every
+//! assertion holds up to the depth but one is vacuous. The README of the
+//! crate documents the commands, the JSON and the exit codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -492,24 +496,26 @@ fn induction<'a>(
     };
     // Both families are named before either is written: a file that two
     // parts name would hold only the second.
-    let clash = proof.and_then(|proof| {
-        clash(
-            proof,
-            [options.get("--drat"), options.get("--dimacs")]
-                .into_iter()
-                .flatten(),
-        )
-    });
+    let parts = proof.map(refutations).unwrap_or_default();
+    let clash = proof
+        .is_some()
+        .then(|| {
+            clash(
+                &parts,
+                [options.get("--drat"), options.get("--dimacs")]
+                    .into_iter()
+                    .flatten(),
+            )
+        })
+        .flatten();
     let save_family = |flag, text| {
-        options.get(flag).map(|path| match &clash {
-            Some(why) => (File::missing(path, why.as_str()), true),
-            None => save_certificate(
-                proof,
-                path,
-                text,
-                settings.limits.equalities,
-                NO_CERTIFICATE,
-            ),
+        options.get(flag).map(|path| match (&proof, &clash) {
+            (None, _) => (File::missing(path, NO_CERTIFICATE), false),
+            (Some(_), Some(why)) => (File::missing(path, why.as_str()), true),
+            (Some(proof), None) => {
+                let listed = 2 + 2 * settings.limits.equalities.min(proof.equalities().len());
+                save_certificate(&parts, path, text, listed, NO_CERTIFICATE)
+            }
         })
     };
     let drat = save_family("--drat", Text::Drat);
@@ -590,13 +596,15 @@ fn witness_trace(
     trace::vcd(gold, gate, &bounded, &report)
 }
 
-/// The bounded property check, `formal_lec::sva::bounded::check`.
+/// The property check: the bounded check with `--depth`, and the proof by
+/// `k`-induction with `--induction`.
 fn assertions(arguments: &[String]) -> Result<Run, Error> {
     const TAKEN: &[&str] = &[
         "--netlist",
         "--lib",
         "--properties",
         "--depth",
+        "--induction",
         "--reset",
         "--reset-polarity",
         "--reset-cycles",
@@ -605,21 +613,21 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         "--max-cycles",
         "--max-diagnostics",
         "--vcd",
+        "--drat",
+        "--dimacs",
     ];
     let options = Options::parse(arguments, "sva", TAKEN)?;
     let checked = Checked::read(&options)?;
-    let depth = options.number("--depth", "n", "sva")?;
+    // The options settle the check before any file is read.
+    let mode = property_mode(&options)?;
     let defaults = PropertyLimits::default();
-    let settings = bounded::Options {
-        depth,
-        max_results: options.count("--max-results", bounded::Options::default().max_results)?,
-        limits: PropertyLimits {
-            cycles: options.count("--max-cycles", defaults.cycles)?,
-            registers: defaults.registers,
-            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
-        },
-        reset: reset(&options)?,
+    let max_results = options.count("--max-results", bounded::Options::default().max_results)?;
+    let limits = PropertyLimits {
+        cycles: options.count("--max-cycles", defaults.cycles)?,
+        registers: defaults.registers,
+        diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
     };
+    let reset = reset(&options)?;
     let design = parsed(checked.netlist, Design::parse)?;
     let library = parsed(checked.library, Library::parse)?;
     let items = text(checked.properties).and_then(|text| {
@@ -639,15 +647,14 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         library: &library,
         top: checked.top,
     };
-    let path = options.get("--vcd");
-    let summary = bounded::check_with_summary(&netlist, &items, &settings, path.is_some());
+    // The assumptions of the file, as it was read.
     let assumptions = items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.directive == Directive::Assume);
     let assumptions_total = assumptions.clone().count();
     let assumptions: Vec<_> = assumptions
-        .take(settings.max_results)
+        .take(max_results)
         .map(|(property, item)| Assumption {
             property,
             line: item.line,
@@ -655,6 +662,97 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             source: item.to_string(),
         })
         .collect();
+    match mode {
+        PropertyMode::Bounded(depth) => bounded_assertions(
+            &options,
+            &checked,
+            &netlist,
+            &items,
+            bounded::Options {
+                depth,
+                max_results,
+                limits,
+                reset,
+            },
+            Assumptions {
+                total: assumptions_total,
+                listed: assumptions,
+            },
+        ),
+        PropertyMode::Induction(max_k) => proved_assertions(
+            &options,
+            &checked,
+            &netlist,
+            &items,
+            sva::induction::Options {
+                reset,
+                max_k,
+                distinct: true,
+                max_results,
+                limits,
+            },
+            Assumptions {
+                total: assumptions_total,
+                listed: assumptions,
+            },
+        ),
+    }
+}
+
+/// Which property check the options of `sva` ask for.
+enum PropertyMode {
+    /// The bounded check to `--depth`.
+    Bounded(usize),
+    /// The proof by induction with `k` up to `--induction`.
+    Induction(usize),
+}
+
+/// The mode of `sva`: one of `--depth` and `--induction`, and a certificate
+/// belongs to a proof.
+fn property_mode(options: &Options<'_>) -> Result<PropertyMode, Error> {
+    match (options.get("--depth"), options.get("--induction")) {
+        (Some(_), Some(_)) => Err(Error::usage(
+            "`--depth <n>` bounds a check and `--induction <k>` proves the properties: give one or the other",
+        )),
+        (None, None) => Err(Error::usage(
+            "`sva` needs `--depth <n>` or `--induction <k>`",
+        )),
+        (Some(depth), None) => {
+            for flag in ["--drat", "--dimacs"] {
+                if options.get(flag).is_some() {
+                    return Err(Error::usage(format!(
+                        "`{flag}` writes the certificate of a proof, and needs `--induction <k>`"
+                    )));
+                }
+            }
+            Ok(PropertyMode::Bounded(Options::whole("--depth", depth)?))
+        }
+        (None, Some(limit)) => Ok(PropertyMode::Induction(Options::whole(
+            "--induction",
+            limit,
+        )?)),
+    }
+}
+
+/// The assumptions of the property file: how many there are, and the first
+/// ones in item order.
+struct Assumptions<'a> {
+    total: usize,
+    listed: Vec<Assumption<'a>>,
+}
+
+/// The bounded property check, `formal_lec::sva::bounded::check`.
+fn bounded_assertions<'a>(
+    options: &Options<'a>,
+    checked: &Checked<'a>,
+    netlist: &Netlist<'_>,
+    items: &[sva::Item],
+    settings: bounded::Options<'a>,
+    assumptions: Assumptions<'a>,
+) -> Result<Run, Error> {
+    let Assumptions { total, listed } = assumptions;
+    let path = options.get("--vcd");
+    let summary = bounded::check_with_summary(netlist, items, &settings, path.is_some());
     let never_triggered: Vec<_> = summary
         .vacuity
         .passes
@@ -686,7 +784,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             cycle: *cycle,
             start: *start,
         });
-        match bounded::trace::vcd(&netlist, &items, &settings, witness) {
+        match bounded::trace::vcd(netlist, items, &settings, witness) {
             Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
@@ -705,18 +803,175 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
     Ok(Run::new(
         &Sva {
             report: &summary.report,
-            depth,
-            assumptions_total,
-            assumptions_truncated: assumptions_total > assumptions.len(),
-            assumptions,
+            depth: settings.depth,
+            assumptions_total: total,
+            assumptions_truncated: total > listed.len(),
+            assumptions: listed,
             never_triggered_total: summary.vacuity.total,
             never_triggered_truncated: summary.vacuity.total > never_triggered.len(),
             never_triggered,
-            checked,
+            checked: checked.clone(),
             trace,
             files: Files {
                 drat: None,
                 dimacs: None,
+                vcd: vcd.map(|(file, _)| file),
+            },
+        },
+        code,
+        failed,
+    ))
+}
+
+/// The proof of the properties by `k`-induction,
+/// `formal_lec::sva::induction::check`, with `k` up to the value of
+/// `--induction`.
+fn proved_assertions<'a>(
+    options: &Options<'a>,
+    checked: &Checked<'a>,
+    netlist: &Netlist<'_>,
+    items: &[sva::Item],
+    settings: sva::induction::Options<'a>,
+    assumptions: Assumptions<'a>,
+) -> Result<Run, Error> {
+    let Assumptions {
+        total,
+        listed: listed_assumptions,
+    } = assumptions;
+    let path = options.get("--vcd");
+    let summary = sva::induction::check_with_summary(netlist, items, &settings, path.is_some());
+    let report = &summary.report;
+    // The refutations of every proved assertion, in item order: the base
+    // and the step of each, named for its property.
+    let parts: Vec<(String, &Refutation)> = summary
+        .proofs
+        .iter()
+        .flat_map(|proof| {
+            [
+                (
+                    format!("property-{}.base", proof.property),
+                    proof.certificate.base(),
+                ),
+                (
+                    format!("property-{}.step", proof.property),
+                    proof.certificate.step(),
+                ),
+            ]
+        })
+        .collect();
+    // The certificate of each proved assertion whose result the report
+    // lists: the first assertions, in item order, since the report cuts
+    // the results there.
+    let listed_results = match report {
+        sva::induction::Report::Checked { results, .. }
+        | sva::induction::Report::ContradictoryAssumptions { results, .. } => results.len(),
+        sva::induction::Report::Unknown { .. } => 0,
+    };
+    let assertion_of = assertion_indices(items);
+    let listed = summary
+        .proofs
+        .iter()
+        .filter(|proof| assertion_of[proof.property] < listed_results)
+        .count()
+        * 2;
+    let certificate: Vec<_> = summary
+        .proofs
+        .iter()
+        .filter(|proof| assertion_of[proof.property] < listed_results)
+        .map(|proof| ProvedAssertion {
+            property: proof.property,
+            base: Count::of(proof.certificate.base()),
+            step: Count::of(proof.certificate.step()),
+        })
+        .collect();
+
+    // Both families are named before either is written: a file that two
+    // parts name would hold only the second.
+    let clash = clash(
+        &parts,
+        [options.get("--drat"), options.get("--dimacs")]
+            .into_iter()
+            .flatten(),
+    );
+    let save_family = |flag, text| {
+        options.get(flag).map(|path| match &clash {
+            Some(why) => (File::missing(path, why.as_str()), true),
+            None => save_certificate(&parts, path, text, listed, NO_CERTIFICATE),
+        })
+    };
+    let drat = save_family("--drat", Text::Drat);
+    let dimacs = save_family("--dimacs", Text::Dimacs);
+
+    let mut trace = None;
+    let vcd = path.map(|path| {
+        let Some(witness) = &summary.first_violation else {
+            return (File::missing(path, NO_ASSERTION_TRACE), false);
+        };
+        let sva::induction::Assertion::Violated {
+            cycle,
+            property,
+            label,
+            start,
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = witness
+        else {
+            return (File::missing(path, NO_ASSERTION_TRACE), false);
+        };
+        trace = Some(Traced {
+            property: *property,
+            label: label.as_deref(),
+            cycle: *cycle,
+            start: *start,
+        });
+        // The witness is the bounded check's, and replays as one.
+        let witness = Assertion::Violated {
+            cycle: *cycle,
+            property: *property,
+            label: label.clone(),
+            start: *start,
+            initial: initial.clone(),
+            initial_truncated: *initial_truncated,
+            cycles: cycles.clone(),
+            truncated: *truncated,
+        };
+        let bounded = bounded::Options {
+            depth: *cycle,
+            max_results: settings.max_results,
+            limits: settings.limits,
+            reset: settings.reset,
+        };
+        match bounded::trace::vcd(netlist, items, &bounded, &witness) {
+            Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
+            Err(error) => (
+                File::missing(path, format!("the witness has no trace: {error}")),
+                true,
+            ),
+        }
+    });
+
+    let code = match report {
+        sva::induction::Report::Checked { violated: 1.., .. }
+        | sva::induction::Report::ContradictoryAssumptions { violated: 1.., .. } => DIFFERENT,
+        sva::induction::Report::Checked { unknown: 0, .. } => NO_DIFFERENCE,
+        _ => UNKNOWN,
+    };
+    let failed = failed(&[&drat, &dimacs, &vcd]);
+    Ok(Run::new(
+        &SvaInduction {
+            report,
+            max_k: settings.max_k,
+            assumptions_total: total,
+            assumptions_truncated: total > listed_assumptions.len(),
+            assumptions: listed_assumptions,
+            checked: checked.clone(),
+            certificate,
+            trace,
+            files: Files {
+                drat: drat.map(|(file, _)| file),
+                dimacs: dimacs.map(|(file, _)| file),
                 vcd: vcd.map(|(file, _)| file),
             },
         },
@@ -1023,7 +1278,7 @@ struct Induction<'a> {
 
 /// What was checked: the netlist, its library, the properties, and the top
 /// module when it is named.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Checked<'a> {
     netlist: &'a str,
     library: &'a str,
@@ -1100,6 +1355,52 @@ struct Sva<'a> {
     files: Files<'a>,
 }
 
+/// The JSON of `sva --induction`.
+#[derive(Serialize)]
+struct SvaInduction<'a> {
+    #[serde(flatten)]
+    report: &'a sva::induction::Report,
+    /// The largest `k` tried, as asked for.
+    max_k: usize,
+    assumptions_total: usize,
+    assumptions_truncated: bool,
+    /// The first assumptions in item order.
+    assumptions: Vec<Assumption<'a>>,
+    checked: Checked<'a>,
+    /// The sizes of the two formulas and refutations behind each proved
+    /// assertion whose result the report lists, in its order.
+    certificate: Vec<ProvedAssertion>,
+    /// The assertion the trace is of, when one was asked for and an
+    /// assertion is violated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<Traced<'a>>,
+    #[serde(skip_serializing_if = "Files::is_empty")]
+    files: Files<'a>,
+}
+
+/// The sizes of the base formula and refutation and of the step formula and
+/// refutation behind one proved assertion.
+#[derive(Serialize)]
+struct ProvedAssertion {
+    /// The index of the assertion in the property file.
+    property: usize,
+    base: Count,
+    step: Count,
+}
+
+/// The index among the assertions of each item of a property file.
+fn assertion_indices(items: &[sva::Item]) -> Vec<usize> {
+    let mut next = 0;
+    items
+        .iter()
+        .map(|item| {
+            let index = next;
+            next += usize::from(item.directive == Directive::Assert);
+            index
+        })
+        .collect()
+}
+
 /// The outcome for a requested file. `text` is its content when the verdict
 /// gives one, and `None` when it does not: then the file is not written,
 /// for `why`. The second element says whether the file could not be
@@ -1124,16 +1425,15 @@ enum Text {
     Drat,
 }
 
-/// Why the families of `proof` named after `paths` cannot all be written:
-/// two of their files are the same one.
+/// Why the families of files named after `paths`, one per part in `parts`,
+/// cannot all be written: two of their files are the same one.
 fn clash<'a>(
-    proof: &induction::Certificate,
+    parts: &[(String, &Refutation)],
     paths: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    let parts = refutations(proof);
     let mut seen = BTreeSet::new();
     for path in paths {
-        for (part, _) in &parts {
+        for (part, _) in parts {
             let target = named(path, part);
             if !seen.insert(identity(Path::new(&target))) {
                 return Some(format!(
@@ -1167,27 +1467,25 @@ fn identity(path: &Path) -> PathBuf {
     }
 }
 
-/// The outcome for a family of files that holds the certificate of `proof`
-/// in `text`: one file per refutation, named for its part after `path`.
-/// The JSON names the files of the outputs and of the first `equalities`
-/// equalities, the bound of the report, and says when it leaves some out.
-/// Without a proof nothing is written, for `why`. The second element says
-/// whether a file could not be written, which is an error of the run.
+/// The outcome for a family of files that holds the refutations of `parts`
+/// in `text`, one file per refutation, named for its part after `path`.
+/// The JSON names the first `listed` of them, the bound of the report, and
+/// says when it leaves some out. With no refutation nothing is written, for
+/// `why`. The second element says whether a file could not be written,
+/// which is an error of the run.
 fn save_certificate<'a>(
-    proof: Option<&induction::Certificate>,
+    parts: &[(String, &Refutation)],
     path: &'a str,
     text: Text,
-    equalities: usize,
+    listed: usize,
     why: &str,
 ) -> (File<'a>, bool) {
-    let Some(proof) = proof else {
+    if parts.is_empty() {
         return (File::missing(path, why), false);
-    };
-    let refutations = refutations(proof);
-    let listed = 2 + 2 * equalities.min(proof.equalities().len());
+    }
     let mut files = Vec::new();
     let mut failure = None;
-    for (index, (part, refutation)) in refutations.iter().enumerate() {
+    for (index, (part, refutation)) in parts.iter().enumerate() {
         let target = named(path, part);
         let content = match text {
             Text::Dimacs => refutation.dimacs(),
@@ -1209,10 +1507,7 @@ fn save_certificate<'a>(
         }
     }
     let failed = failure.is_some();
-    (
-        File::family(path, files, failure, refutations.len()),
-        failed,
-    )
+    (File::family(path, files, failure, parts.len()), failed)
 }
 
 /// The refutations of `proof`, each with the part of the proof it
@@ -1263,10 +1558,12 @@ Usage:
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
-  formal-lec sva --netlist <file> --lib <file> --properties <file> --depth <n>
+  formal-lec sva --netlist <file> --lib <file> --properties <file>
+                  (--depth <n> | --induction <k>)
                   [--reset <port> [--reset-polarity <level>]
                   [--reset-cycles <n>]] [--top <module>] [--max-results <n>]
                   [--max-cycles <n>] [--max-diagnostics <n>] [--vcd <file>]
+                  [--drat <file>] [--dimacs <file>]
   formal-lec --help
 
 Commands:
@@ -1275,9 +1572,10 @@ Commands:
   seq   The sequential checker: the outputs of every trace from reset. With
         --depth, up to and including cycle <n>: a pass is no proof. With
         --induction, for all time: a pass is a proof with a certificate.
-  sva   The bounded property checker: every assert property of the file, under
-        the assume properties, on every trace from reset up to and including
-        cycle <n>. A pass is no proof.
+  sva   The property checker: every assert property of the file, under the
+        assume properties, on every trace from reset. With --depth, up to and
+        including cycle <n>: a pass is no proof. With --induction, for all
+        time: a pass is a proof with a certificate.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -1294,10 +1592,11 @@ Options:
                             module that no other module of its design
                             instantiates.
   --depth <n>               (seq, sva) The last cycle of the bounded check.
-  --induction <k>           (seq) Prove the pair by k-induction instead of the
-                            bounded check, trying k = 1 up to <k>. An `equivalent`
-                            verdict holds for all time; an `unknown` one says how
-                            far the base case holds. Not with --depth.
+  --induction <k>           (seq, sva) Prove by k-induction instead of the
+                            bounded check, trying k = 1 up to <k>. For seq, an
+                            `equivalent` verdict holds for all time; for sva, a
+                            `proved` result does. An `unknown` one says how far
+                            the base case holds. Not with --depth.
   --reset <port>            (seq, sva) The one-bit input that resets the netlist
                             or netlists.
   --reset-polarity <level>  (seq, sva) The level that asserts the reset:
@@ -1312,21 +1611,22 @@ Options:
                             and never_triggered, in item order. Default {}.
                             Totals and trace selection cover all items.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
-                            (seq --induction) One DRAT file per refutation of the
-                            certificate, each named <stem>.<part>.<ext> after it.
+                            (seq, sva --induction) One DRAT file per refutation of
+                            the certificate, each named <stem>.<part>.<ext> after it.
   --dimacs <file>           (comb) The formula it refutes, the miter, in DIMACS.
-                            (seq --induction) The formulas the refutations refute,
-                            named like the DRAT files.
+                            (seq, sva --induction) The formulas the refutations
+                            refute, named like the DRAT files.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD
                             trace of both netlists. (sva) The witness of the first
                             violated assertion, as a VCD trace of the netlist.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
-     no assertion violated, undecided or vacuous up to the depth.
+     no assertion violated, undecided or vacuous up to the depth, or every
+     assertion proved.
   1  non_equivalent, or a violated assertion.
   2  unknown, including an inconclusive induction check, an assertion that
-     could not be bound, or contradictory assumptions.
+     could not be bound or proved, or contradictory assumptions.
   3  A usage error, a file that could not be read, or an output file that could
      not be written.
   4  (sva) Every assertion holds up to the depth, and at least one is vacuous: its
