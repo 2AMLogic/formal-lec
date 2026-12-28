@@ -145,6 +145,9 @@
 //!   state element that the formula holds, and every literal of the last
 //!   clause, by endpoint and bit.
 //!
+//! The conflicts, decisions and propagations of the solver that refuted the
+//! formula are read with [`Certificate::stats`].
+//!
 //! Every certificate is checked with [`rup::check`] before it is returned. One
 //! that fails is an error, not an `Equivalent` report: [`certify`] gives a
 //! [`Report::Unknown`] with a [`DiagnosticKind::CertificateRejected`]
@@ -679,6 +682,7 @@ pub struct Certificate {
     endpoints: usize,
     cnf: Cnf,
     proof: Proof,
+    stats: sat::Stats,
     map: Map,
 }
 
@@ -701,6 +705,14 @@ impl Certificate {
     /// The refutation. Its last lemma is empty, and no lemma follows it.
     pub fn proof(&self) -> &Proof {
         &self.proof
+    }
+
+    /// The search counts of the solver that refuted the formula: the
+    /// conflicts, decisions and propagations of the queries on the miter
+    /// before the sweep. All zero for [`Basis::StructuralHashing`], which
+    /// asked the solver nothing.
+    pub fn stats(&self) -> sat::Stats {
+        self.stats
     }
 
     /// The formula in DIMACS.
@@ -807,6 +819,7 @@ impl Certificate {
             endpoints,
             cnf,
             proof,
+            stats: miter.stats,
             map,
         }
     }
@@ -1074,7 +1087,8 @@ impl<'a> Product<'a> {
     /// clause the solver learns is added to it as it is learned, each failed
     /// query adds the lemma that its disjunct is false, and a miter with no
     /// model ends with the empty clause. The miter is returned with the
-    /// report, as the formula it was decided on.
+    /// report, as the formula it was decided on and with the search counts
+    /// of the solver that decided it.
     fn decide(self, limits: &Limits, mut proof: Option<&mut Proof>) -> (Report, Formula<'a>) {
         let Self {
             mut aig,
@@ -1197,14 +1211,16 @@ impl<'a> Product<'a> {
                 inputs: input_words,
                 states: state_words,
                 probes,
+                stats: solver.stats(),
             },
         )
     }
 }
 
 /// The miter of a product as one formula: the graph it was built from, the
-/// clauses that define its gates, and the literal of every compared bit that
-/// has two sides, least significant bit first within each endpoint.
+/// clauses that define its gates, the literal of every compared bit that
+/// has two sides, least significant bit first within each endpoint, and
+/// the search counts of the solver that decided it.
 #[derive(Debug)]
 struct Formula<'a> {
     aig: Aig,
@@ -1215,6 +1231,7 @@ struct Formula<'a> {
     inputs: Vec<(&'a str, Vec<Lit>)>,
     states: Vec<(String, Lit)>,
     probes: Vec<Probe>,
+    stats: sat::Stats,
 }
 
 pub(crate) fn literal(value: bool) -> Lit {
@@ -2555,5 +2572,41 @@ mod tests {
             panic!("a rejected certificate gives no verdict");
         };
         assert!(truncated);
+    }
+
+    #[test]
+    fn a_certificate_carries_the_search_counts_of_the_solver_that_refuted_it() {
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(
+            "module m (input a, input b, input c, output y); assign y = (a & b) | (a & c); endmodule",
+        )
+        .unwrap();
+        let gate = Design::parse(
+            "module m (input a, input b, input c, output y); assign y = a & (b | c); endmodule",
+        )
+        .unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &cells,
+            top: None,
+        };
+        let options = Options::default();
+
+        // The solver refuted this miter, so its counts are on the certificate.
+        let certificate = certify(&side(&gold), &side(&gate), &options).unwrap();
+        assert_eq!(certificate.basis(), Basis::Solver);
+        assert_eq!(
+            certificate.stats(),
+            sat::Stats {
+                conflicts: 4,
+                decisions: 3,
+                propagations: 33,
+            }
+        );
+
+        // A netlist against itself is settled without a query, so no search.
+        let same = certify(&side(&gold), &side(&gold), &options).unwrap();
+        assert_eq!(same.basis(), Basis::StructuralHashing);
+        assert_eq!(same.stats(), sat::Stats::default());
     }
 }
