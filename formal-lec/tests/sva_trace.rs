@@ -830,3 +830,26 @@ fn traces_a_violation_on_a_hierarchical_netlist_and_replays_it_on_the_flattened_
         simulator.step(inputs);
     }
 }
+
+#[test]
+fn a_name_the_format_cannot_hold_is_spelled_after_a_backslash() {
+    let case = Case::in_gold_cells(
+        "module \\$m  (input d, input clk, output y);
+            stage \\$stage  (.d(d), .clk(clk), .y(y));
+        endmodule
+        module stage (input d, input clk, output y); DFF r (.D(d), .CK(clk), .Q(y)); endmodule",
+    );
+    let netlist = Netlist {
+        top: Some("$m"),
+        ..case.netlist()
+    };
+    let items = parse("assert property (@(posedge clk) y == 1'b0);").expect("the property parses");
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let result = single(check(&netlist, &items, &options));
+    let text = trace::vcd(&netlist, &items, &options, &result).expect("the trace is written");
+    let file = Vcd::parse(&text);
+    assert_eq!(file.variables()[file.find("\\$m.\\$stage.r")].kind, "reg");
+}

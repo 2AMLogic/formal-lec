@@ -462,14 +462,23 @@ impl Design {
     /// lacks or wider than the port, an output tied to a constant, a name
     /// two nets or instances share once expanded (an escaped instance
     /// `\a.b ` beside an instance `b` in an instance `a`) and an expansion
-    /// past [`MAX_FLAT_BITS`] bits are errors, all of them, and nothing is
-    /// returned. The names of gate primitives are not part of the rule:
+    /// past a [`FlattenLimits`] bound are errors, and nothing is returned:
+    /// all of them, or those found up to the bound. The names of gate primitives are not part of the rule:
     /// nothing reads them.
     pub(crate) fn flattened<'d>(&'d self, top: &'d Module) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default())
+    }
+
+    /// [`Design::flattened`] under the bounds `limits`.
+    fn flattened_within<'d>(
+        &'d self,
+        top: &'d Module,
+        limits: FlattenLimits,
+    ) -> Result<Module, Vec<FlattenError>> {
         let identity: Vec<Signal> = (0..top.bit_count())
             .map(|index| Signal::Net(Bit(index)))
             .collect();
-        let mut flattener = Flattener::new(self, top);
+        let mut flattener = Flattener::new(self, top, limits);
         flattener.expand(top, "", &identity);
         match flattener.errors.is_empty() {
             true => Ok(Module {
@@ -489,6 +498,33 @@ impl Design {
 /// expansion stops at this size with a [`FlattenErrorKind::Bound`] error.
 pub(crate) const MAX_FLAT_BITS: u32 = 1 << 22;
 
+/// The most objects the expanded modules may add: instances, connections,
+/// pins, the terms of assigned expressions and nets. A hierarchy of
+/// connected ports grows without declaring a new bit.
+const MAX_FLAT_OBJECTS: u64 = 1 << 22;
+
+/// The most levels of module instances below the compared module. The
+/// expansion recurses once per level, and each level lengthens every path.
+const MAX_FLAT_DEPTH: usize = 256;
+
+/// The bounds of one expansion.
+#[derive(Clone, Copy, Debug)]
+struct FlattenLimits {
+    bits: u32,
+    objects: u64,
+    depth: usize,
+}
+
+impl Default for FlattenLimits {
+    fn default() -> Self {
+        Self {
+            bits: MAX_FLAT_BITS,
+            objects: MAX_FLAT_OBJECTS,
+            depth: MAX_FLAT_DEPTH,
+        }
+    }
+}
+
 /// Why [`Design::flattened`] cannot expand a design into one module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlattenErrorKind {
@@ -501,7 +537,8 @@ pub(crate) enum FlattenErrorKind {
     Width,
     /// Two nets or instances with one name once expanded.
     Ambiguous,
-    /// An expansion past [`MAX_FLAT_BITS`] bits.
+    /// An expansion past a [`FlattenLimits`] bound: its bits, the objects
+    /// it adds or the depth of its hierarchy.
     Bound,
     /// An output port connected to a constant.
     ConstantOutput,
@@ -514,6 +551,17 @@ pub(crate) struct FlattenError {
     /// The instance path, or the name that two nets or instances share.
     pub(crate) name: String,
     pub(crate) detail: String,
+}
+
+/// The number of terms of an expression.
+fn terms(expr: &BitExpr) -> usize {
+    match expr {
+        BitExpr::Const(_) | BitExpr::Net(_) => 1,
+        BitExpr::Not(operand) => 1 + terms(operand),
+        BitExpr::And(lhs, rhs) | BitExpr::Or(lhs, rhs) | BitExpr::Xor(lhs, rhs) => {
+            1 + terms(lhs) + terms(rhs)
+        }
+    }
 }
 
 /// The pin connections of an instance as the reader kept them.
@@ -535,8 +583,11 @@ struct Flattener<'d> {
     /// The modules being expanded, the compared module first.
     stack: Vec<&'d str>,
     errors: Vec<FlattenError>,
-    /// Whether the size bound was reported, after which no module instance
-    /// is expanded: one error says it.
+    limits: FlattenLimits,
+    /// The objects the expanded modules have added.
+    objects: u64,
+    /// Whether a bound was reported, after which the expansion stops: one
+    /// error says it.
     exhausted: bool,
 }
 
@@ -551,7 +602,7 @@ fn under(path: &str, name: &str) -> String {
 }
 
 impl<'d> Flattener<'d> {
-    fn new(design: &'d Design, top: &'d Module) -> Self {
+    fn new(design: &'d Design, top: &'d Module, limits: FlattenLimits) -> Self {
         // The reader already gives the nets and instances of a module one
         // name space, so the names of the compared module are taken.
         let mut names = BTreeMap::new();
@@ -573,6 +624,8 @@ impl<'d> Flattener<'d> {
             names,
             stack: vec![top.name()],
             errors: Vec::new(),
+            limits,
+            objects: 0,
             exhausted: false,
         }
     }
@@ -583,6 +636,30 @@ impl<'d> Flattener<'d> {
             name: name.into(),
             detail,
         });
+    }
+
+    /// Reports that the expansion passed a bound, and stops it.
+    fn exhaust(&mut self, instance: &str, detail: String) {
+        self.exhausted = true;
+        self.error(FlattenErrorKind::Bound, instance, detail);
+    }
+
+    /// Counts `cost` objects added by the expansion of `instance`, and
+    /// tells whether the expansion may go on. The connections of the
+    /// compared module, whose path is empty, are the source's own and are
+    /// not counted.
+    fn charge(&mut self, instance: &str, cost: usize) -> bool {
+        if !instance.is_empty() {
+            self.objects = self.objects.saturating_add(cost as u64);
+            if self.objects > self.limits.objects && !self.exhausted {
+                let limit = self.limits.objects;
+                self.exhaust(
+                    instance,
+                    format!("expanding it adds more than {limit} objects to the flattened module"),
+                );
+            }
+        }
+        !self.exhausted
     }
 
     /// Takes the name of a net or instance of the flattened module for
@@ -608,6 +685,27 @@ impl<'d> Flattener<'d> {
     /// module of the design is expanded in place.
     fn expand(&mut self, module: &Module, path: &str, map: &[Signal]) {
         for connection in module.connections() {
+            let cost = match connection {
+                Connection::Gate {
+                    outputs, inputs, ..
+                } => 1 + outputs.len() + inputs.len(),
+                Connection::Assign { assignments } => assignments
+                    .iter()
+                    .map(|assignment| 1 + terms(&assignment.source))
+                    .sum(),
+                Connection::Instance { pins, .. } => {
+                    1 + pins.iter().map(|pin| 1 + pin.bits.len()).sum::<usize>()
+                }
+                Connection::Positional { ports, .. } => {
+                    1 + ports
+                        .iter()
+                        .map(|port| 1 + port.as_ref().map_or(0, Vec::len))
+                        .sum::<usize>()
+                }
+            };
+            if !self.charge(path, cost) {
+                return;
+            }
             match connection {
                 Connection::Gate {
                     name,
@@ -689,6 +787,14 @@ impl<'d> Flattener<'d> {
     /// `path`, its connections read through `map`.
     fn instance(&mut self, path: &str, map: &[Signal], name: &str, cell: &str, pins: Pins<'_>) {
         let full = under(path, name);
+        // The compared module's own names are the reader's, already apart.
+        if !path.is_empty() {
+            let what = match self.design.module(cell) {
+                Some(module) => format!("the instance `{full}` of module `{}`", module.name()),
+                None => format!("the instance `{full}` of cell `{cell}`"),
+            };
+            self.claim(&full, what);
+        }
         let Some(module) = self.design.module(cell) else {
             // A library cell, or a cell the library lacks: kept under its
             // path for the binding to resolve.
@@ -719,13 +825,6 @@ impl<'d> Flattener<'d> {
             });
             return;
         };
-        // The compared module's own names are the reader's, already apart.
-        if !path.is_empty() {
-            self.claim(
-                &full,
-                format!("the instance `{full}` of module `{}`", module.name()),
-            );
-        }
         if self.stack.contains(&module.name()) {
             self.error(
                 FlattenErrorKind::Recursive,
@@ -734,7 +833,17 @@ impl<'d> Flattener<'d> {
             );
             return;
         }
-        if self.exhausted {
+        // The stack holds the compared module and one module a level.
+        let depth = self.limits.depth;
+        if self.stack.len() > depth {
+            self.exhaust(
+                &full,
+                format!("it is more than {depth} levels of instances below the compared module"),
+            );
+            return;
+        }
+        // An instance costs its ports, connected or not.
+        if !self.charge(&full, 1 + module.ports.len()) {
             return;
         }
         let ports = self.ports(module, &full, map, pins);
@@ -760,16 +869,18 @@ impl<'d> Flattener<'d> {
             let Some(next) = self
                 .bits
                 .checked_add(width)
-                .filter(|bits| *bits <= MAX_FLAT_BITS)
+                .filter(|bits| *bits <= self.limits.bits)
             else {
-                self.exhausted = true;
-                self.error(
-                    FlattenErrorKind::Bound,
+                let limit = self.limits.bits;
+                self.exhaust(
                     &full,
-                    format!("expanding it takes the flattened module past {MAX_FLAT_BITS} bits"),
+                    format!("expanding it takes the flattened module past {limit} bits"),
                 );
                 return;
             };
+            if !self.charge(&full, 1) {
+                return;
+            }
             let name = under(&full, net.name());
             self.claim(&name, format!("the net `{name}` of instance `{full}`"));
             let first = self.bits;
@@ -1836,8 +1947,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the current token is `text`, an operator or punctuation.
+    /// An escaped identifier spelled like one, such as `\~ `, is a name.
     fn at(&self, text: &str) -> bool {
-        self.token.text == text
+        matches!(self.token.kind, TokenKind::Op | TokenKind::Punct) && self.token.text == text
     }
 
     /// The current token when it is the identifier `keyword`.
@@ -2029,6 +2141,7 @@ impl<'a> Parser<'a> {
                 next,
                 Ok(Token {
                     text: "," | ";" | ")",
+                    escaped: false,
                     ..
                 })
             )
@@ -2050,7 +2163,14 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::Ident,
                 ..
             })
-        ) && matches!(ahead.next(), Ok(Token { text: "(", .. }))
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                text: "(",
+                escaped: false,
+                ..
+            })
+        )
     }
 
     fn range(&mut self) -> Result<Option<Range>, VerilogError> {
@@ -2584,5 +2704,74 @@ impl<'a> Parser<'a> {
             return Err(self.error("instance parameter values are not supported"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
+        let design = Design::parse(source).unwrap();
+        let top = design.module("top").unwrap();
+        match design.flattened_within(top, limits) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors
+                .into_iter()
+                .map(|error| (error.kind, error.name))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn bounds_an_expansion_that_declares_no_new_bit() {
+        // Every port is connected, so no level adds a bit, and each level
+        // doubles the instances.
+        let source = "module top (input i); b u (.i(i)); endmodule
+            module b (input i); c u (.i(i)); c v (.i(i)); endmodule
+            module c (input i); d u (.i(i)); d v (.i(i)); endmodule
+            module d (input i); endmodule";
+        assert_eq!(bound(source, FlattenLimits::default()), []);
+        let limits = FlattenLimits {
+            objects: 12,
+            ..FlattenLimits::default()
+        };
+        let errors = bound(source, limits);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, FlattenErrorKind::Bound);
+    }
+
+    #[test]
+    fn bounds_the_depth_of_an_expansion() {
+        let source = "module top (); a u (); endmodule
+            module a (); b u (); endmodule
+            module b (); c u (); endmodule
+            module c (); endmodule";
+        let within = |depth| {
+            bound(
+                source,
+                FlattenLimits {
+                    depth,
+                    ..FlattenLimits::default()
+                },
+            )
+        };
+        assert_eq!(within(3), []);
+        assert_eq!(within(2), [(FlattenErrorKind::Bound, "u.u.u".to_owned())]);
+    }
+
+    #[test]
+    fn stops_a_long_chain_of_modules_before_the_stack_runs_out() {
+        let mut source = "module top (); m0 u (); endmodule\n".to_owned();
+        for level in 0..20_000 {
+            source.push_str(&format!(
+                "module m{level} (); m{} u (); endmodule\n",
+                level + 1
+            ));
+        }
+        source.push_str("module m20000 (); endmodule");
+        let errors = bound(&source, FlattenLimits::default());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, FlattenErrorKind::Bound);
     }
 }

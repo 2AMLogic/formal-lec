@@ -2663,3 +2663,49 @@ fn stops_expanding_at_a_stated_size() {
         }
     );
 }
+
+#[test]
+fn reports_two_cells_with_one_path_once_expanded() {
+    // A flip-flop `r` in an instance `u` beside an escaped one `\u.r `: as
+    // one register name, their witness values could not be told apart.
+    let source = "module top (input d, input e, input clk, output y);
+        wire a, b;
+        stage u (.d(d), .clk(clk), .q(a));
+        DFF \\u.r  (.D(e), .CK(clk), .Q(b));
+        XOR2 x (.A(a), .B(b), .Y(y));
+    endmodule
+    module stage (input d, input clk, output q); DFF r (.D(d), .CK(clk), .Q(q)); endmodule";
+    let report = Case::gold_cells(source, source).check();
+    assert_eq!(
+        diagnostics(report),
+        [Side::Gold, Side::Gate].map(|side| diagnostic(
+            DiagnosticKind::AmbiguousName,
+            Some(side),
+            "u.r",
+            "the instance `u.r` of cell `DFF` and the instance `u.r` are both named `u.r` once expanded"
+        ))
+    );
+}
+
+#[test]
+fn reads_an_escaped_name_spelled_as_an_operator_or_punctuation() {
+    // As `write_verilog -noattr` of Yosys writes a wire named `~`, `(`
+    // or `;`.
+    let gate = "module m (input a, output y);
+        wire \\~ ;
+        wire \\( ;
+        wire \\; ;
+        assign \\~  = a;
+        assign \\(  = \\~ ;
+        assign \\;  = ~ \\( ;
+        assign y = ~ \\; ;
+    endmodule";
+    assert_eq!(
+        Case::gold_cells(
+            "module m (input a, output y); assign y = a; endmodule",
+            gate
+        )
+        .check(),
+        Report::Equivalent { endpoints: 1 }
+    );
+}

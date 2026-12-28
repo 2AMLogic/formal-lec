@@ -12,6 +12,10 @@
 //! outputs and the internal wires. A netlist with a hierarchy is read as
 //! [`crate::lec`] reads it, with every instance of a module expanded, so a
 //! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! A name the format cannot hold, such as the escaped identifier `$a`, or
+//! one that starts with a backslash, is written after a backslash, with `%`
+//! and any byte that is not printable ASCII as `%` and two hexadecimal digits.
+//!
 //! Then every register, as a `reg` named as the reports name it: by its
 //! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
@@ -148,7 +152,7 @@ use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::Sequential;
 use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
-use crate::vcd::{Dump, Type, Value, Variable, Writer};
+use crate::vcd::{reference, Dump, Type, Value, Variable, Writer};
 
 /// The time units one cycle of a trace takes. Cycle `n` starts at time
 /// `CYCLE * n`, and the clock returns to its idle level at `CYCLE * n +
@@ -614,13 +618,13 @@ impl<'a> Trace<'a> {
                 .iter()
                 .map(|net| {
                     let range = net.range().map(|range| (range.msb(), range.lsb()));
-                    writer.variable(Type::Wire, net.name(), range)
+                    writer.variable(Type::Wire, &reference(net.name()), range)
                 })
                 .collect::<Result<_, _>>()?;
             let registers = product.systems[side]
                 .registers
                 .iter()
-                .map(|register| writer.variable(Type::Reg, &register.name, None))
+                .map(|register| writer.variable(Type::Reg, &reference(&register.name), None))
                 .collect::<Result<_, _>>()?;
             writer.upscope()?;
             Ok(Variables { nets, registers })

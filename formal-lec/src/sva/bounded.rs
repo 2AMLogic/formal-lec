@@ -10,8 +10,8 @@
 //! [`super::Property::evaluate`] judges a trace by.
 //!
 //! The netlist is read as [`crate::lec`] reads it, with every instance of a
-//! module of the design expanded into the compared module, so a property
-//! may name a net of the top module and, by its path, one below it.
+//! module of the design expanded into the compared module. A property
+//! names nets of the top module: its grammar has no hierarchical name.
 //!
 //! # Compilation
 //!
@@ -437,8 +437,8 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     else {
         return unknown(diagnostics, options.limits);
     };
-    // The netlist with its hierarchy expanded: a property may name a net
-    // below the compared module by its path.
+    // The netlist with its hierarchy expanded. A property names only nets
+    // of the compared module, which keep their names and bits.
     let module = unrolling.module();
     let module: &Module = &module;
     let clock = unrolling.clock().or(first_clock);

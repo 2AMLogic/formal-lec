@@ -71,11 +71,12 @@
 //!   the module lacks or more connections by position than it has ports a
 //!   [`DiagnosticKind::UnknownPort`] diagnostic, a connection wider or
 //!   narrower than the port a [`DiagnosticKind::ConnectionWidth`] one, two
-//!   nets or instances with one name once expanded (an escaped instance
-//!   `\a.b ` beside an instance `b` in an instance `a`) a
+//!   nets, instances or state elements with one name once expanded (an
+//!   escaped instance `\a.b ` beside an instance `b` in an instance `a`) a
 //!   [`DiagnosticKind::AmbiguousName`] one, and an expansion past 2^22
-//!   bits a [`DiagnosticKind::HierarchyBound`] one. A module that needs
-//!   more is flattened by another tool first.
+//!   bits or 2^22 added objects, or more than 256 levels deep, a
+//!   [`DiagnosticKind::HierarchyBound`] one. A module that needs more is
+//!   flattened by another tool first.
 //! * **Clock, enable, clear and preset.** They are compared, as endpoints of
 //!   their own. A control that one side lacks is the constant 0 there, so a
 //!   flip-flop without `clear` matches one whose `clear` is tied off. A
@@ -252,7 +253,7 @@
 //! assert_eq!(same.drat(), "-1 0\n0\n");
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -414,7 +415,7 @@ pub enum DiagnosticKind {
     /// `name` is that name.
     AmbiguousName,
     /// An expansion of the hierarchy past 2^22 bits. `name` is the
-    /// instance path at which the flattened module outgrew the bound.
+    /// instance path at which the expansion passed a bound.
     HierarchyBound,
     /// An instance that the library model cannot give a function. `name` is
     /// the instance.
@@ -1364,8 +1365,8 @@ fn match_states(
     gate: &Lowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(usize, usize)> {
-    let gold_names = gold.state_names(diagnostics);
-    let mut gate_names = gate.state_names(diagnostics);
+    let gold_names = gold.state_names();
+    let mut gate_names = gate.state_names();
     let mut pairs = Vec::new();
     for (name, gold_state) in gold_names {
         let Some(gate_state) = gate_names.remove(name) else {
@@ -1730,6 +1731,25 @@ impl<'a> Lowering<'a> {
             states,
             ..
         } = bound;
+        // A register is matched, and its witness value kept, by its name,
+        // so no two may share one: a cell with two state symbols names
+        // them `r.IQ` and `r.IQ2`, which another instance can be called.
+        let mut names = BTreeSet::new();
+        let mut shared = false;
+        for state in &states {
+            if !names.insert(state.name.as_str()) {
+                shared = true;
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::AmbiguousName,
+                    Some(side),
+                    state.name.as_str(),
+                    format!("two state elements are both named `{}`", state.name),
+                ));
+            }
+        }
+        if shared {
+            return None;
+        }
         let state_lits = vec![Lit::ZERO; states.len()];
         Some(Self {
             side,
@@ -1746,21 +1766,13 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// The state elements by name. A name that two of them share is
-    /// reported, and the first keeps it.
-    fn state_names(&self, diagnostics: &mut Vec<Diagnostic>) -> BTreeMap<&str, usize> {
-        let mut names = BTreeMap::new();
-        for (index, state) in self.states.iter().enumerate() {
-            if names.contains_key(state.name.as_str()) {
-                diagnostics.push(self.unsupported(
-                    state.instance,
-                    format!("the state element name `{}` is already taken", state.name),
-                ));
-            } else {
-                names.insert(state.name.as_str(), index);
-            }
-        }
-        names
+    /// The state elements by name, which [`Lowering::new`] holds apart.
+    fn state_names(&self) -> BTreeMap<&str, usize> {
+        self.states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| (state.name.as_str(), index))
+            .collect()
     }
 
     /// The name of a bit of the flattened module: its net, and its index
