@@ -21,7 +21,7 @@ use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
 use formal_lec::sva::{
     parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Repetition,
-    Select, Trace, Verdict,
+    RepetitionKind, Select, Trace, Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -164,19 +164,47 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
     for (body, repetition, kind) in [
         (
             "1'b0",
-            Repetition { min: 0, max: 2 },
+            Repetition {
+                kind: RepetitionKind::Goto,
+                min: 0,
+                max: 2,
+            },
             ErrorKind::Unsupported(Construct::Repetition),
         ),
-        ("1'b0", Repetition { min: 2, max: 1 }, ErrorKind::Syntax),
-        ("1'b0", Repetition { min: 1, max: 1025 }, ErrorKind::Limit),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 2,
+                max: 1,
+            },
+            ErrorKind::Syntax,
+        ),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 1025,
+            },
+            ErrorKind::Limit,
+        ),
         (
             "##[0:31] 1'b1 |-> 1'b1",
-            Repetition { min: 1, max: 33 },
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 33,
+            },
             ErrorKind::Limit,
         ),
         (
             "1'b1[*1:31] |-> 1'b1[*1:33]",
-            Repetition { min: 1, max: 34 },
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 34,
+            },
             ErrorKind::Limit,
         ),
     ] {
@@ -1070,6 +1098,74 @@ fn repetitions_match_an_exhaustive_search() {
 }
 
 #[test]
+fn zero_goto_and_non_consecutive_repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[->1]",
+            "en[->2] ##1 wrap",
+            "!en[=1] ##1 en",
+            "en[=2] ##0 !en",
+            "en[*0:2] ##1 !en",
+            "en ##1 !en[*0:2] ##1 en",
+            "en ##0 !wrap[*0:1] ##0 en",
+            "en ##2 wrap[*0] ##1 !en",
+            "##1 en[*0:2] ##2 en",
+            "en |-> !en[->1] ##1 en",
+            "en |=> en[=1] ##1 !en",
+            "en[->1] |-> count == $past(count)",
+            "en[->2] |=> !en",
+            "en[=1] |-> count == 4'd0",
+            "en[=1:2] |=> count != 4'd0",
+            "en[*0:2] |-> count == $past(count)",
+            "en[*0:2] |=> count == $past(count)",
+            "en[*0] |=> !en",
+            "en[*0:1] ##2 wrap[*0:1] |-> !en[=1]",
+            "$rose(en)[->2] |-> 1'b0",
+            "en ##[0:2] !en[->1:2] |=> en[*0:2] ##1 !en",
+            // The older forms through the same state machines.
+            "1'b1[*0] ##1 en ##[1:2] !en[*2] |-> !wrap",
+            "1'b1[*0:1] ##1 en[*2:3] ##1 !en",
+            "en[->4000000000]",
+            "en[=4000000000] |-> !wrap",
+            "##4294967295 en[->1]",
+            "en[*0:1023] ##1 !en",
+            "disable iff (en) !en[->1] ##1 1'b0",
+            "disable iff (en) en[=1] |-> 1'b0",
+            "disable iff ($past(en)) en[*0:2] |=> !en[->1]",
+        ],
+        5,
+    );
+    let bodies = [
+        "d[->1] |-> r0",
+        "d[->2] |=> r0",
+        "d[=1] |-> q",
+        "d[=1:2] ##1 r0 |-> q",
+        "d[*0:2] ##1 r0 |=> q",
+        "d[*0:2] |=> r0",
+        "d |-> r0[->1] ##1 !q",
+        "d |=> r0[=1] ##1 q",
+        "d ##1 r0[*0:2] ##1 q",
+        "disable iff (q) d[=1] |-> r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 5);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 5);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[->2] |-> count == $past(count)",
+            "en[=1] |=> count == $past(count)",
+            "en ##1 !en[*0:2] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> en[->1] ##1 count == 2'b00",
+            "disable iff (keep) en[=1] |-> step",
+        ],
+        5,
+    );
+}
+
+#[test]
 fn a_disable_condition_matches_an_exhaustive_search() {
     against_exhaustive(
         &Case::new(COUNTER),
@@ -1141,6 +1237,9 @@ fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhausti
         assume property (@(posedge clk) disable iff (en) 1'b0);
         assume property (@(posedge clk) en[*2] ##1 !en);
         assume property (@(posedge clk) disable iff (en) en[*3] |-> !wrap);
+        assume property (@(posedge clk) en |-> !en[->1] ##1 1'b0);
+        assume property (@(posedge clk) en[=1] |-> en);
+        assume property (@(posedge clk) disable iff (!rst_n) en[*0:1] |=> !en[*0:1] ##1 en);
         assert property (@(posedge clk) en |-> !wrap);
         assert property (@(posedge clk) !wrap);
         assert property (@(posedge clk) en ##2 !en);
@@ -1149,7 +1248,11 @@ fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhausti
         assert property (@(posedge clk) en[*2] |-> !wrap);
         assert property (@(posedge clk) en[*2:3] ##1 !en);
         assert property (@(posedge clk) disable iff (count == 4'd0) en[*3] |-> !wrap);
-        assert property (@(posedge clk) en ##[1:2] !en[*2:3] |=> !wrap);",
+        assert property (@(posedge clk) en ##[1:2] !en[*2:3] |=> !wrap);
+        assert property (@(posedge clk) en[->2] |-> !wrap);
+        assert property (@(posedge clk) en |-> !en[->1] ##1 !wrap);
+        assert property (@(posedge clk) en[=1] |=> count == $past(count));
+        assert property (@(posedge clk) en[*0:2] |=> !wrap);",
     );
     let judged = case.judge(&all, Some(RESET), 5);
     for assumes in [
@@ -1166,10 +1269,15 @@ fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhausti
         &[6],
         &[1, 5],
         &[2, 5, 6],
+        &[7],
+        &[8],
+        &[9],
+        &[1, 7, 9],
+        &[5, 8],
     ] {
         let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
-        chosen.extend_from_slice(&all[7..]);
-        let verdicts: Vec<_> = (7..all.len())
+        chosen.extend_from_slice(&all[10..]);
+        let verdicts: Vec<_> = (10..all.len())
             .map(|index| expected(&judged, index, assumes, 4))
             .collect();
         for depth in 0..=4 {
@@ -1664,15 +1772,59 @@ fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool
     if !enabled {
         return Antecedent::Disabled;
     }
-    let formal_lec::sva::Body::Implication { antecedent, .. } = body.body else {
+    let formal_lec::sva::Body::Implication {
+        antecedent,
+        overlapping,
+        ..
+    } = body.body
+    else {
         return Antecedent::None;
     };
+    // The antecedent's non-empty matches are those of the sequence that
+    // ends in `##0 1'b1`.
     let mut trigger = item.property.clone();
-    trigger.body = formal_lec::sva::Body::Sequence(antecedent);
-    if trigger
-        .evaluate(prefixes.last().unwrap())
-        .unwrap()
-        .contains(&Verdict::Holds)
+    trigger.body = formal_lec::sva::Body::Sequence(antecedent.clone());
+    let mut last = antecedent.terms[0].clone();
+    let parsed = one("1'b1").remove(0).property.body;
+    let formal_lec::sva::Body::Sequence(parsed) = parsed else {
+        unreachable!()
+    };
+    last.expr = parsed.terms[0].expr.clone();
+    last.delay = Delay::fixed(0);
+    last.repetition = parsed.terms[0].repetition;
+    let mut matched = false;
+    // An empty match of a `|=>` antecedent is one for every enabled start.
+    if !overlapping {
+        let mut empty = item.property.clone();
+        empty.body = formal_lec::sva::Body::Implication {
+            antecedent: antecedent.clone(),
+            overlapping: true,
+            consequent: parsed.clone(),
+        };
+        let only_empty = antecedent.terms.iter().all(|term| term.repetition.max == 0);
+        let may_be_empty =
+            only_empty || (antecedent.terms.len() == 1 && antecedent.terms[0].repetition.min == 0);
+        matched = may_be_empty && reset.iter().any(|&r| !r);
+        if only_empty {
+            return if matched {
+                Antecedent::Matches
+            } else {
+                Antecedent::NeverMatches
+            };
+        }
+    }
+    trigger.body = match trigger.body {
+        formal_lec::sva::Body::Sequence(mut sequence) => {
+            sequence.terms.push(last);
+            formal_lec::sva::Body::Sequence(sequence)
+        }
+        other => other,
+    };
+    if matched
+        || trigger
+            .evaluate(prefixes.last().unwrap())
+            .unwrap()
+            .contains(&Verdict::Holds)
     {
         Antecedent::Matches
     } else {
@@ -1701,6 +1853,14 @@ fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
         "a[*1:2] ##1 a[*1:2] |-> ##[0:3] !a",
         "##[0:1] a[*2] ##[0:1] a[*2] |=> ##[0:3] !a",
         "a ##1 !a[*2:3] ##1 a[*1:2] |=> ##[0:3] !a",
+        "a[->1] |-> 1'b1",
+        "a[->2] |=> ##[0:3] !a",
+        "a[=1] |-> ##[0:3] !a",
+        "a ##1 a[*0] ##1 !a |-> 1'b1",
+        "a[*0:2] |-> 1'b1",
+        "a[*0] |=> ##[0:3] !a",
+        "##2 a[*0:1] ##1 a[->1] |-> 1'b1",
+        "a[*0:1] ##1 a[=1] |=> ##[0:3] !a",
     ]
     .iter()
     .flat_map(|body| one(&format!("disable iff (r) {body}")))

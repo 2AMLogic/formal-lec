@@ -2421,9 +2421,9 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition that is not consecutive is a typed error at its line.
-    let source = "// the request is seen three times, not necessarily in a row\n\
-                  assert property (@(posedge clk) en[->3] |-> wrap);\n";
+    // A repetition without a constant count is a typed error at its line.
+    let source = "// the request is seen any number of times\n\
+                  assert property (@(posedge clk) en[+] |-> wrap);\n";
     let arguments = checking(
         "counter_gate.v",
         "gate_cells.lib",
@@ -2443,11 +2443,10 @@ fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
         )),
         "{message}"
     );
-    assert!(message.contains("not consecutive"), "{message}");
+    assert!(message.contains("without a constant count"), "{message}");
     assert!(json.get("verdict").is_none());
-    // A repetition with a zero lower bound matches no tick, and is refused
-    // by name.
-    let source = "assert property (@(posedge clk) en[*0:3] |-> wrap);\n";
+    // A goto repetition with a zero lower bound is refused by name.
+    let source = "assert property (@(posedge clk) en[->0:3] |-> wrap);\n";
     let run = launch(
         &checking(
             "counter_gate.v",

@@ -838,3 +838,226 @@ fn an_existing_oracle_directory_keeps_its_contents() {
     assert!(std::panic::catch_unwind(|| StubDir::new("collision")).is_err());
     assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
 }
+
+/// One case of the zero-lower-bound, goto and non-consecutive repetitions
+/// on the gate counter.
+struct Repeated {
+    /// The properties, the judged one last.
+    source: &'static str,
+    /// The declarations and logic of the observer after the counter. It
+    /// raises `fail` where the judged attempt fails, or succeeds for a
+    /// cover, and no assumption has failed yet.
+    logic: &'static str,
+    /// The first such cycle within the depth.
+    expected: Option<usize>,
+}
+
+/// `en ##1 !en[*0:2] ##1 en` ends where `en` was last high one to three
+/// cycles before. `en[->n]` and `en[=n]` from some start have ended by a
+/// cycle when `en` has been high `n` times from cycle 0.
+const REPEATED: &[Repeated] = &[
+    Repeated {
+        source: "assert property (@(posedge clk) en[->3] |-> count != 4'd2);",
+        logic: "reg [1:0] seen = 2'd0;
+    always @(posedge clk) if (en && seen != 2'd2) seen <= seen + 2'd1;
+    assign fail = en & seen == 2'd2 & count == 4'd2;",
+        expected: Some(3),
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en[=2] |=> count != 4'd3);",
+        logic: "reg [1:0] seen = 2'd0;
+    always @(posedge clk) if (en && seen != 2'd2) seen <= seen + 2'd1;
+    reg due = 1'b0;
+    always @(posedge clk) due <= seen == 2'd2 | (seen == 2'd1 & en);
+    assign fail = due & count == 4'd3;",
+        expected: Some(4),
+    },
+    // The empty match of a `|=>` antecedent obliges every cycle, and that of
+    // a `|->` antecedent nothing.
+    Repeated {
+        source: "assert property (@(posedge clk) en[*0:2] |=> en);",
+        logic: "assign fail = !en;",
+        expected: Some(0),
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en[*0:2] |-> en);",
+        logic: "assign fail = 1'b0;",
+        expected: None,
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en ##1 !en[*0:2] ##1 en |-> count != 4'd3);",
+        logic: "reg one = 1'b0, two = 1'b0, three = 1'b0;
+    reg low1 = 1'b0, low2 = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        two <= one;
+        three <= two;
+        low1 <= !en;
+        low2 <= low1;
+    end
+    assign fail = en & (one | (low1 & two) | (low1 & low2 & three)) & count == 4'd3;",
+        expected: Some(4),
+    },
+    // After `en`, the cycle after the first without it has it again.
+    Repeated {
+        source: "assert property (@(posedge clk) en |-> !en[->1] ##1 en);",
+        logic: "reg waiting = 1'b0;
+    reg due = 1'b0;
+    wire active = en | waiting;
+    always @(posedge clk) begin
+        waiting <= active & en;
+        due <= active & !en;
+    end
+    assign fail = due & !en;",
+        expected: Some(2),
+    },
+    // At most one `en` in all: the count reaches 1 and never 2.
+    Repeated {
+        source: "assume property (@(posedge clk) en[->2] |-> 1'b0);
+            assert property (@(posedge clk) count != 4'd2);",
+        logic: "reg seen = 1'b0, broken = 1'b0;
+    wire breaks = broken | (seen & en);
+    always @(posedge clk) begin
+        seen <= seen | en;
+        broken <= breaks;
+    end
+    assign fail = !breaks & count == 4'd2;",
+        expected: None,
+    },
+    Repeated {
+        source: "assume property (@(posedge clk) en[=1] |=> !en);
+            assert property (@(posedge clk) count != 4'd1);",
+        logic: "reg seen = 1'b0, broken = 1'b0;
+    wire breaks = broken | (seen & en);
+    always @(posedge clk) begin
+        seen <= seen | en;
+        broken <= breaks;
+    end
+    assign fail = !breaks & count == 4'd1;",
+        expected: Some(2),
+    },
+    // The empty match makes this assumption forbid `en` altogether.
+    Repeated {
+        source: "assume property (@(posedge clk) en[*0:1] |=> !en);
+            assert property (@(posedge clk) count == 4'd0);",
+        logic: "reg broken = 1'b0;
+    wire breaks = broken | en;
+    always @(posedge clk) broken <= breaks;
+    assign fail = !breaks & count != 4'd0;",
+        expected: None,
+    },
+    Repeated {
+        source: "cover property (@(posedge clk) en[->3] ##1 !en);",
+        logic: "reg [1:0] seen = 2'd0;
+    reg last = 1'b0;
+    always @(posedge clk) begin
+        if (en && seen != 2'd3) seen <= seen + 2'd1;
+        last <= en;
+    end
+    assign fail = last & seen == 2'd3 & !en;",
+        expected: Some(3),
+    },
+    // The attempt is decided at the third `en` from its start, with the
+    // count at 2 in each cycle after the second.
+    Repeated {
+        source: "cover property (@(posedge clk) en[=2] |-> ##1 count == 4'd2);",
+        logic: "assign fail = en & count == 4'd2;",
+        expected: Some(3),
+    },
+    // The count is 1 where the attempt starts, by the empty match, and `en`
+    // is low there, or the count would have to stay 1 through `en`.
+    Repeated {
+        source: "cover property (@(posedge clk) en[*0:2] |=> count == 4'd1);",
+        logic: "assign fail = !en & count == 4'd1;",
+        expected: Some(2),
+    },
+];
+
+#[test]
+fn zero_goto_and_non_consecutive_repetitions_agree_with_yosys() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            None
+        }
+    };
+    let dir = StubDir::new("repetition-observers");
+    let library = Library::parse(CELLS).expect("the library parses");
+    let design = Design::parse(COUNTER).expect("the netlist parses");
+    for repeated in REPEATED {
+        let depth = 8;
+        let report = check(
+            &Netlist {
+                design: &design,
+                library: &library,
+                top: None,
+            },
+            &parse(repeated.source).expect("the properties parse"),
+            &Options {
+                depth,
+                reset: Some(Reset {
+                    input: "rst_n",
+                    polarity: Polarity::ActiveLow,
+                    cycles: 1,
+                }),
+                ..Options::default()
+            },
+        );
+        let Report::Checked {
+            results, covers, ..
+        } = &report
+        else {
+            panic!("expected results: {report:?}")
+        };
+        let found = match (results.first(), covers) {
+            (Some(Assertion::Violated { cycle, .. }), None) => Some(*cycle),
+            (Some(Assertion::BoundedPass { .. }), None) => None,
+            (None, Some(covers)) => match &covers.results[0] {
+                Cover::Reached { cycle, .. } => Some(*cycle),
+                other => panic!("not reached: {other:?}"),
+            },
+            _ => panic!("unexpected results: {report:?}"),
+        };
+        assert_eq!(found, repeated.expected, "{}: {report:?}", repeated.source);
+        let Some(program) = &program else {
+            continue;
+        };
+        let observer = format!(
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    {}
+endmodule",
+            repeated.logic
+        );
+        let case = Case {
+            netlist: COUNTER.to_owned(),
+            cells: CELLS,
+            observer: observer.leak(),
+            property: repeated.source,
+            reset: true,
+            depth,
+        };
+        match found {
+            Some(cycle) => {
+                assert!(
+                    !violable(program, dir.dir(), &case, cycle),
+                    "{}",
+                    repeated.source
+                );
+                assert!(
+                    violable(program, dir.dir(), &case, cycle + 1),
+                    "{}",
+                    repeated.source
+                );
+            }
+            None => assert!(
+                !violable(program, dir.dir(), &case, depth + 1),
+                "{}",
+                repeated.source
+            ),
+        }
+    }
+}

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    error, BinaryOp, Body, Delay, ErrorKind, Expr, ExprKind, Property, Repetition, Select,
-    Sequence, SvaError, INT_BITS,
+    error, BinaryOp, Body, Delay, ErrorKind, Expr, ExprKind, Property, Repetition, RepetitionKind,
+    Select, Sequence, SvaError, INT_BITS,
 };
 
 /// The verdict on the attempt that starts at one tick.
@@ -390,64 +390,174 @@ fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
 /// alternative is one choice of a delay for each range and of a count for
 /// each repetition of the sequence.
 enum Outcome {
-    /// Some alternatives matched, the earliest ending at `ends[0]`; `cut`
-    /// says another lies past the end of the trace.
+    /// Some alternatives matched. `ends` holds, in order, the tick after
+    /// each match, which for an empty match is the start itself; `cut` says
+    /// another alternative lies past the end of the trace.
     Matched { ends: Vec<usize>, cut: bool },
-    /// Every alternative has a false term, the last one read at `tick`.
+    /// No alternative is left, the last one gone at `tick`.
     Failed(usize),
     /// No alternative matched and one lies past the end of the trace.
     Cut,
 }
 
+/// What the alternatives of one term add to those of the terms before it.
+#[derive(Default)]
+struct Step {
+    /// The tick after each prefix that ends with this term.
+    next: Vec<usize>,
+    /// Some alternative needs a tick past the end of the trace.
+    cut: bool,
+    /// The last tick at which an alternative was found false.
+    died: usize,
+}
+
 fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
-    // The ticks at which the alternatives that still can match read the
-    // term before, in order.
+    if terms.is_empty() {
+        // A sequence without a term matches at its start, reading nothing.
+        return Outcome::Matched {
+            ends: vec![start + 1],
+            cut: false,
+        };
+    }
+    // The tick after each prefix that still can match, in order. The empty
+    // prefix is at the start, one tick after its end.
     let mut ends = vec![start];
     let (mut cut, mut died) = (false, 0);
-    for (delay, repetition, holds) in terms {
-        let mut next = Vec::new();
-        for from in ends {
-            for later in delay.min..=delay.max {
-                // A tick past the end of the trace, or of the numbers,
-                // cannot be read: nor can any later one.
-                let Some(first) = from
-                    .checked_add(later as usize)
-                    .filter(|&first| first < ticks)
+    for (position, (delay, repetition, holds)) in terms.iter().enumerate() {
+        let mut step = Step::default();
+        // The ticks at which this term can be read for the first time.
+        let mut firsts = Vec::new();
+        // A leading `##d` is `##(d+1)` after the empty prefix.
+        let lead = u64::from(position == 0);
+        for &after in &ends {
+            for later in u64::from(delay.min) + lead..=u64::from(delay.max) + lead {
+                // `empty ##0 s` does not match (16.9.2.1).
+                if later == 0 && after == start {
+                    continue;
+                }
+                // `later` ticks after the end of the prefix. A tick past the
+                // end of the trace, or of the numbers, cannot be read: nor
+                // can any later one.
+                let Some(first) = usize::try_from(later)
+                    .ok()
+                    .and_then(|later| (after + later).checked_sub(1))
+                    .filter(|&first| first <= ticks)
                 else {
-                    cut = true;
+                    step.cut = true;
                     break;
                 };
-                // The term is read at `first` and at each tick after it,
-                // once per count. The first false read ends every longer
-                // count at its tick, and the end of the trace cuts them.
-                for count in 1..=repetition.max as usize {
-                    let Some(tick) = first.checked_add(count - 1).filter(|&tick| tick < ticks)
-                    else {
-                        cut = true;
-                        break;
-                    };
-                    if !holds[tick] {
-                        died = died.max(tick);
-                        break;
-                    }
-                    if count >= repetition.min as usize {
-                        next.push(tick);
-                    }
+                // `s ##d empty` ends at the tick before the one `d` after
+                // `s`, and `s ##0 empty` does not match.
+                if repetition.min == 0 && later > 0 {
+                    step.next.push(first);
                 }
+                if repetition.max == 0 {
+                    continue;
+                }
+                if first == ticks {
+                    step.cut = true;
+                    break;
+                }
+                firsts.push(first);
             }
         }
-        if next.is_empty() {
+        firsts.sort_unstable();
+        firsts.dedup();
+        // Only the ticks before the end of the attempt's trace are read.
+        let holds = &holds[..ticks];
+        match repetition.kind {
+            RepetitionKind::Consecutive => consecutive(*repetition, holds, &firsts, &mut step),
+            RepetitionKind::Goto | RepetitionKind::NonConsecutive => {
+                counting(*repetition, holds, &firsts, &mut step)
+            }
+        }
+        cut |= step.cut;
+        died = died.max(step.died);
+        if step.next.is_empty() {
             return if cut {
                 Outcome::Cut
             } else {
                 Outcome::Failed(died)
             };
         }
-        next.sort_unstable();
-        next.dedup();
-        ends = next;
+        step.next.sort_unstable();
+        step.next.dedup();
+        ends = step.next;
     }
     Outcome::Matched { ends, cut }
+}
+
+/// The term is read at each first tick and at each tick after it, once per
+/// count. The first false read ends every longer count at its tick, and the
+/// end of the trace cuts them.
+fn consecutive(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut Step) {
+    for &first in firsts {
+        for count in 1..=repetition.max as usize {
+            let Some(tick) = first
+                .checked_add(count - 1)
+                .filter(|&tick| tick < holds.len())
+            else {
+                step.cut = true;
+                break;
+            };
+            if !holds[tick] {
+                step.died = step.died.max(tick);
+                break;
+            }
+            if count >= repetition.min as usize {
+                step.next.push(tick + 1);
+            }
+        }
+    }
+}
+
+/// A goto or non-consecutive repetition counts the true ticks from each
+/// first read, of which `firsts` are in order. In time and memory linear in
+/// the trace but for a logarithm, whatever the counts.
+fn counting(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut Step) {
+    let Some(&last) = firsts.last() else {
+        return;
+    };
+    let goto = repetition.kind == RepetitionKind::Goto;
+    let (min, max) = (repetition.min as usize, repetition.max as usize);
+    // The true ticks, and how many lie before each tick.
+    let mut trues = Vec::new();
+    let mut before = vec![0];
+    for (tick, &holds) in holds.iter().enumerate() {
+        if holds {
+            trues.push(tick);
+        }
+        before.push(trues.len());
+    }
+    // A match ends at `tick` when some first read at or before it has from
+    // `min` to `max` true ticks from there through `tick`.
+    let mut read = 0;
+    for tick in firsts[0]..holds.len() {
+        while firsts.get(read).is_some_and(|&first| first <= tick) {
+            read += 1;
+        }
+        let seen = before[tick + 1];
+        let Some(most) = seen.checked_sub(min) else {
+            continue;
+        };
+        let least = seen.saturating_sub(max);
+        let found = firsts[..read].partition_point(|&first| before[first] < least);
+        if found < read && before[firsts[found]] <= most && (!goto || holds[tick]) {
+            step.next.push(tick + 1);
+        }
+    }
+    // The latest first read has counted the least: it waits longest. A goto
+    // repetition is done at its `max`th true tick, a non-consecutive one
+    // fails at the true tick after that.
+    let counted = trues.len() - before[last];
+    step.cut |= counted < max || !goto && counted == max;
+    if !goto {
+        for &first in firsts {
+            if let Some(&tick) = trues.get(before[first].saturating_add(max)) {
+                step.died = step.died.max(tick);
+            }
+        }
+    }
 }
 
 impl Property {
@@ -506,9 +616,16 @@ impl Property {
                     Outcome::Cut => unfinished,
                     Outcome::Matched { ends, cut } => {
                         let mut pending = cut;
+                        let mut obliged = false;
                         let mut fail = None::<usize>;
-                        for matched in ends {
-                            let from = matched + usize::from(!*overlapping);
+                        for after in ends {
+                            // An empty match starts nothing under `|->`, and
+                            // starts the consequent at `start` under `|=>`.
+                            if *overlapping && after == start {
+                                continue;
+                            }
+                            obliged = true;
+                            let from = after - usize::from(*overlapping);
                             match attempt(&consequent, from, end) {
                                 Outcome::Failed(tick) => {
                                     fail = Some(fail.map_or(tick, |first| first.min(tick)))
@@ -520,7 +637,8 @@ impl Property {
                         match fail {
                             Some(tick) => Verdict::Fails { tick },
                             None if pending => unfinished,
-                            None => Verdict::Holds,
+                            None if obliged => Verdict::Holds,
+                            None => Verdict::Vacuous,
                         }
                     }
                 },

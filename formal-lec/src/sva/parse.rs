@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::{
     error, BinaryOp, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
-    Property, Repetition, Select, Sequence, SvaError, Term,
+    Property, Repetition, RepetitionKind, Select, Sequence, SvaError, Term,
 };
 use crate::frontend::verilog::constant_bits;
 
@@ -21,8 +21,10 @@ pub const MAX_DEPTH: usize = 256;
 
 /// The most ways the delay ranges and repetitions of one property can
 /// choose their delays and counts: the product of `n - m + 1` over every
-/// `##[m:n]` and `[*m:n]` of its antecedent and its consequent, which is
-/// the number of obligations an attempt can have.
+/// `##[m:n]`, `[*m:n]`, `[->m:n]` and `[=m:n]` of its antecedent and its
+/// consequent. With only delay ranges and consecutive repetitions that is
+/// the number of obligations an attempt can have; after a goto or a
+/// non-consecutive repetition the obligations also grow with the trace.
 pub const MAX_EXPANSION: usize = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +413,7 @@ impl<'a> Parser<'a> {
             }
             _ => Body::Sequence(antecedent),
         };
+        body.validate_matches()?;
         self.expect(")")?;
         self.expect(";")?;
         Ok(Item {
@@ -480,8 +483,8 @@ impl<'a> Parser<'a> {
         Ok(delay)
     }
 
-    /// The `[*n]` or `[*m:n]` after a Boolean term (IEEE Std 1800-2017,
-    /// 16.9.2), or one read when nothing is written.
+    /// The `[*m:n]`, `[->m:n]` or `[=m:n]` after a Boolean term (IEEE Std
+    /// 1800-2017, 16.9.2), or one read when nothing is written.
     fn repetition(&mut self) -> Result<Repetition, SvaError> {
         if self.peek().text != "[" || !matches!(self.text_at(1), "*" | "+" | "->" | "=") {
             return Ok(Repetition::ONCE);
@@ -495,19 +498,15 @@ impl<'a> Parser<'a> {
                 format!("{what} is not supported: found `{found}`"),
             )
         };
-        match marker.text {
+        let kind = match marker.text {
+            "*" => RepetitionKind::Consecutive,
+            "->" => RepetitionKind::Goto,
+            "=" => RepetitionKind::NonConsecutive,
             // `[+]` reads one or more ticks, and `[*]` any number: neither
             // has a constant count.
-            "+" => return Err(unsupported("a repetition without a constant count", "+")),
-            "*" => {}
-            _ => {
-                return Err(unsupported(
-                    "a repetition that is not consecutive",
-                    marker.text,
-                ))
-            }
-        }
-        if self.eat("]") {
+            _ => return Err(unsupported("a repetition without a constant count", "+")),
+        };
+        if kind == RepetitionKind::Consecutive && self.eat("]") {
             return Err(unsupported("a repetition without a constant count", "*"));
         }
         let unbounded = || unsupported("a repetition without a constant bound", "$");
@@ -524,7 +523,7 @@ impl<'a> Parser<'a> {
             min
         };
         self.expect("]")?;
-        let repetition = Repetition { min, max };
+        let repetition = Repetition { kind, min, max };
         repetition.include_in(&mut self.expansion, bracket.line)?;
         // The repetition ends the term: no operator of an expression follows it.
         if let Some(op) = BinaryOp::ALL

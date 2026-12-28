@@ -469,13 +469,12 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a ##[+] b", DelayRange),
         ("a ##[0:$] b", DelayRange),
         ("a [+]", Repetition),
-        ("a[->1] |-> b", Repetition),
-        ("a[=2]", Repetition),
+        ("a[->0] |-> b", Repetition),
+        ("a[=0:2] |-> b", Repetition),
+        ("a[->1:$] |-> b", Repetition),
+        ("a[=$] |-> b", Repetition),
         ("a[*]", Repetition),
         ("a[*1:$]", Repetition),
-        // A repetition with a zero lower bound can match no tick (16.9.2.1).
-        ("a[*0]", Repetition),
-        ("a[*0:2] |-> b", Repetition),
         // The suffix ends a whole Boolean term of a sequence.
         ("a[*2] && b", Repetition),
         ("$past(a[*2])", Repetition),
@@ -716,7 +715,7 @@ fn repetitions_are_written_with_constant_bounds() {
         2,
     );
     rejects(
-        "assert property (@(posedge clk) a\n##1 b[*0:2]);",
+        "assert property (@(posedge clk) a\n##1 b[->0:2]);",
         ErrorKind::Unsupported(Construct::Repetition),
         2,
     );
