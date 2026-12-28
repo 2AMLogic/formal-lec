@@ -243,6 +243,138 @@ fn first_tick_of_sampled_value_functions() {
 }
 
 #[test]
+fn stable_and_changed() {
+    // The first tick compares a known value with x: changed. A constant and
+    // an expression without a net are stable there.
+    for values in ["0", "1"] {
+        let a: &[(&str, &str)] = &[("a", values)];
+        check("$stable(a)", a, "F0");
+        check("$changed(a)", a, "H");
+        check("$stable(1'b1)", a, "H");
+        check("$changed(1'b1)", a, "F0");
+        check("$stable($past(a))", a, "H");
+        check("$changed($past(a))", a, "F0");
+        // Before tick 0 nothing changes: that is what $past reads at tick 0.
+        check("$past($stable(a))", a, "H");
+        check("$past($changed(a))", a, "F0");
+    }
+    // tick              0 1 2 3 4
+    let a: &[(&str, &str)] = &[("a", "01101")];
+    // a is 0 1 1 0 1 and $past(a) is x 0 1 1 0: the same value as one tick
+    // earlier at tick 2 only.
+    check("$stable(a)", a, "F0 F1 H F3 F4");
+    check("$changed(a)", a, "H H F2 H H");
+    check("$past($stable(a))", a, "H F1 F2 H F4");
+    check("$past($changed(a))", a, "F0 H H F3 H");
+    // $past(a) is x 0 1 1 0 and $past($past(a)) is x x 0 1 1: equal where
+    // both are x, at tick 0, and at tick 3.
+    check("$stable($past(a))", a, "H F1 F2 H F4");
+    check("$changed($past(a))", a, "F0 H H F3 H");
+    // A value that does not depend on a net never changes.
+    check("$stable(a & 1'b0)", a, "H H H H H");
+    // The same verdicts with both sides complemented, on every trace.
+    alike("$changed(a)", "!$stable(a)");
+    alike("$stable(~a)", "$stable(a)");
+    alike("$changed(a ^ b)", "$changed(~(a ^ b))");
+    // On a vector every bit counts: v is 0000 0001 0110 1111.
+    let trace = buses();
+    assert_eq!(judge("$stable(v)", &trace), "F0 F1 F2 F3");
+    assert_eq!(judge("$changed(v)", &trace), "H H H H");
+    // v[2:1] is 00 00 11 11: the same at tick 1 as one tick earlier.
+    assert_eq!(judge("$stable(v[2:1])", &trace), "F0 H F2 H");
+    // x equals x: $past(v) | 4'b0001 is xxx1 at tick 0, and again at tick 1,
+    // where it reads tick 0; then 0001, which it reads at tick 3.
+    assert_eq!(judge("$stable($past(v) | 4'b0001)", &trace), "H F1 H F3");
+    // A disable condition reads it like any other expression: $changed(r)
+    // is true at tick 0 and, r staying 0, false at tick 1.
+    let trace = scalars(&[("a", "11"), ("b", "00"), ("r", "00")]);
+    assert_eq!(judge("disable iff ($changed(r)) a |-> b", &trace), "V F1");
+}
+
+#[test]
+fn onehot_onehot0_and_countones() {
+    // v is 0000 0001 0110 1111: 0, 1, 2 and 4 of its bits are 1.
+    let trace = buses();
+    let check = |body: &str, expected: &str| assert_eq!(judge(body, &trace), expected, "{body}");
+    check("$onehot(v)", "F0 H F2 F3");
+    check("$onehot0(v)", "H H F2 F3");
+    // As a Boolean, a count is true when it is not 0.
+    check("$countones(v)", "F0 H H H");
+    // The count has the 32 bits of an int, and compares with 32-bit
+    // constants only.
+    check("$countones(v) == 32'd0", "H F1 F2 F3");
+    check("$countones(v) == 32'd1", "F0 H F2 F3");
+    check("$countones(v) == 32'd2", "F0 F1 H F3");
+    check("$countones(v) == 32'd3", "F0 F1 F2 F3");
+    check("$countones(v) == 32'd4", "F0 F1 F2 H");
+    check("$countones(v) != 32'd2", "H H F2 H");
+    // So ~$countones(v) is all ones where no bit of v is 1, and never 1.
+    check("~$countones(v) == 32'hffff_ffff", "H F1 F2 F3");
+    check("~$countones(v) == 32'd1", "F0 F1 F2 F3");
+    // v[2:1] is 00 00 11 11.
+    check("$countones(v[2:1]) == 32'd2", "F0 F1 H H");
+    check("$onehot(v[2:1])", "F0 F1 F2 F3");
+    // A constant argument.
+    check("$countones(4'b1011) == 32'd3", "H H H H");
+    check("$onehot(4'b0100)", "H H H H");
+    check("$onehot0(4'b0101)", "F0 F1 F2 F3");
+    // A scalar is a count of 0 or 1.
+    let a: &[(&str, &str)] = &[("a", "01")];
+    assert_eq!(judge("$onehot(a)", &scalars(a)), "F0 H");
+    assert_eq!(judge("$onehot0(a)", &scalars(a)), "H H");
+    assert_eq!(judge("$countones(a) == 32'd1", &scalars(a)), "F0 H");
+    // Before the first tick, $past(v) is xxxx: no bit is 1, which is at
+    // most one. $past(v) is xxxx 0000 0001 0110.
+    check("$onehot($past(v))", "F0 F1 H F3");
+    check("$onehot0($past(v))", "H H H F3");
+    check("$countones($past(v))", "F0 F1 H H");
+    check("$countones($past(v)) == 32'd0", "H H F2 F3");
+    // An x is not counted: $past(v) | 4'b0001 is xxx1 at tick 0, with one
+    // bit known to be 1, and $past(v) | 4'b0011 is xx11 there, with two.
+    check("$onehot($past(v) | 4'b0001)", "H H H F3");
+    check("$countones($past(v) | 4'b0001) == 32'd1", "H H H F3");
+    check("$onehot0($past(v) | 4'b0011)", "F0 F1 F2 F3");
+    // Before tick 0 the functions judge the default value, which has no 1:
+    // $onehot is false there, $onehot0 true, and the count 0.
+    check("$past($onehot(v))", "F0 F1 H F3");
+    check("$past($onehot0(v))", "H H H F3");
+    check("$past($countones(v)) == 32'd0", "H H F2 F3");
+    check("$past($countones(v)) == 32'd1", "F0 F1 H F3");
+    // By the clause, on every trace: exactly one, and at most one.
+    alike("$onehot(a ^ b)", "$countones(a ^ b) == 32'd1");
+    alike(
+        "$onehot0(a ^ b)",
+        "$countones(a ^ b) == 32'd0 || $countones(a ^ b) == 32'd1",
+    );
+}
+
+#[test]
+fn stable_changed_onehot_and_countones_take_one_argument() {
+    // A second argument of a bit vector function is not SystemVerilog: a
+    // syntax error at its line.
+    for body in ["$onehot(a, b)", "$onehot0(a, 1)", "$countones(v, 1'b1)"] {
+        rejects(&source(body), ErrorKind::Syntax, 1);
+    }
+    // No argument at all is no expression.
+    for name in [
+        "$stable",
+        "$changed",
+        "$onehot",
+        "$onehot0",
+        "$countones",
+        "$past",
+    ] {
+        rejects(&source(&format!("{name}()")), ErrorKind::Syntax, 1);
+    }
+    // Other system functions stay unsupported, at their line.
+    rejects(
+        "assert property (@(posedge clk) a);\nassert property (@(posedge clk) $countbits(a, 1));",
+        ErrorKind::Unsupported(Construct::Other),
+        2,
+    );
+}
+
+#[test]
 fn a_known_differing_bit_decides_a_comparison_with_x() {
     // At tick 0, $past(v) | 4'b0001 is xxx1.
     let trace = buses();
@@ -363,8 +495,13 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a === b", Other),
         ("a < b", Other),
         ("a.b", Other),
-        ("$stable(a)", Other),
+        ("$isunknown(a)", Other),
         ("$past(a, 1, en)", Other),
+        ("$rose(a, en)", Other),
+        ("$fell(a, en)", Other),
+        ("$stable(a, en)", Other),
+        ("$stable(a, 1)", Other),
+        ("$changed(a, @(posedge clk))", Other),
         ("a |-> @(posedge c2) b", Other),
     ];
     for (body, construct) in bodies {
@@ -715,6 +852,9 @@ fn binding_errors_name_their_line() {
         ("v == 3'b0", ErrorKind::WidthMismatch),
         ("v != w[0]", ErrorKind::WidthMismatch),
         ("v & 1'b1", ErrorKind::WidthMismatch),
+        ("$countones(v) == 4'd2", ErrorKind::WidthMismatch),
+        ("$countones(v[0]) != 1'b1", ErrorKind::WidthMismatch),
+        ("~$countones(v) == 4'hf", ErrorKind::WidthMismatch),
         ("v[4]", ErrorKind::BadSelect),
         ("v[0:1]", ErrorKind::BadSelect),
         ("w[1:0]", ErrorKind::BadSelect),
@@ -751,7 +891,14 @@ fn long_and_deep_input_is_an_error_not_an_overflow() {
         source(&format!("{}a{}", open.repeat(n), close.repeat(n)))
     };
     let trace = scalars(&[("a", "1")]);
-    for (open, close) in [("(", ")"), ("!", ""), ("$past(", ")"), ("$rose(", ")")] {
+    for (open, close) in [
+        ("(", ")"),
+        ("!", ""),
+        ("$past(", ")"),
+        ("$rose(", ")"),
+        ("$stable(", ")"),
+        ("$countones(", ")"),
+    ] {
         // A leaf counts towards the height of the tree, parentheses do not.
         let most = if open == "(" {
             MAX_DEPTH
@@ -792,6 +939,9 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "v[3] == w[7:4] && v[0:0] != 8'd200",
         "v == 70'h3f_0000_0000_0000_0001 || v == 3'o5 || v == 5'b0",
         "$past(a) && $past(a ^ b, 7) && $rose(!a) && $fell($past(b, 1))",
+        "$stable(a) && $changed($past(v, 2) ^ w[1:2]) && $onehot(v) && !$onehot0($past(v))",
+        "$countones(v | 4'hf) == 32'd3 && $countones($rose(a)) != 32'h0",
+        "disable iff ($stable(r) || $changed(q[1])) a ##[1:1] b",
         "disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c",
         "disable iff ($past(r, 2) || !q[1] && v[3:2] == 2'b01) a ##[1:1] b",
         "disable iff ((r)) a ##[4294967294:4294967295] b",

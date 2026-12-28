@@ -23,10 +23,14 @@
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
 //! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
-//! parentheses, `$past(e)`, `$past(e, n)`, `$rose(e)` and `$fell(e)`. The
-//! binary operators bind in the order written here, `==` and `!=` tightest
-//! (11.3.2). `N` and `n` are unsigned decimal numbers below 2^32, and `n` is
-//! at least 1 (16.9.3). A range `##[m:n]` has `m <= n`.
+//! parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
+//! `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)` (16.9.3), and the
+//! bit vector functions `$onehot(e)`, `$onehot0(e)` and `$countones(e)`
+//! (20.7). The last five take one argument: a further argument of any of
+//! them, a gate or a clocking event, is not accepted. The binary operators
+//! bind in the order written here, `==` and `!=` tightest (11.3.2). `N` and
+//! `n` are unsigned decimal numbers below 2^32, and `n` is at least 1
+//! (16.9.3). A range `##[m:n]` has `m <= n`.
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
 //! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`),
@@ -49,6 +53,10 @@
 //!   standard gives it.
 //! - A constant with an `x` or `z` digit, one without a size and a signed one
 //!   are errors.
+//! - `$rose`, `$fell`, `$stable`, `$changed`, `$onehot` and `$onehot0` give
+//!   one bit, which is never `x`. `$countones` gives the 32 bits of the `int`
+//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and it compares
+//!   with `32'd0`, not with `4'd0`.
 //!
 //! # Time
 //!
@@ -61,6 +69,12 @@
 //!   `$past(e, 1)` (16.9.3).
 //! - `$rose(e)` is true when the least significant bit of `e` is 1 and was not
 //!   1 one tick earlier; `$fell(e)` when it is 0 and was not 0 (16.9.3).
+//! - `$stable(e)` is true when the whole value of `e` is what it was one tick
+//!   earlier, each bit equal to the bit it was, an `x` equal to an `x`; and
+//!   `$changed(e)` when it is not (16.9.3).
+//! - `$countones(e)` is the number of bits of `e` that are 1: a bit that is
+//!   `x` is not counted. `$onehot(e)` is true when exactly one bit is 1, and
+//!   `$onehot0(e)` when at most one is (20.7).
 //!
 //! # Before the first tick
 //!
@@ -76,7 +90,15 @@
 //!   `a & 1'b0`, has that value at tick 0;
 //! - at tick 0, `$rose(a)` is true exactly when `a` is 1 (`x` to 1 is a rise),
 //!   and `$fell(a)` exactly when `a` is 0 (`x` to 0 is a fall);
-//! - a `$rose` or `$fell` before tick 0 is false: nothing changes there.
+//! - at tick 0, `$stable(a)` is false and `$changed(a)` true, since `a` is
+//!   known where `$past(a)` is `x`; `$stable(1'b1)` is true there, and so is
+//!   `$stable($past(a))`, whose two sides are both `x`;
+//! - at tick 0, `$countones($past(a))` is 0, so `$onehot($past(a))` is false
+//!   and `$onehot0($past(a))` true;
+//! - before tick 0 nothing has a value but its default, so nothing changes
+//!   there: a `$rose`, `$fell` or `$changed` before tick 0 is false and a
+//!   `$stable` is true. So `$past($rose(a))` is false at tick 0 and
+//!   `$past($stable(a))` is true.
 //!
 //! An `x` can arise in no other way. `4'b0` compared with a value holding an
 //! `x` is false as soon as one known bit differs (11.4.5).
@@ -462,7 +484,22 @@ pub enum ExprKind {
     Past(Box<Expr>, Option<u32>),
     Rose(Box<Expr>),
     Fell(Box<Expr>),
+    /// `$stable`: the value is what it was one tick earlier.
+    Stable(Box<Expr>),
+    /// `$changed`: the value is not what it was one tick earlier.
+    Changed(Box<Expr>),
+    /// `$onehot`: exactly one bit is 1.
+    OneHot(Box<Expr>),
+    /// `$onehot0`: at most one bit is 1.
+    OneHot0(Box<Expr>),
+    /// `$countones`: the number of bits that are 1, in the 32 bits of an
+    /// `int`.
+    CountOnes(Box<Expr>),
 }
+
+/// The width of the `int` that `$countones` returns (IEEE Std 1800-2017,
+/// 20.7).
+const INT_BITS: usize = 32;
 
 /// What is wrong with a property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,18 +681,22 @@ impl Expr {
                 }
                 write!(f, ")")
             }
-            ExprKind::Rose(operand) => {
-                write!(f, "$rose(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
-            ExprKind::Fell(operand) => {
-                write!(f, "$fell(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
+            ExprKind::Rose(operand) => call(f, "$rose", operand),
+            ExprKind::Fell(operand) => call(f, "$fell", operand),
+            ExprKind::Stable(operand) => call(f, "$stable", operand),
+            ExprKind::Changed(operand) => call(f, "$changed", operand),
+            ExprKind::OneHot(operand) => call(f, "$onehot", operand),
+            ExprKind::OneHot0(operand) => call(f, "$onehot0", operand),
+            ExprKind::CountOnes(operand) => call(f, "$countones", operand),
         }
     }
+}
+
+/// A system function with one argument, without a second one.
+fn call(f: &mut fmt::Formatter<'_>, name: &str, operand: &Expr) -> fmt::Result {
+    write!(f, "{name}(")?;
+    operand.write(f, 0)?;
+    write!(f, ")")
 }
 
 impl fmt::Display for Expr {
