@@ -55,7 +55,8 @@
 //! the width of the concatenation is their sum, and it is unsigned: like a
 //! net, it is extended with zeros or cut by its context. An item that is an
 //! expression, such as `{a & b, c}`, and a replication, such as `{2{a}}`, are
-//! rejected.
+//! rejected. Concatenations nest at most 256 deep, on either side of an
+//! assignment and in the connection of a pin.
 //!
 //! A continuous assignment is resolved bit by bit at the width of its
 //! context: every operand is extended with zeros to the wider of the two
@@ -1078,6 +1079,11 @@ impl std::error::Error for VerilogError {}
 /// The widest bus a module may declare.
 const MAX_NET_WIDTH: u64 = 1 << 20;
 
+/// The deepest a concatenation may nest. Each level is a level of recursion
+/// in the parser, so an unbounded depth would let a source overflow the
+/// stack.
+const MAX_CONCAT_DEPTH: usize = 256;
+
 /// Switch-level primitives, which have no Boolean function.
 const UNSUPPORTED_GATES: &[&str] = &[
     "bufif0", "bufif1", "notif0", "notif1", "nmos", "pmos", "cmos", "rnmos", "rpmos", "rcmos",
@@ -1987,6 +1993,8 @@ impl<'a> ModuleBuilder<'a> {
 struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token<'a>,
+    /// How many concatenations are open around the current token.
+    nesting: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1999,7 +2007,11 @@ impl<'a> Parser<'a> {
             sized: false,
         };
         let token = lexer.next()?;
-        Ok(Self { lexer, token })
+        Ok(Self {
+            lexer,
+            token,
+            nesting: 0,
+        })
     }
 
     fn advance(&mut self) -> Result<Token<'a>, VerilogError> {
@@ -2391,10 +2403,11 @@ impl<'a> Parser<'a> {
         if self.token.kind == TokenKind::Number {
             return self.constant();
         }
-        if !self.eat("{")? {
+        if !self.at("{") {
             let bits = self.net_reference(builder)?;
             return Ok(bits.into_iter().map(Signal::Net).collect());
         }
+        self.open_concatenation()?;
         let mut bits = Vec::new();
         loop {
             bits.extend(self.connection(builder)?);
@@ -2408,7 +2421,22 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect("}")?;
+        self.nesting -= 1;
         Ok(bits)
+    }
+
+    /// Reads the `{` that opens a concatenation, one level deeper than the
+    /// one around it. The reader of the concatenation leaves the level at
+    /// its `}`; an error ends the parse, so it need not.
+    fn open_concatenation(&mut self) -> Result<(), VerilogError> {
+        if self.nesting == MAX_CONCAT_DEPTH {
+            return Err(self.error(format!(
+                "concatenations nest more than {MAX_CONCAT_DEPTH} deep"
+            )));
+        }
+        self.expect("{")?;
+        self.nesting += 1;
+        Ok(())
     }
 
     /// Reads a connection that must denote exactly one bit.
@@ -2457,8 +2485,9 @@ impl<'a> Parser<'a> {
 
     /// Reads the left side of an assignment, or one item of a concatenation
     /// there, and appends its bits to `target` from the most significant
-    /// end. `listed` holds the bits read so far: one left side names a bit
-    /// once.
+    /// end. One left side names a bit once: `listed` holds the bits read so
+    /// far inside a concatenation. A net or a select that stands alone
+    /// cannot repeat one, so its bits are not listed.
     fn assignment_target(
         &mut self,
         builder: &mut ModuleBuilder<'a>,
@@ -2468,7 +2497,8 @@ impl<'a> Parser<'a> {
         const ONLY: &str = "only a net, a select or a concatenation of them \
                             can be on the left of an assignment";
         let line = self.token.line;
-        if self.eat("{")? {
+        if self.at("{") {
+            self.open_concatenation()?;
             loop {
                 self.assignment_target(builder, listed, target)?;
                 if !self.eat(",")? {
@@ -2479,6 +2509,7 @@ impl<'a> Parser<'a> {
             if !self.eat("}")? {
                 return Err(self.error(ONLY));
             }
+            self.nesting -= 1;
             return Ok(());
         }
         // A constant or an expression. Anything else that is not a name is
@@ -2488,6 +2519,10 @@ impl<'a> Parser<'a> {
         }
         let bits = self.net_reference(builder)?;
         builder.check_drivable(&bits, line)?;
+        if self.nesting == 0 {
+            *target = bits;
+            return Ok(());
+        }
         if let Some(&bit) = bits.iter().find(|&&bit| !listed.insert(bit)) {
             return Err(error(
                 line,

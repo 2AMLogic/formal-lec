@@ -2664,3 +2664,43 @@ fn a_concatenation_takes_the_total_width_of_its_items() {
         }
     }
 }
+
+#[test]
+fn bounds_how_deep_concatenations_nest() {
+    const DEEPEST: usize = 256;
+    let nested =
+        |depth: usize, name: &str| format!("{}{name}{}", "{".repeat(depth), "}".repeat(depth));
+    // Each place that reads a concatenation, with the deepest one on a line
+    // of its own.
+    let statements: [fn(&str) -> String; 4] = [
+        |item| format!("  assign\n{item} = a;"),
+        |item| format!("  assign y =\n{};", item.replace('y', "a")),
+        |item| format!("  BUF u (.A(\n{}), .Y(y));", item.replace('y', "a")),
+        |item| format!("  buf (y,\n{});", item.replace('y', "a")),
+    ];
+    for statement in statements {
+        let parse = |depth| {
+            Design::parse(&source(&[
+                "module t (input a, output y);",
+                &statement(&nested(depth, "y")),
+                "endmodule",
+            ]))
+        };
+        assert!(parse(DEEPEST).is_ok());
+        for depth in [DEEPEST + 1, 1_000_000] {
+            let error = parse(depth).unwrap_err();
+            assert_eq!(
+                (error.line, error.message.as_str()),
+                (3, "concatenations nest more than 256 deep")
+            );
+        }
+    }
+    // The level is left at each `}`: it bounds depth, not how many there are.
+    let many = vec![nested(DEEPEST - 1, "a"); 3].join(", ");
+    let text = source(&[
+        "module t (input a, output [2:0] y);",
+        &format!("  assign y = {{{many}}};"),
+        "endmodule",
+    ]);
+    assert!(Design::parse(&text).is_ok());
+}
