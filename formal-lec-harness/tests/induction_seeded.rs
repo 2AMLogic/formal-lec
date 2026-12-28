@@ -3,7 +3,7 @@
 //!
 //! The baseline, `golden/induction_seeded.txt`, was recorded with the checker
 //! that built every state-distinctness constraint of a step before solving it
-//! (revision `da50337d`). It holds what the constraints decide: the verdict,
+//! (revision `da50337d`, and unchanged at `757368f8`). It holds what the constraints decide: the verdict,
 //! `k`, the ordered equalities and the diagnostics of `Unknown`, and for a
 //! difference its cycle and output. Every witness is replayed on the cycle
 //! simulator, which shares nothing with the checker.
@@ -230,6 +230,7 @@ fn induction_matches_the_eager_baseline_on_seeded_pairs() {
                                 cycles: usize::MAX,
                                 ..Limits::default()
                             },
+                            ..Options::default()
                         },
                     );
                     let outcome = match &report {

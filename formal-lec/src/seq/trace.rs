@@ -384,6 +384,7 @@ pub fn vcd(
         initial_gate,
         cycles,
         truncated,
+        ..
     } = report
     else {
         return Err(Error::NoWitness);
@@ -466,6 +467,10 @@ struct Witness {
     /// Per cycle, per matched input port but the clock, its bits, most
     /// significant first.
     inputs: Vec<Vec<Vec<bool>>>,
+    /// Per side, per cycle, per port that side has alone, its bits, most
+    /// significant first: the ports the product lists for that side, in
+    /// its order.
+    solo: [Vec<Vec<Vec<bool>>>; 2],
 }
 
 impl Witness {
@@ -502,6 +507,18 @@ impl Witness {
                 starts[side].push(value);
             }
         }
+        // The value of the port `net` of cycle `cycle` under `name`.
+        let port = |cycle: usize, values: &BTreeMap<String, String>, name: String, net: &Net| {
+            let value = values.get(&name).ok_or_else(|| Error::Missing {
+                cycle: Some(cycle),
+                name: name.clone(),
+            })?;
+            bits(value, net.width()).ok_or_else(|| Error::Value {
+                name,
+                value: value.clone(),
+                width: net.width(),
+            })
+        };
         let inputs = cycles
             .iter()
             .enumerate()
@@ -509,20 +526,31 @@ impl Witness {
                 product
                     .inputs
                     .iter()
-                    .map(|(net, _)| {
-                        let value = values.get(net.name()).ok_or_else(|| Error::Missing {
-                            cycle: Some(cycle),
-                            name: net.name().to_owned(),
-                        })?;
-                        bits(value, net.width()).ok_or_else(|| Error::Value {
-                            name: net.name().to_owned(),
-                            value: value.clone(),
-                            width: net.width(),
-                        })
-                    })
+                    .map(|(net, _)| port(cycle, values, net.name().to_owned(), net))
                     .collect::<Result<Vec<_>, Error>>()
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let solo = std::array::from_fn(|side| {
+            cycles
+                .iter()
+                .enumerate()
+                .map(|(cycle, values)| {
+                    super::solos(&product.solo, side)
+                        .map(|solo| {
+                            port(
+                                cycle,
+                                values,
+                                lec::solo_name(solo.side, solo.net.name()),
+                                solo.net,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, Error>>()
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        });
+        let solo = match solo {
+            [gold, gate] => [gold?, gate?],
+        };
         if let Some((port, polarity, held)) = product.reset {
             let asserted = polarity == Polarity::ActiveHigh;
             for (cycle, values) in inputs.iter().enumerate().take(held) {
@@ -537,6 +565,7 @@ impl Witness {
         Ok(Self {
             initial: starts,
             inputs,
+            solo,
         })
     }
 }
@@ -631,7 +660,8 @@ impl<'a> Trace<'a> {
             Nets::new(
                 netlists[index],
                 side,
-                super::nets(&product.inputs, index),
+                super::nets(&product.inputs, index)
+                    .chain(super::solos(&product.solo, index).map(|solo| solo.net)),
                 product
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
@@ -697,6 +727,15 @@ impl<'a> Trace<'a> {
                 }
             }
         }
+        for side in 0..2 {
+            for (lits, value) in frame.solo[side].iter().zip(&witness.solo[side][cycle]) {
+                for (&lit, &bit) in lits.iter().zip(value) {
+                    if lit.node_id() != 0 {
+                        self.assignment[lit.node_id()] = bit != lit.is_complemented();
+                    }
+                }
+            }
+        }
         // The clock port of the product, which no function reads as data.
         let clock = self.product.clock.map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
@@ -718,8 +757,18 @@ impl<'a> Trace<'a> {
         if cycle == 0 {
             self.dump.dumpvars()?;
         }
+        // The ports of each side in the order its graph reads them: the
+        // matched ones, then those it has alone.
+        let inputs: [Vec<bool>; 2] = std::array::from_fn(|side| {
+            witness.inputs[cycle]
+                .iter()
+                .flatten()
+                .chain(witness.solo[side][cycle].iter().flatten())
+                .copied()
+                .collect()
+        });
         self.write(
-            &witness.inputs[cycle],
+            [&inputs[0], &inputs[1]],
             clock,
             &values,
             [&before[0], &before[1]],
@@ -729,7 +778,7 @@ impl<'a> Trace<'a> {
             // While the clock is idle the latch is transparent and shows
             // the enable of the cycle, which it holds at the next edge.
             self.write(
-                &witness.inputs[cycle],
+                [&inputs[0], &inputs[1]],
                 Some(!active),
                 &values,
                 [&held[0], &held[1]],
@@ -743,7 +792,7 @@ impl<'a> Trace<'a> {
     /// showing `held`, per side.
     fn write(
         &mut self,
-        inputs: &[Vec<bool>],
+        inputs: [&[bool]; 2],
         clock: Option<bool>,
         values: &[bool],
         held: [&[Lit]; 2],
@@ -757,7 +806,8 @@ impl<'a> Trace<'a> {
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
                 .collect();
-            let sample = nets.evaluate(inputs, clock, registers, &latches);
+            let sample =
+                nets.evaluate_slice(inputs[side].iter().copied(), clock, registers, &latches);
             variables.write(&mut self.dump, nets, &sample)?;
         }
         Ok(())
@@ -871,8 +921,20 @@ impl Nets {
         registers: impl Iterator<Item = bool>,
         latches: &[Value],
     ) -> Vec<Value> {
+        self.evaluate_slice(inputs.iter().flatten().copied(), clock, registers, latches)
+    }
+
+    /// As [`Nets::evaluate`], over the flat sequence of input bits
+    /// `inputs`: those of the witness ports, in order.
+    pub(crate) fn evaluate_slice(
+        &self,
+        inputs: impl IntoIterator<Item = bool>,
+        clock: Option<bool>,
+        registers: impl Iterator<Item = bool>,
+        latches: &[Value],
+    ) -> Vec<Value> {
         let mut values = vec![Value::Unknown; self.aig.nodes().len()];
-        for (lit, &bit) in self.inputs.iter().zip(inputs.iter().flatten()) {
+        for (lit, bit) in self.inputs.iter().zip(inputs) {
             values[lit.node_id()] = Value::from(bit);
         }
         if let Some((lit, level)) = self.clock.zip(clock) {

@@ -12,16 +12,17 @@ mod simulator;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::Side;
+use formal_lec::lec::{Constraints, Held, Side};
 use formal_lec::rup;
 use formal_lec::seq::induction::{check, Equality, Limits, Options, Refutation, Report, Unproved};
 use formal_lec::seq::{Polarity, Reset};
 use pair::{
-    on_clock, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE, COUNTER_GOLD,
-    COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD, ENABLE_FALL_ICG, ENABLE_GATE,
-    ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
+    on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE,
+    COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD, ENABLE_FALL_ICG,
+    ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
+    REGBANK_SCAN, REGBANK_SCAN_BUG,
 };
-use simulator::{Simulator, Values};
+use simulator::{side_inputs, Simulator, Values};
 
 const TOGGLE_GOLD: &str = include_str!("../fixtures/lec/toggle_gold.v");
 const TOGGLE_GATE: &str = include_str!("../fixtures/lec/toggle_gate.v");
@@ -84,6 +85,7 @@ impl Case {
                 max_k,
                 strengthen,
                 limits,
+                ..Options::default()
             },
         )
     }
@@ -129,10 +131,19 @@ impl Case {
             if n < reset_cycles {
                 assert_eq!(inputs["rst_n"], "1'b0", "reset is held in cycle {n}");
             }
-            let values: Vec<Values> = both
+            let mut values: Vec<Values> = both
                 .iter_mut()
-                .map(|simulator| simulator.step(inputs))
+                .enumerate()
+                .map(|(side, simulator)| simulator.step(&side_inputs(inputs, side)))
                 .collect();
+            // An output one netlist has alone is compared by nothing.
+            let compared: Vec<String> = values[0]
+                .keys()
+                .filter(|name| values[1].contains_key(*name))
+                .cloned()
+                .collect();
+            values[0].retain(|name, _| compared.contains(name));
+            values[1].retain(|name, _| compared.contains(name));
             if n == witness.cycle {
                 assert_eq!(values[0][&witness.output], witness.gold);
                 assert_eq!(values[1][&witness.output], witness.gate);
@@ -153,6 +164,7 @@ fn proved(report: &Report) -> (usize, Vec<Equality>, usize) {
         truncated,
         dropped,
         certificate,
+        ..
     } = report
     else {
         panic!("{report:?} is no proof")
@@ -324,6 +336,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
+        constraints: Constraints::default(),
     };
     assert_eq!(plain, unknown);
     assert_eq!(
@@ -353,6 +366,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
+            constraints: Constraints::default(),
         }
     );
 
@@ -439,6 +453,7 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
+            constraints: Constraints::default(),
         }
     );
     let report = case.check_with(
@@ -489,6 +504,7 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
                 total: 0,
                 truncated: false,
                 diagnostics: Vec::new(),
+                constraints: Constraints::default(),
             }
         );
         let report = case.prove_with(below + 1, strengthen);
@@ -540,6 +556,7 @@ fn proves_a_pair_without_registers_and_cuts_the_equality_list() {
         truncated,
         dropped,
         certificate,
+        ..
     } = &report
     else {
         panic!("{report:?} is no proof")
@@ -589,6 +606,7 @@ fn gives_no_verdict_for_a_pair_it_cannot_compare_and_for_no_depth() {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
+            constraints: Constraints::default(),
         }
     );
 }
@@ -710,6 +728,7 @@ fn the_base_case_of_an_unknown_covers_the_reset_hold() {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
+            constraints: Constraints::default(),
         }
     );
 }
@@ -770,6 +789,7 @@ fn an_unknown_report_without_the_later_fields_still_reads() {
             total: 0,
             truncated: false,
             diagnostics: Vec::new(),
+            constraints: Constraints::default(),
         }
     );
 }
@@ -900,4 +920,208 @@ fn assumes_distinct_only_the_pairs_of_cycles_that_a_model_repeated() {
         panic!("the counters are equal")
     };
     assert!(certificate.state_pairs().is_empty());
+}
+
+/// The options of a proof from the reset, `rst_n` low for one cycle, with
+/// `k` up to 16, under `held` and `ignored`.
+fn scan_options<'a>(held: &'a [Held<&'a str>], ignored: &'a [&'a str]) -> Options<'a> {
+    Options {
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        held,
+        ignored,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_scan_inserted_bank_is_proved_with_the_scan_enable_held_off() {
+    let case = scan_bank(REGBANK_SCAN);
+    let (gold, gate) = case.netlists();
+    let (held, ignored) = scan_off();
+    let report = check(&gold, &gate, &scan_options(&held, &ignored));
+    let Report::Equivalent {
+        k,
+        equalities,
+        truncated,
+        dropped,
+        certificate,
+        constraints,
+    } = &report
+    else {
+        panic!("the bank is proved with its scan pins held off: {report:?}");
+    };
+    assert_eq!(*k, 1);
+    // The simulation that proposes the equalities held the scan enable too:
+    // with it free, no register of the chain would agree with its
+    // reference on 64 traces, and nothing would be proposed.
+    assert_eq!(
+        equalities
+            .iter()
+            .map(|equality| (
+                equality.gold.as_str(),
+                equality.gate.as_str(),
+                equality.complemented
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("r0", "r0", false),
+            ("r1", "r1", false),
+            ("r2", "r2", false),
+            ("r3", "r3", false)
+        ]
+    );
+    assert!(!truncated);
+    assert_eq!(*dropped, 0);
+    // The step that proved the outputs is a refutation of a formula whose
+    // inputs are held: with the scan enable free in the step, the chain
+    // would shift under any state and the proof would fail at every `k`.
+    assert_eq!(
+        rup::check(certificate.base().cnf(), certificate.base().proof()),
+        Ok(())
+    );
+    assert_eq!(
+        rup::check(certificate.step().cnf(), certificate.step().proof()),
+        Ok(())
+    );
+    assert_eq!(
+        constraints,
+        &Constraints {
+            held: held
+                .iter()
+                .map(|held| Held {
+                    input: held.input.to_owned(),
+                    bit: held.bit,
+                    value: held.value.to_owned(),
+                })
+                .collect(),
+            ignored: ignored.iter().map(|name| name.to_string()).collect(),
+        }
+    );
+    assert_eq!(certificate.constraints(), constraints);
+    let json = certificate.to_json();
+    assert!(json.ends_with(
+        r#","constraints":{"held":[{"input":"scan_en","value":"1'b0"},{"input":"scan_in","value":"1'b0"}],"ignored":["scan_out"]}}"#
+    ), "{json}");
+    let report_json = report.to_json();
+    assert!(report_json.contains(r#""constraints":{"held":[{"input":"scan_en","value":"1'b0"},{"input":"scan_in","value":"1'b0"}],"ignored":["scan_out"]}"#));
+    // Without the hold the pair cannot be compared at all.
+    let Report::Unknown { diagnostics, .. } = check(&gold, &gate, &scan_options(&[], &[])) else {
+        panic!("the scan pins are unmatched");
+    };
+    assert_eq!(diagnostics.len(), 3);
+}
+
+#[test]
+fn a_wrong_scan_polarity_is_refuted_from_reset_with_the_scan_enable_held_off() {
+    let case = scan_bank(REGBANK_SCAN_BUG);
+    let (gold, gate) = case.netlists();
+    let (held, ignored) = scan_off();
+    let report = check(&gold, &gate, &scan_options(&held, &ignored));
+    let Report::NonEquivalent(witness) = &report else {
+        panic!("the scan multiplexers have the wrong polarity: {report:?}");
+    };
+    assert_eq!(witness.cycle, 2);
+    for inputs in &witness.cycles {
+        assert_eq!(inputs["gate.scan_en"], "1'b0");
+        assert_eq!(inputs["gate.scan_in"], "1'b0");
+    }
+    assert_eq!(witness.constraints.held.len(), 2);
+    assert_eq!(witness.constraints.ignored, ["scan_out"]);
+    // The witness is the one of the bounded check, constraints included.
+    assert_eq!(witness.report().to_json(), report.to_json());
+    case.replay(&report, 1);
+}
+
+#[test]
+fn an_inconclusive_proof_states_the_constraints_its_base_case_holds_under() {
+    let case = scan_bank(REGBANK_SCAN);
+    let (gold, gate) = case.netlists();
+    let (held, ignored) = scan_off();
+    let report = check(
+        &gold,
+        &gate,
+        &Options {
+            max_k: 0,
+            ..scan_options(&held, &ignored)
+        },
+    );
+    assert!(matches!(
+        &report,
+        Report::Unknown {
+            k: 0,
+            constraints,
+            ..
+        } if constraints.held.len() == 2 && constraints.ignored == ["scan_out"]
+    ));
+    // A report made without a hold or an ignore does not mention them.
+    let adder = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS);
+    let (gold, gate) = adder.netlists();
+    assert_eq!(
+        check(&gold, &gate, &Options::default()).to_json(),
+        r#"{"verdict":"equivalent","k":1,"equalities":[],"truncated":false,"dropped":0}"#
+    );
+}
+
+#[test]
+fn a_held_input_of_both_sides_is_held_in_the_step() {
+    // The counters part when the enable is set. Held low on both sides, one
+    // transition proves them equal: from any two equal states, with the
+    // enable low in the cycle, both keep their count, so the outputs agree
+    // in the next cycle. With the enable free in the step, the chain of
+    // carries would part them from some equal state at every `k`, and no
+    // depth would prove the pair.
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let (gold, gate) = case.netlists();
+    let held = [Held {
+        input: "en",
+        bit: None,
+        value: "1'b0",
+    }];
+    let report = check(
+        &gold,
+        &gate,
+        &Options {
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            held: &held,
+            ..Options::default()
+        },
+    );
+    let Report::Equivalent {
+        k,
+        constraints,
+        certificate,
+        ..
+    } = &report
+    else {
+        panic!("with the enable held low the counters are proved: {report:?}");
+    };
+    assert_eq!(*k, 1);
+    assert_eq!(constraints.held.len(), 1);
+    assert_eq!(
+        rup::check(certificate.step().cnf(), certificate.step().proof()),
+        Ok(())
+    );
+    // Without the hold the same pair is refuted from reset.
+    let Report::NonEquivalent(_) = check(
+        &gold,
+        &gate,
+        &Options {
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            ..Options::default()
+        },
+    ) else {
+        panic!("the counter fault shows with the enable free");
+    };
 }

@@ -6,7 +6,7 @@
 //! tests run a stand-in `yosys` that prints canned logs, so every outcome of
 //! the adapter and every class of the check are covered without the tools.
 
-use formal_lec::lec::{Endpoint, EndpointKind, Report, Witness};
+use formal_lec::lec::{Constraints, Endpoint, EndpointKind, Report, Witness};
 use formal_lec_harness::lec::{self, Class, LecOptions, LecReport, OracleVerdict, WitnessReplay};
 use formal_lec_harness::mapped::{fixtures, MappedPair, Side};
 use formal_lec_harness::oracle::{
@@ -521,6 +521,7 @@ fn state_witness() -> Report {
             gold: "1'b0".to_owned(),
             gate: "1'b1".to_owned(),
         }],
+        constraints: Constraints::default(),
     }
 }
 
@@ -600,6 +601,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 endpoints,
                 differing,
                 truncated,
+                constraints,
                 mut witnesses,
             } = state_witness()
             else {
@@ -614,6 +616,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 differing,
                 truncated,
                 witnesses,
+                constraints,
             }
         },
     );
@@ -790,7 +793,10 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
         None,
         &options(),
         &|parsed, pair, limits| match lec::formal_lec_checker(parsed, pair, limits) {
-            Report::NonEquivalent { endpoints, .. } => Report::Equivalent { endpoints },
+            Report::NonEquivalent { endpoints, .. } => Report::Equivalent {
+                endpoints,
+                constraints: Constraints::default(),
+            },
             report => report,
         },
     );
@@ -832,6 +838,7 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
                     gold: "8'b00000001".to_owned(),
                     gate: "8'b00000000".to_owned(),
                 }],
+                constraints: Constraints::default(),
             }
         },
     );

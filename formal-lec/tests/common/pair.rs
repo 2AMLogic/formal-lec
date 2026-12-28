@@ -3,7 +3,7 @@
 use crate::simulator::{sized, Simulator, Values};
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::Netlist;
+use formal_lec::lec::{Held, Netlist};
 
 pub(super) const GOLD_CELLS: &str = include_str!("../../fixtures/lec/gold_cells.lib");
 pub(super) const GATE_CELLS: &str = include_str!("../../fixtures/lec/gate_cells.lib");
@@ -15,6 +15,9 @@ pub(super) const COUNTER_BUG: &str = include_str!("../../fixtures/lec/counter_bu
 pub(super) const COUNTER_LATE: &str = include_str!("../../fixtures/lec/counter_late.v");
 pub(super) const FSM_BINARY: &str = include_str!("../../fixtures/lec/fsm_binary.v");
 pub(super) const FSM_ONEHOT: &str = include_str!("../../fixtures/lec/fsm_onehot.v");
+pub(super) const REGBANK_GOLD: &str = include_str!("../../fixtures/lec/regbank_gold.v");
+pub(super) const REGBANK_SCAN: &str = include_str!("../../fixtures/lec/regbank_scan.v");
+pub(super) const REGBANK_SCAN_BUG: &str = include_str!("../../fixtures/lec/regbank_scan_bug.v");
 const CLOCK_GATE_CELLS: &str = include_str!("../../fixtures/lec/clock_gate_cells.lib");
 pub(super) const ENABLE_GOLD: &str = include_str!("../../fixtures/lec/enable_gold.v");
 pub(super) const ENABLE_GATE: &str = include_str!("../../fixtures/lec/enable_gate.v");
@@ -154,5 +157,34 @@ impl Case {
                 assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
             }
         }
+    }
+}
+
+/// The scan pins of the scan-inserted bank held off, and its scan output
+/// left out: what a functional comparison of the bank asks for.
+pub(super) fn scan_off() -> (Vec<Held<&'static str>>, Vec<&'static str>) {
+    (
+        vec![
+            Held {
+                input: "scan_en",
+                bit: None,
+                value: "1'b0",
+            },
+            Held {
+                input: "scan_in",
+                bit: None,
+                value: "1'b0",
+            },
+        ],
+        vec!["scan_out"],
+    )
+}
+
+/// The register bank and its scan-inserted form, clocked on the rising edge
+/// of `clk`.
+pub(super) fn scan_bank(gate: &str) -> Case {
+    Case {
+        falling: Some(false),
+        ..Case::new(REGBANK_GOLD, GOLD_CELLS, gate, GATE_CELLS)
     }
 }

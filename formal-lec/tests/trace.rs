@@ -13,10 +13,10 @@ mod vcd;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::Netlist;
+use formal_lec::lec::{Held, Netlist};
 use formal_lec::seq::trace::{self, Error, Replay, CYCLE};
 use formal_lec::seq::{self, Limits, Options, Polarity, Report, Reset};
-use simulator::{Simulator, Values};
+use simulator::{side_inputs, Simulator, Values};
 use vcd::Vcd;
 
 const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
@@ -25,6 +25,8 @@ const COUNTER_GOLD: &str = include_str!("../fixtures/lec/counter_gold.v");
 const COUNTER_GATE: &str = include_str!("../fixtures/lec/counter_gate.v");
 const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
 const COUNTER_LATE: &str = include_str!("../fixtures/lec/counter_late.v");
+const REGBANK_GOLD: &str = include_str!("../fixtures/lec/regbank_gold.v");
+const REGBANK_SCAN_BUG: &str = include_str!("../fixtures/lec/regbank_scan_bug.v");
 
 /// A flip-flop with two state groups, beside the gold cells. Its registers
 /// are `u.IQ` and `u.IQ2` for an instance `u`.
@@ -238,6 +240,7 @@ fn witness_of(report: &Report) -> Witness<'_> {
         initial_gate,
         cycles,
         truncated,
+        ..
     } = report
     else {
         panic!("{report:?} carries no witness")
@@ -316,7 +319,7 @@ fn agrees_with_clocked_simulator(
     ];
     let idle = CYCLE / 2;
     for (cycle, inputs) in witness.cycles.iter().enumerate() {
-        for (scope, module, simulator) in &sides {
+        for (side, (scope, module, simulator)) in sides.iter().enumerate() {
             let start = CYCLE * cycle as u64;
             // The active level, and the idle one half a cycle later when
             // there is a clock: the clock itself is an input of the
@@ -326,7 +329,7 @@ fn agrees_with_clocked_simulator(
                 None => vec![(false, start)],
             };
             for (level, time) in times {
-                let mut given = inputs.clone();
+                let mut given = side_inputs(inputs, side);
                 if let Some((name, position, _)) = clock {
                     let width = module.net(name).unwrap().width();
                     let mut word = vec!['x'; width];
@@ -376,8 +379,8 @@ fn agrees_with_clocked_simulator(
                 }
             }
         }
-        for (_, _, simulator) in &mut sides {
-            let inputs = inputs.clone();
+        for (side, (_, _, simulator)) in sides.iter_mut().enumerate() {
+            let inputs = side_inputs(inputs, side);
             simulator.step(&inputs);
         }
     }
@@ -970,6 +973,7 @@ fn a_witness_cut_before_its_cycle_is_refused_and_names_the_limit() {
                 polarity: Polarity::ActiveLow,
                 cycles: 1,
             }),
+            ..Options::default()
         };
         let report = seq::check(&gold, &gate, &options);
         let Report::NonEquivalent {
@@ -1010,6 +1014,7 @@ fn a_witness_cut_before_its_cycle_is_refused_and_names_the_limit() {
             polarity: Polarity::ActiveLow,
             cycles: 1,
         }),
+        ..Options::default()
     };
     let report = seq::check(&gold, &gate, &options);
     assert_eq!(
@@ -1257,4 +1262,55 @@ fn a_net_with_the_name_of_a_state_element_stops_both_checkers() {
         formal_lec::sva::bounded::check(&gold, &items, &options)
     );
     assert!(report.contains("AmbiguousName"), "{report}");
+}
+
+#[test]
+fn a_trace_under_constraints_shows_the_held_inputs_at_their_constants() {
+    let case = Case::new(REGBANK_GOLD, GOLD_CELLS, REGBANK_SCAN_BUG, GATE_CELLS);
+    let options = Options {
+        depth: 8,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        held: &[
+            Held {
+                input: "scan_en",
+                bit: None,
+                value: "1'b0",
+            },
+            Held {
+                input: "scan_in",
+                bit: None,
+                value: "1'b0",
+            },
+        ],
+        ignored: &["scan_out"],
+        ..Options::default()
+    };
+    let (gold, gate) = case.netlists();
+    let report = seq::check(&gold, &gate, &options);
+    let witness = witness_of(&report);
+    assert_eq!((witness.cycle, witness.output), (2, "q"));
+    let file = case.trace(&options, &report);
+
+    // The scan pins are nets of the gate scope, at their constants at
+    // every time of the trace, and the scan output is traced like any net.
+    for (name, value) in [("gate.scan_en", "0"), ("gate.scan_in", "0")] {
+        let variable = file.find(name);
+        for time in file.times() {
+            assert_eq!(file.value(variable, *time), value, "{name} at {time}");
+        }
+    }
+    let paths: Vec<String> = file
+        .variables()
+        .iter()
+        .filter(|variable| variable.scope == "gate")
+        .map(|variable| variable.name.clone())
+        .collect();
+    assert!(paths.contains(&"scan_out".to_owned()), "{paths:?}");
+    // Every net of each side is what that side computes under the witness,
+    // each reading the ports it has under their own names.
+    agrees_with_simulator(&case, &options, &report, &file, Some(("clk", 0, false)));
 }
