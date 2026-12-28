@@ -864,11 +864,22 @@ function renderCertificateOrWitness(resp) {
 
   const mismatchRows = failing.map((out) => {
     const c = out.counterexample;
+    // Say which revised endpoint was read when it is not the golden one.
+    const notes = [];
+    if (c.revised_value.name !== out.name || c.revised_kind !== out.kind) {
+      notes.push(`read at ${c.revised_value.name} (${c.revised_kind})`);
+    }
+    if (c.revised_complemented) {
+      notes.push("complemented for comparison");
+    }
+    const revisedNote = notes.length
+      ? `<div class="stat-sub">${escapeHtml(notes.join("; "))}</div>`
+      : "";
     return `
       <tr>
         <td><strong>${escapeHtml(out.range_label)}</strong></td>
         <td>${formatDiffBitsHtml(c.golden_value.bits, c.xor_mask)} <span class="stat-sub">(${escapeHtml(c.golden_value.hex)})</span></td>
-        <td>${formatDiffBitsHtml(c.revised_value.bits, c.xor_mask)} <span class="stat-sub">(${escapeHtml(c.revised_value.hex)})</span></td>
+        <td>${formatDiffBitsHtml(c.revised_value.bits, c.xor_mask)} <span class="stat-sub">(${escapeHtml(c.revised_value.hex)})</span>${revisedNote}</td>
         <td><code>${escapeHtml(c.xor_mask)}</code></td>
       </tr>
     `;

@@ -14,8 +14,8 @@ use formal_lec::frontend::verilog::{
 };
 use formal_lec::lec::{
     certify, check, check_with, Basis, Certificate, Constraints, Diagnostic, DiagnosticKind,
-    Endpoint, EndpointKind, Held, Limits, MatchedBy, Miter, Netlist, Options, RegisterPair,
-    Registers, Report, Side, Witness,
+    Endpoint, EndpointKind, GateEndpoint, Held, Limits, MatchedBy, Miter, Netlist, Options,
+    RegisterPair, Registers, Report, Side, Witness,
 };
 use formal_lec::rup::{self, Rejection};
 use formal_lec::sat::{Cnf, Proof, ProofStep};
@@ -284,10 +284,13 @@ fn cell_expr_value(
             let held = digits(&state[instance], 1)[0];
             Some(held == (element.symbols()[0] == name))
         }
-        Reference::Pin(_) => {
-            let connection = pins.iter().find(|connection| connection.pin == name)?;
-            signal_value(bits, *connection.bits.first()?)
-        }
+        Reference::Pin(pin) => match pin.function() {
+            Some(function) => cell_expr_value(bits, cell, instance, pins, state, function),
+            None => {
+                let connection = pins.iter().find(|connection| connection.pin == name)?;
+                signal_value(bits, *connection.bits.first()?)
+            }
+        },
     };
     let known = expr.supports().into_iter().all(|name| read(name).is_some());
     known.then(|| expr.evaluate(|name| read(name).expect("every support is known")))
@@ -3664,9 +3667,9 @@ impl Case {
     }
 
     /// Replays a witness on a pair whose registers are paired under other
-    /// names or polarities: the gate endpoint is that of the paired
-    /// register, at its own state.
-    fn replay_paired(&self, witness: &Witness, registers: &Registers) {
+    /// names or polarities: the gate side is read at the endpoint and state
+    /// the witness itself names.
+    fn replay_paired(&self, witness: &Witness) {
         let value = |design: &Design, cells: &Library, state: &Values, endpoint: &Endpoint| {
             let module = &design.modules()[0];
             let bits = settle(module, cells, &witness.inputs, state);
@@ -3678,30 +3681,13 @@ impl Case {
             &witness.state,
             &witness.endpoint,
         );
-        let mut endpoint = witness.endpoint.clone();
-        let mut complemented = false;
-        if endpoint.kind != EndpointKind::Output {
-            let pair = registers
-                .pairs
-                .iter()
-                .find(|pair| pair.gold == endpoint.name)
-                .expect("the pair of the endpoint is listed");
-            endpoint.name = pair.gate.clone();
-            if pair.complemented {
-                complemented = endpoint.kind == EndpointKind::NextState;
-                endpoint.kind = match endpoint.kind {
-                    EndpointKind::Clear => EndpointKind::Preset,
-                    EndpointKind::Preset => EndpointKind::Clear,
-                    other => other,
-                };
-            }
-        }
-        let gate_state = if witness.gate_state.is_empty() {
-            &witness.state
-        } else {
-            &witness.gate_state
-        };
-        let mut gate = value(&self.gate, &self.gate_cells, gate_state, &endpoint);
+        let (endpoint, complemented) = witness.revised_endpoint();
+        let mut gate = value(
+            &self.gate,
+            &self.gate_cells,
+            witness.revised_state(),
+            &endpoint,
+        );
         if complemented {
             gate = match gate.as_str() {
                 "1'b0" => "1'b1".to_owned(),
@@ -3719,18 +3705,13 @@ impl Case {
     /// Every witness of a difference, replayed, and the endpoints it is at.
     fn differing_paired(&self) -> Vec<(EndpointKind, String)> {
         let report = self.check();
-        let Report::NonEquivalent {
-            witnesses,
-            registers,
-            ..
-        } = report
-        else {
+        let Report::NonEquivalent { witnesses, .. } = report else {
             panic!("not a difference: {report:?}");
         };
         witnesses
             .iter()
             .map(|witness| {
-                self.replay_paired(witness, &registers);
+                self.replay_paired(witness);
                 (witness.endpoint.kind, witness.endpoint.name.clone())
             })
             .collect()
@@ -3981,4 +3962,63 @@ fn the_listed_pairs_are_bounded_and_the_certificate_holds_all() {
     );
     let map = certificate_map(&case.certify().unwrap());
     assert_eq!(map["states"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_witness_names_its_gate_endpoint_beyond_the_listed_pairs() {
+    let case = Case::registers_of(
+        "module m (input d, input clk, output q);
+            DFF _1_ (.D(d), .CK(clk), .Q(q));
+        endmodule",
+        "module m (input d, input clk, output q);
+            DFF _7_ (.D(1'b0), .CK(clk), .Q(q));
+        endmodule",
+    );
+    let Report::NonEquivalent {
+        witnesses,
+        registers,
+        ..
+    } = case.check_with(&Limits {
+        registers: 0,
+        ..Limits::default()
+    })
+    else {
+        panic!("the next states differ");
+    };
+    assert!(registers.pairs.is_empty());
+    assert_eq!(
+        witnesses[0].gate_endpoint,
+        Some(GateEndpoint {
+            kind: EndpointKind::NextState,
+            name: "_7_".to_owned(),
+            complemented: false,
+        })
+    );
+    case.replay_paired(&witnesses[0]);
+}
+
+#[test]
+fn an_inverted_output_defined_through_another_pin_still_pairs() {
+    let cells = REG_CELLS.replacen(r#"function : "IQN";"#, r#"function : "!Q";"#, 1);
+    let gold = "module m (input d, input clk, output q);
+        DFF _1_ (.D(d), .CK(clk), .Q(q));
+    endmodule";
+    let gate = |data: &str| {
+        format!(
+            "module m (input d, input clk, output q);
+                wire n; INV i (.A(d), .Y(n));
+                DFF _7_ (.D({data}), .CK(clk), .QN(q));
+            endmodule"
+        )
+    };
+    let case = Case::new(gold, REG_CELLS, &gate("n"), &cells);
+    assert_eq!(
+        pairing(&case.check()),
+        [("_1_", "_7_", MatchedBy::NetName, true)]
+    );
+    let faulty = Case::new(gold, REG_CELLS, &gate("d"), &cells);
+    assert_eq!(
+        faulty.differing_paired(),
+        [(EndpointKind::NextState, "_1_".to_owned())]
+    );
 }

@@ -128,7 +128,15 @@ pub struct OutputCounterexample {
     pub inputs: Vec<SignalValue>,
     pub state: Vec<SignalValue>,
     pub golden_value: SignalValue,
+    /// Named after the revised endpoint that was read, in the polarity of
+    /// the golden netlist.
     pub revised_value: SignalValue,
+    /// The kind of the revised endpoint: clear and preset trade places under
+    /// a complemented register pair.
+    pub revised_kind: EndpointKind,
+    /// Whether `revised_value` is the complement of what the revised netlist
+    /// computes there.
+    pub revised_complemented: bool,
     /// MSB-first bit mask with `'1'` at every differing bit position.
     pub xor_mask: String,
 }
@@ -633,7 +641,8 @@ fn build_output_statuses(
 
         if let Some(&witness) = witness_by_endpoint.get(&probe.endpoint) {
             let gold_val = format_signal_value(&probe.endpoint.name, &witness.gold);
-            let rev_val = format_signal_value(&probe.endpoint.name, &witness.gate);
+            let (revised, revised_complemented) = witness.revised_endpoint();
+            let rev_val = format_signal_value(&revised.name, &witness.gate);
             let mut xor_mask = String::with_capacity(width);
             let mut differing_bits = Vec::new();
             for ((g_ch, r_ch), &bit_idx) in gold_val
@@ -682,6 +691,8 @@ fn build_output_statuses(
                     state,
                     golden_value: gold_val,
                     revised_value: rev_val,
+                    revised_kind: revised.kind,
+                    revised_complemented,
                     xor_mask,
                 }),
             });
@@ -1440,6 +1451,33 @@ endmodule
         assert_eq!(resp.stats.cdcl_decisions, None);
         assert_eq!(resp.stats.cdcl_propagations, None);
         assert_eq!(resp.stats.rup_proof_clauses, None);
+    }
+
+    #[test]
+    fn a_complemented_register_is_named_and_marked_in_the_counterexample() {
+        let liberty = r#"library ( l ) { cell ( DFF ) {
+            ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; }
+            pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+            pin ( Q ) { direction : output; function : "IQ"; }
+            pin ( QN ) { direction : output; function : "IQN"; } } }"#;
+        let module = |register: &str| {
+            format!("module m (input d, input clk, output q); {register} endmodule")
+        };
+        let resp = solve(&SolveRequest {
+            golden_verilog: module("DFF _1_ (.D(d), .CK(clk), .Q(q));"),
+            revised_verilog: module("DFF _7_ (.D(d), .CK(clk), .QN(q));"),
+            liberty: liberty.to_owned(),
+            verify_rup: true,
+            sweep: true,
+        });
+        let cex = resp
+            .outputs
+            .iter()
+            .find_map(|output| output.counterexample.as_ref())
+            .expect("the next states differ");
+        assert_eq!(cex.revised_value.name, "_7_");
+        assert_eq!(cex.revised_kind, EndpointKind::NextState);
+        assert!(cex.revised_complemented);
     }
 
     fn one_literal_proof(len: usize) -> Proof {

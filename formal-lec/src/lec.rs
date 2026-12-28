@@ -75,7 +75,8 @@
 //! the `clear` of one side is compared with the `preset` of the other, and
 //! the clock or enable is compared as it is. The endpoints carry the names of
 //! `gold`, and the two values of a [`Witness`] are both in the polarity of
-//! `gold`.
+//! `gold`. [`Witness::gate_endpoint`] says what `gate` was read at, for
+//! every witness, however few pairs a report lists.
 //!
 //! A wrong pairing can cause a false mismatch and never a false
 //! `equivalent`. The pairing is a hypothesis that the miter checks: it gives
@@ -802,6 +803,13 @@ pub struct Witness {
     /// JSON, when `state` serves both sides.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gate_state: BTreeMap<String, String>,
+    /// What `gate` is read at, when that is not `endpoint` as it stands: the
+    /// paired state element has another name, the clear and preset of a
+    /// complemented pair trade places, or the `gate` value is complemented.
+    /// Left out of the JSON otherwise. [`Witness::revised_endpoint`] reads
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_endpoint: Option<GateEndpoint>,
     /// The value of the endpoint in the reference netlist.
     pub gold: String,
     /// The value of the endpoint in the netlist under test.
@@ -960,6 +968,46 @@ impl Diagnostic {
         let total = diagnostics.len();
         diagnostics.truncate(limit);
         total
+    }
+}
+
+/// The endpoint of `gate` behind the `gate` value of a [`Witness`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateEndpoint {
+    /// The expression of `gate` that was read.
+    pub kind: EndpointKind,
+    /// The state element of `gate` that was read, by its name there.
+    pub name: String,
+    /// Whether the witness's `gate` value is the complement of the value
+    /// that expression takes, to put it in the polarity of `gold`.
+    pub complemented: bool,
+}
+
+impl Witness {
+    /// The value of every state element of `gate`, by its name there.
+    pub fn revised_state(&self) -> &BTreeMap<String, String> {
+        if self.gate_state.is_empty() {
+            &self.state
+        } else {
+            &self.gate_state
+        }
+    }
+
+    /// The endpoint of `gate` behind the `gate` value, and whether that
+    /// value is the complement of what the endpoint takes. It is given for
+    /// every witness, whatever [`Limits::registers`] leaves out of the list
+    /// of pairs.
+    pub fn revised_endpoint(&self) -> (Endpoint, bool) {
+        match &self.gate_endpoint {
+            None => (self.endpoint.clone(), false),
+            Some(gate) => (
+                Endpoint {
+                    kind: gate.kind,
+                    name: gate.name.clone(),
+                },
+                gate.complemented,
+            ),
+        }
     }
 }
 
@@ -1857,6 +1905,7 @@ impl<'a> Product<'a> {
                         inputs: difference.assignment.inputs.clone(),
                         state: difference.assignment.state.clone(),
                         gate_state: difference.assignment.gate_state.clone(),
+                        gate_endpoint: gate_endpoint(&pairs, &probe.endpoint),
                         gold: difference.gold,
                         gate: difference.gate,
                     })
@@ -2145,6 +2194,28 @@ fn is_automatic(name: &str) -> bool {
 struct OutputNets {
     names: BTreeSet<String>,
     inverted: bool,
+}
+
+/// What `gate` is read at for `endpoint`, when it is not `endpoint` itself.
+/// `pairs` is in the order of the `gold` names.
+fn gate_endpoint(pairs: &[RegisterPair], endpoint: &Endpoint) -> Option<GateEndpoint> {
+    if endpoint.kind == EndpointKind::Output {
+        return None;
+    }
+    let pair = &pairs[pairs
+        .binary_search_by(|pair| pair.gold.cmp(&endpoint.name))
+        .expect("a state endpoint belongs to a pair")];
+    let (kind, complemented) = match (endpoint.kind, pair.complemented) {
+        (EndpointKind::NextState | EndpointKind::DataIn, true) => (endpoint.kind, true),
+        (EndpointKind::Clear, true) => (EndpointKind::Preset, false),
+        (EndpointKind::Preset, true) => (EndpointKind::Clear, false),
+        (kind, _) => (kind, false),
+    };
+    (pair.gate != endpoint.name || kind != endpoint.kind || complemented).then(|| GateEndpoint {
+        kind,
+        name: pair.gate.clone(),
+        complemented,
+    })
 }
 
 /// Pairs the state elements of the two sides one to one, in the order of the
@@ -2728,15 +2799,32 @@ impl<'a> Lowering<'a> {
                 let Ok(Some(mut function)) = pin_function(pin, pin_name, instance.cell_name) else {
                     continue;
                 };
+                // Follow complements and references to other pins down to
+                // the state symbol, as [`Lowering::reference`] does.
                 let mut inverted = false;
-                while let Expr::Not(operand) = function {
-                    inverted = !inverted;
-                    function = operand;
-                }
-                let Expr::Ref(symbol) = function else {
-                    continue;
+                let mut depth = 0;
+                let found = loop {
+                    match function {
+                        Expr::Not(operand) => {
+                            inverted = !inverted;
+                            function = operand;
+                        }
+                        Expr::Ref(name) => match instance.cell.resolve(name) {
+                            Some(Reference::State(model)) => break Some((model, name)),
+                            Some(Reference::Pin(pin)) if depth < instance.cell.pins().count() => {
+                                let Ok(Some(next)) = pin_function(pin, name, instance.cell_name)
+                                else {
+                                    break None;
+                                };
+                                depth += 1;
+                                function = next;
+                            }
+                            _ => break None,
+                        },
+                        _ => break None,
+                    }
                 };
-                let Some(Reference::State(model)) = instance.cell.resolve(symbol) else {
+                let Some((model, symbol)) = found else {
                     continue;
                 };
                 let Some(group) = instance

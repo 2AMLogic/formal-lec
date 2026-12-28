@@ -518,6 +518,7 @@ fn state_witness() -> Report {
             .into_iter()
             .collect(),
             gate_state: Default::default(),
+            gate_endpoint: None,
             gold: "1'b0".to_owned(),
             gate: "1'b1".to_owned(),
         }],
@@ -840,6 +841,7 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
                     .collect(),
                     state: [].into_iter().collect(),
                     gate_state: Default::default(),
+                    gate_endpoint: None,
                     gold: "8'b00000001".to_owned(),
                     gate: "8'b00000000".to_owned(),
                 }],
@@ -972,4 +974,101 @@ fn with_yosys_present_concatenated_assignments_agree_with_the_oracle() {
         Some(WitnessReplay::Confirmed)
     );
     assert!(report.passed, "{:?}", report.failures());
+}
+
+const REGISTER_CELLS: &str = r#"library ( registers ) {
+    cell ( DFF ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+        pin ( QN ) { direction : output; function : "IQN"; }
+    }
+    cell ( DFFP ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+        pin ( QN ) { direction : output; function : "!Q"; }
+    }
+    cell ( DFFR ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; clear : "!RN"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( RN ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+    }
+    cell ( DFFS ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; preset : "!SN"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( SN ) { direction : input; }
+        pin ( QN ) { direction : output; function : "IQN"; }
+    }
+}"#;
+
+/// The production check replays a witness at the paired register of the
+/// netlist under test, in its own polarity.
+#[test]
+fn with_yosys_present_witnesses_of_renamed_and_complemented_pairs_replay() {
+    let Some(yosys) = live_yosys() else { return };
+    let side = |register: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input d, input r, input clk, output q);\n  {register}\nendmodule\n"
+        ),
+        liberty: REGISTER_CELLS.to_owned(),
+    };
+    let pair = |name: &str, gold: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: side(gold),
+        gate: side(gate),
+    };
+    let plain = "DFF _1_ (.D(d), .CK(clk), .Q(q));";
+    let pairs = [
+        pair("renamed", plain, "DFF _7_ (.D(1'b0), .CK(clk), .Q(q));"),
+        pair("complemented", plain, "DFF _7_ (.D(d), .CK(clk), .QN(q));"),
+        pair(
+            "through_a_pin",
+            plain,
+            "DFFP _7_ (.D(d), .CK(clk), .QN(q));",
+        ),
+        // The clear of one side is the preset of the other.
+        pair(
+            "clear_to_preset",
+            "DFFR _1_ (.D(d), .CK(clk), .RN(r), .Q(q));",
+            "wire n; assign n = ~d; DFFS _7_ (.D(n), .CK(clk), .SN(1'b1), .QN(q));",
+        ),
+        // The netlist under test has no preset to read.
+        pair(
+            "clear_to_nothing",
+            "DFFR _1_ (.D(d), .CK(clk), .RN(r), .Q(q));",
+            "wire n; assign n = ~d; DFF _7_ (.D(n), .CK(clk), .QN(q));",
+        ),
+    ];
+    let report = lec::check(
+        &pairs,
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), pairs.len());
+    for entry in &report.entries {
+        assert!(
+            matches!(entry.checker, Some(Report::NonEquivalent { .. })),
+            "{}",
+            entry.identity()
+        );
+        assert_eq!(
+            entry.witness_replay,
+            Some(WitnessReplay::Confirmed),
+            "{}: {}",
+            entry.identity(),
+            entry.reason
+        );
+        assert!(
+            matches!(entry.class, Class::Agree | Class::ScopeDifference),
+            "{}: {}",
+            entry.identity(),
+            entry.reason
+        );
+    }
 }
