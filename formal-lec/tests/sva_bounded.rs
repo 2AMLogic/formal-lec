@@ -3277,6 +3277,69 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
 }
 
 #[test]
+fn a_pending_request_can_fail_beyond_the_induction_base() {
+    let case = Case::new(REQUEST);
+    let items = one("req |-> ##3 !req");
+    let reset = Some(Reset {
+        input: "req",
+        polarity: Polarity::ActiveLow,
+        cycles: 4,
+    });
+    let run =
+        |k| induction::check_with_summary(&case.netlist(), &items, &proving(k, true, reset), true);
+
+    let short = run(2);
+    assert_eq!(the_result(&short.report), unproved(0, None, 2, 5));
+    assert!(short.proofs.is_empty());
+    assert!(short.first_violation.is_none());
+
+    let long = run(5);
+    let result = the_result(&long.report);
+    assert!(matches!(
+        result,
+        induction::Assertion::Violated {
+            start: 4,
+            cycle: 7,
+            ..
+        }
+    ));
+    replay(&case, &result, &items, reset);
+}
+
+#[test]
+fn induction_checks_shared_inputs_without_assertions() {
+    let case = Case::new("module m(input req, output q); assign q = req; endmodule");
+    let options = proving(2, true, None);
+    let empty_report = induction::Report::Checked {
+        total: 0,
+        unknown: 0,
+        violated: 0,
+        truncated: false,
+        results: vec![],
+    };
+    for items in [vec![], items("assume property (@(posedge clk) 1'b1);")] {
+        assert_eq!(
+            induction::check(&case.netlist(), &items, &options),
+            empty_report
+        );
+    }
+    for (body, cycle) in [("1'b0", 0), ("##3 1'b0", 3)] {
+        let items = items(&format!("assume property (@(posedge clk) {body});"));
+        assert_eq!(
+            induction::check(&case.netlist(), &items, &options),
+            induction::Report::ContradictoryAssumptions {
+                cycle,
+                total: 0,
+                unknown: 0,
+                violated: 0,
+                truncated: false,
+                results: vec![],
+            }
+        );
+    }
+}
+
+#[test]
 fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_assertion() {
     let case = Case::new(REQUEST);
     let source = "assume property (@(posedge clk) req |-> ##3 !req);
@@ -3439,6 +3502,26 @@ fn distinct_states_prove_what_plain_induction_cannot() {
 }
 
 #[test]
+fn temporal_history_and_distinct_states_can_share_a_step_unrolling() {
+    let case = Case::new(ISLAND);
+    // The temporal item lowers a long window before the next item requests
+    // comparisons between its first four states.
+    let items = items(
+        "assert property (@(posedge clk) ##256 1'b1);
+                       assert property (@(posedge clk) count != 2'b11);",
+    );
+    let summary = induction::check_with_summary(
+        &case.netlist(),
+        &items,
+        &proving(3, true, Some(RESET)),
+        false,
+    );
+    assert_eq!(checked(&summary), [0, 1]);
+    assert_eq!(summary.proofs[0].certificate.k(), 1);
+    assert_eq!(summary.proofs[1].certificate.k(), 3);
+}
+
+#[test]
 fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
     let case = Case::new(PIPE);
     // From cycle 1 on, `q` is `r0` one cycle before, and cycle 0 is
@@ -3546,7 +3629,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
 fn a_proof_with_no_depth_to_try_and_a_cut_result_list_say_so() {
     let case = Case::new(HOLD);
     let source = "a: assert property (@(posedge clk) count != 2'b11);
-        b: assert property (@(posedge clk) count != 2'b11);
+        b: assert property (@(posedge clk) 1'b1);
         c: assert property (@(posedge clk) count != 2'b11);";
     let all = items(source);
     // A limit of 0 tries no `k`: every assertion is unknown, and nothing

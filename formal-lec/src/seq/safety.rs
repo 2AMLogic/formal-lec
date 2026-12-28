@@ -593,6 +593,11 @@ impl<'a> Unrolling<'a> {
             raw: cycle.state,
             next: cycle.next,
         });
+        self.graph_and_frames()
+    }
+
+    /// The graph and the cycles already lowered into it.
+    pub(crate) fn graph_and_frames(&mut self) -> (&mut Aig, &[Frame]) {
         (&mut self.aig, &self.frames)
     }
 

@@ -43,7 +43,7 @@
 //! assertion holds up to the depth but one is vacuous. The README of the
 //! crate documents the commands, the JSON and the exit codes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -497,17 +497,7 @@ fn induction<'a>(
     // Both families are named before either is written: a file that two
     // parts name would hold only the second.
     let parts = proof.map(refutations).unwrap_or_default();
-    let clash = proof
-        .is_some()
-        .then(|| {
-            clash(
-                &parts,
-                [options.get("--drat"), options.get("--dimacs")]
-                    .into_iter()
-                    .flatten(),
-            )
-        })
-        .flatten();
+    let clash = clash(&parts, options, None);
     let save_family = |flag, text| {
         options.get(flag).map(|path| match (&proof, &clash) {
             (None, _) => (File::missing(path, NO_CERTIFICATE), false),
@@ -862,22 +852,18 @@ fn proved_assertions<'a>(
     // The certificate of each proved assertion whose result the report
     // lists: the first assertions, in item order, since the report cuts
     // the results there.
-    let listed_results = match report {
+    let listed_proofs = match report {
         sva::induction::Report::Checked { results, .. }
-        | sva::induction::Report::ContradictoryAssumptions { results, .. } => results.len(),
+        | sva::induction::Report::ContradictoryAssumptions { results, .. } => results
+            .iter()
+            .filter(|result| matches!(result, sva::induction::Assertion::Proved { .. }))
+            .count(),
         sva::induction::Report::Unknown { .. } => 0,
     };
-    let assertion_of = assertion_indices(items);
-    let listed = summary
-        .proofs
-        .iter()
-        .filter(|proof| assertion_of[proof.property] < listed_results)
-        .count()
-        * 2;
     let certificate: Vec<_> = summary
         .proofs
         .iter()
-        .filter(|proof| assertion_of[proof.property] < listed_results)
+        .take(listed_proofs)
         .map(|proof| ProvedAssertion {
             property: proof.property,
             base: Count::of(proof.certificate.base()),
@@ -885,18 +871,12 @@ fn proved_assertions<'a>(
         })
         .collect();
 
-    // Both families are named before either is written: a file that two
-    // parts name would hold only the second.
-    let clash = clash(
-        &parts,
-        [options.get("--drat"), options.get("--dimacs")]
-            .into_iter()
-            .flatten(),
-    );
+    let trace_path = path.filter(|_| summary.first_violation.is_some());
+    let clash = clash(&parts, options, trace_path);
     let save_family = |flag, text| {
         options.get(flag).map(|path| match &clash {
             Some(why) => (File::missing(path, why.as_str()), true),
-            None => save_certificate(&parts, path, text, listed, NO_CERTIFICATE),
+            None => save_certificate(&parts, path, text, 2 * listed_proofs, NO_CERTIFICATE),
         })
     };
     let drat = save_family("--drat", Text::Drat);
@@ -926,6 +906,9 @@ fn proved_assertions<'a>(
             cycle: *cycle,
             start: *start,
         });
+        if let Some(why) = &clash {
+            return (File::missing(path, why.as_str()), true);
+        }
         // The witness is the bounded check's, and replays as one.
         let witness = Assertion::Violated {
             cycle: *cycle,
@@ -1388,19 +1371,6 @@ struct ProvedAssertion {
     step: Count,
 }
 
-/// The index among the assertions of each item of a property file.
-fn assertion_indices(items: &[sva::Item]) -> Vec<usize> {
-    let mut next = 0;
-    items
-        .iter()
-        .map(|item| {
-            let index = next;
-            next += usize::from(item.directive == Directive::Assert);
-            index
-        })
-        .collect()
-}
-
 /// The outcome for a requested file. `text` is its content when the verdict
 /// gives one, and `None` when it does not: then the file is not written,
 /// for `why`. The second element says whether the file could not be
@@ -1425,30 +1395,68 @@ enum Text {
     Drat,
 }
 
-/// Why the families of files named after `paths`, one per part in `parts`,
-/// cannot all be written: two of their files are the same one.
-fn clash<'a>(
+/// Check the actual output destinations, including parts omitted from the
+/// printed report and a trace when a violated assertion has one.
+fn clash(
     parts: &[(String, &Refutation)],
-    paths: impl Iterator<Item = &'a str>,
+    options: &Options<'_>,
+    trace: Option<&str>,
 ) -> Option<String> {
-    let mut seen = BTreeSet::new();
-    for path in paths {
-        for (part, _) in parts {
-            let target = named(path, part);
-            if !seen.insert(identity(Path::new(&target))) {
-                return Some(format!(
-                    "`{target}` would be written twice: give `--drat` and `--dimacs` names \
-                     whose files differ"
-                ));
-            }
+    let targets = [options.get("--drat"), options.get("--dimacs")]
+        .into_iter()
+        .flatten()
+        .flat_map(|path| parts.iter().map(move |(part, _)| named(path, part)))
+        .chain(trace.map(str::to_owned));
+    let mut seen = HashSet::new();
+    for target in targets {
+        let key = match identity(Path::new(&target)) {
+            Ok(key) => key,
+            Err(error) => return Some(format!("cannot identify output file `{target}`: {error}")),
+        };
+        if !seen.insert(key) {
+            return Some(format!(
+                "`{target}` would be written twice: choose distinct output files"
+            ));
         }
     }
     None
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum FileIdentity {
+    Path(PathBuf),
+    #[cfg(any(unix, target_os = "wasi"))]
+    Inode(u64, u64),
+    #[cfg(windows)]
+    Handle(same_file::Handle),
+}
+
+/// Existing hard links have the same file identity even under different names.
+fn identity(path: &Path) -> io::Result<FileIdentity> {
+    #[cfg(unix)]
+    let existing = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|file| FileIdentity::Inode(file.dev(), file.ino()))
+    };
+    #[cfg(target_os = "wasi")]
+    let existing = rustix::fs::stat(path)
+        .map(|file| FileIdentity::Inode(file.st_dev, file.st_ino))
+        .map_err(io::Error::from);
+    #[cfg(windows)]
+    let existing = same_file::Handle::from_path(path).map(FileIdentity::Handle);
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
+    let existing = fs::canonicalize(path).map(FileIdentity::Path);
+    match existing {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(FileIdentity::Path(resolved_name(path)))
+        }
+        result => result,
+    }
+}
+
 /// The file that a write to `path` reaches: its symbolic links followed and
 /// its directory resolved, whether or not it exists yet.
-fn identity(path: &Path) -> PathBuf {
+fn resolved_name(path: &Path) -> PathBuf {
     let mut path = path.to_path_buf();
     // Bounded, so that a cycle of links ends.
     for _ in 0..40 {

@@ -431,6 +431,8 @@ pub enum DiagnosticKind {
     /// sampling clock declared on a combinational netlist. `name` is the
     /// clock the property names. Only [`crate::sva::bounded`] reports it.
     PropertyClock,
+    /// The base or step window of a property proof exceeds the cycle range.
+    InductionWindow,
 }
 
 /// One reason, with the name it is about.

@@ -826,6 +826,41 @@ struct Candidate {
     complemented: bool,
 }
 
+/// State comparisons shared by all strengthened steps on an unrolling.
+/// Row n compares cycle n + 1 with each earlier cycle. Only a step that
+/// actually assumes distinct states adds rows, regardless of unrolling depth.
+#[derive(Default)]
+pub(crate) struct DistinctStates {
+    rows: Vec<Vec<Lit>>,
+}
+
+impl DistinctStates {
+    pub(crate) fn extend_premises<'s>(
+        &mut self,
+        premises: &mut Vec<Lit>,
+        k: usize,
+        aig: &mut Aig,
+        state: impl Fn(usize) -> &'s [Lit],
+    ) {
+        for later in self.rows.len() + 1..=k {
+            let b = state(later);
+            let row = (0..later)
+                .map(|earlier| {
+                    state(earlier)
+                        .iter()
+                        .zip(b)
+                        .fold(Lit::ZERO, |any, (&a, &b)| {
+                            let differs = aig.xor(a, b);
+                            aig.or(any, differs)
+                        })
+                })
+                .collect();
+            self.rows.push(row);
+        }
+        premises.extend(self.rows[..k].iter().flatten().copied());
+    }
+}
+
 /// One unrolling of the pair, cycle by cycle, with the formula that defines
 /// it and the literals each cycle adds.
 struct Unrolling<'a> {
@@ -843,9 +878,7 @@ struct Unrolling<'a> {
     states: Vec<Vec<Lit>>,
     /// Per candidate, per cycle: the literal that is 1 when it holds.
     holds: Vec<Vec<Lit>>,
-    /// Per cycle, per earlier cycle: the literal that is 1 when the states
-    /// of the two cycles differ.
-    apart: Vec<Vec<Option<Lit>>>,
+    apart: DistinctStates,
 }
 
 impl<'a> Unrolling<'a> {
@@ -859,7 +892,7 @@ impl<'a> Unrolling<'a> {
             any: Vec::new(),
             states: Vec::new(),
             holds: Vec::new(),
-            apart: Vec::new(),
+            apart: DistinctStates::default(),
         }
     }
 
@@ -892,7 +925,6 @@ impl<'a> Unrolling<'a> {
         for (holds, lit) in self.holds.iter_mut().zip(holds) {
             holds.push(lit);
         }
-        self.apart.push(vec![None; self.cycles()]);
     }
 
     /// The literal that is 1 when `candidate` holds in `cycle`.
@@ -980,24 +1012,6 @@ impl<'a> Unrolling<'a> {
         candidates
     }
 
-    /// The literal that is 1 when the states of cycles `earlier` and
-    /// `later` differ. With no register on either side it is the constant
-    /// 0, and no two cycles have distinct states.
-    fn apart(&mut self, earlier: usize, later: usize) -> Lit {
-        if let Some(lit) = self.apart[later][earlier] {
-            return lit;
-        }
-        let lit = self.states[earlier].iter().zip(&self.states[later]).fold(
-            Lit::ZERO,
-            |any, (&a, &b)| {
-                let differs = self.product.aig.xor(a, b);
-                self.product.aig.or(any, differs)
-            },
-        );
-        self.apart[later][earlier] = Some(lit);
-        lit
-    }
-
     /// What the step of depth `k` assumes with the equalities `kept`: no
     /// difference and every kept equality in cycles `0` to `k - 1` and,
     /// when the step is strengthened, `k + 1` pairwise distinct states.
@@ -1006,13 +1020,11 @@ impl<'a> Unrolling<'a> {
         for &index in kept {
             assumptions.extend(self.holds[index][..k].iter().copied());
         }
-        if !self.distinct {
-            return assumptions;
-        }
-        for later in 1..=k {
-            for earlier in 0..later {
-                assumptions.push(self.apart(earlier, later));
-            }
+        if self.distinct {
+            self.apart
+                .extend_premises(&mut assumptions, k, &mut self.product.aig, |cycle| {
+                    &self.states[cycle]
+                });
         }
         assumptions
     }

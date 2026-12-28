@@ -766,8 +766,11 @@ impl Plan<'_> {
             .as_ref()
             .map_or((0, true), |(seq, over)| (seq.last_term().last, *over));
         let consequent = self.consequent.last_term().last;
-        let span = antecedent + i64::from(!overlapping) + consequent;
-        usize::try_from(span).expect("a span counts cycles")
+        // A saturated span cannot fit a positive induction window.
+        let span = antecedent
+            .saturating_add(i64::from(!overlapping))
+            .saturating_add(consequent);
+        usize::try_from(span).unwrap_or(usize::MAX)
     }
 }
 

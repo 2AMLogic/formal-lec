@@ -3066,6 +3066,70 @@ fn a_property_proof_prints_proved_with_its_certificate_and_writes_one_file_per_f
     assert!(json.get("files").is_none());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn long_temporal_windows_only_allocate_requested_state_comparisons() {
+    // An all-pairs table over 16,384 cycles would require over 500 MiB
+    // even at four bytes per pair. The single-cycle step compares one pair.
+    let delayed = "assert property (@(posedge clk) ##16384 1'b1);";
+    for extra in ["", "assert property (@(posedge clk) 1'b1);"] {
+        let args = proof(
+            "request_gate.v",
+            "proof-long-history",
+            &format!("{delayed} {extra}"),
+            "1",
+            false,
+            "0",
+            &[],
+        );
+        let output = Command::new("prlimit")
+            .args(["--as=268435456", "--", PROGRAM])
+            .args(args)
+            .output();
+        let output = match output {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping memory regression: prlimit unavailable");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn an_unrepresentable_induction_window_cannot_certify_a_false_assertion() {
+    let max = usize::MAX.to_string();
+    for (max_k, held, body) in [
+        ("1", max.as_str(), "1'b0"),     // base: k + reset hold
+        (max.as_str(), "0", "1'b0"),     // step: k + 1
+        (max.as_str(), "0", "##1 1'b0"), // step: history + k
+    ] {
+        let source = format!("assert property (@(posedge clk) {body});");
+        let run = launch(
+            &proof(
+                "hold_gate.v",
+                "proof-window",
+                &source,
+                max_k,
+                true,
+                held,
+                &[],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 2);
+        let json = run.json();
+        assert_eq!(json["verdict"], "unknown");
+        assert_eq!(json["diagnostics"][0]["kind"], "induction_window");
+        assert_eq!(json["certificate"], serde_json::json!([]));
+    }
+}
+
 #[test]
 fn a_property_proof_reports_unknown_at_its_limit() {
     let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
@@ -3240,7 +3304,7 @@ fn a_property_proof_keeps_a_violation_with_its_witness_and_trace() {
 #[test]
 fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_twice() {
     let source = "a: assert property (@(posedge clk) count != 2'b11);\n\
-                  b: assert property (@(posedge clk) count != 2'b10);\n\
+                  b: assert property (@(posedge clk) 1'b1);\n\
                   c: assert property (@(posedge clk) count != 2'b00 |-> count != 2'b11);\n";
     let dir = fresh("sva-proof-cut");
     let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
@@ -3254,7 +3318,7 @@ fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_
             "1",
             &[
                 "--max-results",
-                "2",
+                "1",
                 "--drat",
                 drat.to_str().unwrap(),
                 "--dimacs",
@@ -3266,13 +3330,17 @@ fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_
     assert_eq!(run.code, 0);
     let json = run.json();
     assert_eq!(json["truncated"], true);
-    assert_eq!(json["results"].as_array().unwrap().len(), 2);
-    assert_eq!(json["certificate"].as_array().unwrap().len(), 2);
+    assert_eq!(json["results"].as_array().unwrap().len(), 1);
+    assert_eq!(json["results"][0]["k"], 2);
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 1);
+    assert_eq!(json["certificate"][0]["property"], 0);
     for family in ["drat", "dimacs"] {
         let file = &json["files"][family];
         assert_eq!(file["total"], 6);
         assert_eq!(file["truncated"], true);
-        assert_eq!(file["parts"].as_array().unwrap().len(), 4);
+        assert_eq!(file["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(file["parts"][0]["part"], "property-0.base");
+        assert_eq!(file["parts"][1]["part"], "property-0.step");
         assert!(file["parts"]
             .as_array()
             .unwrap()
@@ -3320,6 +3388,75 @@ fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_
             .contains("would be written twice"));
     }
     assert!(!dir.join("proof.property-0.base").exists());
+}
+
+#[test]
+fn property_trace_and_certificate_aliases_are_rejected_before_any_write() {
+    let dir = fresh("sva-output-aliases");
+    let dimacs = dir.join("proof.cnf");
+    let base = dir.join("proof.property-0.base.cnf");
+    fs::write(&base, "previous certificate").unwrap();
+    let drat = dir.join("proof.drat");
+    let vcd = dir.join("trace.vcd");
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-aliases",
+        "assert property (@(posedge clk) 1'b1);\nassert property (@(posedge clk) 1'b0);",
+        "1",
+        true,
+        "1",
+        &[
+            "--max-results",
+            "0",
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let assert_clash = |trace: &Path| {
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let run = launch(&args, &["--vcd", trace.to_str().unwrap()]);
+        assert_eq!(run.code, 3);
+        let json = run.json();
+        for key in ["vcd", "dimacs", "drat"] {
+            assert_eq!(json["files"][key]["written"], false);
+            assert!(json["files"][key]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("would be written twice"));
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
+        assert_eq!(fs::read_to_string(&base).unwrap(), "previous certificate");
+    };
+    assert_clash(&base);
+    fs::hard_link(&base, dir.join("proof.property-0.base.drat")).unwrap();
+    assert_clash(&vcd);
+
+    // The same VCD name is harmless when there is no violation to trace.
+    let args = proof(
+        "hold_gate.v",
+        "proof-unused-vcd",
+        "assert property (@(posedge clk) 1'b1);",
+        "1",
+        true,
+        "1",
+        &[],
+    );
+    let run = launch(
+        &args,
+        &[
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+            "--vcd",
+            base.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["files"]["dimacs"]["written"], true);
+    assert_eq!(json["files"]["vcd"]["written"], false);
+    assert!(fs::read_to_string(&base).unwrap().starts_with("p cnf "));
 }
 
 #[test]
