@@ -96,7 +96,6 @@ fn stub(
     YosysOracle::new(stubs.shell("yosys", &script))
 }
 
-#[cfg(unix)]
 fn options() -> LecOptions {
     LecOptions::default()
 }
