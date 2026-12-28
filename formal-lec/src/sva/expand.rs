@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use super::{
     error, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Property,
-    Repetition, Sequence, SvaError, Term, MAX_CONSTANT_BITS, MAX_DEPTH,
+    Repetition, Select, Sequence, SvaError, Term, MAX_CONSTANT_BITS, MAX_DEPTH,
 };
 
 /// The most the uses of named sequences and properties may copy, over the
@@ -86,9 +86,16 @@ pub(super) struct Statement {
     pub spec: Spec,
 }
 
+/// A clocking event: an edge, and a net or a formal argument.
+type Clock = (Edge, String);
+
 /// A spec with every name it uses expanded.
 struct Expansion {
-    clock: Option<(Edge, String)>,
+    clock: Option<Clock>,
+    /// The other clocking events written in the properties it uses. Each has
+    /// to be the same as the clock, which is known only once the formal
+    /// arguments are bound and an enclosing clock is inherited.
+    other_clocks: Vec<Clock>,
     disable: Option<Expr>,
     body: Body,
     /// The named property the spec itself uses.
@@ -112,14 +119,20 @@ pub(super) fn expand(
     };
     // Every declaration, used or not, so that each is checked.
     for index in expander.order()? {
-        let expansion = expander.spec(&declarations[index].spec)?;
+        let declaration = &declarations[index];
+        let expansion = expander.spec(&declaration.spec, declaration.property)?;
+        // Unused declarations are held to the limits too.
+        expansion.body.validate_terms().map_err(|found| SvaError {
+            line: declaration.line,
+            ..found
+        })?;
         expander.expanded[index] = Some(expansion);
     }
     let mut constant_bits = 0;
     let mut items = Vec::new();
     for statement in statements {
         let line = statement.line;
-        let expansion = expander.spec(&statement.spec)?;
+        let expansion = expander.spec(&statement.spec, true)?;
         let Some((edge, clock)) = expansion.clock else {
             return Err(error(
                 line,
@@ -267,15 +280,27 @@ impl Expander<'_, '_> {
         Ok(order)
     }
 
-    fn spec(&mut self, spec: &Spec) -> Result<Expansion, SvaError> {
+    /// Expands `spec`, which stands where a property may when `property`, and
+    /// is the body of a sequence declaration otherwise.
+    fn spec(&mut self, spec: &Spec, property: bool) -> Result<Expansion, SvaError> {
         let mut clock = spec.clock.clone();
+        let mut other_clocks = Vec::new();
         let mut disable = spec.disable.clone();
         let mut property_name = None;
         let body = match &spec.then {
-            None => match self.property_use(&spec.first) {
+            None => match self.property_use(&spec.first).filter(|_| property) {
                 Some(instance) => {
                     let used = self.instantiate(instance)?;
-                    merge_clock(&mut clock, used.clock, instance.line)?;
+                    match used.clock {
+                        Some(found) if clock.is_some() => {
+                            require_clock(&clock, &mut other_clocks, found, instance.line)?;
+                        }
+                        None => {}
+                        found => clock = found,
+                    }
+                    for found in used.other_clocks {
+                        require_clock(&clock, &mut other_clocks, found, instance.line)?;
+                    }
                     if used.disable.is_some() {
                         if disable.is_some() {
                             return Err(error(
@@ -309,9 +334,9 @@ impl Expander<'_, '_> {
                                 ),
                             ));
                         }
-                        // Only the clock already written around it.
-                        if used.clock.is_some() && used.clock != clock {
-                            return Err(second_clock(instance.line));
+                        // Only the clock written around it, here or further out.
+                        for found in used.clock.into_iter().chain(used.other_clocks) {
+                            require_clock(&clock, &mut other_clocks, found, instance.line)?;
                         }
                         let Body::Sequence(sequence) = used.body else {
                             return Err(error(
@@ -337,6 +362,7 @@ impl Expander<'_, '_> {
         };
         Ok(Expansion {
             clock,
+            other_clocks,
             disable,
             body,
             property_name,
@@ -445,22 +471,12 @@ impl Expander<'_, '_> {
     ) -> Result<Expansion, SvaError> {
         let clock = match &used.clock {
             None => None,
-            Some((edge, name)) => {
-                let name = match formal_position(name) {
-                    None => name,
-                    Some(position) => match &actuals[position].kind {
-                        ExprKind::Net { name, select: None } => name,
-                        _ => return Err(error(
-                            line,
-                            ErrorKind::BadReference,
-                            "the actual argument for a clock must be a net name without a select",
-                        )),
-                    },
-                };
-                self.charge(1 + name.len() / 16, line)?;
-                Some((*edge, name.clone()))
-            }
+            Some(clock) => Some(self.clock(clock, actuals, line)?),
         };
+        let mut other_clocks = Vec::new();
+        for clock in &used.other_clocks {
+            other_clocks.push(self.clock(clock, actuals, line)?);
+        }
         let disable = match &used.disable {
             None => None,
             Some(condition) => Some(self.expr(condition, actuals, line)?),
@@ -479,10 +495,35 @@ impl Expander<'_, '_> {
         };
         Ok(Expansion {
             clock,
+            other_clocks,
             disable,
             body,
             property_name: None,
         })
+    }
+
+    /// A copy of the clocking event with a formal argument replaced.
+    fn clock(
+        &mut self,
+        (edge, name): &Clock,
+        actuals: &[&Expr],
+        line: usize,
+    ) -> Result<Clock, SvaError> {
+        let name = match formal_position(name) {
+            None => name,
+            Some(position) => match &actuals[position].kind {
+                ExprKind::Net { name, select: None } => name,
+                _ => {
+                    return Err(error(
+                        line,
+                        ErrorKind::BadReference,
+                        "the actual argument for a clock must be a net name without a select",
+                    ))
+                }
+            },
+        };
+        self.charge(1 + name.len() / 16, line)?;
+        Ok((*edge, name.clone()))
     }
 
     fn terms(
@@ -515,6 +556,18 @@ impl Expander<'_, '_> {
         Ok(())
     }
 
+    fn charge_bits(&mut self, bits: usize, line: usize) -> Result<(), SvaError> {
+        self.copied_bits = self.copied_bits.saturating_add(bits);
+        if self.copied_bits > MAX_CONSTANT_BITS {
+            return Err(error(
+                line,
+                ErrorKind::Limit,
+                format!("the expanded constants hold more than {MAX_CONSTANT_BITS} bits"),
+            ));
+        }
+        Ok(())
+    }
+
     /// A copy of `expr` with the formal arguments replaced. A leaf is
     /// replaced by a leaf, so the height stays.
     fn expr(&mut self, expr: &Expr, actuals: &[&Expr], line: usize) -> Result<Expr, SvaError> {
@@ -525,11 +578,23 @@ impl Expander<'_, '_> {
                     (ExprKind::Net { name, select: None }, outer) => (name, outer),
                     (ExprKind::Net { name, select }, None) => (name, *select),
                     (ExprKind::Const(_), None) => return self.expr(actuals[position], &[], line),
-                    _ => return Err(error(
-                        line,
-                        ErrorKind::BadReference,
-                        "a select cannot be applied to a constant or to a selected actual argument",
-                    )),
+                    (ExprKind::Const(bits), Some(select)) => {
+                        let bits = selected(bits, select, line)?;
+                        self.charge(1, line)?;
+                        self.charge_bits(bits.len(), line)?;
+                        return Ok(Expr {
+                            kind: ExprKind::Const(bits.to_vec()),
+                            line: expr.line,
+                            height: expr.height,
+                        });
+                    }
+                    _ => {
+                        return Err(error(
+                            line,
+                            ErrorKind::BadReference,
+                            "a select cannot be applied to a selected actual argument",
+                        ))
+                    }
                 });
             } else {
                 leaf = Some((name, *select));
@@ -547,14 +612,7 @@ impl Expander<'_, '_> {
             }
             ExprKind::Const(bits) => {
                 self.charge(1, line)?;
-                self.copied_bits = self.copied_bits.saturating_add(bits.len());
-                if self.copied_bits > MAX_CONSTANT_BITS {
-                    return Err(error(
-                        line,
-                        ErrorKind::Limit,
-                        format!("the expanded constants hold more than {MAX_CONSTANT_BITS} bits"),
-                    ));
-                }
+                self.charge_bits(bits.len(), line)?;
                 ExprKind::Const(bits.clone())
             }
             ExprKind::LogicalNot(a) => ExprKind::LogicalNot(boxed(a)?),
@@ -583,25 +641,51 @@ impl Expander<'_, '_> {
     }
 }
 
-fn second_clock(line: usize) -> SvaError {
-    error(
-        line,
-        ErrorKind::Unsupported(Construct::Other),
-        "a second clocking event is not supported",
-    )
+/// The bits `select` reads of a constant, whose range is `[size-1:0]` and
+/// whose bits are held most significant first.
+fn selected(bits: &[bool], select: Select, line: usize) -> Result<&[bool], SvaError> {
+    let (high, low) = match select {
+        Select::Bit(index) => (index, index),
+        Select::Part(high, low) => (high, low),
+    };
+    let (high, low) = (high as usize, low as usize);
+    if high < low || high >= bits.len() {
+        return Err(error(
+            line,
+            ErrorKind::BadReference,
+            format!(
+                "a select of a constant argument is outside [{}:0] or runs against it",
+                bits.len() - 1
+            ),
+        ));
+    }
+    Ok(&bits[bits.len() - 1 - high..bits.len() - low])
 }
 
-/// The clock of a property and of the one it is used as.
-fn merge_clock(
-    clock: &mut Option<(Edge, String)>,
-    used: Option<(Edge, String)>,
+/// Holds `other`, a clocking event written inside a property, to its `clock`:
+/// refused when the two can never be the same, and kept in `others` while a
+/// formal argument or a clock still to be inherited can make them so.
+fn require_clock(
+    clock: &Option<Clock>,
+    others: &mut Vec<Clock>,
+    other: Clock,
     line: usize,
 ) -> Result<(), SvaError> {
-    match (clock.as_ref(), used) {
-        (_, None) => {}
-        (None, used) => *clock = used,
-        (Some(own), Some(used)) if *own == used => {}
-        _ => return Err(second_clock(line)),
+    if let Some(own) = clock {
+        if *own == other {
+            return Ok(());
+        }
+        let nets = formal_position(&own.1).is_none() && formal_position(&other.1).is_none();
+        if own.0 != other.0 || nets {
+            return Err(error(
+                line,
+                ErrorKind::Unsupported(Construct::Other),
+                "a second clocking event is not supported",
+            ));
+        }
+    }
+    if !others.contains(&other) {
+        others.push(other);
     }
     Ok(())
 }

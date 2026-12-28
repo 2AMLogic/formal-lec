@@ -219,7 +219,8 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
     ] {
         rejects(&format!("{declarations}\n{}", asserted(body)), kind, line);
         // The same inside a declaration that nothing uses.
-        if !body.starts_with("disable") && body != "k" {
+        // With no clock written, a clocked consequent may yet inherit its own.
+        if !body.starts_with("disable") && body != "k" && body != "a |-> k" {
             rejects(
                 &format!("{declarations}\nproperty unused; {body}; endproperty"),
                 kind,
@@ -244,14 +245,48 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
             "sequence s; t; endsequence\nsequence t; s; endsequence",
             BadReference,
         ),
-        // A select of a selected or constant actual.
+        // A select of a selected actual, or outside a constant one.
         (
             "sequence s(x); x[0]; endsequence\nassert property (@(posedge c) s(a[1:0]));",
             BadReference,
         ),
         (
-            "sequence s(x); x[0]; endsequence\nassert property (@(posedge c) s(1'b1));",
+            "sequence s(x); x[0]; endsequence\nassert property (@(posedge c) s(1'b1[1]));",
+            Unsupported(NamedSequence),
+        ),
+        (
+            "sequence s(x); x[1]; endsequence\nassert property (@(posedge c) s(1'b1));",
             BadReference,
+        ),
+        (
+            "sequence s(x); x[0:1]; endsequence\nassert property (@(posedge c) s(2'b11));",
+            BadReference,
+        ),
+        // A property is not the body of a sequence.
+        (
+            "property p; @(posedge c) disable iff (1'b1) 1'b0; endproperty\nsequence s; p; endsequence",
+            BadReference,
+        ),
+        (
+            "property p; a |-> b; endproperty\nsequence s; p; endsequence",
+            BadReference,
+        ),
+        // Clocks that differ once they are known.
+        (
+            "property p; @(posedge c) a; endproperty\nproperty u; @(posedge d) a |-> p; endproperty",
+            Unsupported(Other),
+        ),
+        (
+            "property p; @(posedge c) a; endproperty property q(k); @(posedge k) p; endproperty\nassert property (q(d));",
+            Unsupported(Other),
+        ),
+        (
+            "property p; @(posedge c) a; endproperty property q; en |-> p; endproperty\nassert property (@(posedge d) q);",
+            Unsupported(Other),
+        ),
+        (
+            "property p; @(posedge c) a; endproperty\nproperty q(k); @(negedge k) p; endproperty",
+            Unsupported(Other),
         ),
         // What is left out.
         (
@@ -259,7 +294,7 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
             Unsupported(NamedSequence),
         ),
         (
-            "\nsequence s(untyped x); x; endsequence",
+            "\nsequence s(untyped logic x); x; endsequence",
             Unsupported(NamedSequence),
         ),
         (
@@ -321,6 +356,78 @@ fn the_limits_apply_to_the_expanded_property() {
     rejects(
         &format!("{s}{}", asserted("s(a) ##1 s(b) ##1 s(c) ##1 s(d)")),
         Limit,
+        2,
+    );
+}
+
+#[test]
+fn clocks_are_compared_once_they_are_known() {
+    let p = "property p; @(posedge clk) en; endproperty\n";
+    for (declaration, statement) in [
+        (
+            "property q(c); @(posedge c) p; endproperty",
+            "assert property (q(clk));",
+        ),
+        (
+            "property q(c); @(posedge c) a |-> p; endproperty",
+            "assert property (q(clk));",
+        ),
+        (
+            "property q; en |-> p; endproperty",
+            "assert property (@(posedge clk) q);",
+        ),
+        (
+            "property m; en |-> p; endproperty property q(c); @(posedge c) m; endproperty",
+            "assert property (q(clk));",
+        ),
+    ] {
+        items(&format!("{p}{declaration}\n{statement}"));
+    }
+    same(
+        &format!("{p}property q; en |-> p; endproperty\nassert property (@(posedge clk) q);"),
+        "assert property (@(posedge clk) en |-> en);",
+    );
+}
+
+#[test]
+fn formals_may_be_written_untyped() {
+    for declaration in [
+        "sequence s(untyped x, untyped y); x ##1 y; endsequence",
+        "sequence s(untyped x, y); x ##1 y; endsequence",
+        "property s(untyped x, untyped y); x ##1 y; endproperty",
+    ] {
+        same(
+            &format!("{declaration}\n{}", asserted("s(a, b)")),
+            &asserted("a ##1 b"),
+        );
+    }
+}
+
+#[test]
+fn a_select_of_a_constant_argument_reads_its_bits() {
+    for (select, actual, read) in [
+        ("x[0]", "2'b11", "1'b1"),
+        ("x[0]", "2'b10", "1'b0"),
+        ("x[3]", "4'b1000", "1'b1"),
+        ("x[2:1]", "4'b0100", "2'b10"),
+        ("x[3:0]", "4'b0011", "4'b0011"),
+    ] {
+        same(
+            &format!(
+                "sequence s(x); {select}; endsequence\n{}",
+                asserted(&format!("s({actual})"))
+            ),
+            &asserted(read),
+        );
+    }
+}
+
+#[test]
+fn unused_declarations_are_held_to_the_alternative_limit() {
+    rejects(
+        "sequence d; ##[0:32] en; endsequence\nproperty unused; d ##1 d; endproperty\n\
+         assert property (@(posedge clk) en);",
+        ErrorKind::Limit,
         2,
     );
 }

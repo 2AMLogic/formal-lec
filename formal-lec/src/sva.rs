@@ -33,7 +33,7 @@
 //!              [ "@" "(" ("posedge" | "negedge") clock ")" ]
 //!              [ "disable" "iff" "(" boolean ")" ] body [ ";" ]
 //!              "endproperty" [ ":" name ]
-//! formals    = "(" [ formal { "," formal } ] ")"
+//! formals    = "(" [ [ "untyped" ] formal { "," [ "untyped" ] formal } ] ")"
 //! instance   = name [ "(" [ actual { "," actual } ] ")" ]
 //! actual     = value | "." formal "(" value ")"
 //! value      = net [ select ] | sized-constant
@@ -76,7 +76,8 @@
 //! - Formal arguments are untyped, without defaults, and every one is given
 //!   an actual: by position, then by name (16.8.1). A formal hides a
 //!   declaration of its name. An actual for a clock is a net name without a
-//!   select, and a select is applied only to an actual that has none.
+//!   select. A select is applied to a net actual that has none, or to a
+//!   constant actual, inside its range `[size-1:0]`.
 //! - A sequence stands where a term does, never inside a Boolean expression.
 //!   The delay written before it adds to the one it starts with: `a ##2 s`,
 //!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only

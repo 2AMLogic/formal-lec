@@ -495,8 +495,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// One untyped formal argument without a default.
+    /// One untyped formal argument without a default, with or without the
+    /// keyword `untyped`.
     fn formal_argument(&mut self) -> Result<(), SvaError> {
+        self.eat("untyped");
         let token = self.peek();
         let unsupported = |construct, what: &str| {
             Err(error(
