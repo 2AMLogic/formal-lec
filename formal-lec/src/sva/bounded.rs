@@ -4,7 +4,8 @@
 //! and asks, cycle by cycle to a depth, whether an attempt of an `assert`
 //! property can fail. The netlist is unrolled by the rules of
 //! [`crate::seq::safety`]: the same cycles, reset, free registers, flip-flop
-//! model and supported designs. Each property is compiled into logic over
+//! model and supported designs, a flip-flop behind a recognised clock gate
+//! included. Each property is compiled into logic over
 //! the unrolled cycles, with the meaning that [`super`] states and
 //! [`super::Property::evaluate`] judges a trace by.
 //!

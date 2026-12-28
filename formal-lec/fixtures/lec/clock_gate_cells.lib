@@ -1,0 +1,43 @@
+/* Original cells for the clock-gated side of the `enable_*` fixtures,
+   beside the cells of `gold_cells.lib` and `gate_cells.lib`: a flip-flop
+   clocked on the falling edge of its clock, and two integrated clock gates,
+   one for each edge. The gate for the rising edge, `icg`, holds the enable
+   in a latch transparent while the clock is low and ANDs the clock with it,
+   for a flip-flop clocked on the rising edge. The one for the falling edge,
+   `icgn`, holds it in a latch transparent while the clock is high and ORs
+   the clock with the complement of the latch output, for a flip-flop
+   clocked on the falling edge. Functions are written with the symbolic AND
+   and OR operators. */
+library ( lec_clock_gate_cells ) {
+  cell ( dfqn ) {
+    ff ( q_int, q_bar ) {
+      next_state : "D";
+      clocked_on : "CP'";
+      clear : "CDN'";
+    }
+    pin ( D ) { direction : input; }
+    pin ( CP ) { direction : input; }
+    pin ( CDN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "q_int"; }
+  }
+
+  cell ( icg ) {
+    latch ( g_lat, g_lat_n ) {
+      data_in : "E";
+      enable : "CLK'";
+    }
+    pin ( E ) { direction : input; }
+    pin ( CLK ) { direction : input; }
+    pin ( GCK ) { direction : output; function : "CLK g_lat"; }
+  }
+
+  cell ( icgn ) {
+    latch ( g_lat, g_lat_n ) {
+      data_in : "E";
+      enable : "CLK";
+    }
+    pin ( E ) { direction : input; }
+    pin ( CLK ) { direction : input; }
+    pin ( GCK ) { direction : output; function : "CLK | g_lat'"; }
+  }
+}
