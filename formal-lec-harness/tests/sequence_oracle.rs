@@ -173,7 +173,7 @@ fn with_yosys_present_bounded_verdicts_agree_on_every_pair() {
     let mut version = None;
     for pair in &PAIRS {
         match checker(pair, DEPTH, pair.reset) {
-            Report::BoundedEquivalent { depth } => {
+            Report::BoundedEquivalent { depth, .. } => {
                 assert_eq!(depth, DEPTH, "{}", pair.name);
                 assert_eq!(
                     oracle(&program, pair, DEPTH + 1, pair.reset),

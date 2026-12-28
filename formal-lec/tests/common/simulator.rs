@@ -658,3 +658,25 @@ fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     Some(a? ^ b?)
 }
+
+/// The inputs of one side's netlist: a port one netlist has alone is named
+/// `gold.x` or `gate.x` in a witness, and that side reads its own under
+/// `x`; the other side's is dropped.
+#[allow(dead_code)]
+pub fn side_inputs(inputs: &Values, side: usize) -> Values {
+    let (own, other) = if side == 0 {
+        ("gold.", "gate.")
+    } else {
+        ("gate.", "gold.")
+    };
+    inputs
+        .iter()
+        .filter(|(name, _)| !name.starts_with(other))
+        .map(|(name, value)| {
+            (
+                name.strip_prefix(own).unwrap_or(name).to_owned(),
+                value.clone(),
+            )
+        })
+        .collect()
+}

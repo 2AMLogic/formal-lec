@@ -83,6 +83,7 @@ use serde::{Deserialize, Serialize};
 use super::{cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Direction, Module, Net};
+use crate::lec::Resolved;
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
 use crate::sat::{self, SolveResult};
 
@@ -520,6 +521,7 @@ impl<'a> Unrolling<'a> {
             &mut self.aig,
             self.inputs.iter().copied(),
             self.reset,
+            &Resolved::default(),
             self.frames.len(),
         );
         self.system.begin_cycle(
