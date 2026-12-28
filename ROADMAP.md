@@ -122,7 +122,8 @@ Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
 the requested depth. The writer of the VCD counterexample traces has landed,
 over the witness of the sequential checker (#84), and the `sva` command
 checks properties from the command line and traces a violated assertion
-(#114).
+(#114). Sequences accept delay ranges with `disable iff` (#105) and
+consecutive repetition with constant bounds (#134).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -149,7 +150,8 @@ checks properties from the command line and traces a violated assertion
   depth up to 4 is compared with an exhaustive search judged by the trace
   evaluator, every witness is replayed on the cycle simulator and judged by
   the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
-  verdicts with Yosys through hand-written observer circuits.
+  verdicts with Yosys through hand-written observer circuits, for repeated
+  properties among them (#134).
 - [`formal-lec/src/vcd.rs`](formal-lec/src/vcd.rs) and
   [`formal-lec/src/seq/trace.rs`](formal-lec/src/seq/trace.rs): a writer for
   VCD files (IEEE Std 1364), and `formal_lec::seq::trace::vcd`, which
@@ -319,6 +321,13 @@ below.
   retain their values. In cycle 0, `$past(a)` is unknown for a one-bit
   net `a`, and `$past(1'b1)` is true. At that tick `$rose(a)` is true
   when `a` is 1 and `$fell(a)` when `a` is 0.
+- **Alternatives and disable.** A delay range `##[m:n]` (#105) and a range
+  repetition `[*m:n]` (#134) give an attempt one alternative per choice.
+  An attempt fails at the cycle its last alternative dies, and every
+  match of an antecedent, one per end a repetition can have, is an
+  obligation. `disable iff (d)` aborts an attempt while it is pending and
+  leaves a decided verdict; a disabled assumption removes no trace, and
+  a pass whose every attempt is disabled is vacuous.
 - **Clock.** On a sequential netlist, the property must name the one-bit
   primary input and edge that clock the flip-flops. On a combinational
   netlist the first item supplies the sampling
@@ -333,20 +342,30 @@ below.
 **Accepted.**
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
-  and `negedge`.
+  and `negedge`, with an optional `disable iff (boolean)` after the clock.
 - A body that is a sequence, `sequence |-> sequence` or
   `sequence |=> sequence`.
-- A sequence of Boolean expressions joined by `##N` with a constant `N`,
-  which may begin with `##N`.
+- A sequence of Boolean expressions joined by `##N` with a constant `N` or
+  by `##[m:n]` with constant bounds, which may begin with either. A
+  Boolean term carries an optional consecutive repetition `[*n]` or
+  `[*m:n]` with constant bounds and `m >= 1` (#134), read at each of `n`
+  (or `m` to `n`) ticks in a row; the suffix applies to the whole Boolean
+  term, so `a && b[*2]` reads `a && b` twice. A range of either is one
+  alternative per choice (#105).
 - Net names, constant bit and part selects, sized constants, `!`, `~`, `&&`,
   `||`, `&`, `|`, `^`, `==`, `!=`, parentheses, `$past(e)`, `$past(e, n)`,
   `$rose(e)` and `$fell(e)`. The operands of `&`, `|`, `^`, `==` and `!=`
   must have one width, which is stricter than the standard.
 
-**Left out**, each a typed error at its line: delay ranges, repetition,
-`disable iff`, local variables, named sequences and properties, `cover` and
+**Left out**, each a typed error at its line: a delay range or repetition
+without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
+`[*m:$]`), a repetition with a zero lower bound (`[*0:n]`, which can match
+no tick) or one that is not consecutive (`[->n]`, `[=n]`), a repetition
+inside an expression or on a parenthesized sequence, local variables,
+named sequences and properties, `cover` and
 `restrict`, liveness operators, the other sequence and property operators,
-action blocks and other system functions. VCD output and reading properties
+action blocks and other system functions. The product of the widths of
+every `##[m:n]` and `[*m:n]` of a property is at most 1024. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
 landed separately (#114).
 
@@ -372,11 +391,12 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   than a clock gate's and retiming have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
   is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
-  a command-line tool, the `sva` command (#114). Not started, and with
+  a command-line tool, the `sva` command (#114), delay ranges (#105) and
+  consecutive repetition with constant bounds (#134). Not started, and with
   neither an issue nor a scope: the counterexample traces being read by
   [wavequery](https://github.com/2AMLogic/wavequery), reading properties from
-  inside a Verilog module, delay ranges and repetition, and a proof of a
-  property by induction.
+  inside a Verilog module, repetition without constant bounds or with a zero
+  lower bound, and a proof of a property by induction.
 
 ## Blocked and waiting
 

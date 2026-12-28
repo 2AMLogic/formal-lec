@@ -20,7 +20,8 @@ use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
 use formal_lec::sva::{
-    parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
+    parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Repetition,
+    Select, Trace, Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -133,7 +134,7 @@ fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
 }
 
 #[test]
-fn both_checkers_reject_invalid_delays_in_public_properties() {
+fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
     let case = Case::new(PAIR);
     let options = Options {
         depth: 2,
@@ -155,22 +156,61 @@ fn both_checkers_reject_invalid_delays_in_public_properties() {
             Body::Implication { consequent, .. } => consequent,
         };
         sequence.terms[0].delay = delay;
-        let error = property.evaluate(&Trace::new(3)).unwrap_err();
-        assert_eq!(error.kind, kind);
-        assert_eq!(property.evaluate(&Trace::new(0)).unwrap_err(), error);
-        assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
-        let report = check(&case.netlist(), &items, &options);
-        let Assertion::Unknown { diagnostics, .. } = single(report) else {
-            panic!("invalid delay accepted: {delay:?}");
-        };
-        assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
-        assert_eq!(diagnostics[0].detail, error.to_string());
-
-        items[0].directive = Directive::Assume;
-        let report = check(&case.netlist(), &items, &options);
-        assert!(matches!(report, Report::Unknown { diagnostics, .. }
-            if diagnostics[0].detail == error.to_string()));
+        checkers_refuse(&case, &mut items, &options, kind);
     }
+    // A repetition is checked the same way, with the line of its term.
+    for (body, repetition, kind) in [
+        (
+            "1'b0",
+            Repetition { min: 0, max: 2 },
+            ErrorKind::Unsupported(Construct::Repetition),
+        ),
+        ("1'b0", Repetition { min: 2, max: 1 }, ErrorKind::Syntax),
+        ("1'b0", Repetition { min: 1, max: 1025 }, ErrorKind::Limit),
+        (
+            "##[0:31] 1'b1 |-> 1'b1",
+            Repetition { min: 1, max: 33 },
+            ErrorKind::Limit,
+        ),
+        (
+            "1'b1[*1:31] |-> 1'b1[*1:33]",
+            Repetition { min: 1, max: 34 },
+            ErrorKind::Limit,
+        ),
+    ] {
+        let mut items = one(body);
+        let property = &mut items[0].property;
+        let sequence = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        sequence.terms[0].repetition = repetition;
+        checkers_refuse(&case, &mut items, &options, kind);
+    }
+}
+
+/// A property built in Rust with an invalid delay or repetition gives the
+/// same error in the evaluator, read back from its printed form, and as a
+/// diagnostic in both directives.
+fn checkers_refuse(case: &Case, items: &mut [Item], options: &Options<'_>, kind: ErrorKind) {
+    let error = items[0].property.evaluate(&Trace::new(3)).unwrap_err();
+    assert_eq!(error.kind, kind);
+    assert_eq!(
+        items[0].property.evaluate(&Trace::new(0)).unwrap_err(),
+        error
+    );
+    assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
+    let report = check(&case.netlist(), items, options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("invalid delay or repetition accepted: {error}");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+    assert_eq!(diagnostics[0].detail, error.to_string());
+
+    items[0].directive = Directive::Assume;
+    let report = check(&case.netlist(), items, options);
+    assert!(matches!(report, Report::Unknown { diagnostics, .. }
+        if diagnostics[0].detail == error.to_string()));
 }
 
 /// A verdict without its witness.
@@ -920,6 +960,109 @@ fn delay_ranges_match_an_exhaustive_search() {
 }
 
 #[test]
+fn repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[*2]",
+            "en[*3]",
+            "!en[*2]",
+            "!en[*3]",
+            "en && wrap[*2]",
+            "en[*2:3]",
+            "en[*1:3] ##1 !en",
+            "en[*2:3] ##1 !en",
+            "##[1:2] en[*2]",
+            "##[0:1] !en[*2:3]",
+            "en ##[1:2] !en[*2]",
+            "en ##[1:2] !en[*2:3]",
+            "en[*2] |-> !wrap",
+            "en[*3] |-> !wrap",
+            "en[*2] |=> !wrap",
+            "en[*1:2] |-> count == $past(count)",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |-> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |=> count == $past(count)",
+            "en |-> !en[*2]",
+            "en |=> !en[*2]",
+            "en |=> !en[*2] ##1 en",
+            "en |-> ##[0:1] !en[*2]",
+            "en |-> ##[1:2] !en[*2:3] ##1 en",
+            "count == 4'd3 |-> ##[1:2] count[*2]",
+            "count == 4'd3 ##1 wrap[*1:2] |-> 1'b0",
+            "$rose(en)[*2] |-> 1'b0",
+            "$rose(en) |-> en[*2]",
+            "$fell(en) |=> !en[*2:3]",
+            "$past(en)[*2] |-> !wrap",
+            "$past(en)[*1:2] |-> !wrap",
+            "1'b1[*3] ##1 1'b0",
+            "1'b1[*2:3] ##1 1'b0",
+            "1'b1[*2:4] ##1 1'b0",
+            "1'b1 ##[0:1] 1'b1[*2:4] ##[0:1] 1'b0",
+            "1'b1 ##[0:1] 1'b1[*1:2] ##[0:1] 1'b1[*1:2] ##[0:1] 1'b0",
+            "##[3:3] 1'b1[*2] ##[0:1] 1'b0",
+            "en[*1024]",
+            "en[*1:1024] |-> !wrap",
+            "en ##[0:31] !en[*1:32]",
+            // No count near 2^32 is reached within the depth: the attempt
+            // stays pending, in bounded work. A range up to 2^32 is a limit
+            // error, as `en[*1:1024]` is the widest range accepted.
+            "en[*4294967295]",
+            "en[*4294967294:4294967295]",
+            "##[1:2] en[*4294967295]",
+            "en[*4294967295] |-> !wrap",
+            "en |-> !en[*4294967295]",
+            "en ##1 en[*4294967295] |=> !wrap",
+            "disable iff (en) en[*4294967295] ##1 !en",
+        ],
+        4,
+    );
+    let bodies = [
+        "d[*2]",
+        "d[*3]",
+        "d[*2:3]",
+        "d[*1:2] ##1 r0",
+        "d[*2] |=> r0",
+        "d[*2] |-> r0",
+        "d[*2] |-> q",
+        "d |-> d[*2]",
+        "d |-> ##[0:1] r0[*2]",
+        "d ##[1:2] d[*2:3] |=> r0",
+        "d[*2:3] ##1 r0 |-> q",
+        "r0[*2] |-> q",
+        "$fell(d)[*2] |=> r0",
+        "disable iff (d) d[*2] |=> r0",
+        "disable iff (q) r0[*1:2] |-> q",
+        "disable iff ($rose(d)) d ##[1:2] r0[*2]",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[*2]",
+            "en[*2:3] ##1 !en",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en[*2] ##1 !en |-> count == $past(count)",
+            "en ##[0:2] !en[*1:3] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> ##[0:1] count[*1:2]",
+            "count == 2'b11 |-> ##[1:2] count[*2:3]",
+            "full |-> step[*1:2]",
+            "$rose(en) |-> count[0][*2:3]",
+            "disable iff (keep) en[*2] |-> step",
+            "disable iff (count == 2'b11) count == 2'b11[*2:3] |=> count == 2'b11",
+            "disable iff ($past(en)) en[*1:3] |-> count == $past(count)",
+            "disable iff (en) en[*2:3] ##1 !en ##1 !en",
+        ],
+        4,
+    );
+}
+
+#[test]
 fn a_disable_condition_matches_an_exhaustive_search() {
     against_exhaustive(
         &Case::new(COUNTER),
@@ -949,6 +1092,11 @@ fn a_disable_condition_matches_an_exhaustive_search() {
             "disable iff (en) en |-> ##[1:2] 1'b0",
             "disable iff (!en) en ##[1:3] !en ##[1:3] !en",
             "disable iff (count == 4'd0) count == 4'd0 |-> ##[0:1] 1'b0",
+            "disable iff (en) en[*2] ##1 !en",
+            "disable iff (!en) en[*3] |-> !wrap",
+            "disable iff (wrap) en ##[1:2] !en[*2:3]",
+            "disable iff (count[1]) 1'b1[*3] ##1 1'b0",
+            "disable iff (count == 4'd2) en[*2:3] ##1 !en ##1 en",
         ],
         4,
     );
@@ -976,7 +1124,7 @@ fn a_disable_condition_matches_an_exhaustive_search() {
 }
 
 #[test]
-fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() {
+fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhaustive_search() {
     let case = Case::new(COUNTER);
     let all = items(
         "assume property (@(posedge clk) en ##[1:2] !en);
@@ -984,11 +1132,17 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         assume property (@(posedge clk) disable iff (!rst_n) en |=> !wrap);
         assume property (@(posedge clk) disable iff (1'b1) 1'b0);
         assume property (@(posedge clk) disable iff (en) 1'b0);
+        assume property (@(posedge clk) en[*2] ##1 !en);
+        assume property (@(posedge clk) disable iff (en) en[*3] |-> !wrap);
         assert property (@(posedge clk) en |-> !wrap);
         assert property (@(posedge clk) !wrap);
         assert property (@(posedge clk) en ##2 !en);
         assert property (@(posedge clk) en |-> ##[1:2] !en);
-        assert property (@(posedge clk) 1'b0);",
+        assert property (@(posedge clk) 1'b0);
+        assert property (@(posedge clk) en[*2] |-> !wrap);
+        assert property (@(posedge clk) en[*2:3] ##1 !en);
+        assert property (@(posedge clk) disable iff (count == 4'd0) en[*3] |-> !wrap);
+        assert property (@(posedge clk) en ##[1:2] !en[*2:3] |=> !wrap);",
     );
     let judged = case.judge(&all, Some(RESET), 5);
     for assumes in [
@@ -1001,10 +1155,14 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         &[0, 2],
         &[1, 3, 4],
         &[2, 4],
+        &[5],
+        &[6],
+        &[1, 5],
+        &[2, 5, 6],
     ] {
         let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
-        chosen.extend_from_slice(&all[5..]);
-        let verdicts: Vec<_> = (5..all.len())
+        chosen.extend_from_slice(&all[7..]);
+        let verdicts: Vec<_> = (7..all.len())
             .map(|index| expected(&judged, index, assumes, 4))
             .collect();
         for depth in 0..=4 {
@@ -1451,6 +1609,14 @@ fn a_final_disable_preserves_only_attempts_decided_while_enabled() {
         ("##[0:2] 1'b1 |-> 1'b1", Disabled),
         ("1'b0 ##2 1'b1 |=> 1'b0", NeverMatches),
         ("1'b1 |-> ##[0:2] 1'b1", Matches),
+        // A repeated antecedent term is pending until its longest count is
+        // read, so it is disabled by the condition one tick later.
+        ("1'b1[*2] |-> 1'b1", Disabled),
+        ("1'b1[*2] |=> 1'b1", Disabled),
+        ("1'b1[*1:2] |-> 1'b1", Disabled),
+        ("1'b1[*1:1] |-> 1'b1", Matches),
+        ("1'b0[*2:3] ##1 1'b1 |=> 1'b0", NeverMatches),
+        ("1'b1[*2:2] |-> 1'b1", Disabled),
     ] {
         let source = format!(
             "assume property (@(posedge clk) ##1 r);
@@ -1518,6 +1684,16 @@ fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
         "a |-> ##[0:3] !a",
         "a ##[0:1] 1'b1 |=> ##1 1'b1",
         "##2 a |-> a",
+        "a[*2:3] |-> 1'b1",
+        "##[0:1] a[*1:2] |=> ##[0:3] a",
+        "a[*2] |-> ##[0:3] !a",
+        "a[*1:2] |-> 1'b1",
+        "a[*2:3] ##1 !a |=> ##[0:3] a",
+        "a ##[0:1] a[*1:2] |=> ##[0:3] !a",
+        "a ##1 a[*2] |-> ##[0:3] !a",
+        "a[*1:2] ##1 a[*1:2] |-> ##[0:3] !a",
+        "##[0:1] a[*2] ##[0:1] a[*2] |=> ##[0:3] !a",
+        "a ##1 !a[*2:3] ##1 a[*1:2] |=> ##[0:3] !a",
     ]
     .iter()
     .flat_map(|body| one(&format!("disable iff (r) {body}")))

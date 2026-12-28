@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::{
     error, BinaryOp, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
-    Property, Select, Sequence, SvaError, Term,
+    Property, Repetition, Select, Sequence, SvaError, Term,
 };
 use crate::frontend::verilog::constant_bits;
 
@@ -19,9 +19,10 @@ pub const MAX_CONSTANT_BITS: usize = 1 << 20;
 /// greatest height of an expression tree.
 pub const MAX_DEPTH: usize = 256;
 
-/// The most ways the delay ranges of one property can choose their delays:
-/// the product of `n - m + 1` over every `##[m:n]` of its antecedent and
-/// its consequent, which is the number of obligations an attempt can have.
+/// The most ways the delay ranges and repetitions of one property can
+/// choose their delays and counts: the product of `n - m + 1` over every
+/// `##[m:n]` and `[*m:n]` of its antecedent and its consequent, which is
+/// the number of obligations an attempt can have.
 pub const MAX_EXPANSION: usize = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,8 +247,8 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     constant_bits: usize,
-    /// The ways the delay ranges of the item being read can choose their
-    /// delays so far.
+    /// The ways the delay ranges and repetitions of the item being read can
+    /// choose their delays and counts so far.
     expansion: u64,
 }
 
@@ -294,7 +295,7 @@ impl<'a> Parser<'a> {
             "##" => Some((Construct::Other, "a parenthesized sequence")),
             "|->" | "|=>" => Some((Construct::Other, "a nested or parenthesized implication")),
             "[" if matches!(self.text_at(1), "*" | "+" | "->" | "=") => {
-                Some((Construct::Repetition, "repetition"))
+                Some((Construct::Repetition, "a repetition inside an expression"))
             }
             "=" => Some((
                 Construct::LocalVariable,
@@ -417,22 +418,27 @@ impl<'a> Parser<'a> {
     }
 
     fn sequence(&mut self) -> Result<Sequence, SvaError> {
-        let first = if self.peek().text == "##" {
+        let mut terms = Vec::new();
+        let mut delay = if self.peek().text == "##" {
             self.delay()?
         } else {
             Delay::fixed(0)
         };
-        let mut terms = vec![Term {
-            delay: first,
-            expr: self.expression(0, 0)?,
-        }];
-        while self.peek().text == "##" {
+        loop {
+            // The repetition stands after the whole Boolean term, so it is
+            // read once the expression is complete.
+            let expr = self.expression(0, 0)?;
+            let repetition = self.repetition()?;
             terms.push(Term {
-                delay: self.delay()?,
-                expr: self.expression(0, 0)?,
+                delay,
+                repetition,
+                expr,
             });
+            if self.peek().text != "##" {
+                return Ok(Sequence { terms });
+            }
+            delay = self.delay()?;
         }
-        Ok(Sequence { terms })
     }
 
     /// The `##` before a term: a constant delay or a range of constants.
@@ -463,6 +469,69 @@ impl<'a> Parser<'a> {
         let delay = Delay { min, max };
         delay.include_in(&mut self.expansion, line)?;
         Ok(delay)
+    }
+
+    /// The `[*n]` or `[*m:n]` after a Boolean term (IEEE Std 1800-2017,
+    /// 16.9.2), or one read when nothing is written.
+    fn repetition(&mut self) -> Result<Repetition, SvaError> {
+        if self.peek().text != "[" || !matches!(self.text_at(1), "*" | "+" | "->" | "=") {
+            return Ok(Repetition::ONCE);
+        }
+        let bracket = self.bump();
+        let marker = self.bump();
+        let unsupported = |what: &str, found: &str| {
+            error(
+                marker.line,
+                ErrorKind::Unsupported(Construct::Repetition),
+                format!("{what} is not supported: found `{found}`"),
+            )
+        };
+        match marker.text {
+            // `[+]` reads one or more ticks, and `[*]` any number: neither
+            // has a constant count.
+            "+" => return Err(unsupported("a repetition without a constant count", "+")),
+            "*" => {}
+            _ => {
+                return Err(unsupported(
+                    "a repetition that is not consecutive",
+                    marker.text,
+                ))
+            }
+        }
+        if self.eat("]") {
+            return Err(unsupported("a repetition without a constant count", "*"));
+        }
+        let unbounded = || unsupported("a repetition without a constant bound", "$");
+        if self.peek().text == "$" {
+            return Err(unbounded());
+        }
+        let min = self.count("a constant count")?;
+        let max = if self.eat(":") {
+            if self.peek().text == "$" {
+                return Err(unbounded());
+            }
+            self.count("a constant count")?
+        } else {
+            min
+        };
+        self.expect("]")?;
+        let repetition = Repetition { min, max };
+        repetition.include_in(&mut self.expansion, bracket.line)?;
+        // The repetition ends the term: no operator of an expression follows it.
+        if let Some(op) = BinaryOp::ALL
+            .into_iter()
+            .find(|op| op.symbol() == self.peek().text)
+        {
+            return Err(error(
+                self.peek().line,
+                ErrorKind::Unsupported(Construct::Repetition),
+                format!(
+                    "a repetition applies to the whole Boolean term before it, so `{}` cannot follow it",
+                    op.symbol()
+                ),
+            ));
+        }
+        Ok(repetition)
     }
 
     fn count(&mut self, wanted: &str) -> Result<u32, SvaError> {
@@ -542,7 +611,6 @@ impl<'a> Parser<'a> {
                 let depth = nested(self)?;
                 let inner = self.expression(0, depth)?;
                 self.expect(")")?;
-                self.no_suffix()?;
                 return Ok(inner);
             }
             "$past" | "$rose" | "$fell" => {
@@ -578,7 +646,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.expect(")")?;
-                self.no_suffix()?;
                 kind
             }
             text if text.starts_with('$') => {
@@ -606,20 +673,10 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let select = self.select()?;
-                self.no_suffix()?;
                 ExprKind::Net { name, select }
             }
         };
         Self::node(kind, token.line)
-    }
-
-    /// Refuses a select or repetition after an operand.
-    fn no_suffix(&self) -> Result<(), SvaError> {
-        if self.peek().text == "[" {
-            Err(self.unexpected("an operator"))
-        } else {
-            Ok(())
-        }
     }
 
     fn select(&mut self) -> Result<Option<Select>, SvaError> {

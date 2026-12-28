@@ -336,12 +336,21 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a ##[*] b", DelayRange),
         ("a ##[+] b", DelayRange),
         ("a ##[0:$] b", DelayRange),
-        ("a[*2]", Repetition),
         ("a [+]", Repetition),
         ("a[->1] |-> b", Repetition),
         ("a[=2]", Repetition),
-        ("(a)[*2]", Repetition),
-        ("$rose(a)[*2]", Repetition),
+        ("a[*]", Repetition),
+        ("a[*1:$]", Repetition),
+        // A repetition with a zero lower bound can match no tick (16.9.2.1).
+        ("a[*0]", Repetition),
+        ("a[*0:2] |-> b", Repetition),
+        // The suffix ends a whole Boolean term of a sequence.
+        ("a[*2] && b", Repetition),
+        ("$past(a[*2])", Repetition),
+        ("(a[*2])", Repetition),
+        ("disable iff (a[*2]) b", Repetition),
+        // A parenthesized sequence, repetition or not.
+        ("(a ##1 b)[*2]", Other),
         ("disable iff (r) disable iff (q) a", DisableIff),
         ("a |-> disable iff (r) b", DisableIff),
         ("a disable iff (r)", DisableIff),
@@ -543,6 +552,332 @@ fn delay_ranges_in_an_antecedent() {
     check("a |=> c ##[1:2] c", abc, "P V V");
     let abc: &[(&str, &str)] = &[("a", "1000"), ("c", "0100")];
     check("a |=> c ##[1:2] c", abc, "F3 V V V");
+}
+
+#[test]
+fn repetitions_are_written_with_constant_bounds() {
+    // The suffix follows the whole Boolean term, after an operand of any
+    // kind, and a range of one count is that count.
+    assert_eq!(item("(a)[*2]"), item("a[*2]"));
+    assert_eq!(item("a[*2:2] ##1 b[*1:1]"), item("a[*2] ##1 b"));
+    for body in [
+        "a[*2:1]",
+        "a[*1:]",
+        "a[*:]",
+        "a[*1",
+        "a[*1:2] ]",
+        "a[*b:2]",
+        "a[*1:2'b01]",
+        "a[*1:2:3]",
+    ] {
+        rejects(&source(body), ErrorKind::Syntax, 1);
+    }
+    // The error of a repetition names the line it is on.
+    rejects(
+        "assert property (@(posedge clk) a\n[*3:2]);",
+        ErrorKind::Syntax,
+        2,
+    );
+    rejects(
+        "assert property (@(posedge clk) a\n##1 b[*0:2]);",
+        ErrorKind::Unsupported(Construct::Repetition),
+        2,
+    );
+    rejects(
+        "assert property (@(posedge clk) a[*4294967296]);",
+        ErrorKind::Limit,
+        1,
+    );
+}
+
+#[test]
+fn repetitions_are_bounded_in_how_they_expand() {
+    let bound = u32::try_from(MAX_EXPANSION).unwrap();
+    // The width of a repetition counts with the widths of the delay ranges,
+    // over the antecedent and the consequent together, and the error is at
+    // the range that crosses the limit.
+    for (body, line) in [
+        (format!("a[*1:{}]", bound + 1), 1),
+        ("a[*1:32] ##1 b[*1:33]".to_string(), 1),
+        ("a ##[0:31] b[*1:33]".to_string(), 1),
+        ("a[*1:31] |-> b[*1:34]\n##1 c".to_string(), 1),
+        ("a[*1:4294967295]".to_string(), 1),
+        ("a[*2:4294967295]".to_string(), 1),
+    ] {
+        rejects(&source(&body), ErrorKind::Limit, line);
+    }
+    for body in [
+        format!("a[*1:{}]", bound),
+        "a[*1:32] ##1 b[*1:32]".to_string(),
+        "a ##[0:31] b[*1:32]".to_string(),
+        "a[*1:31] |-> b[*1:32] ##1 c".to_string(),
+        "a[*4294967295]".to_string(),
+        "a[*4294967294:4294967295]".to_string(),
+    ] {
+        let items = parse(&source(&body)).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let trace = scalars(&[("a", "1"), ("b", "1"), ("c", "1")]);
+        items[0].property.evaluate(&trace).unwrap();
+    }
+}
+
+#[test]
+fn huge_repetitions_do_not_overflow() {
+    let a: &[(&str, &str)] = &[("a", "11")];
+    // No attempt of a count near 2^32 is decided on any trace.
+    check("a[*4294967295]", a, "P P");
+    check("a[*4294967294:4294967295]", a, "P P");
+    check("a ##4294967295 a[*2]", a, "P P");
+    check("a[*2] ##4294967295 a", a, "P P");
+    check("a[*4294967295] |-> a", a, "P P");
+    check("a |-> a[*4294967295]", a, "P P");
+    // A term that is false is decided at its first read, whatever the count.
+    check("$past(a, 4294967295)[*4294967295]", a, "F0 F1");
+}
+
+#[test]
+fn repetition_in_a_sequence() {
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "11101")];
+    // b[*3] reads b at s, s+1 and s+2: it holds from 0 and 1, fails at the
+    // first false read from 2 and 3, and is cut from 4.
+    check("b[*3]", b, "H F3 F3 F3 P");
+    // b[*2:3] holds as soon as two reads hold, as from 1, even though the
+    // third read fails there.
+    check("b[*2:3]", b, "H H F3 F3 P");
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "11011")];
+    // From 0, two reads hold and the third fails: the attempt holds. From
+    // 3, two reads hold and the third lies past the end.
+    check("b[*2:3]", b, "H F2 F2 H P");
+    // A term after the repetition. The obligation of the two-read match
+    // fails from 0, and the one of the three-read match holds.
+    // tick         0 1 2 3 4
+    let bc: &[(&str, &str)] = &[("b", "11101"), ("c", "00011")];
+    check("b[*2:3] ##1 c", bc, "H H F3 F3 P");
+    // Every obligation fails: at the tick the last one dies.
+    let bc: &[(&str, &str)] = &[("b", "11101"), ("c", "00101")];
+    check("b[*2:3] ##1 c", bc, "H F3 F3 F3 P");
+    // A delay range before a repetition: b twice, one or two ticks later.
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "01100")];
+    check("##[1:2] b[*2]", b, "H F3 F4 P P");
+    // The whole Boolean term is repeated, whatever its operands.
+    let ab: &[(&str, &str)] = &[("a", "10110"), ("b", "01111")];
+    check("a && b[*2]", ab, "F0 F1 H F4 F4");
+    check("(a && b)[*2]", ab, "F0 F1 H F4 F4");
+    // A constant term reads no net: the attempt from 2 is cut before `1'b0`.
+    check("1'b1[*3] ##1 1'b0", b, "F3 F4 P P P");
+}
+
+#[test]
+fn repetition_in_an_antecedent() {
+    // tick         0 1 2 3 4
+    // From 0, b is held twice, and three times from 1: one obligation of
+    // the consequent at 2, then two, at 2 and 3.
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11011")];
+    check("a ##1 b[*2:3] |-> c", abc, "F2 V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11101")];
+    check("a ##1 b[*2:3] |-> c", abc, "H V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11101")];
+    // Two obligations: c at 2 holds, c at 3 fails.
+    check("a ##1 b[*2:3] |-> c", abc, "F3 V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11110")];
+    check("a ##1 b[*2:3] |-> c", abc, "H V V V V");
+    // The same one tick later for `|=>`: c at 3 and at 4.
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11111")];
+    check("a ##1 b[*2:3] |=> c", abc, "H V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11001")];
+    check("a ##1 b[*2:3] |=> c", abc, "F3 V V V V");
+    // A repeated first term of the antecedent.
+    // tick         0 1 2 3 4
+    let bc: &[(&str, &str)] = &[("b", "11100"), ("c", "11011")];
+    // From 0 the antecedent matches at 1 and at 2; the second obligation
+    // fails. From 1 it matches at 2 only, and that obligation fails.
+    check("b[*2:3] |-> c", bc, "F2 F2 V V V");
+    // One tick later, the obligation of the match at 1 fails and the one of
+    // the match at 2 holds.
+    check("b[*2:3] |=> c", bc, "F2 H V V V");
+    // Every antecedent alternative false is vacuous; one that lies past the
+    // end keeps the attempt pending, with or without an obligation that
+    // already holds.
+    let bc: &[(&str, &str)] = &[("b", "101"), ("c", "111")];
+    check("b[*2:3] |-> c", bc, "V V P");
+    let bc: &[(&str, &str)] = &[("b", "11"), ("c", "01")];
+    check("b[*2:3] |-> c", bc, "P P");
+    let bc: &[(&str, &str)] = &[("b", "10"), ("c", "01")];
+    check("b[*2:3] |-> c", bc, "V V");
+    // A repetition in the consequent.
+    // tick         0 1 2 3 4
+    let abc: &[(&str, &str)] = &[("a", "11110"), ("b", "11100")];
+    check("a |-> b[*2:3]", abc, "H H F3 F3 V");
+    check("a |=> b[*2:3]", abc, "H F3 F3 F4 V");
+    // A consequent holds once one of its alternatives has matched, though
+    // a longer one lies past the end.
+    let abc: &[(&str, &str)] = &[("a", "10"), ("b", "11")];
+    check("a |-> b[*2:3]", abc, "H V");
+}
+
+#[test]
+fn repetition_under_a_disable_condition() {
+    // disable iff (r) a |-> b[*3]: the attempt from 0 reads b at 0, 1 and 2.
+    let case = |b: &str, r: &str| {
+        let trace = scalars(&[("a", "10000"), ("b", b), ("r", r)]);
+        judge("disable iff (r) a |-> b[*3]", &trace)
+    };
+    // Nothing is disabled while the condition is false.
+    assert_eq!(case("11011", "00000"), "F2 V V V V");
+    assert_eq!(case("11101", "00000"), "H V V V V");
+    // True while the attempt is pending, through the tick of its last read,
+    // rescues a failure and discards a match alike.
+    assert_eq!(case("11011", "01000"), "V V V V V");
+    assert_eq!(case("11011", "00100"), "V V V V V");
+    assert_eq!(case("11101", "00100"), "V V V V V");
+    // True only after the attempt is decided: the verdict stands.
+    assert_eq!(case("11011", "00010"), "F2 V V V V");
+    assert_eq!(case("11101", "00010"), "H V V V V");
+    // A pending attempt, cut by the end of the trace, is disabled too.
+    let trace = scalars(&[("a", "10"), ("b", "11"), ("r", "01")]);
+    assert_eq!(judge("disable iff (r) a |-> b[*3]", &trace), "V V");
+}
+
+/// Two spellings of a range repetition, combined as the obligations of one
+/// antecedent: both must hold, the earliest failure fails, and what is
+/// undecided keeps the attempt pending.
+fn both(first: Verdict, second: Verdict) -> Verdict {
+    match (first, second) {
+        (Verdict::Fails { tick: a }, Verdict::Fails { tick: b }) => {
+            Verdict::Fails { tick: a.min(b) }
+        }
+        (Verdict::Fails { tick }, _) | (_, Verdict::Fails { tick }) => Verdict::Fails { tick },
+        (Verdict::Pending, _) | (_, Verdict::Pending) => Verdict::Pending,
+        (Verdict::Vacuous, Verdict::Vacuous) => Verdict::Vacuous,
+        _ => Verdict::Holds,
+    }
+}
+
+/// Two spellings combined as the alternatives of one attempt, behind an
+/// antecedent with a single match: either may hold, both must fail for the
+/// attempt to fail, and an undecided one keeps it pending.
+fn either(first: Verdict, second: Verdict) -> Verdict {
+    match (first, second) {
+        (Verdict::Holds, _) | (_, Verdict::Holds) => Verdict::Holds,
+        (Verdict::Fails { tick: a }, Verdict::Fails { tick: b }) => {
+            Verdict::Fails { tick: a.max(b) }
+        }
+        (Verdict::Pending, _) | (_, Verdict::Pending) => Verdict::Pending,
+        (Verdict::Vacuous, Verdict::Vacuous) => Verdict::Vacuous,
+        // Behind one antecedent, either both spellings are vacuous or neither.
+        _ => unreachable!(),
+    }
+}
+
+/// A body with a range repetition `[*m:n]`, and its two spellings `[*m]`
+/// and `[*n]`, on every trace of up to five ticks over three nets: the
+/// verdicts of the body are those of the spellings, combined. A disable
+/// condition is left out: it aborts the attempt of the body while either
+/// spelling is still pending, which no combination of decided spellings
+/// says.
+fn alternatives(body: &str, short: &str, long: &str, combine: fn(Verdict, Verdict) -> Verdict) {
+    let (body, short, long) = (item(body), item(short), item(long));
+    let (shown, shown_short, shown_long) = (body.to_string(), short.to_string(), long.to_string());
+    for length in 0..=5 {
+        for pattern in 0..1u32 << (3 * length) {
+            let mut trace = Trace::new(length);
+            for (net, name) in ["a", "b", "c"].into_iter().enumerate() {
+                let values: Vec<bool> = (0..length)
+                    .map(|tick| pattern >> (net * length + tick) & 1 == 1)
+                    .collect();
+                trace.add_bit(name, &values).unwrap();
+            }
+            let of_short = short.property.evaluate(&trace).unwrap();
+            let of_long = long.property.evaluate(&trace).unwrap();
+            let expected: Vec<Verdict> = of_short
+                .iter()
+                .zip(&of_long)
+                .map(|(&first, &second)| combine(first, second))
+                .collect();
+            assert_eq!(
+                body.property.evaluate(&trace).unwrap(),
+                expected,
+                "{shown}, against {shown_short} giving {of_short:?} and {shown_long} giving {of_long:?}, length {length}, pattern {pattern}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fixed_repetition_is_its_written_out_sequence() {
+    alike("b[*3]", "b ##1 b ##1 b");
+    alike("b[*2]", "b ##1 b");
+    alike("b[*1]", "b");
+    alike("b[*2:2]", "b[*2]");
+    alike("b[*3] |-> a", "b ##1 b ##1 b |-> a");
+    alike("b[*3] |=> a", "b ##1 b ##1 b |=> a");
+    alike("a |-> b[*3]", "a |-> b ##1 b ##1 b");
+    alike("a |=> b[*2] ##1 a", "a |=> b ##1 b ##1 a");
+    alike("a ##1 b[*2] |-> a ##2 a", "a ##1 b ##1 b |-> a ##2 a");
+    alike("##[1:2] a[*2]", "##[1:2] a ##1 a");
+    alike(
+        "a ##[0:1] b[*3] ##[2:3] a",
+        "a ##[0:1] b ##1 b ##1 b ##[2:3] a",
+    );
+    alike("a && b[*2]", "a && b ##1 a && b");
+    alike("a && b[*2]", "(a && b)[*2]");
+    alike("!a[*2] |-> b", "!a ##1 !a |-> b");
+    alike("$rose(a)[*2] |-> b", "$rose(a) ##1 $rose(a) |-> b");
+    alike(
+        "disable iff (b) a[*3] |-> b",
+        "disable iff (b) a ##1 a ##1 a |-> b",
+    );
+    alike(
+        "disable iff (a) a ##1 b[*2:2]",
+        "disable iff (a) a ##1 b ##1 b",
+    );
+}
+
+#[test]
+fn a_range_repetition_is_its_written_out_alternatives() {
+    // As a bare sequence, and as a consequent behind an antecedent with one
+    // match, either spelling may hold.
+    alternatives("b[*2:3]", "b[*2]", "b[*3]", either);
+    alternatives("b[*1:3]", "b[*1]", "b[*3]", either);
+    alternatives("##[1:2] b[*2:3]", "##[1:2] b[*2]", "##[1:2] b[*3]", either);
+    alternatives("a |-> b[*2:3]", "a |-> b[*2]", "a |-> b[*3]", either);
+    alternatives("a |=> b[*2:3]", "a |=> b[*2]", "a |=> b[*3]", either);
+    alternatives(
+        "a |-> b[*2:3] ##1 c",
+        "a |-> b[*2] ##1 c",
+        "a |-> b[*3] ##1 c",
+        either,
+    );
+    alternatives(
+        "a |-> b ##[1:2] c[*2:3]",
+        "a |-> b ##[1:2] c[*2]",
+        "a |-> b ##[1:2] c[*3]",
+        either,
+    );
+    // As an antecedent, every match of either spelling is an obligation,
+    // so both must hold.
+    alternatives("b[*2:3] |-> c", "b[*2] |-> c", "b[*3] |-> c", both);
+    alternatives("b[*2:3] |=> c", "b[*2] |=> c", "b[*3] |=> c", both);
+    alternatives(
+        "a ##1 b[*2:3] |-> c",
+        "a ##1 b[*2] |-> c",
+        "a ##1 b[*3] |-> c",
+        both,
+    );
+    alternatives(
+        "a ##[1:2] b[*2:3] |=> c",
+        "a ##[1:2] b[*2] |=> c",
+        "a ##[1:2] b[*3] |=> c",
+        both,
+    );
+    alternatives(
+        "a ##1 b[*2:3] ##1 c |-> b",
+        "a ##1 b[*2] ##1 c |-> b",
+        "a ##1 b[*3] ##1 c |-> b",
+        both,
+    );
 }
 
 #[test]
@@ -795,6 +1130,11 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c",
         "disable iff ($past(r, 2) || !q[1] && v[3:2] == 2'b01) a ##[1:1] b",
         "disable iff ((r)) a ##[4294967294:4294967295] b",
+        "a[*3] ##1 b[*2:4] |-> ##[1:2] c[*1:3] ##0 d",
+        "a && b[*2:3] |=> !a[*2]",
+        "$rose(a)[*2] |-> $past(b, 3)[*1:2]",
+        "(a)[*2] ##1 v[3:2][*4] ##2 w[*4294967295]",
+        "disable iff (r) 1'b1[*2:5] ##1 a[*4294967294:4294967295]",
     ];
     for body in bodies {
         for text in [
@@ -806,8 +1146,8 @@ fn printing_and_reading_again_gives_the_same_tree() {
             assert_eq!(parse(&printed).unwrap(), first, "{printed}");
         }
     }
-    // A range of one delay prints as that delay, and the first term keeps a
-    // range that starts at 0.
+    // A range of one delay or one count prints as that delay or count, and
+    // the first term keeps a range that starts at 0.
     assert_eq!(
         item("disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c").to_string(),
         "assert property (@(posedge clk) disable iff (r) ##[1:3] a ##[0:2] b |=> ##2 c);"
@@ -820,12 +1160,28 @@ fn printing_and_reading_again_gives_the_same_tree() {
         item("##[0:1] a").to_string(),
         "assert property (@(posedge clk) ##[0:1] a);"
     );
+    // A repetition of one count prints as nothing, a range of one count as
+    // that count, and the parentheses around a Boolean term do not come back.
+    assert_eq!(
+        item("a[*3:3] ##1 (b && c)[*1:1] |-> ##[1:2] d[*1]").to_string(),
+        "assert property (@(posedge clk) a[*3] ##1 b && c |-> ##[1:2] d);"
+    );
+    assert_eq!(
+        item("disable iff ((r)) a[*4294967294:4294967295] ##[1:1] (b)[*1:2]").to_string(),
+        "assert property (@(posedge clk) disable iff (r) a[*4294967294:4294967295] ##1 b[*1:2]);"
+    );
     // The comparison is not blind to grouping, to the operator, to a bound
-    // of a range, or to the disable condition.
+    // of a range, to a repetition or to the disable condition.
     assert_ne!(item("a & (b & c)"), item("(a & b) & c"));
     assert_ne!(item("a |-> b"), item("a |=> b"));
     assert_ne!(item("a ##[1:2] b"), item("a ##[1:3] b"));
     assert_ne!(item("a ##[1:2] b"), item("a ##[2:2] b"));
+    assert_ne!(item("a[*2]"), item("a[*3]"));
+    assert_ne!(item("a[*2:3]"), item("a[*2:4]"));
+    assert_ne!(item("a[*2:3]"), item("a[*3:3]"));
+    assert_ne!(item("a[*2]"), item("a"));
+    assert_ne!(item("a && b[*2]"), item("a && b"));
+    assert_ne!(item("a ##1 b[*2]"), item("a[*2] ##1 b"));
     assert_ne!(item("disable iff (r) a"), item("a"));
     assert_ne!(item("disable iff (r) a"), item("disable iff (!r) a"));
 }
