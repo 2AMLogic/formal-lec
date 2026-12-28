@@ -27,7 +27,9 @@
 //!
 //! `sva` checks each assertion up to the requested depth. A pass is
 //! `bounded_pass`. With `--vcd`, the checker writes the trace of the
-//! first violated assertion in file order. Each command prints the library
+//! first violated assertion in file order, or with no violation that of the
+//! first reached cover. A cover that is reached or not changes no exit code.
+//! Each command prints the library
 //! report as JSON, followed by the inputs and requested files. Bounded
 //! lists indicate when they were cut.
 //!
@@ -48,12 +50,12 @@ use std::process::ExitCode;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{self, Basis, Netlist};
+use formal_lec::lec::{self, Basis, Held, Netlist};
 use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
 use formal_lec::sva::{
     self,
-    bounded::{self, Antecedent, Assertion, Limits as PropertyLimits},
+    bounded::{self, Antecedent, Assertion, Cover, Limits as PropertyLimits},
     Directive,
 };
 use serde::Serialize;
@@ -76,6 +78,8 @@ const NO_CERTIFICATE: &str = "only an `equivalent` verdict has a certificate";
 const NO_TRACE: &str = "only a `non_equivalent` verdict has a trace";
 /// Why a requested trace of a violated assertion was not written.
 const NO_ASSERTION_TRACE: &str = "only a `violated` result has a trace";
+/// The same, for a file that holds covers.
+const NO_PROPERTY_TRACE: &str = "only a `violated` assertion or a `reached` cover has a trace";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -197,15 +201,26 @@ fn eprint(text: &str) {
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
-/// The options of one command, each with its value.
-struct Options<'a>(BTreeMap<&'a str, &'a str>);
+/// The options of one command, each with its value: the flags that may be
+/// given once, and those that may be repeated, in the order given.
+struct Options<'a> {
+    flags: BTreeMap<&'a str, &'a str>,
+    repeated: Vec<(&'a str, &'a str)>,
+}
 
 impl<'a> Options<'a> {
     /// Reads `--flag value` pairs. An argument that is not a flag of
     /// `command`, a flag without a value and a flag given twice are usage
-    /// errors.
-    fn parse(arguments: &'a [String], command: &str, taken: &[&str]) -> Result<Self, Error> {
-        let mut map = BTreeMap::new();
+    /// errors, unless the flag is one of `repeated`, which may be given
+    /// again.
+    fn parse(
+        arguments: &'a [String],
+        command: &str,
+        taken: &[&str],
+        repeated: &[&str],
+    ) -> Result<Self, Error> {
+        let mut flags = BTreeMap::new();
+        let mut again = Vec::new();
         let mut rest = arguments;
         while let Some((flag, tail)) = rest.split_first() {
             rest = tail;
@@ -228,22 +243,75 @@ impl<'a> Options<'a> {
                     "`{flag}` needs a value, and `{value}` looks like a flag"
                 )));
             }
-            if map.insert(flag.as_str(), value.as_str()).is_some() {
+            if repeated.contains(&flag.as_str()) {
+                again.push((flag.as_str(), value.as_str()));
+            } else if flags.insert(flag.as_str(), value.as_str()).is_some() {
                 return Err(Error::usage(format!("`{flag}` is given twice")));
             }
         }
-        Ok(Self(map))
+        Ok(Self {
+            flags,
+            repeated: again,
+        })
     }
 
     /// The value of `flag`.
     fn get(&self, flag: &str) -> Option<&'a str> {
-        self.0.get(flag).copied()
+        self.flags.get(flag).copied()
+    }
+
+    /// The values of `flag`, a repeated one, in the order given.
+    fn all(&self, flag: &str) -> Vec<&'a str> {
+        self.repeated
+            .iter()
+            .filter(|(given, _)| *given == flag)
+            .map(|(_, value)| *value)
+            .collect()
     }
 
     /// The value of `flag`, a `<what>` that `command` needs.
     fn required(&self, flag: &str, what: &str, command: &str) -> Result<&'a str, Error> {
         self.get(flag)
             .ok_or_else(|| Error::usage(format!("`{command}` needs `{flag} <{what}>`")))
+    }
+
+    /// The ports to leave out of the comparison, each a `--ignore`.
+    fn ignored(&self) -> Vec<&'a str> {
+        self.all("--ignore")
+    }
+
+    /// The inputs to hold, each a `--hold <input>=<value>` or a
+    /// `--hold <input>[<bit>]=<value>`.
+    fn held(&self) -> Result<Vec<Held<&'a str>>, Error> {
+        self.all("--hold")
+            .into_iter()
+            .map(|hold| {
+                let needs = "`--hold` needs `<input>=<value>` or `<input>[<bit>]=<value>`";
+                let (input, value) = hold
+                    .split_once('=')
+                    .ok_or_else(|| Error::usage(format!("{needs}, not `{hold}`")))?;
+                let Some(open) = input.rfind('[') else {
+                    return Ok(Held {
+                        input,
+                        bit: None,
+                        value,
+                    });
+                };
+                let bit = input[open + 1..].strip_suffix(']').ok_or_else(|| {
+                    Error::usage(format!("{needs}, not `{hold}`: `[` has no `]`"))
+                })?;
+                let bit = bit.parse::<i32>().map_err(|_| {
+                    Error::usage(format!(
+                        "{needs}, not `{hold}`: a bit is named by its index, an integer"
+                    ))
+                })?;
+                Ok(Held {
+                    input: &input[..open],
+                    bit: Some(bit),
+                    value,
+                })
+            })
+            .collect()
     }
 
     /// The value of `flag` as a whole number, which `command` needs.
@@ -277,17 +345,24 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         "--top",
         "--max-witnesses",
         "--max-diagnostics",
+        "--hold",
+        "--ignore",
         "--drat",
         "--dimacs",
     ];
-    let options = Options::parse(arguments, "comb", TAKEN)?;
+    // The options settle the check before any file is read.
+    let options = Options::parse(arguments, "comb", TAKEN, REPEATED)?;
     let compared = Compared::read(&options, "comb")?;
     let defaults = lec::Limits::default();
+    let held = options.held()?;
+    let ignored = options.ignored();
     let settings = lec::Options {
         limits: lec::Limits {
             witnesses: options.count("--max-witnesses", defaults.witnesses)?,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
+        held: &held,
+        ignored: &ignored,
         ..lec::Options::default()
     };
     let sides = Sides::read(&compared)?;
@@ -296,6 +371,7 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
+                constraints: proof.constraints().clone(),
             },
             Some(proof),
         ),
@@ -360,18 +436,35 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         "--reset-cycles",
         "--max-cycles",
         "--max-diagnostics",
+        "--hold",
+        "--ignore",
         "--vcd",
         "--drat",
         "--dimacs",
     ];
-    let options = Options::parse(arguments, "seq", TAKEN)?;
     // The options settle the check before any file is read.
+    let options = Options::parse(arguments, "seq", TAKEN, REPEATED)?;
     let mode = mode(&options)?;
+    let held = options.held()?;
     let compared = Compared::read(&options, "seq")?;
+    let constraints = Constraints {
+        held,
+        ignored: options.ignored(),
+    };
     match mode {
-        None => bounded(&options, compared),
-        Some(max_k) => induction(&options, compared, max_k),
+        None => bounded(&options, compared, &constraints),
+        Some(max_k) => induction(&options, compared, &constraints, max_k),
     }
+}
+
+/// The options of `comb` and `seq` that may be given more than once.
+const REPEATED: &[&str] = &["--hold", "--ignore"];
+
+/// The holds and ignores of a `seq` run, read once for its check and for
+/// the trace of its witness.
+struct Constraints<'a> {
+    held: Vec<Held<&'a str>>,
+    ignored: Vec<&'a str>,
 }
 
 /// Which sequential check the options of `seq` ask for: `None` for the
@@ -397,7 +490,11 @@ fn mode(options: &Options<'_>) -> Result<Option<usize>, Error> {
 }
 
 /// The bounded sequential comparison, `formal_lec::seq::check`.
-fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Error> {
+fn bounded<'a>(
+    options: &Options<'a>,
+    compared: Compared<'a>,
+    constraints: &Constraints<'a>,
+) -> Result<Run, Error> {
     let defaults = Limits::default();
     let settings = seq::Options {
         depth: options.number("--depth", "n", "seq")?,
@@ -406,6 +503,8 @@ fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Err
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
         reset: reset(options)?,
+        held: &constraints.held,
+        ignored: &constraints.ignored,
     };
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
@@ -469,6 +568,7 @@ fn bounded<'a>(options: &Options<'a>, compared: Compared<'a>) -> Result<Run, Err
 fn induction<'a>(
     options: &Options<'a>,
     compared: Compared<'a>,
+    constraints: &Constraints<'a>,
     max_k: usize,
 ) -> Result<Run, Error> {
     let defaults = induction::Limits::default();
@@ -479,8 +579,11 @@ fn induction<'a>(
             cycles: options.count("--max-cycles", defaults.cycles)?,
             equalities: defaults.equalities,
             unproved: defaults.unproved,
+            candidates: defaults.candidates,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
         },
+        held: &constraints.held,
+        ignored: &constraints.ignored,
         ..induction::Options::default()
     };
     let sides = Sides::read(&compared)?;
@@ -586,6 +689,8 @@ fn witness_trace(
             diagnostics: settings.limits.diagnostics,
         },
         reset: settings.reset,
+        held: settings.held,
+        ignored: settings.ignored,
     };
     trace::vcd(gold, gate, &bounded, &report)
 }
@@ -606,7 +711,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         "--max-diagnostics",
         "--vcd",
     ];
-    let options = Options::parse(arguments, "sva", TAKEN)?;
+    let options = Options::parse(arguments, "sva", TAKEN, &[])?;
     let checked = Checked::read(&options)?;
     let depth = options.number("--depth", "n", "sva")?;
     let defaults = PropertyLimits::default();
@@ -666,9 +771,14 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         })
         .collect();
 
+    let no_trace = if items.iter().any(|item| item.directive == Directive::Cover) {
+        NO_PROPERTY_TRACE
+    } else {
+        NO_ASSERTION_TRACE
+    };
     let mut trace = None;
     let vcd = path.map(|path| {
-        let Some(
+        let text = if let Some(
             witness @ Assertion::Violated {
                 cycle,
                 property,
@@ -677,17 +787,38 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 ..
             },
         ) = &summary.first_violation
-        else {
-            return (File::missing(path, NO_ASSERTION_TRACE), false);
+        {
+            trace = Some(Traced {
+                directive: None,
+                property: *property,
+                label: label.as_deref(),
+                cycle: *cycle,
+                start: *start,
+            });
+            bounded::trace::vcd(&netlist, &items, &settings, witness)
+        } else if let Some(
+            witness @ Cover::Reached {
+                cycle,
+                property,
+                label,
+                start,
+                ..
+            },
+        ) = &summary.first_reached
+        {
+            trace = Some(Traced {
+                directive: Some("cover"),
+                property: *property,
+                label: label.as_deref(),
+                cycle: *cycle,
+                start: *start,
+            });
+            bounded::trace::cover_vcd(&netlist, &items, &settings, witness)
+        } else {
+            return (File::missing(path, no_trace), false);
         };
-        trace = Some(Traced {
-            property: *property,
-            label: label.as_deref(),
-            cycle: *cycle,
-            start: *start,
-        });
-        match bounded::trace::vcd(&netlist, &items, &settings, witness) {
-            Ok(text) => save(path, Some(text), NO_ASSERTION_TRACE),
+        match text {
+            Ok(text) => save(path, Some(text), no_trace),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
                 true,
@@ -1064,15 +1195,18 @@ struct NeverTriggered<'a> {
     antecedent: Antecedent,
 }
 
-/// The violated assertion a trace is of.
+/// The violated assertion or reached cover a trace is of.
 #[derive(Serialize)]
 struct Traced<'a> {
+    /// `cover` for a cover, and left out for an assertion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directive: Option<&'static str>,
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
-    /// The cycle in which the attempt fails.
+    /// The cycle in which the attempt fails, or succeeds for a cover.
     cycle: usize,
-    /// The cycle the failing attempt starts at.
+    /// The cycle that attempt starts at.
     start: usize,
 }
 
@@ -1256,11 +1390,13 @@ assertions on one, and prints one JSON object.
 
 Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
+                  [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
                   [--drat <file>] [--dimacs <file>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   (--depth <n> | --induction <k>)
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
+                  [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
   formal-lec sva --netlist <file> --lib <file> --properties <file> --depth <n>
@@ -1275,9 +1411,10 @@ Commands:
   seq   The sequential checker: the outputs of every trace from reset. With
         --depth, up to and including cycle <n>: a pass is no proof. With
         --induction, for all time: a pass is a proof with a certificate.
-  sva   The bounded property checker: every assert property of the file, under
-        the assume properties, on every trace from reset up to and including
-        cycle <n>. A pass is no proof.
+  sva   The bounded property checker: every assert property of the file, and a
+        search for every cover property, under the assume properties, on every
+        trace from reset up to and including cycle <n>. A pass is no proof, and
+        a cover that is not reached may be reached later.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -1288,8 +1425,8 @@ Options:
                             instantiates.
   --netlist <file>          (sva) The netlist to check, structural Verilog.
   --lib <file>              (sva) The Liberty library of its cells.
-  --properties <file>       (sva) The assert and assume properties, one per
-                            statement.
+  --properties <file>       (sva) The assert, assume and cover properties, one
+                            per statement.
   --top <module>            The module to check or compare. Without it, the one
                             module that no other module of its design
                             instantiates.
@@ -1304,13 +1441,25 @@ Options:
                             active-high, the default, or active-low.
   --reset-cycles <n>        (seq, sva) The cycles from the first in which the
                             reset is held. The default is 1.
+  --hold <input>=<value>    (comb, seq) Hold an input at a constant for the whole
+                            comparison: `scan_en=1'b0` the port, `d[2]=1'b1` one
+                            bit by its declared index. The value is a sized binary
+                            constant as wide as the port or the bit. Repeatable. A
+                            netlist after scan insertion equals the one it came from
+                            only while the scan enable is off. The report's
+                            `constraints` say what was held.
+  --ignore <port>           (comb, seq) Leave a port out of the comparison: an
+                            output is not compared, and an input is read by each
+                            netlist that has it as a free input of its own. For a
+                            port one netlist has alone, as `scan_out`. Repeatable.
   --max-witnesses <n>       (comb) The most witnesses printed. The default is {}.
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
-  --max-results <n>         (sva) The most entries in each of results, assumptions
-                            and never_triggered, in item order. Default {}.
-                            Totals and trace selection cover all items.
+  --max-results <n>         (sva) The most entries in each of results,
+                            covers.results, assumptions and never_triggered, in
+                            item order. Default {}. Totals and trace selection
+                            cover all items.
   --drat <file>             (comb) The DRAT refutation behind an equivalent verdict.
                             (seq --induction) One DRAT file per refutation of the
                             certificate, each named <stem>.<part>.<ext> after it.
@@ -1319,14 +1468,24 @@ Options:
                             named like the DRAT files.
   --vcd <file>              (seq) The witness of a non_equivalent verdict, as a VCD
                             trace of both netlists. (sva) The witness of the first
-                            violated assertion, as a VCD trace of the netlist.
+                            violated assertion, or with none violated that of the
+                            first reached cover, as a VCD trace of the netlist.
+
+Cover results (sva):
+  A file with a cover has a `covers` object: `total`, `reached`, `unknown`,
+  `truncated` and `results`, in item order. Each result has `property` (the
+  item index), `label` and `verdict`: `reached`, with the earliest completion
+  `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
+  `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
+  `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
-     no assertion violated, undecided or vacuous up to the depth.
+     no assertion violated, undecided or vacuous up to the depth. A cover
+     that is reached or not changes no exit code.
   1  non_equivalent, or a violated assertion.
   2  unknown, including an inconclusive induction check, an assertion that
-     could not be bound, or contradictory assumptions.
+     or a cover that could not be bound, or contradictory assumptions.
   3  A usage error, a file that could not be read, or an output file that could
      not be written.
   4  (sva) Every assertion holds up to the depth, and at least one is vacuous: its

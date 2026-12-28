@@ -15,6 +15,9 @@
 //! The reset port is held at its level in the first cycle. A register the
 //! reset does not set is left free, as the checker leaves it.
 //!
+//! A cover is compared the same way, its observer raising `fail` in the
+//! cycles in which an attempt succeeds.
+//!
 //! Without Yosys the test skips, with a message.
 
 use std::fs;
@@ -24,7 +27,7 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Assertion, Options, Report};
+use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::parse;
 use formal_lec_harness::oracle::{Discovery, YosysOracle};
 
@@ -608,6 +611,138 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             Some(2),
         ]
     );
+}
+
+/// Covers of the gate counter, each with an observer that raises `fail`
+/// where an attempt succeeds, and the cycle of the first success.
+fn cover_cases() -> Vec<(Case, usize)> {
+    let case = |observer, property, depth| Case {
+        netlist: COUNTER.to_owned(),
+        cells: CELLS,
+        observer,
+        property,
+        reset: true,
+        depth,
+    };
+    vec![
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = count == 4'd5;
+endmodule",
+                "count == 4'd5",
+                10,
+            ),
+            6,
+        ),
+        // The request, then the count one or two cycles later.
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg one = 1'b0;
+    reg two = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd3;
+        two <= one;
+    end
+    assign fail = (one | two) & count == 4'd5;
+endmodule",
+                "count == 4'd3 ##[1:2] count == 4'd5",
+                10,
+            ),
+            6,
+        ),
+        // A success of the implication needs its antecedent: the consequent
+        // alone, or a vacuous attempt, raises nothing.
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg due = 1'b0;
+    always @(posedge clk) due <= count == 4'd2 & !en;
+    assign fail = due & count == 4'd2;
+endmodule",
+                "count == 4'd2 && !en |=> count == 4'd2",
+                10,
+            ),
+            4,
+        ),
+    ]
+}
+
+#[test]
+fn the_cover_cases_hit_at_the_hand_computed_cycle_and_agree_with_yosys() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            None
+        }
+    };
+    let dir = StubDir::new("cover-observers");
+    for (mut case, expected) in cover_cases() {
+        let library = Library::parse(case.cells).expect("the library parses");
+        let design = Design::parse(&case.netlist).expect("the netlist parses");
+        let items = parse(&format!(
+            "cover property (@(posedge clk) {});",
+            case.property
+        ))
+        .expect("the property parses");
+        // At the hit, and at a depth one cycle short of it.
+        for depth in [case.depth, expected - 1] {
+            case.depth = depth;
+            let report = check(
+                &Netlist {
+                    design: &design,
+                    library: &library,
+                    top: None,
+                },
+                &items,
+                &Options {
+                    depth,
+                    reset: Some(Reset {
+                        input: "rst_n",
+                        polarity: Polarity::ActiveLow,
+                        cycles: 1,
+                    }),
+                    ..Options::default()
+                },
+            );
+            let Report::Checked {
+                covers: Some(covers),
+                ..
+            } = &report
+            else {
+                panic!("expected a cover: {report:?}")
+            };
+            let found = match &covers.results[0] {
+                Cover::Reached { cycle, .. } => Some(*cycle),
+                Cover::NotReached { .. } => None,
+                other => panic!("undecided: {other:?}"),
+            };
+            assert_eq!(found, (depth >= expected).then_some(expected), "{report:?}");
+            if let Some(program) = &program {
+                match found {
+                    Some(cycle) => {
+                        assert!(!violable(program, dir.dir(), &case, cycle), "{report:?}");
+                        assert!(violable(program, dir.dir(), &case, cycle + 1), "{report:?}");
+                    }
+                    None => assert!(
+                        !violable(program, dir.dir(), &case, depth + 1),
+                        "{report:?}"
+                    ),
+                }
+            }
+        }
+    }
 }
 
 #[test]

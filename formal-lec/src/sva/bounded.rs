@@ -95,13 +95,36 @@
 //! [`Limits::cycles`] cycles and [`Limits::registers`] free registers, and
 //! the report says when it was cut.
 //!
+//! # Covers
+//!
+//! A `cover` property is searched for in the same unrolling, and its results
+//! are in the [`Covers`] of the report, apart from those of the assertions.
+//! An attempt *reaches* it at cycle `n` when [`super::Property::evaluate`]
+//! gives [`super::Verdict::Holds`] on the trace of the first `n + 1` cycles:
+//!
+//! - a sequence has a completed match, enabled from the start of the attempt
+//!   through `n`;
+//! - an implication has a match of its antecedent, every alternative of the
+//!   antecedent is decided, and the consequent of every match has matched,
+//!   all enabled through `n`. A vacuous attempt reaches nothing, nor does one
+//!   with a failed or a pending consequent.
+//!
+//! [`Cover::Reached`] gives the earliest such cycle in `0..=depth`, the
+//! earliest start that reaches it there, and a witness that meets every
+//! `assume` property through that cycle, that cycle included. With no such
+//! cycle the result is [`Cover::NotReached`] when the assumptions can be met
+//! through the depth, and [`Cover::ContradictoryAssumptions`] otherwise: no
+//! cover is reached at or after the first contradictory cycle. A cover
+//! restricts no trace and changes no assertion result or vacuity.
+//!
 //! # Traces
 //!
 //! [`trace::vcd`] writes the witness of a `Violated` result as a VCD file
 //! ([`crate::vcd`]): the netlist replayed over the cycles of the witness,
 //! every named net and register of it, from the first cycle to the one in
 //! which the attempt fails. The replay is judged by
-//! [`super::Property::evaluate`] before the file is given. A trace needs the
+//! [`super::Property::evaluate`] before the file is given.
+//! [`trace::cover_vcd`] does the same for a `Reached` cover. A trace needs the
 //! whole witness, so a cut one is refused with the limit to raise; the
 //! search is the same at any limit, and a second [`check`] with the limit
 //! raised gives a full witness.
@@ -193,7 +216,8 @@ pub use crate::seq::safety::Limits;
 pub struct Options<'a> {
     /// The last cycle in which a failing attempt is looked for.
     pub depth: usize,
-    /// The most assertion results to include, in item order. Defaults to 100.
+    /// The most assertion results, and apart from them the most cover
+    /// results, to include, in item order. Defaults to 100.
     pub max_results: usize,
     /// The bounds of the report.
     pub limits: Limits,
@@ -249,8 +273,12 @@ pub enum Report {
         unknown: usize,
         /// Whether the result limit omitted any assertions.
         truncated: bool,
-        /// The first results in item order, skipping assumptions.
+        /// The first results in item order, skipping assumptions and covers.
         results: Vec<Assertion>,
+        /// The results of the `cover` properties. `None`, and left out of the
+        /// JSON, when the items hold none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covers: Option<Covers>,
     },
     /// No trace that ends in `cycle` meets the assumptions, while a shorter
     /// one does or `cycle` is 0. Nothing is said about the `assert`
@@ -269,6 +297,9 @@ pub enum Report {
         /// The first results in item order. Assertions that could be bound
         /// and had no earlier violation report the contradiction.
         results: Vec<Assertion>,
+        /// The results of the `cover` properties, as in [`Report::Checked`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covers: Option<Covers>,
     },
     /// A shared input to the check, such as the netlist or an assumption,
     /// could not be bound.
@@ -345,6 +376,80 @@ pub enum Assertion {
     },
 }
 
+/// The results of the `cover` properties of one check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Covers {
+    /// The total number of covers.
+    pub total: usize,
+    /// The number of covers reached, including omitted results.
+    pub reached: usize,
+    /// The number of covers that could not be bound, including omitted results.
+    pub unknown: usize,
+    /// Whether [`Options::max_results`] omitted any covers.
+    pub truncated: bool,
+    /// The first results in item order.
+    pub results: Vec<Cover>,
+}
+
+/// The outcome for one cover, identified by its index in the input items.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum Cover {
+    /// This cover could not be bound to the shared netlist and clock.
+    Unknown {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The number of diagnostics found for this cover.
+        total: usize,
+        /// Whether the diagnostic limit omitted any diagnostics.
+        truncated: bool,
+        /// The first diagnostics in sorted order.
+        diagnostics: Vec<Diagnostic>,
+    },
+    /// No earlier attempt reaches it, and no trace reaches `cycle` under the
+    /// assumptions.
+    ContradictoryAssumptions {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The first cycle the assumptions prevent reaching.
+        cycle: usize,
+    },
+    /// No attempt reaches it through the depth. A longer trace may.
+    NotReached {
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The last cycle searched.
+        depth: usize,
+    },
+    /// An attempt reaches it, first at `cycle`.
+    Reached {
+        /// The first cycle in which an attempt can complete successfully.
+        cycle: usize,
+        /// The index in the input items.
+        property: usize,
+        /// The label of that property, when it has one.
+        label: Option<String>,
+        /// The first start whose attempt can complete at `cycle`.
+        start: usize,
+        /// The first registers that start free, as in
+        /// [`Assertion::Violated`].
+        initial: InitialState,
+        /// Whether `initial` leaves out some registers.
+        initial_truncated: bool,
+        /// The inputs of every cycle from the first to the one reported, as
+        /// in [`Assertion::Violated`].
+        cycles: Vec<BTreeMap<String, String>>,
+        /// Whether `cycles` leaves out some cycles.
+        truncated: bool,
+    },
+}
+
 impl Report {
     /// The report as compact JSON. Fields keep their declared order and maps
     /// are sorted by name, so equal reports give equal text.
@@ -353,8 +458,9 @@ impl Report {
     }
 }
 
-/// Checks the `assert` properties of `items` on `netlist`, under its `assume`
-/// properties, up to the depth of `options`.
+/// Checks the `assert` properties of `items` on `netlist`, and searches for
+/// its `cover` properties, under its `assume` properties, up to the depth of
+/// `options`.
 pub fn check(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>) -> Report {
     run(netlist, items, options, Detail::Results).report
 }
@@ -368,6 +474,9 @@ pub struct Summary {
     /// Complete witness of the first violated assertion in item order,
     /// when requested and a violation was found.
     pub first_violation: Option<Assertion>,
+    /// Complete witness of the first reached cover in item order, when
+    /// requested and a cover was reached.
+    pub first_reached: Option<Cover>,
 }
 
 /// Vacuous passes through the requested depth.
@@ -390,12 +499,14 @@ impl Vacuity {
     }
 }
 
-/// Aggregate outcome over all items through the requested depth.
+/// Aggregate outcome over all items through the requested depth. A cover
+/// that is reached or not changes nothing here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// At least one assertion failed on a reachable prefix.
     Violated,
-    /// The batch or an assertion is unknown, or the assumptions are contradictory.
+    /// The batch, an assertion or a cover is unknown, or the assumptions are
+    /// contradictory.
     Undecided,
     /// Every assertion passed and at least one pass is vacuous.
     Vacuous,
@@ -409,6 +520,10 @@ impl Summary {
         match &self.report {
             Report::Checked { violated: 1.., .. }
             | Report::ContradictoryAssumptions { violated: 1.., .. } => Outcome::Violated,
+            Report::Checked {
+                covers: Some(Covers { unknown: 1.., .. }),
+                ..
+            } => Outcome::Undecided,
             Report::Checked { unknown: 0, .. } if self.vacuity.total > 0 => Outcome::Vacuous,
             Report::Checked { unknown: 0, .. } => Outcome::BoundedPass,
             _ => Outcome::Undecided,
@@ -418,7 +533,7 @@ impl Summary {
 
 /// Checks the same properties as [`check`], also summarizing vacuous passes
 /// across all items. With `include_witness`, keeps a full witness for the
-/// first violated assertion. The printed result and witness limits still
+/// first violated assertion and for the first reached cover. The printed result and witness limits still
 /// apply to the returned [`Report`].
 pub fn check_with_summary(
     netlist: &Netlist<'_>,
@@ -459,6 +574,13 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         .filter(|item| item.directive == Directive::Assert)
         .count();
     let mut results = vec![None; total.min(options.max_results)];
+    let cover_total = items
+        .iter()
+        .filter(|item| item.directive == Directive::Cover)
+        .count();
+    let mut cover_results = vec![None; cover_total.min(options.max_results)];
+    let mut covers = Vec::new();
+    let mut cover_index = 0;
     let mut watched = vec![None; module.bit_count() as usize];
     let mut assumptions = Vec::new();
     let mut assertions = Vec::new();
@@ -495,8 +617,27 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     });
                 }
             }
+            (Directive::Cover, Ok(plan)) => covers.push(PendingCover {
+                index: cover_index,
+                property,
+                plan,
+                hits: Vec::new(),
+            }),
+            (Directive::Cover, Err(mut diagnostics)) => {
+                if let Some(result) = cover_results.get_mut(cover_index) {
+                    let total = bound_diagnostics(&mut diagnostics, options.limits);
+                    *result = Some(Cover::Unknown {
+                        property,
+                        label: item.label.clone(),
+                        total,
+                        truncated: total > diagnostics.len(),
+                        diagnostics,
+                    });
+                }
+            }
         }
         index += usize::from(item.directive == Directive::Assert);
+        cover_index += usize::from(item.directive == Directive::Cover);
     }
     if !diagnostics.is_empty() {
         return unknown(diagnostics, options.limits);
@@ -504,12 +645,14 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
 
     let bound_assertions = assertions.len();
     let unknown = total - bound_assertions;
+    let bound_covers = covers.len();
     let mut cache = BTreeMap::new();
     let mut disables = BTreeMap::new();
     let mut contradiction = None;
     // Failures arrive in cycle order. Keep the model for the lowest item
     // index seen, then expand only the final selection into a full witness.
-    let mut first_violation: Option<Failure> = None;
+    let mut first_violation: Option<Found> = None;
+    let mut first_reached: Option<Found> = None;
     for cycle in 0..=options.depth {
         let tick = i64::try_from(cycle).expect("a cycle number fits in an i64");
         let (aig, frames) = unrolling.advance();
@@ -543,6 +686,9 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     .map(|expr| compiler.some_enabled(plan, expr, tick));
             }
         }
+        for cover in &mut covers {
+            cover.hits = compiler.hits(&mut cover.plan, tick);
+        }
         if !unrolling.assume(&assumed) {
             contradiction = Some(cycle);
             break;
@@ -554,14 +700,14 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 return true;
             };
             let property = assertion.property;
-            let failure = Failure {
+            let failure = Found {
                 cycle,
                 property,
                 start: failures[first].0,
                 model,
             };
             if let Some(result) = results.get_mut(assertion.index) {
-                *result = Some(failure.witness(&unrolling, items, options.limits));
+                *result = Some(failure.violation(&unrolling, items, options.limits));
             }
             if detail == Detail::SummaryAndWitness
                 && first_violation
@@ -569,6 +715,32 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     .is_none_or(|found| property < found.property)
             {
                 first_violation = Some(failure);
+            }
+            false
+        });
+        // The assumptions through this cycle are asserted by now.
+        covers.retain(|cover| {
+            let hits = &cover.hits;
+            let Some((first, model)) = unrolling.first_true(hits.iter().map(|&(_, hit)| hit))
+            else {
+                return true;
+            };
+            let property = cover.property;
+            let found = Found {
+                cycle,
+                property,
+                start: hits[first].0,
+                model,
+            };
+            if let Some(result) = cover_results.get_mut(cover.index) {
+                *result = Some(found.reached(&unrolling, items, options.limits));
+            }
+            if detail == Detail::SummaryAndWitness
+                && first_reached
+                    .as_ref()
+                    .is_none_or(|first| property < first.property)
+            {
+                first_reached = Some(found);
             }
             false
         });
@@ -602,17 +774,44 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             }
         }
     }
-    let first_violation = first_violation.map(|failure| {
-        failure.witness(
-            &unrolling,
-            items,
-            Limits {
-                cycles: failure.cycle + 1,
-                registers: usize::MAX,
-                ..options.limits
-            },
-        )
+    let reached = bound_covers - covers.len();
+    for cover in covers {
+        if let Some(result) = cover_results.get_mut(cover.index) {
+            let property = cover.property;
+            let label = items[property].label.clone();
+            *result = Some(match contradiction {
+                Some(cycle) => Cover::ContradictoryAssumptions {
+                    property,
+                    label,
+                    cycle,
+                },
+                None => Cover::NotReached {
+                    property,
+                    label,
+                    depth: options.depth,
+                },
+            });
+        }
+    }
+    let covers = (cover_total > 0).then(|| Covers {
+        total: cover_total,
+        reached,
+        unknown: cover_total - bound_covers,
+        truncated: cover_results.len() < cover_total,
+        results: cover_results
+            .into_iter()
+            .map(|result| result.expect("each cover has a result"))
+            .collect(),
     });
+    // Every cycle and register, whatever the printed limits.
+    let full = |found: &Found| Limits {
+        cycles: found.cycle + 1,
+        registers: usize::MAX,
+        ..options.limits
+    };
+    let first_violation =
+        first_violation.map(|found| found.violation(&unrolling, items, full(&found)));
+    let first_reached = first_reached.map(|found| found.reached(&unrolling, items, full(&found)));
     let truncated = results.len() < total;
     let results = results
         .into_iter()
@@ -626,6 +825,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             unknown,
             truncated,
             results,
+            covers,
         },
         None => Report::Checked {
             total,
@@ -633,25 +833,28 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             unknown,
             truncated,
             results,
+            covers,
         },
     };
     Summary {
         report,
         vacuity,
         first_violation,
+        first_reached,
     }
 }
 
-/// A model at the first failing start and cycle of one assertion.
-struct Failure {
+/// A model at the first cycle and start at which one assertion fails or one
+/// cover is reached.
+struct Found {
     cycle: usize,
     property: usize,
     start: usize,
     model: crate::sat::Model,
 }
 
-impl Failure {
-    fn witness(&self, unrolling: &Unrolling<'_>, items: &[Item], limits: Limits) -> Assertion {
+impl Found {
+    fn violation(&self, unrolling: &Unrolling<'_>, items: &[Item], limits: Limits) -> Assertion {
         let Trace {
             initial,
             initial_truncated,
@@ -669,6 +872,34 @@ impl Failure {
             truncated,
         }
     }
+
+    fn reached(&self, unrolling: &Unrolling<'_>, items: &[Item], limits: Limits) -> Cover {
+        let Trace {
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        } = unrolling.trace(self.cycle, &self.model, limits);
+        Cover::Reached {
+            cycle: self.cycle,
+            property: self.property,
+            label: items[self.property].label.clone(),
+            start: self.start,
+            initial,
+            initial_truncated,
+            cycles,
+            truncated,
+        }
+    }
+}
+
+/// A cover still under search.
+struct PendingCover<'p> {
+    index: usize,
+    property: usize,
+    plan: Plan<'p>,
+    /// Per start, whether its attempt has succeeded in the current cycle.
+    hits: Vec<(usize, Lit)>,
 }
 
 /// An assertion still under search. Its match literal is the disjunction
@@ -718,6 +949,7 @@ fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
         },
         vacuity: Vacuity::default(),
         first_violation: None,
+        first_reached: None,
     }
 }
 
@@ -1401,6 +1633,106 @@ impl Compiler<'_> {
                 (fails != Lit::ZERO).then_some((start as usize, fails))
             })
             .collect()
+    }
+
+    /// For a cover, per start whose attempt can first succeed at this tick:
+    /// whether it has, enabled through the tick. An attempt that succeeded
+    /// earlier may be among them; the search has ruled it out by then.
+    fn hits(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+        if let Some((antecedent, _)) = &mut plan.antecedent {
+            self.advance(antecedent, tick, false);
+        }
+        self.advance(&mut plan.consequent, tick, false);
+        let consequent = plan.consequent.last_term();
+        let starts = match &plan.antecedent {
+            None => consequent.due_starts(tick),
+            Some((antecedent, overlapping)) => {
+                // The last event of a success is a term of the antecedent
+                // dying or ending, or the first match of a consequent.
+                let antecedent = antecedent.last_term();
+                let before = tick - i64::from(!*overlapping);
+                before
+                    .saturating_sub(antecedent.last)
+                    .saturating_sub(consequent.last)
+                    .max(0)
+                    ..=before
+                        .saturating_sub(antecedent.first)
+                        .saturating_sub(consequent.first)
+            }
+        };
+        let mut hits = Vec::new();
+        for start in starts {
+            let mut hit = match &mut plan.antecedent {
+                None => plan
+                    .consequent
+                    .last_term()
+                    .any_prefix(self.aig, start, tick, tick),
+                Some((antecedent, overlapping)) => self.succeeded(
+                    antecedent,
+                    &plan.consequent,
+                    i64::from(!*overlapping),
+                    start,
+                    tick,
+                ),
+            };
+            if hit == Lit::ZERO {
+                continue;
+            }
+            if let Some(expr) = plan.disable {
+                let free = self.not_disabled(expr, start, tick);
+                hit = self.aig.and(hit, free);
+            }
+            if hit != Lit::ZERO {
+                hits.push((start as usize, hit));
+            }
+        }
+        hits
+    }
+
+    /// Whether the implication attempt from `start` has succeeded by `tick`,
+    /// its disable condition aside: the antecedent has matched, no
+    /// alternative of it is undecided, and the consequent of each match,
+    /// which starts `gap` ticks after it, has matched.
+    fn succeeded(
+        &mut self,
+        antecedent: &mut Seq<'_>,
+        consequent: &Seq<'_>,
+        gap: i64,
+        start: i64,
+        tick: i64,
+    ) -> Lit {
+        let last = antecedent.last_term();
+        let mut holds = last.any_prefix(self.aig, start, start, tick);
+        for end in (start + last.first)..=tick.min(start.saturating_add(last.last)) {
+            let matched = last.any_prefix(self.aig, start, end, end);
+            let from = end + gap;
+            let done = consequent
+                .last_term()
+                .any_prefix(self.aig, from, from, tick);
+            let satisfied = self.aig.or(!matched, done);
+            holds = self.aig.and(holds, satisfied);
+        }
+        if holds == Lit::ZERO {
+            return holds;
+        }
+        let settled = self.settled_from(&mut antecedent.terms[0], start, tick);
+        holds = self.aig.and(holds, settled);
+        for index in 1..antecedent.terms.len() {
+            let (before, at) = antecedent.terms.split_at_mut(index);
+            let (previous, column) = (&before[index - 1], &mut at[0]);
+            // A term is decided `span` ticks after the term before ended.
+            let from = (tick - column.span() + 1).max(start.saturating_add(previous.first));
+            for end in from..=tick.min(start.saturating_add(previous.last)) {
+                let prefix = previous.any_prefix(self.aig, start, end, end);
+                if prefix == Lit::ZERO {
+                    continue;
+                }
+                let settled = self.settled_from(column, end, tick);
+                let satisfied = self.aig.or(!prefix, settled);
+                holds = self.aig.and(holds, satisfied);
+            }
+        }
+        holds
     }
 
     /// A completed path, or one that can still match: a term that has not

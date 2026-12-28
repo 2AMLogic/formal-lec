@@ -6,7 +6,7 @@
 //! tests run a stand-in `yosys` that prints canned logs, so every outcome of
 //! the adapter and every class of the check are covered without the tools.
 
-use formal_lec::lec::{Endpoint, EndpointKind, Report, Witness};
+use formal_lec::lec::{Constraints, Endpoint, EndpointKind, Report, Witness};
 use formal_lec_harness::lec::{self, Class, LecOptions, LecReport, OracleVerdict, WitnessReplay};
 use formal_lec_harness::mapped::{fixtures, MappedPair, Side};
 use formal_lec_harness::oracle::{
@@ -96,7 +96,6 @@ fn stub(
     YosysOracle::new(stubs.shell("yosys", &script))
 }
 
-#[cfg(unix)]
 fn options() -> LecOptions {
     LecOptions::default()
 }
@@ -521,6 +520,7 @@ fn state_witness() -> Report {
             gold: "1'b0".to_owned(),
             gate: "1'b1".to_owned(),
         }],
+        constraints: Constraints::default(),
     }
 }
 
@@ -600,6 +600,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 endpoints,
                 differing,
                 truncated,
+                constraints,
                 mut witnesses,
             } = state_witness()
             else {
@@ -614,6 +615,7 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 differing,
                 truncated,
                 witnesses,
+                constraints,
             }
         },
     );
@@ -790,7 +792,10 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
         None,
         &options(),
         &|parsed, pair, limits| match lec::formal_lec_checker(parsed, pair, limits) {
-            Report::NonEquivalent { endpoints, .. } => Report::Equivalent { endpoints },
+            Report::NonEquivalent { endpoints, .. } => Report::Equivalent {
+                endpoints,
+                constraints: Constraints::default(),
+            },
             report => report,
         },
     );
@@ -832,6 +837,7 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
                     gold: "8'b00000001".to_owned(),
                     gate: "8'b00000000".to_owned(),
                 }],
+                constraints: Constraints::default(),
             }
         },
     );
@@ -896,4 +902,67 @@ fn with_yosys_present_an_open_state_output_replays_as_an_omitted_one() {
         assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
         assert_eq!(entry.witness_replay, Some(WitnessReplay::Confirmed));
     }
+}
+
+#[test]
+fn with_yosys_present_concatenated_assignments_agree_with_the_oracle() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    let side = |body: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input [7:0] a, input [0:3] b, input c,\n  \
+             output [3:0] y, output [0:3] z, output [4:0] w);\n{body}\nendmodule\n"
+        ),
+        liberty: "library (l) { cell (BUF) { pin (A) { direction : input; } \
+                  pin (Y) { direction : output; function : \"A\"; } } }"
+            .to_owned(),
+    };
+    // Nesting on both sides, both range directions, a right side that is
+    // cut and one that is extended.
+    let gold = side(
+        "  assign { y[3:2], {z[0:1], y[1:0]} } = { c, a[7:6], {b[1:2], {1'b1, c}}, a[0] };\n  \
+         assign { z[2:3], w } = ~{ b[0], {a[5:4]} };",
+    );
+    // The same function, one bit at a time.
+    let bits = "  assign y[3] = a[6];\n  assign y[2] = b[1];\n  assign z[0] = b[2];\n  \
+                assign z[1] = 1'b1;\n  assign y[1] = c;\n  assign y[0] = a[0];\n  \
+                assign z[2] = 1'b1;\n  assign z[3] = 1'b1;\n  assign w[4] = 1'b1;\n  \
+                assign w[3] = 1'b1;\n  assign w[2] = ~b[0];\n  assign w[1] = ~a[5];\n  \
+                wire n;\n  assign n = ~a[4];\n  BUF u (.A(n), .Y(w[0]));";
+    let pair = |name: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: gold.clone(),
+        gate: side(gate),
+    };
+    let swapped = bits
+        .replace("y[1] = c;", "y[1] = a[0];")
+        .replace("y[0] = a[0];", "y[0] = c;");
+    assert_ne!(swapped, bits);
+    let report = lec::check(
+        &[pair("concat", bits), pair("concat_swapped", &swapped)],
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+    }
+    assert!(matches!(
+        report.entries[0].checker,
+        Some(Report::Equivalent { .. })
+    ));
+    assert!(matches!(
+        report.entries[1].checker,
+        Some(Report::NonEquivalent { .. })
+    ));
+    assert_eq!(
+        report.entries[1].witness_replay,
+        Some(WitnessReplay::Confirmed)
+    );
+    assert!(report.passed, "{:?}", report.failures());
 }
