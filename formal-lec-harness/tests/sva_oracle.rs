@@ -234,7 +234,7 @@ endmodule",
         ),
         // d ##1 d |=> r0
         case(
-            pipe,
+            pipe.clone(),
             "module observer (input clk, input rst_n, input d, output fail);
     wire q, r0;
     pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
@@ -383,6 +383,65 @@ endmodule",
             reset: true,
             depth: 12,
         },
+        // disable iff (!rst_n) d[*2] |=> r0: d held for two cycles out of
+        // reset, r0 one cycle after, the attempt disabled from its start
+        // through its decision.
+        case(
+            pipe.clone(),
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg past = 1'b0;
+    reg due = 1'b0;
+    reg held_1 = 1'b0;
+    reg held_2 = 1'b0;
+    always @(posedge clk) begin
+        past <= d;
+        due <= past & d;
+        held_1 <= rst_n;
+        held_2 <= held_1;
+    end
+    assign fail = due & !r0 & rst_n & held_1 & held_2;
+endmodule",
+            "disable iff (!rst_n) d[*2] |=> r0",
+            true,
+            8,
+        ),
+        // d[*2] |-> q: q is two cycles behind d, so it is still the free or
+        // reset register when d has been held for two cycles.
+        case(
+            pipe,
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg past = 1'b0;
+    always @(posedge clk) past <= d;
+    assign fail = past & d & !q;
+endmodule",
+            "d[*2] |-> q",
+            true,
+            8,
+        ),
+        // en[*3] |-> count == 4'd3: three enabled cycles have counted two
+        // by the third, the reset holding the first at zero.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg one = 1'b0;
+    reg two = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        two <= one;
+    end
+    assign fail = en & one & two & count != 4'd3;
+endmodule",
+            "en[*3] |-> count == 4'd3",
+            true,
+            8,
+        ),
     ]
 }
 
@@ -543,7 +602,10 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             Some(2),
             None,
             None,
-            Some(0)
+            Some(0),
+            None,
+            Some(1),
+            Some(2),
         ]
     );
 }

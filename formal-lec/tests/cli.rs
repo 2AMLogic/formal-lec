@@ -2309,9 +2309,10 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition, and a cover statement, are typed errors at their lines.
-    let source = "// the request is held three times\n\
-                  assert property (@(posedge clk) en[*3] |-> wrap);\n";
+    // A repetition that is not consecutive, and a cover statement, are typed
+    // errors at their lines.
+    let source = "// the request is seen three times, not necessarily in a row\n\
+                  assert property (@(posedge clk) en[->3] |-> wrap);\n";
     let arguments = checking(
         "counter_gate.v",
         "gate_cells.lib",
@@ -2331,7 +2332,29 @@ fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
         )),
         "{message}"
     );
+    assert!(message.contains("not consecutive"), "{message}");
     assert!(json.get("verdict").is_none());
+    // A repetition with a zero lower bound matches no tick, and is refused
+    // by name.
+    let source = "assert property (@(posedge clk) en[*0:3] |-> wrap);\n";
+    let run = launch(
+        &checking(
+            "counter_gate.v",
+            "gate_cells.lib",
+            &properties("subset-zero", source),
+        ),
+        &["--depth", "3"],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["line"], 1);
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains("zero lower bound"),
+        "{json}"
+    );
     // A file that is not a property file at all, a missing one, a netlist
     // that does not parse and a library that is a netlist are read errors.
     let source = "module m; endmodule\n";
@@ -2574,6 +2597,49 @@ fn a_violated_assertion_writes_the_trace_of_its_witness() {
     assert_eq!(
         text,
         bounded::trace::vcd(&netlist, &items, &options, &results[0]).unwrap()
+    );
+}
+
+#[test]
+fn a_repetition_is_checked_and_traced_from_the_command_line() {
+    // `en` held for three ticks in a row: by the third, the count has taken
+    // the first two of them, which is not three. `en` low for two ticks out
+    // of reset: the count holds one tick later.
+    let source = "p_three: assert property (@(posedge clk) en[*3] |-> count == 4'd3);\n\
+                  p_two: assert property (@(posedge clk) disable iff (!rst_n) !en[*2] |=> count == $past(count));\n";
+    let dir = scratch("sva-repetition");
+    let path = dir.join("counter.vcd");
+    let run = launch(
+        &counter("repetition", source, "3", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["violated"], 1);
+    assert_eq!(json["results"][0]["verdict"], "violated");
+    assert_eq!(json["results"][0]["cycle"], 2);
+    assert_eq!(json["results"][0]["start"], 0);
+    assert_eq!(json["results"][1]["verdict"], "bounded_pass");
+    assert_eq!(json["results"][1]["antecedent"], "matches");
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 0, "label": "p_three", "cycle": 2, "start": 0})
+    );
+    // The witness replays in the evaluator, and the report is the one the
+    // library gives.
+    let text = fs::read_to_string(&path).unwrap();
+    let (design, library) = read_side("counter_gate.v", "gate_cells.lib");
+    replays(&text, &design, source, &json["trace"]);
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let report = bounded::check(&netlist, &items, &counter_options(3, 1, 100));
+    assert_eq!(
+        checked_report_of(&json),
+        serde_json::from_str::<Value>(&report.to_json()).unwrap()
     );
 }
 
