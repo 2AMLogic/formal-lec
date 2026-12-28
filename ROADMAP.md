@@ -298,8 +298,11 @@ halves.
   the checker and proved by Yosys at induction length 16. Yosys needs two
   lengths for a pair the checker proves at `k = 1`, since `async2sync`
   registers the controlled outputs; the two lengths are not comparable.
-- **Not there.** The distinctness constraints of the step grow with the
-  square of `k`, so a limit much above 16 is slow. Retimed pipelines have
+- **State pairs.** The solver is given a pair of cycles to hold distinct
+  only once a model of a step has repeated their state. There are still up
+  to `k (k + 1) / 2` such pairs, and a step whose models keep repeating
+  states is solved again for each round of them.
+- **Not there.** Retimed pipelines have
   no fixture yet, and the clock-gated pairs have an oracle for the bounded
   check only (`clock_gate_oracle.rs`), none for induction.
 

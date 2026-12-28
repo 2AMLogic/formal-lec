@@ -847,3 +847,57 @@ fn never_proves_a_clock_gated_netlist_with_a_wrong_enable_term() {
         case.replay(&report, 1);
     }
 }
+
+/// `y` tied low, and the same from two registers. The reset clears both, and
+/// they stay clear. In a state no trace reaches, `a` set and `b` clear, the
+/// state holds while `x` is low and moves to `b` alone while it is high,
+/// where `y` rises.
+const LOOP_GOLD: &str = "module m (input clk, input rst_n, input x, output y);
+    assign y = 1'b0;
+endmodule
+";
+const LOOP_GATE: &str = "module m (input clk, input rst_n, input x, output y);
+    wire a, b, na, nb, nx, here, stay, go;
+    INV i0 (.A(a), .Y(na));
+    INV i1 (.A(b), .Y(nb));
+    INV i2 (.A(x), .Y(nx));
+    AND2 g0 (.A(a), .B(nb), .Y(here));
+    AND2 g1 (.A(here), .B(nx), .Y(stay));
+    AND2 g2 (.A(here), .B(x), .Y(go));
+    AND2 g3 (.A(b), .B(na), .Y(y));
+    DFFR ra (.D(stay), .CK(clk), .RN(rst_n), .Q(a));
+    DFFR rb (.D(go), .CK(clk), .RN(rst_n), .Q(b));
+endmodule
+";
+
+#[test]
+fn assumes_distinct_only_the_pairs_of_cycles_that_a_model_repeated() {
+    // The step fails at `k = 1` on two different states. At `k = 2` its only
+    // models hold the looping state in cycles 0 and 1: that pair, one of the
+    // three, is all that the proof needs.
+    let case = Case::gold_cells(LOOP_GOLD, LOOP_GATE);
+    let report = case.prove();
+    assert_eq!(proved(&report), (2, Vec::new(), 0));
+    let Report::Equivalent { certificate, .. } = &report else {
+        unreachable!()
+    };
+    assert_eq!(certificate.state_pairs(), [(0, 1)]);
+    // Without the pair the step has a model: the unit that assumes it is
+    // part of what the refutation rests on.
+    assert!(matches!(
+        case.prove_with(2, false),
+        Report::Unknown { k: 2, .. }
+    ));
+    case.agrees_on_traces(24, 8);
+    // The same run gives the same report and the same certificate.
+    let again = case.prove();
+    assert_eq!(again, report);
+    assert_eq!(again.to_json(), report.to_json());
+
+    // A proof whose step has no model to begin with assumes no pair.
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
+    let Report::Equivalent { certificate, .. } = case.prove() else {
+        panic!("the counters are equal")
+    };
+    assert!(certificate.state_pairs().is_empty());
+}
