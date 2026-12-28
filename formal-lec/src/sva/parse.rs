@@ -488,7 +488,12 @@ impl<'a> Parser<'a> {
             | ExprKind::BitNot(a)
             | ExprKind::Past(a, _)
             | ExprKind::Rose(a)
-            | ExprKind::Fell(a) => a.height,
+            | ExprKind::Fell(a)
+            | ExprKind::Stable(a)
+            | ExprKind::Changed(a)
+            | ExprKind::OneHot(a)
+            | ExprKind::OneHot0(a)
+            | ExprKind::CountOnes(a) => a.height,
             ExprKind::Binary(_, a, b) => a.height.max(b.height),
         };
         if height > MAX_DEPTH {
@@ -545,11 +550,12 @@ impl<'a> Parser<'a> {
                 self.no_suffix()?;
                 return Ok(inner);
             }
-            "$past" | "$rose" | "$fell" => {
+            name @ ("$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$onehot"
+            | "$onehot0" | "$countones") => {
                 let depth = nested(self)?;
                 self.expect("(")?;
                 let argument = Box::new(self.expression(0, depth)?);
-                let kind = match token.text {
+                let kind = match name {
                     "$past" => {
                         let ticks = if self.eat(",") {
                             let ticks = self.count("a constant number of ticks")?;
@@ -567,15 +573,30 @@ impl<'a> Parser<'a> {
                         ExprKind::Past(argument, ticks)
                     }
                     "$rose" => ExprKind::Rose(argument),
-                    _ => ExprKind::Fell(argument),
+                    "$fell" => ExprKind::Fell(argument),
+                    "$stable" => ExprKind::Stable(argument),
+                    "$changed" => ExprKind::Changed(argument),
+                    "$onehot" => ExprKind::OneHot(argument),
+                    "$onehot0" => ExprKind::OneHot0(argument),
+                    _ => ExprKind::CountOnes(argument),
                 };
-                // Further arguments, a gate or a clock, are not accepted.
+                // A further argument is not accepted: a gate or a clock of a
+                // sampled value function, which the standard allows, or a
+                // second argument of a bit vector function, which it does not.
                 if self.peek().text == "," {
-                    return Err(error(
-                        self.peek().line,
-                        ErrorKind::Unsupported(Construct::Other),
-                        format!("this argument of {} is not supported", token.text),
-                    ));
+                    let line = self.peek().line;
+                    return Err(match name {
+                        "$onehot" | "$onehot0" | "$countones" => error(
+                            line,
+                            ErrorKind::Syntax,
+                            format!("{name} takes one argument: found a second"),
+                        ),
+                        _ => error(
+                            line,
+                            ErrorKind::Unsupported(Construct::Other),
+                            format!("this argument of {name} is not supported"),
+                        ),
+                    });
                 }
                 self.expect(")")?;
                 self.no_suffix()?;

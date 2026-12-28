@@ -6,6 +6,7 @@ use std::fmt;
 
 use super::{
     error, BinaryOp, Body, Delay, ErrorKind, Expr, ExprKind, Property, Select, Sequence, SvaError,
+    INT_BITS,
 };
 
 /// The verdict on the attempt that starts at one tick.
@@ -214,6 +215,52 @@ fn changed(column: &Column, to: bool) -> Column {
     }
 }
 
+/// `$stable`: the whole value is what it was one tick earlier, each bit
+/// equal to what it was, an `x` equal to an `x` (16.9.3). The result is a
+/// bit, never `x`. Before the first tick a value is its own default, so
+/// nothing changes there.
+fn stable(column: &Column) -> Column {
+    let same = |now: &Value, was: &Value| vec![Some(identical(now, was))];
+    Column {
+        before: same(&column.before, &column.before),
+        ticks: (0..column.ticks.len())
+            .map(|tick| same(&column.ticks[tick], column.past(tick, 1)))
+            .collect(),
+    }
+}
+
+/// `===` of two values of one width: each bit equal, `x` included.
+fn identical(a: &[Option<bool>], b: &[Option<bool>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| a == b)
+}
+
+/// The bits of `value` that are 1 (20.7): a bit that is `x` is not.
+fn ones(value: &Value) -> usize {
+    value.iter().filter(|&&bit| bit == Some(true)).count()
+}
+
+/// Whether the bits that are 1 satisfy `judge` (20.7). The result is a bit,
+/// never `x`.
+fn counted(column: Column, judge: impl Fn(usize) -> bool) -> Column {
+    column.map(|value| vec![Some(judge(ones(value)))])
+}
+
+/// `$countones`: the number of bits that are 1 (20.7), in the bits of an
+/// `int`, most significant first.
+fn count_ones(column: Column) -> Column {
+    let count = |value: &Value| -> Value {
+        let count = ones(value);
+        (0..INT_BITS)
+            .rev()
+            .map(|bit| Some(count >> bit & 1 == 1))
+            .collect()
+    };
+    Column {
+        before: count(&column.before),
+        ticks: column.ticks.iter().map(count).collect(),
+    }
+}
+
 /// Evaluates every node once over the whole trace, so that nested sampled
 /// value functions cost no more than other operators.
 fn column(expr: &Expr, trace: &Trace) -> Result<Column, SvaError> {
@@ -267,6 +314,14 @@ fn column(expr: &Expr, trace: &Trace) -> Result<Column, SvaError> {
         }
         ExprKind::Rose(a) => changed(&column(a, trace)?, true),
         ExprKind::Fell(a) => changed(&column(a, trace)?, false),
+        ExprKind::Stable(a) => stable(&column(a, trace)?),
+        ExprKind::Changed(a) => {
+            let same = stable(&column(a, trace)?);
+            same.map(|value| vec![value[0].map(|same| !same)])
+        }
+        ExprKind::OneHot(a) => counted(column(a, trace)?, |ones| ones == 1),
+        ExprKind::OneHot0(a) => counted(column(a, trace)?, |ones| ones <= 1),
+        ExprKind::CountOnes(a) => count_ones(column(a, trace)?),
     })
 }
 

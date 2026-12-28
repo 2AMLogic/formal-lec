@@ -140,7 +140,8 @@ checks properties from the command line and traces a violated assertion
   Each property becomes logic over the unrolled cycles, with the evaluator's
   rules: an attempt that the bound cuts short is pending, a net read before
   the first cycle is unknown, and `$rose` and `$fell` take the unknown value
-  as a change. It returns `Checked` with a result per assertion, subject to
+  as a change, as `$changed` does while `$stable` takes an unknown as equal
+  to an unknown. It returns `Checked` with a result per assertion, subject to
   the report limit. A result can be a `BoundedPass` with antecedent reachability,
   a `Violated` with the start of the failing attempt and a witness, or `Unknown`
   with binding diagnostics. `ContradictoryAssumptions` gives the first
@@ -318,7 +319,11 @@ below.
 - **First cycle.** Before the first tick, nets are unknown and constants
   retain their values. In cycle 0, `$past(a)` is unknown for a one-bit
   net `a`, and `$past(1'b1)` is true. At that tick `$rose(a)` is true
-  when `a` is 1 and `$fell(a)` when `a` is 0.
+  when `a` is 1 and `$fell(a)` when `a` is 0; `$stable(a)` is false and
+  `$changed(a)` true, while `$stable($past(a))` is true, since two unknown
+  values are equal. `$countones` counts no unknown bit, so
+  `$countones($past(a))` is 0, `$onehot($past(a))` false and
+  `$onehot0($past(a))` true.
 - **Clock.** On a sequential netlist, the property must name the one-bit
   primary input and edge that clock the flip-flops. On a combinational
   netlist the first item supplies the sampling
@@ -340,7 +345,9 @@ below.
   which may begin with `##N`.
 - Net names, constant bit and part selects, sized constants, `!`, `~`, `&&`,
   `||`, `&`, `|`, `^`, `==`, `!=`, parentheses, `$past(e)`, `$past(e, n)`,
-  `$rose(e)` and `$fell(e)`. The operands of `&`, `|`, `^`, `==` and `!=`
+  `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)`, and `$onehot(e)`,
+  `$onehot0(e)` and `$countones(e)`, each with one argument. `$countones`
+  gives the 32 bits of an `int`. The operands of `&`, `|`, `^`, `==` and `!=`
   must have one width, which is stricter than the standard.
 
 **Left out**, each a typed error at its line: delay ranges, repetition,
