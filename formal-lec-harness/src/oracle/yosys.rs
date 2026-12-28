@@ -9,11 +9,14 @@
 //! the same miter over two designs read with their Liberty libraries, with an
 //! assertion on the trigger that `sat -seq` proves cycle by cycle from a
 //! reset: a black-box second opinion on the bounded sequential checker of
-//! the library. [`induction_script`] makes that miter for `sat -tempinduct`,
-//! which proves the assertion for all time or gives up at a limit: the
-//! second opinion on the induction checker. The readers accept only the
-//! summary lines those passes print; anything else is left unparsed, so an
-//! unrecognized log can never be mistaken for a proof.
+//! the library. [`clocked_sequence_script`] makes it with the clock for an
+//! ordinary input that the script fixes at every step, for a design whose
+//! flip-flops are clocked through a clock gate. [`induction_script`] makes
+//! that miter for `sat -tempinduct`, which proves the assertion for all
+//! time or gives up at a limit: the second opinion on the induction checker.
+//! The readers accept only the summary lines those passes print; anything
+//! else is left unparsed, so an unrecognized log can never be mistaken for
+//! a proof.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,6 +41,7 @@ pub enum SatOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptError {
     NotAnIdentifier { module: String },
+    NotAFileName { name: String },
 }
 
 impl fmt::Display for ScriptError {
@@ -45,6 +49,9 @@ impl fmt::Display for ScriptError {
         match self {
             ScriptError::NotAnIdentifier { module } => {
                 write!(f, "`{module}` is not a plain Verilog identifier")
+            }
+            ScriptError::NotAFileName { name } => {
+                write!(f, "`{name}` is not a plain file name")
             }
         }
     }
@@ -113,6 +120,25 @@ pub(super) fn plain_identifier(module: &str) -> Result<(), ScriptError> {
     if !head_ok || !chars.all(|ch| matches!(ch, '$' | '_' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
         return Err(ScriptError::NotAnIdentifier {
             module: module.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Reject anything but a plain file name, which is safe to place on a script
+/// line: no directory, no blank, and nothing before it that an option
+/// could start with.
+pub(super) fn plain_file_name(name: &str) -> Result<(), ScriptError> {
+    let mut chars = name.chars();
+    let head_ok = matches!(
+        chars.next(),
+        Some('$' | '_' | '.' | 'a'..='z' | 'A'..='Z' | '0'..='9')
+    );
+    if !head_ok
+        || !chars.all(|ch| matches!(ch, '$' | '_' | '.' | '-' | 'a'..='z' | 'A'..='Z' | '0'..='9'))
+    {
+        return Err(ScriptError::NotAFileName {
+            name: name.to_string(),
         });
     }
     Ok(())
@@ -290,43 +316,65 @@ pub fn sequence_script(
     steps: usize,
     reset: Option<(&str, bool, usize)>,
 ) -> Result<String, ScriptError> {
-    let mut script = library_miter(gold, gate)?;
+    let mut script = library_miter(gold, gate, &["gold.lib"], &["gate.lib"], ASYNC_2_SYNC)?;
     script.push_str(&format!("sat -seq {steps}"));
-    held_reset(&mut script, reset)?;
+    held_reset(&mut script, reset, 1)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
 
-/// The lines up to the `miter` of the two designs read with their Liberty
-/// libraries and passed through `async2sync`, as [`sequence_script`] and
-/// [`induction_script`] start them.
-fn library_miter(gold: &str, gate: &str) -> Result<String, ScriptError> {
+/// The pass that makes an asynchronous control act on the value a register
+/// shows in the cycle in which it is active.
+const ASYNC_2_SYNC: &str = "async2sync";
+
+/// The pass that makes the clock of a flip-flop an ordinary input.
+const CLK_2_FFLOGIC: &str = "clk2fflogic";
+
+/// The lines up to the `miter` of the two designs, each read with its
+/// `libraries` (`gold.v` with the first list, `gate.v` with the second),
+/// flattened and passed through `pass`, as [`sequence_script`],
+/// [`clocked_sequence_script`] and [`induction_script`] start them. The
+/// designs are renamed `gold` and `gate`, so they may share a name.
+fn library_miter(
+    gold: &str,
+    gate: &str,
+    gold_libraries: &[&str],
+    gate_libraries: &[&str],
+    pass: &str,
+) -> Result<String, ScriptError> {
     plain_identifier(gold)?;
     plain_identifier(gate)?;
+    let side = |source: &str, module: &str, libraries: &[&str], stash: &str| {
+        let mut lines = String::new();
+        for library in libraries {
+            plain_file_name(library)?;
+            lines.push_str(&format!("read_liberty {library}\n"));
+        }
+        lines.push_str(&format!(
+            "read_verilog {source}\nhierarchy -top {module}\nflatten\n{pass}\ndesign -stash {stash}\n"
+        ));
+        Ok(lines)
+    };
     Ok(format!(
-        "read_liberty gold.lib\n\
-         read_verilog gold.v\n\
-         hierarchy -top {gold}\n\
-         flatten\n\
-         async2sync\n\
-         design -stash gold_side\n\
-         read_liberty gate.lib\n\
-         read_verilog gate.v\n\
-         hierarchy -top {gate}\n\
-         flatten\n\
-         async2sync\n\
-         design -stash gate_side\n\
+        "{}{}\
          design -copy-from gold_side -as gold {gold}\n\
          design -copy-from gate_side -as gate {gate}\n\
-         miter -equiv -flatten -make_assert gold gate m\n"
+         miter -equiv -flatten -make_assert gold gate m\n",
+        side("gold.v", gold, gold_libraries, "gold_side")?,
+        side("gate.v", gate, gate_libraries, "gate_side")?,
     ))
 }
 
-/// Appends the `-set-at` options that hold `reset` for its cycles.
-fn held_reset(script: &mut String, reset: Option<(&str, bool, usize)>) -> Result<(), ScriptError> {
+/// Appends the `-set-at` options that hold `reset` for its cycles, `steps`
+/// of `sat -seq` to a cycle.
+fn held_reset(
+    script: &mut String,
+    reset: Option<(&str, bool, usize)>,
+    steps: usize,
+) -> Result<(), ScriptError> {
     if let Some((input, active_high, cycles)) = reset {
         plain_identifier(input)?;
-        for step in 1..=cycles {
+        for step in 1..=cycles * steps {
             script.push_str(&format!(
                 " -set-at {step} {MITER_INPUT_PREFIX}{input} {}",
                 u8::from(active_high)
@@ -334,6 +382,87 @@ fn held_reset(script: &mut String, reset: Option<(&str, bool, usize)>) -> Result
         }
     }
     Ok(())
+}
+
+/// The edge of the clock that the flip-flops of a design take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The clock rises at the edge: it is low before it.
+    Rising,
+    /// The clock falls at the edge: it is high before it.
+    Falling,
+}
+
+impl Edge {
+    /// The level the clock rests at in a cycle before its edge.
+    fn idle(self) -> u8 {
+        match self {
+            Edge::Rising => 0,
+            Edge::Falling => 1,
+        }
+    }
+}
+
+/// The script that compares the outputs of two designs over a sequence of
+/// cycles with the clock for an ordinary input, as a black-box second
+/// opinion on the bounded check of this crate for a design whose flip-flops
+/// are clocked through a clock gate.
+///
+/// The miter is that of [`sequence_script`], except that each side is read
+/// from the libraries of its list rather than `gold.lib` and `gate.lib`,
+/// and is passed through `clk2fflogic` instead of `async2sync`. That pass
+/// gives every flip-flop a register that takes the edge of its clock
+/// between one step and the next, with the data of the step before and the
+/// reset value when the reset was active at the step before, and every
+/// latch a register that loads at each step at which it is transparent.
+/// The clock is then an input like any other, so a gated clock has its
+/// effect.
+///
+/// `clock` names that input and the edge the flip-flops take. The script
+/// fixes it at every one of the `steps` steps: at its level before the edge
+/// at each odd step and at the other at each even step, so that it makes
+/// its edge between each odd step and the even step after it. Two steps
+/// are then one cycle of the bounded check: the registers first show the
+/// values of cycle `k` at the even step `2k`, the inputs of cycle `k` are
+/// those of the odd step `2k + 1`, and cycle 0 is step 1, where the
+/// registers start. So a check to depth `d` is `2d + 1` steps, and the
+/// oracle finds no difference over `2d + 1` steps exactly when the checker
+/// reports the pair bounded equivalent to depth `d`. A pair that first
+/// differs at cycle `N` has no difference over `2N - 1` steps and one over
+/// `2N + 1`; a difference in a register is first shown at the even step
+/// `2N`.
+///
+/// Every register starts at 0. The checker starts a register with neither a
+/// `clear` nor a `preset` free, so the two compare a pair with such a
+/// register alike only when the reset gives every register its value.
+/// `reset` names the one-bit input held for its cycles as in
+/// [`sequence_script`], here for both steps of each. Every other input is
+/// free at every step, so the enable a latch holds is read at another step
+/// than the data: a gate with no latch, or with its latch transparent on
+/// the other phase, is refuted.
+pub fn clocked_sequence_script(
+    gold: &str,
+    gate: &str,
+    gold_libraries: &[&str],
+    gate_libraries: &[&str],
+    steps: usize,
+    clock: (&str, Edge),
+    reset: Option<(&str, bool, usize)>,
+) -> Result<String, ScriptError> {
+    let mut script = library_miter(gold, gate, gold_libraries, gate_libraries, CLK_2_FFLOGIC)?;
+    script.push_str(&format!("sat -seq {steps} -set-init-zero"));
+    let (input, edge) = clock;
+    plain_identifier(input)?;
+    let idle = edge.idle();
+    for step in 1..=steps {
+        let level = if step % 2 == 1 { idle } else { 1 - idle };
+        script.push_str(&format!(
+            " -set-at {step} {MITER_INPUT_PREFIX}{input} {level}"
+        ));
+    }
+    held_reset(&mut script, reset, 2)?;
+    script.push_str(" -prove-asserts m\n");
+    Ok(script)
 }
 
 /// The script that proves or refutes the equivalence of two designs for
@@ -351,9 +480,9 @@ pub fn induction_script(
     max_steps: usize,
     reset: Option<(&str, bool, usize)>,
 ) -> Result<String, ScriptError> {
-    let mut script = library_miter(gold, gate)?;
+    let mut script = library_miter(gold, gate, &["gold.lib"], &["gate.lib"], ASYNC_2_SYNC)?;
     script.push_str(&format!("sat -tempinduct -seq 1 -maxsteps {max_steps}"));
-    held_reset(&mut script, reset)?;
+    held_reset(&mut script, reset, 1)?;
     script.push_str(" -prove-asserts m\n");
     Ok(script)
 }
@@ -710,6 +839,92 @@ End of script. Logfile hash: 96c9b7be88, time: 0.01s, user: 0.01s, system: 0.00s
         assert!(script.ends_with("sat -seq 4 -prove-asserts m\n"));
         assert!(sequence_script("a", "not a name", 4, None).is_err());
         assert!(sequence_script("a", "b", 4, Some(("in rst", true, 1))).is_err());
+    }
+
+    #[test]
+    fn the_clocked_sequence_script_fixes_the_clock_at_every_step() {
+        let (rising, falling) = (Edge::Rising, Edge::Falling);
+        let script = clocked_sequence_script(
+            "enable",
+            "enable",
+            &["gold_cells.lib"],
+            &["gate_cells.lib", "clock_gate_cells.lib"],
+            5,
+            ("clk", rising),
+            Some(("rst_n", false, 1)),
+        )
+        .unwrap();
+        assert_eq!(
+            script,
+            "read_liberty gold_cells.lib\nread_verilog gold.v\nhierarchy -top enable\nflatten\n\
+             clk2fflogic\ndesign -stash gold_side\nread_liberty gate_cells.lib\n\
+             read_liberty clock_gate_cells.lib\nread_verilog gate.v\nhierarchy -top enable\n\
+             flatten\nclk2fflogic\ndesign -stash gate_side\n\
+             design -copy-from gold_side -as gold enable\n\
+             design -copy-from gate_side -as gate enable\n\
+             miter -equiv -flatten -make_assert gold gate m\n\
+             sat -seq 5 -set-init-zero -set-at 1 in_clk 0 -set-at 2 in_clk 1 -set-at 3 in_clk 0 \
+             -set-at 4 in_clk 1 -set-at 5 in_clk 0 -set-at 1 in_rst_n 0 -set-at 2 in_rst_n 0 \
+             -prove-asserts m\n"
+        );
+        // The mirror for the falling edge, with the reset held for two cycles.
+        let script = clocked_sequence_script(
+            "a",
+            "b",
+            &["g.lib"],
+            &["t.lib"],
+            4,
+            ("ck", falling),
+            Some(("rst", true, 2)),
+        )
+        .unwrap();
+        assert!(script.ends_with(
+            "sat -seq 4 -set-init-zero -set-at 1 in_ck 1 -set-at 2 in_ck 0 -set-at 3 in_ck 1 \
+             -set-at 4 in_ck 0 -set-at 1 in_rst 1 -set-at 2 in_rst 1 -set-at 3 in_rst 1 \
+             -set-at 4 in_rst 1 -prove-asserts m\n"
+        ));
+        let script = clocked_sequence_script("a", "b", &[], &[], 1, ("ck", rising), None).unwrap();
+        assert!(script.starts_with("read_verilog gold.v\nhierarchy -top a\nflatten\nclk2fflogic\n"));
+        assert!(script.ends_with("sat -seq 1 -set-init-zero -set-at 1 in_ck 0 -prove-asserts m\n"));
+        assert_ne!(rising.idle(), falling.idle());
+
+        for (gate, clock, reset) in [
+            ("not a name", ("ck", rising), None),
+            ("b", ("in ck", rising), None),
+            ("b", ("ck", rising), Some(("in rst", true, 1))),
+        ] {
+            assert!(
+                clocked_sequence_script("a", gate, &["g.lib"], &["t.lib"], 4, clock, reset)
+                    .is_err(),
+                "{gate} {clock:?} {reset:?}"
+            );
+        }
+        for odd in ["../g.lib", "/tmp/g.lib", "g lib", "-g.lib", ""] {
+            let error = Err(ScriptError::NotAFileName {
+                name: odd.to_string(),
+            });
+            assert_eq!(
+                clocked_sequence_script("a", "b", &[odd], &["t.lib"], 4, ("ck", rising), None),
+                error,
+                "gold {odd:?}"
+            );
+            assert_eq!(
+                clocked_sequence_script("a", "b", &["g.lib"], &[odd], 4, ("ck", rising), None),
+                error,
+                "gate {odd:?}"
+            );
+        }
+        assert!(plain_file_name("gold_cells.lib").is_ok());
+        assert!(plain_file_name("cells-1.2_LIB").is_ok());
+        for odd in ["", "-x", "a/b", "a\\b", "a b", "a\tb", "é"] {
+            assert_eq!(
+                plain_file_name(odd),
+                Err(ScriptError::NotAFileName {
+                    name: odd.to_string()
+                }),
+                "{odd:?}"
+            );
+        }
     }
 
     #[test]

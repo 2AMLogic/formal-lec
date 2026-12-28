@@ -226,13 +226,20 @@ halves.
   parts from the reference in the second cycle after the reset with a
   witness that replays on a simulator that models the latch and the gated
   clock. The VCD trace of such a witness shows the latch output and the
-  gated clock. The Yosys oracle suites do not cover these pairs: `sat -seq`
-  gives every flip-flop an edge at each step, whatever its clock, so a
-  gated clock has no effect there. Observed on Yosys 0.67+post (git
-  b8e7da6f): the miter of `enable_gold.v` and `enable_gate.v`, read with
-  their libraries and passed through `async2sync` as in
-  `sequence_oracle.rs`, gives `sat -seq 5 -set-at 1 in_rst_n 0 -prove-asserts
-  m` a model.
+  gated clock. The oracle of the sequence suites cannot check these pairs:
+  `async2sync` gives every flip-flop an edge at each step, whatever its
+  clock, so a gated clock has no effect there, and the miter of
+  `enable_gold.v` and `enable_gate.v` gives `sat -seq 5 -set-at 1 in_rst_n 0
+  -prove-asserts m` a false model. So
+  `formal-lec-harness/tests/clock_gate_oracle.rs` compares them with
+  `clk2fflogic`, which makes the clock an ordinary input, fixed at every
+  step so that two steps of `sat -seq` are one cycle of the checker. On
+  Yosys 0.67+post (git b8e7da6f) the verdicts agree on the five pairs at
+  each depth from 0 to 8 and at 20, `enable_bug.v` first differs at the even
+  step of the cycle the checker names, and a gate with its latch on the wrong
+  phase or with no latch, which the checker refuses, is refuted. The script,
+  the mapping of steps to cycles and the results are in
+  `formal-lec-harness/fixtures/README.md`.
 - **Supported designs.** One clock port, one active edge, no latches but
   those of clock gates, and a clock port that nothing reads as data. A
   clock gate of any other form, a latch that is no clock gate's, two clocks
@@ -244,7 +251,9 @@ halves.
   limit.
 - **Oracle.** `formal-lec-harness/tests/sequence_oracle.rs` compares the
   verdicts with Yosys (`miter -equiv`, `async2sync`, `sat -seq`) on every
-  fixture pair at every depth, and skips when Yosys is absent.
+  fixture pair at every depth, and skips when Yosys is absent. The
+  clock-gated pairs, which `async2sync` cannot check, are compared by
+  `formal-lec-harness/tests/clock_gate_oracle.rs` (see Clock gates above).
 
 **Unbounded proof by `k`-induction** (#62, landed as
 `formal_lec::seq::induction`).
@@ -287,8 +296,8 @@ halves.
   registers the controlled outputs; the two lengths are not comparable.
 - **Not there.** The distinctness constraints of the step grow with the
   square of `k`, so a limit much above 16 is slow. Retimed pipelines have
-  no fixture yet, and the clock-gated pairs have no Yosys oracle (see
-  Clock gates above).
+  no fixture yet, and the clock-gated pairs have an oracle for the bounded
+  check only (`clock_gate_oracle.rs`), none for induction.
 
 ## SVA checker scope
 
