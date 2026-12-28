@@ -151,10 +151,10 @@ use super::{bind, sampling_clock, Assertion, Options};
 use crate::aig::{Aig, Lit};
 use crate::lec::{self, Diagnostic, Netlist, Side};
 use crate::seq::safety::{Frame, Unrolling};
-use crate::seq::trace::{bits, value, Nets, CYCLE};
+use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
 use crate::sva::{Directive, Item, SvaError, Trace, Verdict};
-use crate::vcd::{Dump, Type, Value, Variable, Writer};
+use crate::vcd::{Value, Writer};
 
 /// Why a witness is not written as a trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,20 +510,7 @@ pub fn vcd(
     };
 
     let mut writer = Writer::new();
-    writer.scope(module.name())?;
-    let net_variables: Vec<Variable> = module
-        .nets()
-        .iter()
-        .map(|net| {
-            let range = net.range().map(|range| (range.msb(), range.lsb()));
-            writer.variable(Type::Wire, net.name(), range)
-        })
-        .collect::<Result<_, _>>()?;
-    let register_variables: Vec<Variable> = unrolling
-        .registers()
-        .map(|name| writer.variable(Type::Reg, name, None))
-        .collect::<Result<_, _>>()?;
-    writer.upscope()?;
+    let variables = Variables::declare(&mut writer, module.name(), module, unrolling.registers())?;
     let mut dump = writer.end_definitions()?;
 
     // The clock port of the netlist, which no property reads as data, at
@@ -541,19 +528,14 @@ pub fn vcd(
         let (aig, frame) = lower(&mut unrolling, at, &free, &witness, &mut assignment);
         let values = aig.evaluate(|lit| assignment[lit.node_id()]);
         let states = frame.state.iter().map(|lit| lit.eval(&values));
-        sampled.push(nets.evaluate(inputs, clock, states, &before));
+        let sample = nets.evaluate(inputs, clock, states, &before);
         let begin = CYCLE * at as u64;
         dump.time(begin)?;
         if at == 0 {
             dump.dumpvars()?;
         }
-        write(
-            &mut dump,
-            &net_variables,
-            &nets,
-            &register_variables,
-            sampled.last().expect("the cycle was sampled"),
-        )?;
+        variables.write(&mut dump, &nets, &sample)?;
+        sampled.push(sample);
         if let Some(active) = clock {
             // The clock returns to its idle level, and the nets derived
             // from it change; the register values are those of the cycle.
@@ -567,7 +549,7 @@ pub fn vcd(
                 .map(|lit| Value::from(lit.eval(&values)))
                 .collect();
             let idle = nets.evaluate(inputs, Some(!active), states, &held);
-            write(&mut dump, &net_variables, &nets, &register_variables, &idle)?;
+            variables.write(&mut dump, &nets, &idle)?;
         }
         before = frame
             .latches
@@ -649,24 +631,6 @@ fn lower<'u>(
         }
     }
     (aig, frame)
-}
-
-/// Writes the nets and registers of one cycle, as `sample` gives them.
-fn write(
-    dump: &mut Dump,
-    net_variables: &[Variable],
-    nets: &Nets,
-    register_variables: &[Variable],
-    sample: &[Value],
-) -> Result<(), Error> {
-    for (variable, lits) in net_variables.iter().zip(&nets.lits) {
-        let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
-        dump.change(*variable, &bits)?;
-    }
-    for (variable, lit) in register_variables.iter().zip(&nets.registers) {
-        dump.change(*variable, &[sample[lit.node_id()]])?;
-    }
-    Ok(())
 }
 
 /// Whether the replayed trace is one the result describes: the attempt that
