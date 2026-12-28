@@ -303,9 +303,9 @@ impl<'a> Parser<'a> {
             )),
             "," => Some((Construct::LocalVariable, "a sequence match item")),
             "@" => Some((Construct::Other, "a second clocking event")),
-            "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<="
-            | ">=" | "<<" | ">>" | "^~" | "~^" | "~&" | "~|" | "<" | ">" | "+" | "-" | "*"
-            | "/" | "%" | "?" | "{" | "." | "[" => Some((Construct::Other, "this operator")),
+            "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<<"
+            | ">>" | "^~" | "~^" | "~&" | "~|" | "+" | "-" | "*" | "/" | "%" | "?" | "{" | "."
+            | "[" => Some((Construct::Other, "this operator")),
             "disable" => Some((
                 Construct::DisableIff,
                 "`disable iff` anywhere but right after the clocking event",
@@ -577,7 +577,13 @@ impl<'a> Parser<'a> {
         if height > MAX_DEPTH {
             return Err(too_deep(line));
         }
-        Ok(Expr { kind, line, height })
+        Ok(Expr {
+            extension: kind.extension(),
+            signed: kind.signed(),
+            kind,
+            line,
+            height,
+        })
     }
 
     /// An expression of operators that bind at least as tightly as

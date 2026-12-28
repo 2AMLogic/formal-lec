@@ -2998,18 +2998,6 @@ fn invalid_assertion_bindings_have_typed_diagnostics() {
         ),
         (
             "posedge clk",
-            "count == 3'b000",
-            DiagnosticKind::Property,
-            "4 and 3 bits",
-        ),
-        (
-            "posedge clk",
-            "$countones(count) == 4'd2",
-            DiagnosticKind::Property,
-            "32 and 4 bits",
-        ),
-        (
-            "posedge clk",
             "en[0]",
             DiagnosticKind::Property,
             "is a scalar",
@@ -3533,4 +3521,109 @@ fn judges_a_property_on_a_hierarchical_netlist_as_on_its_flattened_form() {
         panic!("a net that does not exist is bound");
     };
     assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+}
+
+/// Every verdict of the compiled comparisons is the evaluator's, on every
+/// value of the inputs at cycle 0, and on every pair of values at cycles 0
+/// and 1.
+#[test]
+fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
+    let case = Case::new(
+        "module m (input a, input [1:0] v, input [0:2] w, output q); assign q = a; endmodule",
+    );
+    let bodies = [
+        "~a == 4'd0",
+        "~a < 4'd2",
+        "~(!a) == 4'd0",
+        "~a",
+        "~a && v",
+        "a < v",
+        "v <= w",
+        "w > v",
+        "v >= w[1:2]",
+        "v[1] != w",
+        "w[0:1] == v",
+        "(~a & w) < v",
+        "(~v ^ w) >= 4'd5",
+        "(v | ~w[2]) > w",
+        "~(v & w) <= 4'd12",
+        "~(a == v) > 2'd2",
+        "$countones(w) <= v",
+        "$countones(v) == $countones(w)",
+        "~$countones(v) < $countones(w)",
+        "~$countones(v) > $countones(w)",
+        "~$countones(v) >= w",
+        "(~$countones(v) | $countones(a)) <= $countones(w)",
+        "$past(~$countones(v)) < $countones(w)",
+        "$past(v) < w",
+        "!($past(v) < w)",
+        "$past(v) <= 3'd7",
+        "~$past(a) == 4'd0",
+        "!(~$past(a) == 4'd0)",
+        "($past(w[0:1]) | 3'd4) != v",
+        "!(($past(w[0:1]) | 3'd4) == v)",
+        "$past(~a) > v",
+        "a < v <= w == a",
+    ];
+    // `bits` holds `a`, then `v` from bit 1, then `w[0:2]` from bit 3.
+    let pin = |bits: u32| {
+        format!(
+            "a == 1'd{} && v == 2'd{} && w == 3'd{}",
+            bits & 1,
+            bits >> 1 & 3,
+            bits >> 3
+        )
+    };
+    let column = |values: &[u32], from: u32, width: u32| -> Vec<Vec<bool>> {
+        values
+            .iter()
+            .map(|bits| {
+                (from..from + width)
+                    .rev()
+                    .map(|i| bits >> i & 1 == 1)
+                    .collect()
+            })
+            .collect()
+    };
+    let one_tick = (0..64).map(|bits| vec![bits]);
+    let two_ticks = (0..64 * 64).map(|pair| vec![pair % 64, pair / 64]);
+    for values in one_tick.chain(two_ticks) {
+        let depth = values.len() - 1;
+        let pins: Vec<String> = values.iter().map(|&bits| pin(bits)).collect();
+        let source: String = bodies
+            .iter()
+            .map(|body| {
+                format!(
+                    "assert property (@(posedge clk) {} |-> {body});\n",
+                    pins.join(" ##1 ")
+                )
+            })
+            .collect();
+        let items = items(&source);
+        let mut trace = Trace::new(values.len());
+        trace
+            .add_bit(
+                "a",
+                &values.iter().map(|bits| bits & 1 == 1).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        trace.add_bus("v", (1, 0), column(&values, 1, 2)).unwrap();
+        trace.add_bus("w", (0, 2), column(&values, 3, 3)).unwrap();
+        let options = Options {
+            depth,
+            ..Options::default()
+        };
+        let Report::Checked { results, .. } = check(&case.netlist(), &items, &options) else {
+            panic!("expected results")
+        };
+        for ((item, result), body) in items.iter().zip(&results).zip(&bodies) {
+            // Only the attempt from cycle 0 reads every pinned cycle.
+            let expected = match item.property.evaluate(&trace).unwrap()[0] {
+                Verdict::Holds => Expected::Passed,
+                Verdict::Fails { tick } => Expected::Violated(tick),
+                other => panic!("{body} on {values:?}: {other:?}"),
+            };
+            assert_eq!(shape(result), expected, "{body} on {values:?}");
+        }
+    }
 }

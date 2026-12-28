@@ -2081,11 +2081,11 @@ fn a_violated_assertion_exits_with_1_and_prints_its_witness() {
 
 #[test]
 fn an_assertion_that_cannot_be_bound_exits_with_2() {
-    // A property that names a net the module lacks, or compares operands of
-    // different widths, has an unknown result with its diagnostics. The
+    // A property that names a net the module lacks, or selects outside one,
+    // has an unknown result with its diagnostics. The
     // other assertions are still checked.
     let source = "u: assert property (@(posedge clk) no_such_net |-> wrap);\n\
-                  w: assert property (@(posedge clk) count == 1'b1 |-> wrap);\n\
+                  w: assert property (@(posedge clk) count[4] |-> wrap);\n\
                   h: assert property (@(posedge clk) count == 4'b0001 |-> !wrap);\n";
     let run = launch(&counter("unbound", source, "3", "1", &[]), &[]);
     assert_eq!(run.code, 2);
@@ -2100,7 +2100,7 @@ fn an_assertion_that_cannot_be_bound_exits_with_2() {
     assert_eq!(results[0]["diagnostics"][0]["name"], "u");
     assert_eq!(
         results[1]["diagnostics"][0]["detail"],
-        "the operands of == have 4 and 1 bits"
+        "a select of `count` is outside [3:0]"
     );
     assert_eq!(results[2]["verdict"], "bounded_pass");
     // An assumption the netlist cannot bind leaves no result at all.

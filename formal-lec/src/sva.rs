@@ -24,13 +24,15 @@
 //!
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
-//! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
-//! parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
+//! constants (5.7.1), `!`, `~`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&`, `^`,
+//! `|`, `&&`, `||`, parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
 //! `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)` (16.9.3), and the
 //! bit vector functions `$onehot(e)`, `$onehot0(e)` and `$countones(e)`
 //! (20.7). The last five take one argument: a further argument of any of
 //! them, a gate or a clocking event, is not accepted. The binary operators
-//! bind in the order written here, `==` and `!=` tightest (11.3.2). `N` and
+//! bind in the order written here, the four relational operators tightest,
+//! then `==` and `!=`, and each level associates to the left (11.3.2, Table
+//! 11-2). So `a == b < c` is `a == (b < c)`. `N` and
 //! `n` are unsigned decimal numbers below 2^32, and `n` is at least 1
 //! (16.9.3). A range `##[m:n]` has `m <= n`, and a repetition
 //! `[*m:n]` has `1 <= m <= n`.
@@ -49,20 +51,35 @@
 //! # Booleans and widths
 //!
 //! - A net of a trace is two-valued. `~`, `&`, `^` and `|` work bit by bit
-//!   (11.4.8); `!`, `&&`, `||`, `==` and `!=` give one bit (11.4.5, 11.4.7).
+//!   (11.4.8); `!`, `&&`, `||`, `<`, `<=`, `>`, `>=`, `==` and `!=` give one
+//!   bit (11.4.4, 11.4.5, 11.4.7).
 //! - A multi-bit value used as a Boolean, by `!`, `&&`, `||` or as a term of
 //!   a sequence, is true when any of its bits is 1 (11.4.7, 16.6, 12.4).
-//! - The two operands of `==`, `!=`, `&`, `^` and `|` must have one width.
-//!   **This is stricter than the standard**, which extends the shorter operand
-//!   (11.6): a difference in width is an error here, so that no context width
-//!   has to be guessed at. No accepted expression has another value than the
-//!   standard gives it.
+//! - The operands of the relational operators, `==`, `!=`, `&`, `^` and `|`
+//!   may have different widths. The shorter is zero extended, and the width
+//!   is context-determined (11.6.1, Table 11-21; 11.8.2): that of a
+//!   comparison, the wider of its two sides, reaches down through `~`, `&`,
+//!   `^` and `|` to their operands, which are extended *before* the operators
+//!   apply. For a one-bit `a`, `~a == 4'd0` is false for both values of `a`,
+//!   as `~a` is read in four bits there. The width does not reach into a
+//!   self-determined operand: the result of `!`, `&&`, `||`, an equality or a
+//!   relational operator, or a sampled value or bit vector function, and the
+//!   argument of such a function. Those are evaluated at their own width and
+//!   then extended, so `~(!a) == 4'd0` is false (the `~` is applied to four
+//!   bits) and `$past(~a) == 4'd0` is true where `a` was 1 (`~a` is one bit).
+//!   A term, a `disable iff` condition and an operand of `!`, `&&` or `||`
+//!   are self-determined too: `~a` alone is one bit.
+//! - A comparison is signed when both operands are signed, and unsigned
+//!   otherwise (11.8.1). The only signed values are those of `$countones`,
+//!   alone or through `$past`, `~`, `&`, `^` and `|` of signed operands. So
+//!   `~$countones(a) < $countones(b)` is true, its left side being negative.
 //! - A constant with an `x` or `z` digit, one without a size and a signed one
-//!   are errors.
+//!   are errors: `$countones(v) <= 2` is written `$countones(v) <= 32'd2`, or
+//!   with a narrower unsigned constant such as `4'd2`.
 //! - `$rose`, `$fell`, `$stable`, `$changed`, `$onehot` and `$onehot0` give
 //!   one bit, which is never `x`. `$countones` gives the 32 bits of the `int`
-//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and it compares
-//!   with `32'd0`, not with `4'd0`.
+//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and `4'hf` compared
+//!   with it is extended with zeros.
 //!
 //! # Time
 //!
@@ -106,8 +123,10 @@
 //!   `$stable` is true. So `$past($rose(a))` is false at tick 0 and
 //!   `$past($stable(a))` is true.
 //!
-//! An `x` can arise in no other way. `4'b0` compared with a value holding an
-//! `x` is false as soon as one known bit differs (11.4.5).
+//! An `x` can arise in no other way. `4'b0` compared by `==` with a value
+//! holding an `x` is false as soon as one known bit differs (11.4.5), a bit
+//! that the extension of an operand adds included. A relational operator is
+//! `x` when any bit of either extended operand is `x` (11.4.4).
 //!
 //! # Sequences and implication
 //!
@@ -495,6 +514,45 @@ pub struct Expr {
     kind: ExprKind,
     line: usize,
     height: usize,
+    /// The value of every bit above the width of the expression when its
+    /// context is wider (11.6, 11.8.2): see [`ExprKind::extension`].
+    extension: bool,
+    /// Whether the expression is signed (11.8.1): see [`ExprKind::signed`].
+    signed: bool,
+}
+
+impl ExprKind {
+    /// The bit that stands above the width of an expression with this root
+    /// in a wider context. The standard extends the operands before it
+    /// applies the operators (11.8.2). `~`, `&`, `^` and `|` work bit by
+    /// bit, so they give one constant at every bit above their operands:
+    /// 0 for an operand that is zero extended, inverted by each `~`. Every
+    /// other expression is self-determined (11.6.1): it is evaluated at its
+    /// own width and zero extended.
+    fn extension(&self) -> bool {
+        match self {
+            Self::BitNot(a) => !a.extension,
+            Self::Binary(BinaryOp::And, a, b) => a.extension & b.extension,
+            Self::Binary(BinaryOp::Xor, a, b) => a.extension ^ b.extension,
+            Self::Binary(BinaryOp::Or, a, b) => a.extension | b.extension,
+            _ => false,
+        }
+    }
+
+    /// Only `$countones` gives a signed value, an `int` (20.7). `$past`
+    /// and `~` keep the sign of their operand, and `&`, `^` and `|` give a
+    /// signed value when both operands are signed (11.8.1). A net, a select,
+    /// an accepted constant and every one-bit result are unsigned.
+    fn signed(&self) -> bool {
+        match self {
+            Self::CountOnes(_) => true,
+            Self::BitNot(a) | Self::Past(a, _) => a.signed,
+            Self::Binary(BinaryOp::And | BinaryOp::Xor | BinaryOp::Or, a, b) => {
+                a.signed && b.signed
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Expr {
@@ -526,6 +584,10 @@ pub enum Select {
 /// A binary operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
     Equal,
     NotEqual,
     And,
@@ -536,7 +598,11 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    const ALL: [BinaryOp; 7] = [
+    const ALL: [BinaryOp; 11] = [
+        BinaryOp::Less,
+        BinaryOp::LessEqual,
+        BinaryOp::Greater,
+        BinaryOp::GreaterEqual,
         BinaryOp::Equal,
         BinaryOp::NotEqual,
         BinaryOp::And,
@@ -549,6 +615,10 @@ impl BinaryOp {
     /// The operator as written.
     pub fn symbol(self) -> &'static str {
         match self {
+            BinaryOp::Less => "<",
+            BinaryOp::LessEqual => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEqual => ">=",
             BinaryOp::Equal => "==",
             BinaryOp::NotEqual => "!=",
             BinaryOp::And => "&",
@@ -559,9 +629,10 @@ impl BinaryOp {
         }
     }
 
-    /// Higher binds tighter (IEEE 1800-2017, 11.3.2).
+    /// Higher binds tighter (IEEE 1800-2017, 11.3.2, Table 11-2).
     fn precedence(self) -> u8 {
         match self {
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => 7,
             BinaryOp::Equal | BinaryOp::NotEqual => 6,
             BinaryOp::And => 5,
             BinaryOp::Xor => 4,
@@ -623,8 +694,6 @@ pub enum ErrorKind {
     UnknownNet,
     /// A select on a scalar, outside a range or against its direction.
     BadSelect,
-    /// Operands of different widths.
-    WidthMismatch,
 }
 
 /// A construct that is recognized and not accepted.
@@ -752,7 +821,7 @@ impl Expr {
     /// of at least `precedence` is expected, and no others, so that what is
     /// printed nests no deeper than what was read.
     fn write(&self, f: &mut fmt::Formatter<'_>, precedence: u8) -> fmt::Result {
-        const UNARY: u8 = 7;
+        const UNARY: u8 = 8;
         match &self.kind {
             ExprKind::Net { name, select } => match select {
                 None => write!(f, "{name}"),
