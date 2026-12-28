@@ -1232,3 +1232,29 @@ fn two_state_elements_with_one_name_stop_the_sequential_check() {
         "{report:?}"
     );
 }
+
+#[test]
+fn a_net_with_the_name_of_a_state_element_stops_both_checkers() {
+    // The second state group of `u` in `s` is `s.u.IQ2`, the name of the
+    // wire: a waveform could not declare the two apart.
+    let source = "module m (input d, input clk, input rst_n, output q, output q2, output y);
+        wire \\s.u.IQ2 ;
+        stage s (.d(d), .clk(clk), .rst_n(rst_n), .q(q), .q2(q2));
+        assign \\s.u.IQ2  = ~q2;
+        assign y = \\s.u.IQ2 ;
+    endmodule
+    module stage (input d, input clk, input rst_n, output q, output q2);
+        DFF2 u (.D(d), .E(d), .CK(clk), .RN(rst_n), .Q(q), .Q2(q2));
+    endmodule";
+    let case = Case::two_groups(source, source);
+    let (gold, gate) = case.netlists();
+    let report = format!("{:?}", seq::check(&gold, &gate, &Case::options(1)));
+    assert!(report.contains("AmbiguousName"), "{report}");
+    let items = formal_lec::sva::parse("assert property (@(posedge clk) y == 1'b0);").unwrap();
+    let options = formal_lec::sva::bounded::Options::default();
+    let report = format!(
+        "{:?}",
+        formal_lec::sva::bounded::check(&gold, &items, &options)
+    );
+    assert!(report.contains("AmbiguousName"), "{report}");
+}

@@ -847,16 +847,37 @@ impl<'d> Flattener<'d> {
             return;
         }
         let ports = self.ports(module, &full, map, pins);
+        let mut joined: Vec<bool> = vec![false; module.nets().len()];
+        for (index, bits) in ports.iter().enumerate() {
+            if bits.is_some() {
+                joined[module.ports[index] as usize] = true;
+            }
+        }
+        // The nets no port joins are new bits. They are counted before
+        // anything the size of the module is allocated.
+        let added = module
+            .nets()
+            .iter()
+            .zip(&joined)
+            .filter(|(_, joined)| !**joined)
+            .map(|(net, _)| net.width() as u64)
+            .sum::<u64>();
+        if u64::from(self.bits) + added > u64::from(self.limits.bits) {
+            let limit = self.limits.bits;
+            self.exhaust(
+                &full,
+                format!("expanding it takes the flattened module past {limit} bits"),
+            );
+            return;
+        }
         // A bit of the module as the flattened module holds it: the bits a
         // port is joined to, or a new net under the path of the instance.
         let mut inner = vec![Signal::Const(false); module.bit_count() as usize];
-        let mut joined: Vec<bool> = vec![false; module.nets().len()];
         for (index, bits) in ports.iter().enumerate() {
             let Some(bits) = bits else {
                 continue;
             };
             let net = &module.nets()[module.ports[index] as usize];
-            joined[module.ports[index] as usize] = true;
             for (bit, signal) in net.bits().zip(bits) {
                 inner[bit.index() as usize] = *signal;
             }
@@ -866,25 +887,13 @@ impl<'d> Flattener<'d> {
                 continue;
             }
             let width = u32::try_from(net.width()).expect("a net width fits in u32");
-            let Some(next) = self
-                .bits
-                .checked_add(width)
-                .filter(|bits| *bits <= self.limits.bits)
-            else {
-                let limit = self.limits.bits;
-                self.exhaust(
-                    &full,
-                    format!("expanding it takes the flattened module past {limit} bits"),
-                );
-                return;
-            };
             if !self.charge(&full, 1) {
                 return;
             }
             let name = under(&full, net.name());
             self.claim(&name, format!("the net `{name}` of instance `{full}`"));
             let first = self.bits;
-            self.bits = next;
+            self.bits += width;
             // A port of the expanded module is a wire of the flattened one.
             self.nets.push(Net {
                 name,
@@ -2214,9 +2223,9 @@ impl<'a> Parser<'a> {
         }
         // An escaped identifier is a name, and at the start of an item it
         // names a cell.
+        // `cell_instance` consumes the type, as for a plain one.
         if self.token.escaped {
-            let cell = self.advance()?.text;
-            return self.cell_instance(builder, cell);
+            return self.cell_instance(builder, self.token.text);
         }
         match self.token.text {
             "input" | "output" | "inout" => self.port_declaration(builder),
@@ -2739,6 +2748,23 @@ mod tests {
         let errors = bound(source, limits);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, FlattenErrorKind::Bound);
+    }
+
+    #[test]
+    fn bounds_the_bits_of_all_the_nets_of_one_instance() {
+        // Either bus of `a` fits the limit and the two together do not; a
+        // bus joined to a port adds no bit.
+        let source = "module top (input [7:0] i); a u (.p(i)); endmodule
+            module a (input [7:0] p); wire [7:0] v; wire [7:0] w; endmodule";
+        let limits = |bits| FlattenLimits {
+            bits,
+            ..FlattenLimits::default()
+        };
+        assert_eq!(bound(source, limits(24)), []);
+        assert_eq!(
+            bound(source, limits(23)),
+            [(FlattenErrorKind::Bound, "u".to_owned())]
+        );
     }
 
     #[test]

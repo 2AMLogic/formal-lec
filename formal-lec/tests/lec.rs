@@ -2709,3 +2709,20 @@ fn reads_an_escaped_name_spelled_as_an_operator_or_punctuation() {
         Report::Equivalent { endpoints: 1 }
     );
 }
+
+#[test]
+fn reads_an_escaped_name_as_the_type_of_an_instance() {
+    // As Yosys writes an instance of a module or cell named `logic.inv`.
+    let gate = "module m (input a, output y);
+        \\logic.inv  u (.A(a), .Y(y));
+    endmodule
+    module \\logic.inv  (input A, output Y); assign Y = ~A; endmodule";
+    assert_eq!(
+        Case::gold_cells(
+            "module m (input a, output y); assign y = ~a; endmodule",
+            gate
+        )
+        .check(),
+        Report::Equivalent { endpoints: 1 }
+    );
+}

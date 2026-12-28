@@ -1733,7 +1733,9 @@ impl<'a> Lowering<'a> {
         } = bound;
         // A register is matched, and its witness value kept, by its name,
         // so no two may share one: a cell with two state symbols names
-        // them `r.IQ` and `r.IQ2`, which another instance can be called.
+        // them `r.IQ` and `r.IQ2`, which another instance or a net can be
+        // called. A waveform declares nets and registers in one scope.
+        let nets: BTreeSet<&str> = flat.nets().iter().map(|net| net.name()).collect();
         let mut names = BTreeSet::new();
         let mut shared = false;
         for state in &states {
@@ -1744,6 +1746,16 @@ impl<'a> Lowering<'a> {
                     Some(side),
                     state.name.as_str(),
                     format!("two state elements are both named `{}`", state.name),
+                ));
+            } else if state.name != instances[state.instance].name
+                && nets.contains(state.name.as_str())
+            {
+                shared = true;
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::AmbiguousName,
+                    Some(side),
+                    state.name.as_str(),
+                    format!("a state element and a net are both named `{}`", state.name),
                 ));
             }
         }
