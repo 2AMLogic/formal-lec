@@ -4,6 +4,20 @@
 //! show, and moves the registers at the edge. The value a register starts
 //! from when the reset sets it is found by trying every input and every
 //! initial state.
+//!
+//! # Latches and gated clocks
+//!
+//! With [`Simulator::on_clock`] the simulator knows the clock port and its
+//! active edge, and a cycle is two half cycles: the clock at its active
+//! level, then at its idle level. A latch takes its data while its enable is
+//! high in either half, and keeps it otherwise. At the edge that starts the
+//! next cycle nothing has moved but the clock: a flip-flop whose clock
+//! expression was low at the end of the idle half and is high then takes its
+//! next value, and otherwise keeps the value it shows. A gated clock is
+//! computed from the clock and the latch output like any other net, so a
+//! flip-flop behind a clock gate loads exactly when the latch holds the
+//! enable, and no enable multiplexer is ever formed. Without a clock every
+//! call to [`Simulator::step`] is an active edge, as before.
 
 use std::collections::BTreeMap;
 
@@ -59,14 +73,28 @@ pub struct Simulator<'a> {
     /// The first state element of each instance, if it holds any.
     first: Vec<Option<usize>>,
     elements: Vec<Element<'a>>,
-    /// What each register holds before the controls of the cycle apply.
+    /// What each state element holds before the cycle acts on it: a
+    /// flip-flop its value, a latch its state.
     raw: Vec<bool>,
+    /// The clock port and whether its active edge is falling, from
+    /// [`Simulator::on_clock`].
+    clock: Option<(&'a str, bool)>,
 }
 
-struct Cycle {
-    shown: Vec<bool>,
+/// The module under fixed inputs and a fixed clock level, from a fixed
+/// state, once the asynchronous controls and the transparent latches have
+/// acted.
+struct Settled {
+    /// The value of every bit, or `None` where it stays unknown.
     bits: Vec<Option<bool>>,
+    /// What each state element shows: a flip-flop its value under its
+    /// controls, and a transparent latch its data under its controls.
+    shown: Vec<bool>,
+    /// What each flip-flop takes when its clock rises. A latch keeps what
+    /// it shows.
     taken: Vec<bool>,
+    /// The clock expression of each flip-flop.
+    clocked: Vec<bool>,
 }
 
 impl<'a> Simulator<'a> {
@@ -78,6 +106,7 @@ impl<'a> Simulator<'a> {
             first: Vec::new(),
             elements: Vec::new(),
             raw: Vec::new(),
+            clock: None,
         };
         for connection in module.connections() {
             let Connection::Instance { name, cell, pins } = connection else {
@@ -106,20 +135,42 @@ impl<'a> Simulator<'a> {
         simulator
     }
 
+    /// The same simulator, stepping its registers on the edges of the
+    /// one-bit input port `port`: it is at its active level, 0 when
+    /// `falling`, when a cycle starts, and at its idle level half a cycle
+    /// later. Its value in the inputs of [`Simulator::step`] is ignored.
+    #[allow(dead_code)]
+    pub fn on_clock(mut self, port: &'a str, falling: bool) -> Self {
+        self.clock = Some((port, falling));
+        self
+    }
+
     /// The same simulator at cycle 0: each register holds the value
     /// `initial` gives it or, failing that, the value the reset gives it.
+    /// A latch that neither sets starts at 0.
     pub fn started(mut self, initial: &Values, reset: Option<(&str, bool)>) -> Self {
+        // Only a state element that `initial` leaves out needs the value
+        // the reset gives it.
+        let set = reset.filter(|_| {
+            self.elements
+                .iter()
+                .any(|element| !initial.contains_key(&element.name))
+        });
+        let set = set.map(|reset| self.reset_values(reset));
         for (index, element) in self.elements.iter().enumerate() {
             self.raw[index] = match initial.get(&element.name) {
                 Some(value) => digits(value, 1)[0],
-                None => reset
-                    .and_then(|reset| self.reset_value(index, reset))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "`{}` starts free and the witness gives no value",
-                            element.name
-                        )
-                    }),
+                None => set.as_ref().and_then(|set| set[index]).unwrap_or_else(|| {
+                    if matches!(element.model, Sequential::Latch { .. }) {
+                        // The latch of a clock gate holds an enable that
+                        // reaches no output before its first edge.
+                        return false;
+                    }
+                    panic!(
+                        "`{}` starts free and the witness gives no value",
+                        element.name
+                    )
+                }),
             };
         }
         for name in initial.keys() {
@@ -131,114 +182,104 @@ impl<'a> Simulator<'a> {
         self
     }
 
-    /// The value the reset gives the register `index` when every input and
-    /// every initial state shows the same one in the first cycle, and `None`
-    /// when the reset does not set it.
-    pub fn reset_value(&self, index: usize, reset: (&str, bool)) -> Option<bool> {
+    /// What the reset gives every state element, in the order
+    /// [`Simulator::new`] lists them: the value element `index` shows in the
+    /// first cycle when every input and every initial state shows the same
+    /// one, and `None` when they do not, so the reset does not set it. The
+    /// clock port, when the simulator has one, is tried at both its levels.
+    pub fn reset_values(&self, reset: (&str, bool)) -> Vec<Option<bool>> {
         let ports: Vec<(&str, usize)> = self
             .module
             .inputs()
+            // The reset is held, and the clock is tried apart.
+            .filter(|net| {
+                net.name() != reset.0 && self.clock.is_none_or(|(port, _)| port != net.name())
+            })
             .map(|net| (net.name(), net.width()))
             .collect();
         let bits: usize = ports.iter().map(|(_, width)| width).sum();
-        let mut shown = None;
-        for assignment in 0..1usize << bits {
-            let mut inputs = Values::new();
-            let mut offset = 0;
-            for (name, width) in &ports {
-                let value: Vec<bool> = (0..*width)
-                    .map(|bit| {
-                        if *name == reset.0 {
-                            reset.1
-                        } else {
-                            assignment >> (offset + *width - 1 - bit) & 1 == 1
+        let levels: Vec<Option<bool>> = self
+            .clock
+            .map(|(_, falling)| vec![Some(!falling), Some(falling)])
+            .unwrap_or_else(|| vec![None]);
+        let mut shown: Vec<Option<bool>> = vec![None; self.elements.len()];
+        let mut varies = vec![false; self.elements.len()];
+        for level in levels {
+            for assignment in 0..1usize << bits {
+                let mut inputs = Values::new();
+                let mut offset = 0;
+                for (name, width) in &ports {
+                    let value: Vec<bool> = (0..*width)
+                        .map(|bit| assignment >> (offset + *width - 1 - bit) & 1 == 1)
+                        .collect();
+                    inputs.insert((*name).to_owned(), sized(&value));
+                    offset += width;
+                }
+                inputs.insert(reset.0.to_owned(), sized(&[reset.1]));
+                for state in 0..1usize << self.elements.len() {
+                    let raw: Vec<bool> = (0..self.elements.len())
+                        .map(|bit| state >> bit & 1 == 1)
+                        .collect();
+                    let shown_now = self.resting(&inputs, level, &raw).shown;
+                    for (index, value) in shown_now.into_iter().enumerate() {
+                        match (varies[index], shown[index]) {
+                            (true, _) => {}
+                            (false, None) => shown[index] = Some(value),
+                            (false, Some(before)) if before == value => {}
+                            (false, Some(_)) => varies[index] = true,
                         }
-                    })
-                    .collect();
-                inputs.insert((*name).to_owned(), sized(&value));
-                offset += width;
-            }
-            for state in 0..1usize << self.elements.len() {
-                let mut simulator = self.clone();
-                simulator.raw = (0..self.elements.len())
-                    .map(|bit| state >> bit & 1 == 1)
-                    .collect();
-                let shown_now = simulator.shows(&inputs);
-                match shown {
-                    None => shown = Some(shown_now[index]),
-                    Some(value) if value == shown_now[index] => {}
-                    Some(_) => return None,
+                    }
                 }
             }
         }
         shown
+            .into_iter()
+            .zip(varies)
+            .map(|(value, varies)| (!varies).then_some(value).flatten())
+            .collect()
     }
 
-    /// Settles the nets and registers and computes the next state. Nothing moves.
-    fn cycle(&self, inputs: &Values) -> Cycle {
-        let mut shown = self.raw.clone();
-        let (bits, controls) = loop {
-            let bits = self.settle(inputs, &shown);
-            let controls: Vec<(Option<bool>, Option<bool>)> = self
-                .elements
-                .iter()
-                .map(|element| {
-                    let flag = |expr: Option<&Expr>| {
-                        expr.map(|expr| self.flag(&bits, element, &shown, expr))
-                    };
-                    (flag(element.model.clear()), flag(element.model.preset()))
-                })
-                .collect();
-            let settled: Vec<bool> = self
-                .raw
-                .iter()
-                .zip(&controls)
-                .map(|(held, (clear, preset))| match (clear, preset) {
-                    (Some(true), _) => false,
-                    (_, Some(true)) => true,
-                    _ => *held,
-                })
-                .collect();
-            if settled == shown {
-                break (bits, controls);
-            }
-            shown = settled;
-        };
-        let taken = self
-            .elements
-            .iter()
-            .zip(&controls)
-            .map(|(element, (clear, preset))| match (clear, preset) {
-                (Some(true), _) => false,
-                (_, Some(true)) => true,
-                _ => self.flag(&bits, element, &shown, next_state(element.model)),
-            })
-            .collect();
-        Cycle { shown, bits, taken }
-    }
-
-    /// The names of the registers, in the order [`Simulator::reset_value`]
-    /// numbers them.
+    /// The names of the flip-flops, latches left out.
     #[allow(dead_code)]
     pub fn registers(&self) -> Vec<String> {
         self.elements
             .iter()
+            .filter(|element| matches!(element.model, Sequential::FlipFlop { .. }))
             .map(|element| element.name.clone())
             .collect()
     }
 
-    /// What the registers hold at the start of the cycle.
+    /// The index of each flip-flop among the state elements, for
+    /// [`Simulator::reset_value`], with its name.
+    #[allow(dead_code)]
+    pub fn flip_flops(&self) -> Vec<(usize, String)> {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| matches!(element.model, Sequential::FlipFlop { .. }))
+            .map(|(index, element)| (index, element.name.clone()))
+            .collect()
+    }
+
+    /// What each state element holds at the start of the cycle, a latch
+    /// included, in the order [`Simulator::new`] lists them.
     #[allow(dead_code)]
     pub fn state(&self) -> Vec<bool> {
         self.raw.clone()
     }
 
-    /// The value the registers show in the cycle under `inputs`, in the
+    /// The value the flip-flops show in the cycle under `inputs`, in the
     /// order [`Simulator::registers`] names them, with the asynchronous
     /// controls applied. Nothing moves.
     #[allow(dead_code)]
     pub fn shows(&self, inputs: &Values) -> Vec<bool> {
-        self.cycle(inputs).shown
+        self.resting(inputs, None, &self.raw)
+            .shown
+            .into_iter()
+            .zip(&self.elements)
+            .filter(|(_, element)| matches!(element.model, Sequential::FlipFlop { .. }))
+            .map(|(shown, _)| shown)
+            .collect()
     }
 
     /// The value of the bit `index` of `net`, a scalar when `None`, in the
@@ -250,7 +291,7 @@ impl<'a> Simulator<'a> {
             Some(index) => net.bit(index).expect("the bit is in range"),
             None => net.bits().next().expect("a net has a bit"),
         };
-        self.cycle(inputs).bits[bit.index() as usize]
+        self.resting(inputs, None, &self.raw).bits[bit.index() as usize]
     }
 
     /// The value of the bit `index` of `net`, a scalar when `None`, in the
@@ -262,16 +303,18 @@ impl<'a> Simulator<'a> {
 
     /// Advances one edge and returns the sampled net values from before it,
     /// indexed by module bit. A bit without a known value stays unknown.
+    #[allow(dead_code)]
     pub fn sample(&mut self, inputs: &Values) -> Vec<Option<bool>> {
-        let cycle = self.cycle(inputs);
-        self.raw = cycle.taken;
-        cycle.bits
+        let (bits, taken) = self.edge(inputs);
+        self.raw = taken;
+        bits
     }
 
     /// Moves the registers through one cycle under `inputs` and returns the
     /// outputs of that cycle.
     pub fn step(&mut self, inputs: &Values) -> Values {
-        let bits = self.sample(inputs);
+        let (bits, taken) = self.edge(inputs);
+        self.raw = taken;
         self.module
             .outputs()
             .map(|net| {
@@ -284,8 +327,146 @@ impl<'a> Simulator<'a> {
             .collect()
     }
 
-    /// The value of a control or next-state expression of `element`, which
-    /// every bit it reads must settle.
+    /// The settled bits of the cycle under `inputs`, and what each state
+    /// element holds after the edge that ends it.
+    fn edge(&self, inputs: &Values) -> (Vec<Option<bool>>, Vec<bool>) {
+        let Some((_, falling)) = self.clock else {
+            // Without a clock every cycle is an active edge.
+            let settled = self.resting(inputs, None, &self.raw);
+            return (settled.bits, settled.taken);
+        };
+        // The clock at its active level, then at its idle level, with the
+        // latches keeping what they took in each half.
+        let active = !falling;
+        let first = self.resting(inputs, Some(active), &self.raw);
+        let mut halfway = self.raw.clone();
+        self.copy_latches(&first.shown, &mut halfway);
+        let second = self.resting(inputs, Some(!active), &halfway);
+        let mut end = self.raw.clone();
+        self.copy_latches(&second.shown, &mut end);
+        // The edge: the clock is active again and nothing else has changed.
+        let edge = self.resting(inputs, Some(active), &end);
+        let mut taken = self.raw.clone();
+        for (index, element) in self.elements.iter().enumerate() {
+            match element.model {
+                Sequential::FlipFlop { .. } => {
+                    taken[index] = if !second.clocked[index] && edge.clocked[index] {
+                        second.taken[index]
+                    } else {
+                        second.shown[index]
+                    };
+                }
+                Sequential::Latch { .. } => taken[index] = second.shown[index],
+            }
+        }
+        // The outputs of the cycle are settled with the registers as they
+        // show in it and the clock no input of the trace.
+        let bits = self.settle(inputs, None, &second.shown);
+        (bits, taken)
+    }
+
+    /// The state of each latch in `shown`, for the start of the next half cycle.
+    fn copy_latches(&self, shown: &[bool], raw: &mut [bool]) {
+        for (index, element) in self.elements.iter().enumerate() {
+            if matches!(element.model, Sequential::Latch { .. }) {
+                raw[index] = shown[index];
+            }
+        }
+    }
+
+    /// The module under `inputs` and the clock port at `clock`, from the
+    /// state `raw`: the asynchronous controls and the transparent latches
+    /// are applied until nothing changes. Nothing moves.
+    fn resting(&self, inputs: &Values, clock: Option<bool>, raw: &[bool]) -> Settled {
+        let mut shown = raw.to_vec();
+        loop {
+            let bits = self.settle(inputs, clock, &shown);
+            let mut settled = shown.clone();
+            let mut clocked = vec![false; self.elements.len()];
+            for (index, element) in self.elements.iter().enumerate() {
+                let flag = |expr: &Option<Expr>| {
+                    expr.as_ref()
+                        .map(|expr| self.flag(&bits, element, &shown, expr))
+                };
+                let (clear, preset) = match element.model {
+                    Sequential::FlipFlop {
+                        clear,
+                        preset,
+                        clocked_on: Some(expr),
+                        ..
+                    } => {
+                        // A clock expression that does not settle, as one
+                        // reading a clock the inputs do not give, never rises.
+                        clocked[index] = self
+                            .expression(&bits, element.instance, &shown, expr, 0)
+                            .unwrap_or(false);
+                        (flag(clear), flag(preset))
+                    }
+                    Sequential::Latch {
+                        data_in: Some(data),
+                        enable: Some(enable),
+                        clear,
+                        preset,
+                        ..
+                    } => {
+                        // A transparent latch shows its data, an opaque one
+                        // what it holds.
+                        settled[index] = if self.flag(&bits, element, &shown, enable) {
+                            self.flag(&bits, element, &shown, data)
+                        } else {
+                            raw[index]
+                        };
+                        (flag(clear), flag(preset))
+                    }
+                    Sequential::FlipFlop { .. } | Sequential::Latch { .. } => {
+                        panic!("only complete flip-flops and latches are simulated")
+                    }
+                };
+                settled[index] = match (clear, preset) {
+                    (Some(true), _) => false,
+                    (_, Some(true)) => true,
+                    _ => settled[index],
+                };
+            }
+            if settled == shown {
+                let taken: Vec<bool> = self
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .map(|(index, element)| {
+                        let Sequential::FlipFlop {
+                            next_state: Some(expr),
+                            clear,
+                            preset,
+                            ..
+                        } = element.model
+                        else {
+                            return settled[index];
+                        };
+                        let flag = |expr: &Option<Expr>| {
+                            expr.as_ref()
+                                .map(|expr| self.flag(&bits, element, &shown, expr))
+                        };
+                        match (flag(clear), flag(preset)) {
+                            (Some(true), _) => false,
+                            (_, Some(true)) => true,
+                            _ => self.flag(&bits, element, &shown, expr),
+                        }
+                    })
+                    .collect();
+                return Settled {
+                    bits,
+                    shown: settled,
+                    taken,
+                    clocked,
+                };
+            }
+            shown = settled;
+        }
+    }
+
+    /// The value of a control expression of `element`, which every bit it
+    /// reads must settle.
     fn flag(
         &self,
         bits: &[Option<bool>],
@@ -297,16 +478,22 @@ impl<'a> Simulator<'a> {
             .expect("every bit a state element reads settles")
     }
 
-    /// The value of every bit of the module under `inputs` with the
-    /// registers showing `shown`: each statement is retried until no further
-    /// bit becomes known.
-    fn settle(&self, inputs: &Values, shown: &[bool]) -> Vec<Option<bool>> {
+    /// The value of every bit of the module under `inputs` with the state
+    /// elements showing `shown`: each statement is retried until no further
+    /// bit becomes known. The clock port, when the simulator has one, is at
+    /// `clock`.
+    fn settle(&self, inputs: &Values, clock: Option<bool>, shown: &[bool]) -> Vec<Option<bool>> {
         let mut bits = vec![None; self.module.bit_count() as usize];
         for net in self.module.inputs() {
             if let Some(value) = inputs.get(net.name()) {
                 for (bit, value) in net.bits().zip(input_digits(value, net.width())) {
                     bits[bit.index() as usize] = value;
                 }
+            }
+        }
+        if let Some((level, (port, _))) = clock.zip(self.clock) {
+            for bit in self.module.net(port).expect("the clock port exists").bits() {
+                bits[bit.index() as usize] = Some(level);
             }
         }
         // An acyclic module settles in as many rounds as it has statements.
@@ -426,18 +613,6 @@ impl<'a> Simulator<'a> {
             .expect("a state symbol resolves to a group of its cell")
             .group
     }
-}
-
-/// The `next_state` of a flip-flop model.
-fn next_state(model: &Sequential) -> &Expr {
-    let Sequential::FlipFlop {
-        next_state: Some(expr),
-        ..
-    } = model
-    else {
-        panic!("only flip-flops are simulated");
-    };
-    expr
 }
 
 fn signal(bits: &[Option<bool>], signal: Signal) -> Option<bool> {

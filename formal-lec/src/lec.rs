@@ -390,13 +390,22 @@ pub enum DiagnosticKind {
     UndrivenNet,
     /// A net bit on a cycle that no state element cuts.
     CombinationalLoop,
-    /// A `latch` group of a cell instance. `name` is the state element.
+    /// A `latch` group of a cell instance that no clock gate is made of:
+    /// its enable is not a primary input bit. `name` is the state element.
     /// Only [`crate::seq`] reports it.
     Latch,
-    /// A flip-flop whose clock is not a primary input, directly or through
-    /// inverters: gated, divided or tied to a constant.
-    /// `name` is the state element. Only [`crate::seq`] reports it.
+    /// A flip-flop whose clock is neither a primary input, directly or
+    /// through inverters, nor a recognised clock gate: an enable that no
+    /// latch holds, a gate of the wrong function, divided or tied to a
+    /// constant. `name` is the state element. Only [`crate::seq`] reports
+    /// it.
     GatedClock,
+    /// A latch whose enable is a primary input bit, so a clock gate could
+    /// be made of it, that is not one: it has a `clear` or a `preset`, it is
+    /// transparent on the wrong phase for the gate it feeds, no flip-flop is
+    /// clocked through it, or its value is read as data. `name` is the state
+    /// element. Only [`crate::seq`] reports it.
+    ClockGate,
     /// Flip-flops clocked by different ports or on different edges. `name` is
     /// a flip-flop whose clock differs from the first. Only [`crate::seq`]
     /// reports it.

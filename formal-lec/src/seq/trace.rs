@@ -14,7 +14,9 @@
 //! holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. The inputs are the same nets on both sides and carry the same
-//! values.
+//! values. The latch of a clock gate is no register and has no `reg`: its
+//! output is a net like any other, and shows the enable it holds, as the
+//! next section says.
 //!
 //! # Time
 //!
@@ -30,6 +32,14 @@
 //! the falling edge, the other way round. A pair without a clock port has no
 //! second time in a cycle. The unit of the time scale names no physical time:
 //! the checker models no delay.
+//!
+//! The latch of a clock gate (§Clock gates of [`super`]) is transparent while
+//! the clock is idle, and holds the enable of cycle `n` when the clock is
+//! active in cycle `n + 1`. Its output shows the enable of the cycle before
+//! at `10 * n`, the enable of the cycle at `10 * n + 5`, and the gated clock
+//! is the clock and that value: it rises at `10 * n` exactly when the
+//! register loads. No witness says what a latch held before the first cycle,
+//! so its output, and the gated clock derived from it, are `x` at time 0.
 //!
 //! # What is `x`
 //!
@@ -126,12 +136,14 @@
 //! ```
 //!
 //! [`Limits::cycles`]: super::Limits::cycles
+//! [`super`]: crate::seq
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
+use crate::frontend::liberty::Sequential;
 use crate::frontend::verilog::{Bit, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
 use crate::vcd::{Dump, Type, Value, Variable, Writer};
@@ -657,37 +669,63 @@ impl<'a> Trace<'a> {
             .evaluate(|lit| self.assignment[lit.node_id()]);
         self.check(cycle, &values, expected)
             .map_err(Error::Replay)?;
+        let frame = &self.product.frames[cycle];
+        let held: [Vec<Lit>; 2] = std::array::from_fn(|side| frame.latches[side].clone());
+        // At the active edge the latch of a clock gate holds the enable of
+        // the cycle before, which no witness gives before the first cycle.
+        let before: [Vec<Lit>; 2] = match cycle {
+            0 => [Vec::new(), Vec::new()],
+            _ => std::array::from_fn(|side| self.product.frames[cycle - 1].latches[side].clone()),
+        };
         self.dump.time(start)?;
         if cycle == 0 {
             self.dump.dumpvars()?;
         }
-        self.write(&witness.inputs[cycle], clock, &values)?;
+        self.write(
+            &witness.inputs[cycle],
+            clock,
+            &values,
+            [&before[0], &before[1]],
+        )?;
         if let Some(active) = clock {
             self.dump.time(start + CYCLE / 2)?;
-            self.write(&witness.inputs[cycle], Some(!active), &values)?;
+            // While the clock is idle the latch is transparent and shows
+            // the enable of the cycle, which it holds at the next edge.
+            self.write(
+                &witness.inputs[cycle],
+                Some(!active),
+                &values,
+                [&held[0], &held[1]],
+            )?;
         }
         Ok(())
     }
 
-    /// Sample the named nets with this clock level and the register values
-    /// the product shows for the cycle.
+    /// Sample the named nets with this clock level, the register values the
+    /// product shows for the cycle, and the latches of the clock gates
+    /// showing `held`, per side.
     fn write(
         &mut self,
         inputs: &[Vec<bool>],
         clock: Option<bool>,
         values: &[bool],
+        held: [&[Lit]; 2],
     ) -> Result<(), Error> {
         for side in 0..2 {
             let nets = &self.nets[side];
             let variables = &self.variables[side];
-            let shown = &self.product.systems[side].lowering.state_lits;
-            let states = shown.iter().map(|lit| lit.eval(values));
-            let sample = nets.evaluate(inputs, clock, states);
+            let shown = self.product.systems[side].shown();
+            let registers = shown.iter().map(|lit| lit.eval(values));
+            let latches: Vec<Value> = held[side]
+                .iter()
+                .map(|lit| Value::from(lit.eval(values)))
+                .collect();
+            let sample = nets.evaluate(inputs, clock, registers, &latches);
             for (variable, lits) in variables.nets.iter().zip(&nets.lits) {
                 let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, &sample)).collect();
                 self.dump.change(*variable, &bits)?;
             }
-            for (variable, lit) in variables.registers.iter().zip(&nets.states) {
+            for (variable, lit) in variables.registers.iter().zip(&nets.registers) {
                 self.dump.change(*variable, &[sample[lit.node_id()]])?;
             }
         }
@@ -728,13 +766,18 @@ impl<'a> Trace<'a> {
 }
 
 /// One combinational graph per side. Its inputs are the witness ports,
-/// clock, shown register values, and an unknown for all undriven bits.
+/// clock, shown register values, the states of the latches of the clock
+/// gates, and an unknown for all undriven bits.
 pub(crate) struct Nets {
     aig: Aig,
     /// Matched input ports in witness order, most significant bit first.
     pub(crate) inputs: Vec<Lit>,
     pub(crate) clock: Option<Lit>,
-    pub(crate) states: Vec<Lit>,
+    /// The placeholder of each flip-flop's state, in state element order.
+    pub(crate) registers: Vec<Lit>,
+    /// The placeholder of each latch's state, in state element order: every
+    /// latch of a design that unrolls is the latch of a clock gate.
+    pub(crate) latches: Vec<Lit>,
     /// One word per named net in declaration order, most significant bit first.
     pub(crate) lits: Vec<Vec<Lit>>,
 }
@@ -768,6 +811,13 @@ impl Nets {
         for lit in &mut lowering.state_lits {
             *lit = aig.new_input();
         }
+        let (mut registers, mut latches) = (Vec::new(), Vec::new());
+        for (element, &lit) in lowering.states.iter().zip(&lowering.state_lits) {
+            match element.model {
+                Sequential::FlipFlop { .. } => registers.push(lit),
+                Sequential::Latch { .. } => latches.push(lit),
+            }
+        }
         let lits = lowering
             .module
             .nets()
@@ -778,17 +828,20 @@ impl Nets {
             aig,
             inputs,
             clock,
-            states: lowering.state_lits,
+            registers,
+            latches,
             lits,
         })
     }
 
-    /// Evaluate in node order. Undriven inputs keep their initial `x`.
+    /// Evaluate in node order. Undriven inputs keep their initial `x`, and
+    /// so does a latch whose state is not given.
     pub(crate) fn evaluate(
         &self,
         inputs: &[Vec<bool>],
         clock: Option<bool>,
-        states: impl Iterator<Item = bool>,
+        registers: impl Iterator<Item = bool>,
+        latches: &[Value],
     ) -> Vec<Value> {
         let mut values = vec![Value::Unknown; self.aig.nodes().len()];
         for (lit, &bit) in self.inputs.iter().zip(inputs.iter().flatten()) {
@@ -797,8 +850,11 @@ impl Nets {
         if let Some((lit, level)) = self.clock.zip(clock) {
             values[lit.node_id()] = Value::from(level);
         }
-        for (lit, bit) in self.states.iter().zip(states) {
+        for (lit, bit) in self.registers.iter().zip(registers) {
             values[lit.node_id()] = Value::from(bit);
+        }
+        for (lit, value) in self.latches.iter().zip(latches) {
+            values[lit.node_id()] = *value;
         }
         for (id, &node) in self.aig.nodes().iter().enumerate() {
             values[id] = match node {

@@ -26,6 +26,14 @@ const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
 const COUNTER_LATE: &str = include_str!("../fixtures/lec/counter_late.v");
 const FSM_BINARY: &str = include_str!("../fixtures/lec/fsm_binary.v");
 const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
+const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
+const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
+const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
+const ENABLE_ICG: &str = include_str!("../fixtures/lec/enable_icg.v");
+const ENABLE_BUG: &str = include_str!("../fixtures/lec/enable_bug.v");
+const ENABLE_FALL_GOLD: &str = include_str!("../fixtures/lec/enable_fall_gold.v");
+const ENABLE_FALL_GATE: &str = include_str!("../fixtures/lec/enable_fall_gate.v");
+const ENABLE_FALL_ICG: &str = include_str!("../fixtures/lec/enable_fall_icg.v");
 
 /// A library beside the gold one: a flip-flop that sets, one that clears
 /// from a pin, one with both controls, one whose clear reads its own state,
@@ -76,12 +84,27 @@ const MORE_CELLS: &str = r#"library ( more_cells ) {
 /// One recorded diagnostic: its kind, side and name.
 type Recorded = (DiagnosticKind, Option<Side>, String);
 
+/// One recorded diagnostic with its detail.
+type RecordedDiagnostic = (DiagnosticKind, Option<Side>, String, String);
+
 /// A reference netlist and a netlist under test, each with its library.
 struct Case {
     gold: Design,
     gold_cells: Library,
     gate: Design,
     gate_cells: Library,
+    /// Whether the flip-flops are clocked on the falling edge of `clk`, for
+    /// the simulator to step them; `None` when they are not.
+    falling: Option<bool>,
+}
+
+/// The simulator of one side, stepping its registers on the edges of `clk`
+/// when `falling` names the active one.
+fn on_clock<'s>(simulator: Simulator<'s>, falling: Option<bool>) -> Simulator<'s> {
+    match falling {
+        Some(falling) => simulator.on_clock("clk", falling),
+        None => simulator,
+    }
 }
 
 impl Case {
@@ -91,12 +114,81 @@ impl Case {
             gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
             gate: Design::parse(gate).expect("the gate netlist parses"),
             gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
+            falling: None,
         }
     }
 
     /// Both netlists in cells of the gold library.
     fn gold_cells(gold: &str, gate: &str) -> Self {
         Self::new(gold, GOLD_CELLS, gate, GOLD_CELLS)
+    }
+
+    /// Both netlists in the gold and gate libraries with the clock-gate
+    /// cells of [`CLOCK_GATE_CELLS`] and the further `cells`, for a gate
+    /// side clock-gated on the edge of `clk` that `falling` names.
+    fn clock_gated(gold: &str, gate: &str, falling: bool) -> Self {
+        Self::with_cells(gold, gate, falling, "")
+    }
+
+    /// The gold netlist in the gold library and the gate netlist in `cells`,
+    /// on the rising edge of `clk`.
+    fn cells(gold: &str, gate: &str, cells: &Library) -> Self {
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gold_cells: Library::parse(GOLD_CELLS).expect("the gold library parses"),
+            gate_cells: cells.clone(),
+            falling: Some(false),
+        }
+    }
+
+    fn with_cells(gold: &str, gate: &str, falling: bool, cells: &str) -> Self {
+        let body = |text: &str| {
+            text.split_once('{')
+                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+                .expect("a library group")
+                .to_owned()
+        };
+        let library = Library::parse(&format!(
+            "library ( all ) {{{}\n{}\n{}\n{}}}",
+            body(GOLD_CELLS),
+            body(GATE_CELLS),
+            body(CLOCK_GATE_CELLS),
+            cells
+        ))
+        .expect("the merged library parses");
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gold_cells: library.clone(),
+            gate_cells: library,
+            falling: Some(falling),
+        }
+    }
+
+    /// The diagnostics of a check from the reset to depth 4 that gives no
+    /// verdict: kind, side, name and detail of each.
+    fn refusals(&self) -> Vec<(DiagnosticKind, Option<Side>, String, String)> {
+        let Report::Unknown {
+            total,
+            truncated,
+            diagnostics,
+        } = self.check("rst_n", false, 1, 4)
+        else {
+            panic!("the pair gives a verdict");
+        };
+        assert_eq!((total, truncated), (diagnostics.len(), false));
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.kind,
+                    diagnostic.side,
+                    diagnostic.name.clone(),
+                    diagnostic.detail.clone(),
+                )
+            })
+            .collect()
     }
 
     /// Both netlists in the library of [`MORE_CELLS`], with the gold cells.
@@ -118,6 +210,7 @@ impl Case {
             gate: Design::parse(gate).expect("the gate netlist parses"),
             gold_cells: library.clone(),
             gate_cells: library,
+            falling: None,
         }
     }
 
@@ -256,8 +349,16 @@ impl Case {
         assert!(!truncated && cycles.len() == cycle + 1);
         let reset = Some(("rst_n", false));
         let mut both = [
-            Simulator::new(&self.gold.modules()[0], &self.gold_cells).started(initial_gold, reset),
-            Simulator::new(&self.gate.modules()[0], &self.gate_cells).started(initial_gate, reset),
+            on_clock(
+                Simulator::new(&self.gold.modules()[0], &self.gold_cells),
+                self.falling,
+            )
+            .started(initial_gold, reset),
+            on_clock(
+                Simulator::new(&self.gate.modules()[0], &self.gate_cells),
+                self.falling,
+            )
+            .started(initial_gate, reset),
         ];
         for (n, inputs) in cycles.iter().enumerate() {
             if n < reset_cycles {
@@ -296,10 +397,16 @@ impl Case {
         for _ in 0..traces {
             let reset = Some(("rst_n", false));
             let mut both = [
-                Simulator::new(&self.gold.modules()[0], &self.gold_cells)
-                    .started(&Values::new(), reset),
-                Simulator::new(&self.gate.modules()[0], &self.gate_cells)
-                    .started(&Values::new(), reset),
+                on_clock(
+                    Simulator::new(&self.gold.modules()[0], &self.gold_cells),
+                    self.falling,
+                )
+                .started(&Values::new(), reset),
+                on_clock(
+                    Simulator::new(&self.gate.modules()[0], &self.gate_cells),
+                    self.falling,
+                )
+                .started(&Values::new(), reset),
             ];
             for n in 0..=depth {
                 let inputs: Values = ports
@@ -869,5 +976,471 @@ fn compares_outputs_by_name_whatever_order_the_ports_are_declared_in() {
     assert!(
         matches!(&report, Report::NonEquivalent { cycle: 0, output, .. } if output == "x"),
         "{report:?}"
+    );
+}
+
+#[test]
+fn holds_a_clock_gated_netlist_equivalent_to_its_enable_multiplexers() {
+    // The enable multiplexers of `enable_gold.v` against the clock-gated
+    // netlist, its gates made of separate cells and of one cell each. The
+    // enables change from cycle to cycle, and the one of `held` depends on
+    // a register value.
+    for gate in [ENABLE_GATE, ENABLE_ICG] {
+        let case = Case::clock_gated(ENABLE_GOLD, gate, false);
+        assert_eq!(
+            case.after_reset(20),
+            Report::BoundedEquivalent { depth: 20 }
+        );
+        assert_eq!(
+            case.after_reset(20).to_json(),
+            r#"{"verdict":"bounded_equivalent","depth":20}"#
+        );
+        // Either netlist may be the one under test.
+        let swapped = Case::clock_gated(gate, ENABLE_GOLD, false);
+        assert_eq!(
+            swapped.after_reset(20),
+            Report::BoundedEquivalent { depth: 20 }
+        );
+        case.agrees_on_traces(20, 8);
+    }
+    // The mirror for the falling edge.
+    for gate in [ENABLE_FALL_GATE, ENABLE_FALL_ICG] {
+        let case = Case::clock_gated(ENABLE_FALL_GOLD, gate, true);
+        assert_eq!(
+            case.after_reset(20),
+            Report::BoundedEquivalent { depth: 20 }
+        );
+        case.agrees_on_traces(20, 8);
+    }
+    // The cells are read by their functions: the gates of `enable_gate.v`
+    // are a latch named like any other and an AND.
+
+    // Without the reset the registers start free, as in any netlist, and the
+    // latch of a gate is no register: only the six flip-flops start free.
+    let case = Case::clock_gated(ENABLE_GATE, ENABLE_GATE, false);
+    let Report::NonEquivalent { initial_gold, .. } = case.check("rst_n", false, 0, 4) else {
+        panic!("the free registers differ");
+    };
+    assert_eq!(
+        initial_gold.keys().collect::<Vec<_>>(),
+        ["h0", "h1", "r0", "r1", "r2", "r3"]
+    );
+}
+
+#[test]
+fn finds_and_replays_a_wrong_enable_term_behind_a_clock_gate() {
+    let case = Case::clock_gated(ENABLE_GOLD, ENABLE_BUG, false);
+    // With the enable high in the cycle after the reset and the counter at
+    // zero, the reference holds `held` and the gate loads it: the two part
+    // in the next cycle.
+    let report = case.differing(1, 20, 2);
+    let Report::NonEquivalent {
+        output,
+        gold,
+        gate,
+        cycles,
+        ..
+    } = &report
+    else {
+        unreachable!()
+    };
+    assert_eq!((output.as_str(), gold.as_str()), ("held", "2'b00"));
+    assert_ne!(gold, gate);
+    assert_eq!(cycles[1]["en"], "1'b1");
+    assert!(report
+        .to_json()
+        .contains(r#""initial_gold":{},"initial_gate":{}"#));
+    assert!(!report.to_json().contains("\"clk\""));
+    assert_eq!(case.after_reset(1), Report::BoundedEquivalent { depth: 1 });
+}
+
+/// A module over `clk`, a second clock `ck2`, the reset, the enable and the
+/// data, with `body` for its logic and two outputs, `q` and `y`.
+fn gated(body: &str) -> String {
+    format!(
+        "module m (input clk, input ck2, input rst_n, input en, input d, output q, output y);\n{body}\nendmodule"
+    )
+}
+
+/// A register `r` clocked by `gclk`, cleared by the reset, and `y` at 0.
+const GATED_REGISTER: &str = "DFFR r (.D(d), .CK(gclk), .RN(rst_n), .Q(q)); assign y = 1'b0;";
+
+/// A clock gate of separate cells: the latch `gl` transparent while `clk`
+/// is low, through the inverter `i`, holds `en`, and `gclk` is `clk` and
+/// the latch output `lq`.
+const RISING_GATE: &str = "wire nclk, lq, gclk;
+    INV i (.A(clk), .Y(nclk));
+    latq gl (.D(en), .E(nclk), .Q(lq));
+    AND2 g (.A(clk), .B(lq), .Y(gclk));";
+
+/// A latch with a clear, beside the other cells.
+const LATCH_WITH_CLEAR: &str = r#"  cell ( latc ) {
+    latch ( q_lat, q_lat_n ) { data_in : "D"; enable : "E"; clear : "CDN'"; }
+    pin ( D ) { direction : input; }
+    pin ( E ) { direction : input; }
+    pin ( CDN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "q_lat"; }
+  }
+"#;
+
+/// The gate cells with the integrated gate named as in the fixtures but
+/// uniting the clock with the latch output where it should AND them.
+const WRONG_ICG: &str = r#"library ( wrong ) {
+  cell ( icg ) {
+    latch ( g_lat, g_lat_n ) {
+      data_in : "E";
+      enable : "CLK'";
+    }
+    pin ( E ) { direction : input; }
+    pin ( CLK ) { direction : input; }
+    pin ( GCK ) { direction : output; function : "CLK | g_lat"; }
+  }
+}"#;
+
+#[test]
+fn refuses_every_clock_gate_but_the_one_pattern() {
+    let refused = |source: &str| Case::clock_gated(source, source, false).refusals();
+    let names = |diagnostics: &[RecordedDiagnostic]| -> Vec<Recorded> {
+        diagnostics
+            .iter()
+            .map(|(kind, side, name, _)| (*kind, *side, name.clone()))
+            .collect()
+    };
+    let detail = |diagnostics: &[RecordedDiagnostic]| -> String {
+        let (_, side, _, detail) = &diagnostics[0];
+        assert_eq!(*side, Some(Side::Gold));
+        let (_, side, _, other) = &diagnostics[1];
+        assert_eq!(*side, Some(Side::Gate));
+        assert_eq!(detail, other, "both sides give the same detail");
+        detail.clone()
+    };
+
+    // An enable that is not latched, by an AND and by a NAND.
+    for (gate, reads) in [
+        (
+            "wire gclk; AND2 g (.A(clk), .B(en), .Y(gclk));",
+            "`clk` & `en`",
+        ),
+        (
+            "wire gclk; NAND2 g (.A(clk), .B(en), .Y(gclk));",
+            "!`clk` | !`en`",
+        ),
+    ] {
+        let found = refused(&gated(&format!("{gate}\n{GATED_REGISTER}")));
+        assert_eq!(
+            names(&found),
+            [
+                (DiagnosticKind::GatedClock, Some(Side::Gold), "r".to_owned()),
+                (DiagnosticKind::GatedClock, Some(Side::Gate), "r".to_owned())
+            ],
+            "{gate}"
+        );
+        assert_eq!(
+            detail(&found),
+            format!(
+                "the clock pin `CK` of cell `DFFR` reads `gclk`, {reads}: a gated clock needs a \
+                 latch that holds the enable while the clock is active, and no latch holds this \
+                 enable"
+            ),
+            "{gate}"
+        );
+    }
+
+    // A latch of the wrong polarity: transparent while the clock is high,
+    // behind an AND.
+    let found = refused(&gated(&format!(
+        "wire lq, gclk;
+        latq gl (.D(en), .E(clk), .Q(lq));
+        AND2 g (.A(clk), .B(lq), .Y(gclk));
+        {GATED_REGISTER}"
+    )));
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
+            (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "it is transparent while the clock is high, and the gate `clk` & `gl` that clocks `r` \
+         needs it transparent while the clock is low"
+    );
+
+    // A recognised look-alike with the wrong function: the clock united
+    // with the latch output.
+    let found = refused(&gated(
+        &format!(
+            "{RISING_GATE}
+        OR2 o (.A(clk), .B(lq), .Y(gclk2));
+        {GATED_REGISTER}"
+        )
+        .replace("AND2 g (.A(clk), .B(lq), .Y(gclk));", "")
+        .replace("wire nclk, lq, gclk;", "wire nclk, lq, gclk2;")
+        .replace(".CK(gclk)", ".CK(gclk2)"),
+    ));
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::GatedClock, Some(Side::Gold), "r".to_owned()),
+            (DiagnosticKind::GatedClock, Some(Side::Gate), "r".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "the clock pin `CK` of cell `DFFR` reads `gclk2`, `clk` | `gl`: a flip-flop is clocked by \
+         the rising edge of its clock, and the gate this latch suits is `clk` & `gl`, which rises \
+         on the rising edge of `clk`"
+    );
+
+    // The latch output complemented in the gate.
+    let found = refused(&gated(
+        &format!(
+            "{RISING_GATE}
+        INV j (.A(lq), .Y(nlq));
+        AND2 h (.A(clk), .B(nlq), .Y(gclk2));
+        {GATED_REGISTER}"
+        )
+        .replace("AND2 g (.A(clk), .B(lq), .Y(gclk));", "")
+        .replace("wire nclk, lq, gclk;", "wire nclk, lq, nlq, gclk2;")
+        .replace(".CK(gclk)", ".CK(gclk2)"),
+    ));
+    assert_eq!(
+        detail(&found),
+        "the clock pin `CK` of cell `DFFR` reads `gclk2`, `clk` & !`gl` with the latch output \
+         complemented: the gate is `clk` & `gl`"
+    );
+
+    // A flip-flop clocked on the other edge of the gate.
+    let found = refused(&gated(&format!(
+        "{RISING_GATE}
+        dfqn r (.D(d), .CP(gclk), .CDN(rst_n), .Q(q)); assign y = 1'b0;"
+    )));
+    assert_eq!(
+        detail(&found),
+        "the clock pin `CP` of cell `dfqn` reads `gclk`, !`clk` | !`gl`: a flip-flop is clocked by \
+         the rising edge of its clock, and the gate this latch suits is `clk` & `gl`, which rises \
+         on the rising edge of `clk`"
+    );
+
+    // A latch transparent on another input than the clock it is ANDed with.
+    let found = refused(&gated(&format!(
+        "wire nck2, lq, gclk;
+        INV i (.A(ck2), .Y(nck2));
+        latq gl (.D(en), .E(nck2), .Q(lq));
+        AND2 g (.A(clk), .B(lq), .Y(gclk));
+        {GATED_REGISTER}"
+    )));
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
+            (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "it is transparent while `ck2` is low, and the gate `clk` & `gl` that clocks `r` needs a \
+         latch transparent while the clock `clk` is low"
+    );
+
+    // A latch with a clear.
+    let with_clear = gated(&format!(
+        "wire nclk, lq, gclk;
+        INV i (.A(clk), .Y(nclk));
+        latc gl (.D(en), .E(nclk), .CDN(rst_n), .Q(lq));
+        AND2 g (.A(clk), .B(lq), .Y(gclk));
+        {GATED_REGISTER}"
+    ));
+    let found = Case::with_cells(&with_clear, &with_clear, false, LATCH_WITH_CLEAR).refusals();
+    // The latch is reported for its `clear`, and the register for a clock
+    // that is then the clock and an enable no latch holds.
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::GatedClock, Some(Side::Gold), "r".to_owned()),
+            (DiagnosticKind::GatedClock, Some(Side::Gate), "r".to_owned()),
+            (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
+            (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&[found[2].clone(), found[3].clone()]),
+        "cell `latc` gives latch `gl` a `clear`, and the latch of a clock gate has neither a \
+         `clear` nor a `preset`"
+    );
+
+    // The latch output read as data, by an output and by a register.
+    for (reader, reads) in [
+        (
+            "DFFR r (.D(d), .CK(gclk), .RN(rst_n), .Q(q)); assign y = lq;",
+            "is read by `y`",
+        ),
+        (
+            "DFFR r (.D(lq), .CK(gclk), .RN(rst_n), .Q(q)); assign y = 1'b0;",
+            "is read by `r`",
+        ),
+    ] {
+        let found = refused(&gated(&format!("{RISING_GATE}\n{reader}")));
+        assert_eq!(
+            names(&found),
+            [
+                (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
+                (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
+            ],
+            "{reader}"
+        );
+        assert_eq!(
+            detail(&found),
+            format!(
+                "the value of latch `gl` of cell `latq` {reads}, and the latch of a clock gate is \
+                 read by its gate alone"
+            ),
+            "{reader}"
+        );
+    }
+
+    // The gated clock driving an output: it reads the clock port as data.
+    let found = refused(&gated(&format!(
+        "{RISING_GATE}
+        DFFR r (.D(d), .CK(gclk), .RN(rst_n), .Q(q)); assign y = gclk;"
+    )));
+    assert_eq!(
+        names(&found),
+        [
+            (
+                DiagnosticKind::ClockAsData,
+                Some(Side::Gold),
+                "y".to_owned()
+            ),
+            (
+                DiagnosticKind::ClockAsData,
+                Some(Side::Gate),
+                "y".to_owned()
+            )
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "its function reads the clock port `clk`, and the clock is not an input of a trace"
+    );
+
+    // The enable reading the clock port as data.
+    let found = refused(&gated(&format!(
+        "wire nclk, lq, gclk, en_clk;
+        INV i (.A(clk), .Y(nclk));
+        AND2 e (.A(en), .B(clk), .Y(en_clk));
+        latq gl (.D(en_clk), .E(nclk), .Q(lq));
+        AND2 g (.A(clk), .B(lq), .Y(gclk));
+        {GATED_REGISTER}"
+    )));
+    assert_eq!(
+        names(&found),
+        [
+            (
+                DiagnosticKind::ClockAsData,
+                Some(Side::Gold),
+                "r".to_owned()
+            ),
+            (
+                DiagnosticKind::ClockAsData,
+                Some(Side::Gate),
+                "r".to_owned()
+            )
+        ]
+    );
+
+    // A latch on the clock that no flip-flop is clocked through, and one on
+    // an input no flip-flop is clocked by: the first could only be a gate.
+    let dangling = gated(
+        "wire nclk, lq;
+        INV i (.A(clk), .Y(nclk));
+        latq gl (.D(en), .E(nclk), .Q(lq));
+        DFFR r (.D(d), .CK(clk), .RN(rst_n), .Q(q)); assign y = 1'b0;",
+    );
+    let found = refused(&dangling);
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
+            (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "latch `gl` of cell `latq` is enabled by the clock `clk`, but no flip-flop is clocked \
+         through a clock gate made of it, and no other latch is modelled"
+    );
+    let found = refused(&dangling.replace(".E(nclk)", ".E(ck2)"));
+    assert_eq!(
+        names(&found),
+        [
+            (DiagnosticKind::Latch, Some(Side::Gold), "gl".to_owned()),
+            (DiagnosticKind::Latch, Some(Side::Gate), "gl".to_owned())
+        ]
+    );
+    assert_eq!(
+        detail(&found),
+        "cell `latq` holds a latch enabled by the input port `ck2`, which no flip-flop is clocked \
+         by, and only the latch of a clock gate is modelled"
+    );
+
+    // Cell names play no part: the integrated gate of the fixtures, named
+    // as there, is refused for uniting the clock with the latch output.
+    let body = |text: &str| {
+        text.split_once('{')
+            .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+            .expect("a library group")
+            .to_owned()
+    };
+    let cells = Library::parse(&format!(
+        "library ( wrong ) {{{}\n{}\n{}}}",
+        body(WRONG_ICG),
+        body(GATE_CELLS),
+        body(GOLD_CELLS)
+    ))
+    .expect("the library parses");
+    let case = Case::cells(ENABLE_GOLD, ENABLE_ICG, &cells);
+    let found = case.refusals();
+    assert_eq!(
+        names(&found),
+        [
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "h0".to_owned()
+            ),
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "h1".to_owned()
+            ),
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "r0".to_owned()
+            ),
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "r1".to_owned()
+            ),
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "r2".to_owned()
+            ),
+            (
+                DiagnosticKind::GatedClock,
+                Some(Side::Gate),
+                "r3".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        found[2].3,
+        "the clock pin `CP` of cell `dfqr` reads `count_clk`, `clk` | `u_count_gate`: a \
+         flip-flop is clocked by the rising edge of its clock, and the gate this latch suits is \
+         `clk` & `u_count_gate`, which rises on the rising edge of `clk`"
     );
 }

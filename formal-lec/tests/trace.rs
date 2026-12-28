@@ -100,6 +100,9 @@ endmodule"#;
 const NAMES_GATE: &str = r#"module m (input clk, input rst_n, input data$in, output q, output q2);
     DFF2 u (.D(data$in), .E(1'b1), .CK(clk), .RN(rst_n), .Q(q), .Q2(q2));
 endmodule"#;
+const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
+const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
+const ENABLE_BUG: &str = include_str!("../fixtures/lec/enable_bug.v");
 
 /// A reference netlist and a netlist under test, each with its library.
 struct Case {
@@ -116,6 +119,30 @@ impl Case {
             gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
             gate: Design::parse(gate).expect("the gate netlist parses"),
             gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
+        }
+    }
+
+    /// The gold netlist in the gold library and the clock-gated gate netlist
+    /// in the three libraries of the fixtures.
+    fn clock_gated(gold: &str, gate: &str) -> Self {
+        let body = |text: &str| {
+            text.split_once('{')
+                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+                .expect("a library group")
+                .to_owned()
+        };
+        let cells = Library::parse(&format!(
+            "library ( all ) {{{}\n{}\n{}}}",
+            body(GOLD_CELLS),
+            body(GATE_CELLS),
+            body(CLOCK_GATE_CELLS)
+        ))
+        .expect("the merged library parses");
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gold_cells: Library::parse(GOLD_CELLS).expect("the gold library parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gate_cells: cells,
         }
     }
 
@@ -248,21 +275,43 @@ fn agrees_with_simulator(
     file: &Vcd,
     clock: Option<(&str, usize, bool)>,
 ) {
+    agrees_with_clocked_simulator(case, options, report, file, clock, &[]);
+}
+
+/// [`agrees_with_simulator`] with the nets of the gate scope that are `x`
+/// when the first cycle starts, `unknown_at_start`, which no witness gives a
+/// value before the first cycle.
+fn agrees_with_clocked_simulator(
+    case: &Case,
+    options: &Options<'_>,
+    report: &Report,
+    file: &Vcd,
+    clock: Option<(&str, usize, bool)>,
+    unknown_at_start: &[&str],
+) {
     let witness = witness_of(report);
     let reset = options
         .reset
         .map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh));
     let (gold, gate) = (&case.gold.modules()[0], &case.gate.modules()[0]);
+    let on_clock = |module, cells, initial| {
+        let simulator = Simulator::new(module, cells);
+        match clock {
+            Some((name, _, falling)) => simulator.on_clock(name, falling),
+            None => simulator,
+        }
+        .started(initial, reset)
+    };
     let mut sides = [
         (
             "gold",
             gold,
-            Simulator::new(gold, &case.gold_cells).started(witness.initial_gold, reset),
+            on_clock(gold, &case.gold_cells, witness.initial_gold),
         ),
         (
             "gate",
             gate,
-            Simulator::new(gate, &case.gate_cells).started(witness.initial_gate, reset),
+            on_clock(gate, &case.gate_cells, witness.initial_gate),
         ),
     ];
     let idle = CYCLE / 2;
@@ -291,6 +340,19 @@ fn agrees_with_simulator(
                     let variable = file.find(&format!("{scope}.{}", net.name()));
                     let value = file.value(variable, time);
                     assert_eq!(value.len(), net.width(), "{scope}.{} at {time}", net.name());
+                    if *scope == "gate"
+                        && cycle == 0
+                        && time == start
+                        && unknown_at_start.contains(&net.name())
+                    {
+                        assert_eq!(
+                            value,
+                            "x".repeat(net.width()),
+                            "{scope}.{} at {time}",
+                            net.name()
+                        );
+                        continue;
+                    }
                     let digits: String = net
                         .bits()
                         .map(|bit| module.location(bit).expect("the bit is in the module").1)
@@ -1018,8 +1080,9 @@ fn a_report_without_a_witness_or_a_pair_that_does_not_unroll_is_refused() {
     assert_eq!(
         error.to_string(),
         "the two netlists cannot be unrolled under the options, which leaves 2 diagnostics; the \
-         first is about `r`: the clock pin `CK` of cell `DFFR` reads `gclk`, and only a primary \
-         input can clock a flip-flop"
+         first is about `r`: the clock pin `CK` of cell `DFFR` reads `gclk`, `clk` & `d`: a gated \
+         clock needs a latch that holds the enable while the clock is active, and no latch holds \
+         this enable"
     );
 }
 
@@ -1068,4 +1131,76 @@ fn the_witness_of_a_pair_without_a_clock_has_one_time_in_its_cycle() {
     let file = case.trace(&options, &report);
     assert_eq!(file.times(), [0]);
     agrees_with_simulator(&case, &options, &report, &file, None);
+}
+
+#[test]
+fn a_trace_of_a_clock_gated_difference_shows_the_latch_and_the_gated_clock() {
+    let case = Case::clock_gated(ENABLE_GOLD, ENABLE_BUG);
+    let (options, report) = case.witness(1, 20);
+    let witness = witness_of(&report);
+    assert_eq!((witness.cycle, witness.output), (2, "held"));
+    let file = case.trace(&options, &report);
+    // The latches of the two gates are no registers: the gate scope lists
+    // the six flip-flops alone, and the nets of the gates like any other.
+    let registers: Vec<&str> = file
+        .variables()
+        .iter()
+        .filter(|variable| variable.scope == "gate" && variable.kind == "reg")
+        .map(|variable| variable.name.as_str())
+        .collect();
+    assert_eq!(registers, ["r0", "r1", "r2", "r3", "h0", "h1"]);
+    assert_eq!(file.times(), [0, 5, 10, 15, 20, 25]);
+    // A latch holds the enable of the cycle before when the clock is active,
+    // and the enable of the cycle while the clock is idle; the gated clock
+    // is the clock and the latch output. Before the first cycle no witness
+    // says what a latch held, so it and its gated clock are `x` at time 0.
+    let bit = |inputs: &Values, name: &str| inputs[name].ends_with('1');
+    let (en_q, count_clk) = (file.find("gate.en_q"), file.find("gate.count_clk"));
+    let (load_q, held_clk) = (file.find("gate.load_q"), file.find("gate.held_clk"));
+    assert_eq!(file.value(en_q, 0), "x");
+    assert_eq!(file.value(count_clk, 0), "x");
+    assert_eq!(file.value(load_q, 0), "x");
+    assert_eq!(file.value(held_clk, 0), "x");
+    for cycle in 1..=witness.cycle {
+        let start = CYCLE * cycle as u64;
+        let before = bit(&witness.cycles[cycle - 1], "en");
+        let now = bit(&witness.cycles[cycle], "en");
+        assert_eq!(
+            file.value(en_q, start),
+            if before { "1" } else { "0" },
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            file.value(count_clk, start),
+            if before { "1" } else { "0" },
+            "cycle {cycle}"
+        );
+        assert_eq!(
+            file.value(en_q, start + CYCLE / 2),
+            if now { "1" } else { "0" },
+            "cycle {cycle}"
+        );
+        // The gated clock is low while the clock is idle.
+        assert_eq!(
+            file.value(count_clk, start + CYCLE / 2),
+            "0",
+            "cycle {cycle}"
+        );
+    }
+    // The enable of `held` is `en` in the buggy netlist, and the register
+    // loads when it is high: the parting is in the cycle the report names.
+    let (gold, gate) = (file.find("gold.held"), file.find("gate.held"));
+    assert_eq!(file.value(gold, 10), file.value(gate, 10));
+    assert_eq!(file.value(gold, 20), "00");
+    assert_ne!(file.value(gold, 20), file.value(gate, 20));
+    // Every other net and register is what the simulator gives at both
+    // clock levels.
+    agrees_with_clocked_simulator(
+        &case,
+        &options,
+        &report,
+        &file,
+        Some(("clk", 0, false)),
+        &["en_q", "count_clk", "load_q", "held_clk"],
+    );
 }

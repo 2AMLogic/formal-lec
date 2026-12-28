@@ -30,6 +30,14 @@ const TOGGLE_GOLD: &str = include_str!("../fixtures/lec/toggle_gold.v");
 const TOGGLE_GATE: &str = include_str!("../fixtures/lec/toggle_gate.v");
 const MARK_GOLD: &str = include_str!("../fixtures/lec/mark_gold.v");
 const MARK_GATE: &str = include_str!("../fixtures/lec/mark_gate.v");
+const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
+const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
+const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
+const ENABLE_ICG: &str = include_str!("../fixtures/lec/enable_icg.v");
+const ENABLE_BUG: &str = include_str!("../fixtures/lec/enable_bug.v");
+const ENABLE_FALL_GOLD: &str = include_str!("../fixtures/lec/enable_fall_gold.v");
+const ENABLE_FALL_GATE: &str = include_str!("../fixtures/lec/enable_fall_gate.v");
+const ENABLE_FALL_ICG: &str = include_str!("../fixtures/lec/enable_fall_icg.v");
 
 /// A flip-flop the reset sets, beside the cells of the gold library.
 const SET_CELL: &str = r#"  cell ( DFFS ) {
@@ -47,6 +55,18 @@ struct Case {
     gold_cells: Library,
     gate: Design,
     gate_cells: Library,
+    /// Whether the flip-flops are clocked on the falling edge of `clk`, for
+    /// the simulator to step them; `None` when they are not.
+    falling: Option<bool>,
+}
+
+/// The simulator of one side, stepping its registers on the edges of `clk`
+/// when `falling` names the active one.
+fn on_clock<'s>(simulator: Simulator<'s>, falling: Option<bool>) -> Simulator<'s> {
+    match falling {
+        Some(falling) => simulator.on_clock("clk", falling),
+        None => simulator,
+    }
 }
 
 impl Case {
@@ -56,6 +76,7 @@ impl Case {
             gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
             gate: Design::parse(gate).expect("the gate netlist parses"),
             gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
+            falling: None,
         }
     }
 
@@ -77,6 +98,33 @@ impl Case {
             gate: Design::parse(gate).expect("the gate netlist parses"),
             gold_cells: library.clone(),
             gate_cells: library,
+            falling: None,
+        }
+    }
+
+    /// Both netlists in the gold and gate libraries with the clock-gate
+    /// cells of [`CLOCK_GATE_CELLS`], for a gate side clock-gated on the
+    /// edge of `clk` that `falling` names.
+    fn clock_gated(gold: &str, gate: &str, falling: bool) -> Self {
+        let body = |text: &str| {
+            text.split_once('{')
+                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+                .expect("a library group")
+                .to_owned()
+        };
+        let library = Library::parse(&format!(
+            "library ( all ) {{{}\n{}\n{}}}",
+            body(GOLD_CELLS),
+            body(GATE_CELLS),
+            body(CLOCK_GATE_CELLS)
+        ))
+        .expect("the merged library parses");
+        Self {
+            gold: Design::parse(gold).expect("the gold netlist parses"),
+            gate: Design::parse(gate).expect("the gate netlist parses"),
+            gold_cells: library.clone(),
+            gate_cells: library,
+            falling: Some(falling),
         }
     }
 
@@ -153,10 +201,16 @@ impl Case {
         assert!(!witness.truncated && witness.cycles.len() == witness.cycle + 1);
         let reset = Some(("rst_n", false));
         let mut both = [
-            Simulator::new(&self.gold.modules()[0], &self.gold_cells)
-                .started(&witness.initial_gold, reset),
-            Simulator::new(&self.gate.modules()[0], &self.gate_cells)
-                .started(&witness.initial_gate, reset),
+            on_clock(
+                Simulator::new(&self.gold.modules()[0], &self.gold_cells),
+                self.falling,
+            )
+            .started(&witness.initial_gold, reset),
+            on_clock(
+                Simulator::new(&self.gate.modules()[0], &self.gate_cells),
+                self.falling,
+            )
+            .started(&witness.initial_gate, reset),
         ];
         for (n, inputs) in witness.cycles.iter().enumerate() {
             if n < reset_cycles {
@@ -195,10 +249,16 @@ impl Case {
         for _ in 0..traces {
             let reset = Some(("rst_n", false));
             let mut both = [
-                Simulator::new(&self.gold.modules()[0], &self.gold_cells)
-                    .started(&Values::new(), reset),
-                Simulator::new(&self.gate.modules()[0], &self.gate_cells)
-                    .started(&Values::new(), reset),
+                on_clock(
+                    Simulator::new(&self.gold.modules()[0], &self.gold_cells),
+                    self.falling,
+                )
+                .started(&Values::new(), reset),
+                on_clock(
+                    Simulator::new(&self.gate.modules()[0], &self.gate_cells),
+                    self.falling,
+                )
+                .started(&Values::new(), reset),
             ];
             for n in 0..=depth {
                 let inputs: Values = ports
@@ -849,4 +909,78 @@ fn an_unknown_report_without_the_later_fields_still_reads() {
             diagnostics: Vec::new(),
         }
     );
+}
+
+#[test]
+fn proves_a_clock_gated_netlist_equal_to_its_enable_multiplexers() {
+    // The gates as separate cells and as one cell each, on the rising edge.
+    // The reset sets every register on both sides, and one transition of
+    // equal registers gives the next: the latches are no registers.
+    let equalities = vec![
+        equality("r0", "r0", false),
+        equality("r1", "r1", false),
+        equality("r2", "r2", false),
+        equality("r3", "r3", false),
+        equality("h0", "h0", false),
+        equality("h1", "h1", false),
+    ];
+    for gate in [ENABLE_GATE, ENABLE_ICG] {
+        let case = Case::clock_gated(ENABLE_GOLD, gate, false);
+        let report = case.prove();
+        assert_eq!(proved(&report), (1, equalities.clone(), 0));
+        assert_eq!(
+            report.to_json(),
+            r#"{"verdict":"equivalent","k":1,"equalities":[{"gold":"r0","gate":"r0","complemented":false},{"gold":"r1","gate":"r1","complemented":false},{"gold":"r2","gate":"r2","complemented":false},{"gold":"r3","gate":"r3","complemented":false},{"gold":"h0","gate":"h0","complemented":false},{"gold":"h1","gate":"h1","complemented":false}],"truncated":false,"dropped":0}"#
+        );
+        case.agrees_on_traces(24, 8);
+        // Plain induction proves it at the same depth, and seeks no equality.
+        let plain = case.prove_with(16, false);
+        assert_eq!(proved(&plain), (1, Vec::new(), 0));
+    }
+    // The mirror for the falling edge.
+    for gate in [ENABLE_FALL_GATE, ENABLE_FALL_ICG] {
+        let case = Case::clock_gated(ENABLE_FALL_GOLD, gate, true);
+        let report = case.prove();
+        assert_eq!(
+            proved(&report),
+            (
+                1,
+                vec![
+                    equality("r0", "r0", false),
+                    equality("r1", "r1", false),
+                    equality("h", "h", false),
+                ],
+                0
+            )
+        );
+        case.agrees_on_traces(24, 8);
+    }
+    // Either netlist may be the one under test.
+    let swapped = Case::clock_gated(ENABLE_ICG, ENABLE_GOLD, false);
+    assert_eq!(proved(&swapped.prove()), (1, equalities, 0));
+}
+
+#[test]
+fn never_proves_a_clock_gated_netlist_with_a_wrong_enable_term() {
+    let case = Case::clock_gated(ENABLE_GOLD, ENABLE_BUG, false);
+    // The enable is high in the cycle after the reset, with the counter at
+    // zero: the reference holds `held` and the gate loads it, so the two
+    // part in the next cycle.
+    for strengthen in [true, false] {
+        let report = case.prove_with(16, strengthen);
+        let Report::NonEquivalent(witness) = &report else {
+            panic!("{report:?} is not a witness")
+        };
+        assert_eq!((witness.cycle, witness.output.as_str()), (2, "held"));
+        assert_eq!(witness.gold.as_str(), "2'b00");
+        assert_ne!(witness.gold, witness.gate);
+        assert!(witness.initial_gold.is_empty() && witness.initial_gate.is_empty());
+        assert!(!witness.truncated && witness.cycles.len() == 3);
+        assert_eq!(witness.cycles[0]["rst_n"], "1'b0");
+        assert_eq!(witness.cycles[1]["en"], "1'b1");
+        assert!(!report.to_json().contains("\"clk\""));
+        // The witness replays on both netlists, the gate through its latch
+        // and gated clock.
+        case.replay(&report, 1);
+    }
 }

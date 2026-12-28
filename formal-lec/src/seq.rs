@@ -68,20 +68,115 @@
 //! when they cannot, as with a preset tied inactive, the register is compared
 //! like any other.
 //!
+//! # Clock gates
+//!
+//! A flip-flop may be clocked through a clock gate, recognised by the
+//! functions of its cells and never by their names, as one library cell or
+//! as separate cells. The gate is a latch with neither a `clear` nor a
+//! `preset` whose enable is the clock port bit or its complement, and the
+//! flip-flop's clock made of that bit and the latch's output:
+//!
+//! - `clk & lq`, with the latch transparent while `clk` is low: the
+//!   rising-edge gate. The latch closes before `clk` rises and holds the
+//!   enable `E` by then, so the flip-flop takes an edge exactly when `E`
+//!   was true. This is the structure low-power synthesis inserts, after
+//!   Benini, Siegel and De Micheli, *Automatic Synthesis of Gated Clocks
+//!   for Power Reduction in Sequential Circuits* (IEEE Design & Test of
+//!   Computers, 1994).
+//! - `!clk & lq`, with the latch transparent while `clk` is high: its
+//!   mirror for the falling edge.
+//!
+//! In the cycle model the latch of a gate is no register: the value it holds
+//! at the active edge is the enable of the cycle. The flip-flop is lowered
+//! as one with a load enable, `next = E ? D : Q`, and its `clear` and
+//! `preset` act as on any other. The latch's output is read by the gate
+//! alone, and the gated clock by `clocked_on` alone. Anything else is a
+//! diagnostic that names the failed condition: an enable that no latch
+//! holds or a gate of another function is a [`DiagnosticKind::GatedClock`]
+//! diagnostic of the flip-flop, and a latch with a `clear` or a `preset`,
+//! one transparent on the other phase, one whose value is read as data or
+//! one through which no flip-flop is clocked is a
+//! [`DiagnosticKind::ClockGate`] diagnostic of the latch.
+//!
+//! ```
+//! use formal_lec::frontend::liberty::Library;
+//! use formal_lec::frontend::verilog::Design;
+//! use formal_lec::lec::Netlist;
+//! use formal_lec::seq::{check, Options, Polarity, Report, Reset};
+//!
+//! let library = Library::parse(
+//!     r#"library ( demo ) {
+//!         cell ( MUX2 ) {
+//!             pin ( A ) { direction : input; }
+//!             pin ( B ) { direction : input; }
+//!             pin ( S ) { direction : input; }
+//!             pin ( Y ) { direction : output; function : "(S & B) | (!S & A)"; }
+//!         }
+//!         cell ( AND2 ) {
+//!             pin ( A ) { direction : input; }
+//!             pin ( B ) { direction : input; }
+//!             pin ( Y ) { direction : output; function : "A & B"; }
+//!         }
+//!         cell ( INV ) {
+//!             pin ( A ) { direction : input; }
+//!             pin ( Y ) { direction : output; function : "!A"; }
+//!         }
+//!         cell ( LAT ) {
+//!             latch ( IQ, IQN ) { data_in : "D"; enable : "G"; }
+//!             pin ( D ) { direction : input; }
+//!             pin ( G ) { direction : input; }
+//!             pin ( Q ) { direction : output; function : "IQ"; }
+//!         }
+//!         cell ( DFFR ) {
+//!             ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; clear : "!RN"; }
+//!             pin ( D ) { direction : input; }
+//!             pin ( CK ) { direction : input; }
+//!             pin ( RN ) { direction : input; }
+//!             pin ( Q ) { direction : output; function : "IQ"; }
+//!         }
+//!     }"#,
+//! )
+//! .unwrap();
+//! // A register with an enable multiplexer, and the same register behind a
+//! // clock gate: a latch transparent while the clock is low holds the
+//! // enable, and the clock is ANDed with the latch output.
+//! let gold = Design::parse("module m (input clk, input rst_n, input en, input d, output q);
+//!     wire nq;
+//!     MUX2 u (.A(q), .B(d), .S(en), .Y(nq));
+//!     DFFR r (.D(nq), .CK(clk), .RN(rst_n), .Q(q));
+//! endmodule").unwrap();
+//! let gate = Design::parse("module m (input clk, input rst_n, input en, input d, output q);
+//!     wire nclk, en_q, gclk;
+//!     INV i (.A(clk), .Y(nclk));
+//!     LAT gl (.D(en), .G(nclk), .Q(en_q));
+//!     AND2 g (.A(clk), .B(en_q), .Y(gclk));
+//!     DFFR r (.D(d), .CK(gclk), .RN(rst_n), .Q(q));
+//! endmodule").unwrap();
+//! let side = |design| Netlist { design, library: &library, top: None };
+//! let options = Options {
+//!     depth: 8,
+//!     reset: Some(Reset { input: "rst_n", polarity: Polarity::ActiveLow, cycles: 1 }),
+//!     ..Options::default()
+//! };
+//! assert_eq!(check(&side(&gold), &side(&gate), &options), Report::BoundedEquivalent { depth: 8 });
+//! ```
+//!
 //! # Supported designs
 //!
 //! One clock and one active edge: every flip-flop of both sides is clocked
-//! by the same primary input bit, directly or through an inverter, and on
-//! the same edge. Clock buses match by port name and bit position from the
-//! left bound. A clock driven by other logic is a
-//! [`DiagnosticKind::GatedClock`] diagnostic, flip-flops on different input
-//! bits or edges a [`DiagnosticKind::MultipleClocks`] diagnostic, a `latch` group
-//! a [`DiagnosticKind::Latch`] diagnostic, a clock port that a compared
-//! function also reads as data a [`DiagnosticKind::ClockAsData`] diagnostic,
-//! and a reset port that is missing or wider than one bit a
-//! [`DiagnosticKind::ResetPort`] diagnostic. None of these is guessed at.
-//! The diagnostics of the combinational checker, for an unresolved cell or
-//! a net with two drivers, are reported the same way.
+//! by the same primary input bit, directly or through an inverter or
+//! through a clock gate on it, and on the same edge. Clock buses match by
+//! port name and bit position from the left bound. A clock driven by other
+//! logic is a [`DiagnosticKind::GatedClock`] diagnostic, flip-flops on
+//! different input bits or edges a [`DiagnosticKind::MultipleClocks`]
+//! diagnostic, a latch that no clock gate is made of a
+//! [`DiagnosticKind::Latch`] or a [`DiagnosticKind::ClockGate`] diagnostic,
+//! a clock port that a compared function also reads as data a
+//! [`DiagnosticKind::ClockAsData`] diagnostic, and a reset port that is
+//! missing or wider than one bit a [`DiagnosticKind::ResetPort`] diagnostic.
+//! None of these is guessed at. The diagnostics of the combinational
+//! checker, for an unresolved cell or a net with two drivers, are reported
+//! the same way.
 //!
 //! # Verdicts
 //!
@@ -155,7 +250,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::aig::{Aig, Lit};
+use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Net, Signal};
 use crate::lec::{
@@ -326,6 +421,11 @@ struct Register {
     /// instance name and an escaped identifier, so no instance is named
     /// with a `.`.
     name: String,
+    /// Its state element.
+    state: usize,
+    /// The state element of the latch of the clock gate it is clocked
+    /// through.
+    gate: Option<usize>,
     /// Its value in cycle 0.
     initial: Initial,
 }
@@ -336,6 +436,9 @@ struct Controls {
     next: Lit,
     clear: Option<Lit>,
     preset: Option<Lit>,
+    /// The enable the latch of its clock gate holds, when the register is
+    /// clocked through one.
+    enable: Option<Lit>,
 }
 
 /// One side lowered to a transition system.
@@ -343,8 +446,11 @@ struct System<'a> {
     lowering: Lowering<'a>,
     registers: Vec<Register>,
     /// The registers with a `clear` or a `preset`, each after every register
-    /// whose value its controls read.
+    /// whose value its controls read, by register.
     order: Vec<usize>,
+    /// The state element of the latch of each clock gate, in state element
+    /// order.
+    gates: Vec<usize>,
     clock: Option<Clock<'a>>,
     /// The literal the clock port's bits are given in every cycle. A
     /// compared function that reads the port is a diagnostic.
@@ -368,6 +474,9 @@ struct Cycle {
     outputs: Vec<Vec<Lit>>,
     /// The value each register takes at the active edge.
     next: Vec<Lit>,
+    /// The enable each clock gate's latch holds at the active edge, one per
+    /// latch of [`System::gates`].
+    latches: Vec<Lit>,
 }
 
 /// The literals of one cycle.
@@ -381,6 +490,9 @@ struct Frame {
     /// Per side: the value each register holds at the start of the cycle.
     state: Vec<Vec<Lit>>,
     next: Vec<Vec<Lit>>,
+    /// Per side: the enable each clock gate's latch holds at the edge that
+    /// ends the cycle.
+    latches: Vec<Vec<Lit>>,
 }
 
 /// Where the first cycle of an unrolling starts.
@@ -639,6 +751,7 @@ impl<'a> Product<'a> {
             outputs: vec![Vec::new(); 2],
             state: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
+            latches: vec![Vec::new(); 2],
         };
         for (side, system) in systems.iter_mut().enumerate() {
             system.begin_cycle(
@@ -652,6 +765,7 @@ impl<'a> Product<'a> {
             frame.outputs[side] = cycle.outputs;
             frame.state[side] = cycle.state;
             frame.next[side] = cycle.next;
+            frame.latches[side] = cycle.latches;
         }
         frames.push(frame);
     }
@@ -808,6 +922,16 @@ impl<'a> Clock<'a> {
         })
     }
 
+    /// The input port bit of index `bit`, on its rising edge.
+    fn of_bit(lowering: &Lowering<'a>, bit: usize) -> Option<Self> {
+        let (port, index) = lowering.module.location(Bit::from_index(bit as u32))?;
+        Some(Self {
+            port,
+            index,
+            falling: false,
+        })
+    }
+
     /// The bit position from the left bound, the order used to match ports.
     fn offset(&self) -> usize {
         self.port
@@ -822,15 +946,23 @@ impl<'a> Clock<'a> {
             && self.falling == other.falling
     }
 
-    fn describe(&self) -> String {
+    /// Whether both name the same port bit, whatever the edge.
+    fn same_bit(&self, other: Clock<'_>) -> bool {
+        self.port.name() == other.port.name() && self.offset() == other.offset()
+    }
+
+    /// The port bit in backticks: `` `clk` `` or `` `clk[1]` ``.
+    fn bit_name(&self) -> String {
         let name = self.port.name();
-        let bit = self
-            .index
-            .map_or_else(|| name.to_owned(), |index| format!("{name}[{index}]"));
+        self.index
+            .map_or_else(|| format!("`{name}`"), |index| format!("`{name}[{index}]`"))
+    }
+
+    fn describe(&self) -> String {
         if self.falling {
-            format!("the falling edge of `{bit}`")
+            format!("the falling edge of {}", self.bit_name())
         } else {
-            format!("`{bit}`")
+            self.bit_name()
         }
     }
 }
@@ -886,7 +1018,8 @@ impl<'a> System<'a> {
     /// `previous`, what the cycle before gave it, or, in the first cycle,
     /// its value in the initial state: with `free` for those that are free
     /// when `start` is [`Start::FromReset`], and with a free value for every
-    /// register when it is [`Start::AnyState`].
+    /// register when it is [`Start::AnyState`]. The latch of a clock gate
+    /// holds nothing until [`System::lower_cycle`] gives it its enable.
     fn begin_cycle<'n>(
         &mut self,
         inputs: impl Iterator<Item = (&'n Net, &'n Vec<Lit>)>,
@@ -919,7 +1052,20 @@ impl<'a> System<'a> {
                 })
                 .collect(),
         };
-        self.lowering.state_lits = raw;
+        let mut shown = vec![Lit::ZERO; self.lowering.states.len()];
+        for (register, value) in self.registers.iter().zip(raw) {
+            shown[register.state] = value;
+        }
+        self.lowering.state_lits = shown;
+    }
+
+    /// The value each register shows in the cycle being lowered, after its
+    /// controls act, in register order.
+    fn shown(&self) -> Vec<Lit> {
+        self.registers
+            .iter()
+            .map(|register| self.lowering.state_lits[register.state])
+            .collect()
     }
 
     /// Reports each function of `roots` that reads a bit of `port`,
@@ -966,39 +1112,84 @@ impl<'a> System<'a> {
         diagnostics: &mut Vec<Diagnostic>,
         outputs: &[&Net],
     ) -> Cycle {
-        let raw = self.lowering.state_lits.clone();
+        let raw = self.shown();
         // An asynchronous control reads the value its predecessors show
         // this cycle. Only after settling them all can outputs, next-state
         // functions and watched bits share one set of cached values.
-        for &state in &self.order {
+        for &controlled in &self.order {
+            let state = self.registers[controlled].state;
             let [clear, preset] = self.lowering.asynchronous(aig, diagnostics, state);
-            let shown = mux(aig, clear, preset, raw[state]);
+            let shown = mux(aig, clear, preset, raw[controlled]);
             self.lowering.settle_state(state, shown);
         }
+        // The latch of a clock gate is transparent while the clock is idle
+        // before the edge, so the value it holds at the edge is the enable
+        // of the cycle: it stands for the latch, and the gate's function
+        // lowers onto it.
+        let latches: Vec<Lit> = (0..self.gates.len())
+            .map(|index| {
+                let latch = self.gates[index];
+                let enable = self.enable(aig, diagnostics, latch);
+                self.lowering.state_lits[latch] = enable;
+                enable
+            })
+            .collect();
         let outputs = outputs
             .iter()
             .map(|net| self.lowering.lower_net(aig, diagnostics, net))
             .collect();
-        let controls: Vec<_> = (0..raw.len())
-            .map(|state| controls_of(&mut self.lowering, aig, diagnostics, state))
-            .collect();
-        let next = controls
+        let controls: Vec<_> = self
+            .registers
             .iter()
-            .map(|control| mux(aig, control.clear, control.preset, control.next))
+            .map(|register| {
+                let mut controls =
+                    controls_of(&mut self.lowering, aig, diagnostics, register.state);
+                controls.enable = register.gate.map(|latch| self.lowering.state_lits[latch]);
+                controls
+            })
+            .collect();
+        let next = self
+            .registers
+            .iter()
+            .zip(&controls)
+            .map(|(register, control)| {
+                // A gated register loads when the latched enable is true, and
+                // otherwise holds the value it shows.
+                let next = control.enable.map_or(control.next, |enable| {
+                    enabled(
+                        aig,
+                        enable,
+                        control.next,
+                        self.lowering.state_lits[register.state],
+                    )
+                });
+                mux(aig, control.clear, control.preset, next)
+            })
             .collect();
         Cycle {
             state: raw,
             controls,
             outputs,
             next,
+            latches,
         }
+    }
+
+    /// The `data_in` of the latch `latch` in the cycle being lowered.
+    fn enable(&mut self, aig: &mut Aig, diagnostics: &mut Vec<Diagnostic>, latch: usize) -> Lit {
+        self.lowering
+            .controls(aig, diagnostics, latch)
+            .into_iter()
+            .find(|(kind, _)| *kind == EndpointKind::DataIn)
+            .and_then(|(_, lit)| lit)
+            .expect("a latch of a clock gate holds both `data_in` and `enable`")
     }
 
     /// Lowers the module of `lowering` once, over one placeholder for every
     /// input port bit and every state element, and reads off its registers,
-    /// its clock, what each control reads and what the reset sets. `reset`
-    /// names the reset port of this side and the level that asserts it.
-    /// `None` leaves at least one diagnostic.
+    /// its clock, its clock gates, what each control reads and what the
+    /// reset sets. `reset` names the reset port of this side and the level
+    /// that asserts it. `None` leaves at least one diagnostic.
     fn analyse(
         mut lowering: Lowering<'a>,
         aig: &mut Aig,
@@ -1011,6 +1202,21 @@ impl<'a> System<'a> {
         let state_ph: Vec<Lit> = (0..states).map(|_| aig.new_input()).collect();
         lowering.state_lits.clone_from(&state_ph);
         let port_ph = placeholders(&mut lowering, aig);
+
+        // The latches a clock gate could be made of, those reported for a
+        // `clear` or a `preset`, and whether a gate, recognised or not, is
+        // made of each.
+        let mut faulty = vec![false; states];
+        let latches: Vec<Option<Latch<'a>>> = (0..states)
+            .map(|state| {
+                let (latch, reported) = Latch::of(&mut lowering, aig, &port_ph, state, diagnostics);
+                faulty[state] = reported;
+                latch
+            })
+            .collect();
+        let mut gated = vec![false; states];
+        // The clock gate each flip-flop is clocked through, by state element.
+        let mut gates = vec![None; states];
 
         // The control graph uses state-element indices, including while
         // diagnosing a netlist that contains unsupported latches.
@@ -1026,24 +1232,89 @@ impl<'a> System<'a> {
             .collect();
         let mut dependencies = vec![BTreeSet::new(); states];
         let mut clocks = Vec::new();
+        // The functions that may read no latch of a clock gate: the outputs,
+        // and every expression of a state element but a `clocked_on`.
+        let mut roots: Vec<(String, Lit)> = Vec::new();
+        let module = lowering.module;
+        for net in module.outputs() {
+            let lits = lowering.lower_net(aig, diagnostics, net);
+            roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
+        }
         for state in 0..states {
-            let element = &lowering.states[state];
-            let instance = element.instance;
+            let model = lowering.states[state].model;
+            let instance = lowering.states[state].instance;
             let cell_name = lowering.instances[instance].cell_name;
             let instance_name = lowering.instances[instance].name;
-            let Sequential::FlipFlop { clocked_on, .. } = element.model else {
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::Latch,
-                    Some(side),
-                    &element.name,
-                    format!("cell `{cell_name}` holds a latch, and latches are not modelled"),
-                ));
+            let name = lowering.states[state].name.clone();
+            let Sequential::FlipFlop { clocked_on, .. } = model else {
+                // A latch clocks nothing; its data is a root.
+                if latches[state].is_some() {
+                    let lit = lowering
+                        .controls(aig, diagnostics, state)
+                        .into_iter()
+                        .find(|(kind, _)| *kind == EndpointKind::DataIn)
+                        .and_then(|(_, lit)| lit);
+                    roots.extend(lit.map(|lit| (name, lit)));
+                }
                 continue;
             };
             let control = controls_of(&mut lowering, aig, diagnostics, state);
+            roots.extend(
+                [
+                    (name.clone(), Some(control.next)),
+                    (name.clone(), control.clear),
+                    (name, control.preset),
+                ]
+                .into_iter()
+                .filter_map(|(name, lit)| lit.map(|lit| (name, lit))),
+            );
             if let Some(expr) = clocked_on {
                 if let Some(clock) = Clock::on_port(&lowering, &port_ph, control.clock) {
                     clocks.push((state, clock));
+                } else if let Some((pin, net)) = clock_pin(&lowering, instance, expr) {
+                    let over = Over {
+                        ports: &port_ph,
+                        states: &state_ph,
+                        latches: &latches,
+                    };
+                    let found = derive(
+                        &lowering,
+                        aig,
+                        control.clock,
+                        &over,
+                        Read {
+                            flip_flop: &lowering.states[state].name,
+                            pin,
+                            cell: cell_name,
+                            net,
+                        },
+                    );
+                    match found {
+                        Derived::Gate { latch, clock } => {
+                            gated[latch] = true;
+                            gates[state] = Some(latch);
+                            clocks.push((state, clock));
+                        }
+                        Derived::Latch { latch, diagnostic } => {
+                            // The latch fails the pattern once, however many
+                            // flip-flops its gate clocks.
+                            if !gated[latch] {
+                                diagnostics.push(diagnostic);
+                            }
+                            gated[latch] = true;
+                        }
+                        Derived::Clock { latch, detail } => {
+                            if let Some(latch) = latch {
+                                gated[latch] = true;
+                            }
+                            diagnostics.push(Diagnostic::new(
+                                DiagnosticKind::GatedClock,
+                                Some(side),
+                                &lowering.states[state].name,
+                                detail,
+                            ));
+                        }
+                    }
                 } else {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::GatedClock,
@@ -1073,6 +1344,79 @@ impl<'a> System<'a> {
                 }
             }
         }
+        // A latch transparent on the port bit the flip-flops are clocked by
+        // is there to gate their clock, and must be a gate: one a flip-flop
+        // is clocked through, and one its gate alone reads.
+        let clock = clocks.first().map(|&(_, clock)| clock);
+        // A function that reads the clock port is reported there, as reading
+        // the clock as data: that covers one that reads a gated clock.
+        let clock_bits: BTreeSet<Lit> = clock
+            .map(|clock| {
+                clock
+                    .port
+                    .bits()
+                    .filter_map(|bit| port_ph[bit.index() as usize])
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (state, latch) in latches.iter().enumerate() {
+            let Some(latch) = latch else {
+                continue;
+            };
+            let element = &lowering.states[state];
+            let cell = lowering.instances[element.instance].cell_name;
+            if faulty[state] {
+                continue;
+            }
+            if !gated[state] && !clock.is_some_and(|clock| latch.enable.same_bit(clock)) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::Latch,
+                    Some(side),
+                    &element.name,
+                    format!(
+                        "cell `{cell}` holds a latch enabled by the input port {}, which no \
+                         flip-flop is clocked by, and only the latch of a clock gate is modelled",
+                        latch.enable.bit_name()
+                    ),
+                ));
+                continue;
+            }
+            let mut readers: BTreeSet<&str> = roots
+                .iter()
+                .filter(|(_, lit)| {
+                    let cone = aig.cone_of_influence(*lit);
+                    cone.contains(&state_ph[state])
+                        && !cone.iter().any(|node| clock_bits.contains(node))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let diagnostic = |detail: String| {
+                Diagnostic::new(DiagnosticKind::ClockGate, Some(side), &element.name, detail)
+            };
+            if let Some(reader) = readers.pop_first() {
+                let others = readers
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>();
+                let and = match others.len() {
+                    0 => String::new(),
+                    1 => format!(" and {}", others[0]),
+                    _ => format!(" and {}", others.join(", ")),
+                };
+                diagnostics.push(diagnostic(format!(
+                    "the value of latch `{}` of cell `{cell}` is read by `{reader}`{and}, and the \
+                     latch of a clock gate is read by its gate alone",
+                    element.name
+                )));
+            } else if !gated[state] {
+                diagnostics.push(diagnostic(format!(
+                    "latch `{}` of cell `{cell}` is enabled by the clock {}, but no flip-flop is \
+                     clocked through a clock gate made of it, and no other latch is modelled",
+                    element.name,
+                    latch.enable.bit_name()
+                )));
+            }
+        }
         if let Some(&(first, first_clock)) = clocks.first() {
             for &(other, clock) in &clocks[1..] {
                 if !clock.matches(first_clock) {
@@ -1090,7 +1434,6 @@ impl<'a> System<'a> {
                 }
             }
         }
-        let clock = clocks.first().map(|&(_, clock)| clock);
         let order = dependency_order(
             controlled.into_values(),
             &dependencies,
@@ -1102,19 +1445,37 @@ impl<'a> System<'a> {
             return None;
         }
 
-        // Every state element of an accepted design is a flip-flop.
-        let registers = lowering
+        // Every state element of an accepted design is a flip-flop or the
+        // latch of a clock gate.
+        let registers: Vec<Register> = lowering
             .states
             .iter()
-            .map(|element| Register {
+            .enumerate()
+            .filter(|(_, element)| matches!(element.model, Sequential::FlipFlop { .. }))
+            .map(|(state, element)| Register {
                 name: element.name.clone(),
+                state,
+                gate: gates[state],
                 initial: Initial::Free,
             })
+            .collect();
+        let order = order
+            .into_iter()
+            .map(|state| {
+                registers
+                    .iter()
+                    .position(|register| register.state == state)
+                    .expect("a controlled state element is a register")
+            })
+            .collect();
+        let gates: Vec<usize> = (0..states)
+            .filter(|&state| latches[state].is_some())
             .collect();
         let mut system = Self {
             lowering,
             registers,
             order,
+            gates,
             clock,
             idle_clock: aig.new_input(),
             port_placeholders: Vec::new(),
@@ -1138,8 +1499,9 @@ impl<'a> System<'a> {
         });
         for (index, register) in system.registers.iter_mut().enumerate() {
             let control = &cycle.controls[index];
-            let cell_name =
-                system.lowering.instances[system.lowering.states[index].instance].cell_name;
+            let cell_name = system.lowering.instances
+                [system.lowering.states[register.state].instance]
+                .cell_name;
             let (clear, preset) = (control.clear, control.preset);
             if let (Some(clear), Some(preset)) = (clear, preset) {
                 if scratch.satisfiable(aig, &[clear, preset]) {
@@ -1182,6 +1544,328 @@ impl<'a> System<'a> {
     }
 }
 
+/// A latch a clock gate could be made of: one with neither a `clear` nor a
+/// `preset`, whose enable is a primary input bit.
+struct Latch<'a> {
+    /// The bit it is transparent on. `falling` says it is transparent while
+    /// the bit is low.
+    enable: Clock<'a>,
+}
+
+impl<'a> Latch<'a> {
+    /// The latch of the state element `state` of `lowering`, or `None` with
+    /// a diagnostic that says why it is none, and whether that diagnostic
+    /// is a condition of the clock gate pattern.
+    fn of(
+        lowering: &mut Lowering<'a>,
+        aig: &mut Aig,
+        port_ph: &[Option<Lit>],
+        state: usize,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Option<Self>, bool) {
+        let element = &lowering.states[state];
+        let Sequential::Latch {
+            data_in, enable, ..
+        } = element.model
+        else {
+            return (None, false);
+        };
+        let cell = lowering.instances[element.instance].cell_name;
+        let (name, side) = (element.name.clone(), lowering.side());
+        let unsupported = |diagnostics: &mut Vec<Diagnostic>, detail: &str| {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::Latch,
+                Some(side),
+                &name,
+                format!(
+                    "cell `{cell}` holds a latch {detail}, and only the latch of a clock gate is \
+                     modelled"
+                ),
+            ));
+        };
+        if data_in.is_none() || enable.is_none() {
+            unsupported(diagnostics, "without both `data_in` and `enable`");
+            return (None, false);
+        }
+        let controls = lowering.controls(aig, diagnostics, state);
+        let lit = |kind| {
+            controls
+                .iter()
+                .find(|(found, _)| *found == kind)
+                .and_then(|(_, lit)| *lit)
+        };
+        let Some(enable) =
+            lit(EndpointKind::Enable).and_then(|lit| Clock::on_port(lowering, port_ph, lit))
+        else {
+            unsupported(diagnostics, "whose enable is not a primary input bit");
+            return (None, false);
+        };
+        for (attribute, kind) in [
+            ("clear", EndpointKind::Clear),
+            ("preset", EndpointKind::Preset),
+        ] {
+            if lit(kind).is_some() {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::ClockGate,
+                    Some(side),
+                    &name,
+                    format!(
+                        "cell `{cell}` gives latch `{name}` a `{attribute}`, and the latch of a \
+                         clock gate has neither a `clear` nor a `preset`"
+                    ),
+                ));
+                return (None, true);
+            }
+        }
+        (Some(Self { enable }), false)
+    }
+}
+
+/// How the clock of a flip-flop is derived, when it is no primary input bit.
+enum Derived<'a> {
+    /// The clock gate of the latch, by state element, on the clock.
+    Gate { latch: usize, clock: Clock<'a> },
+    /// The latch fails a condition of the pattern, which its diagnostic
+    /// names.
+    Latch {
+        latch: usize,
+        diagnostic: Diagnostic,
+    },
+    /// Any other function. `latch` is the latch it reads, when it reads one.
+    Clock {
+        latch: Option<usize>,
+        detail: String,
+    },
+}
+
+/// What a clock gate is recognised over: the placeholders of the input
+/// port bits and of the state elements, and the latches a gate could be
+/// made of, by state element.
+struct Over<'a, 'p> {
+    ports: &'p [Option<Lit>],
+    states: &'p [Lit],
+    latches: &'p [Option<Latch<'a>>],
+}
+
+/// Where the clock of a flip-flop reads, for its diagnostics.
+struct Read<'a> {
+    /// The flip-flop, by state element.
+    flip_flop: &'a str,
+    /// The clock pin of its cell, the cell, and the net the pin reads.
+    pin: &'a str,
+    cell: &'a str,
+    net: &'a str,
+}
+
+/// Reads the clock literal `lit` of the flip-flop of `read` over `over`. A
+/// clock gate is the AND of a port bit and the output of a latch of
+/// `over.latches`, the latch transparent on that bit while the clock is
+/// idle before the rising edge of the AND.
+fn derive<'a>(
+    lowering: &Lowering<'a>,
+    aig: &Aig,
+    lit: Lit,
+    over: &Over<'a, '_>,
+    read: Read<'_>,
+) -> Derived<'a> {
+    let Read {
+        flip_flop,
+        pin,
+        cell,
+        net,
+    } = read;
+    let Over {
+        ports: port_ph,
+        states: state_ph,
+        latches,
+    } = *over;
+    let inverted = lit.is_complemented();
+    let reads = format!("the clock pin `{pin}` of cell `{cell}` reads `{net}`");
+    let other = |latch, detail| Derived::Clock { latch, detail };
+    let Node::And(x, y) = aig.nodes()[lit.node_id()] else {
+        return other(
+            None,
+            format!("{reads}, and only a primary input or a clock gate can clock a flip-flop"),
+        );
+    };
+    // An operand: the port bit it is, or the latch output it reads, each
+    // with whether it is complemented.
+    let port = |operand: Lit| {
+        port_ph.iter().enumerate().find_map(|(bit, placeholder)| {
+            let placeholder = (*placeholder)?;
+            (placeholder == operand || placeholder == !operand)
+                .then(|| (bit, placeholder != operand))
+        })
+    };
+    let latch = |operand: Lit| {
+        latches
+            .iter()
+            .zip(state_ph)
+            .enumerate()
+            .find_map(|(state, (latch, placeholder))| {
+                latch
+                    .is_some()
+                    .then_some(placeholder)
+                    .and_then(|placeholder| {
+                        (*placeholder == operand || *placeholder == !operand)
+                            .then(|| (state, *placeholder != operand))
+                    })
+            })
+    };
+    // A term as the netlist reads it: its name, and whether complemented.
+    let bit_name = |bit: usize| {
+        Clock::of_bit(lowering, bit)
+            .expect("a port placeholder is a port bit")
+            .bit_name()
+    };
+    let term = |operand: Lit| match (port(operand), latch(operand)) {
+        (Some((bit, complemented)), _) => Some((bit_name(bit), complemented)),
+        (_, Some((state, complemented))) => {
+            Some((format!("`{}`", lowering.states[state].name), complemented))
+        }
+        _ => None,
+    };
+    let text = |(name, complemented): (String, bool)| {
+        if complemented {
+            format!("!{name}")
+        } else {
+            name
+        }
+    };
+    // What the pin reads: the AND of the two terms, or by De Morgan's law
+    // the OR of their complements when the AND is complemented.
+    let unnamed = || ("another term".to_owned(), false);
+    let render = |a: (String, bool), b: (String, bool)| {
+        let (a, b) = if inverted {
+            ((a.0, !a.1), (b.0, !b.1))
+        } else {
+            (a, b)
+        };
+        let joiner = if inverted { " | " } else { " & " };
+        format!("{}{joiner}{}", text(a), text(b))
+    };
+    let (clock, latch) = match (port(x), port(y), latch(x), latch(y)) {
+        // The clock and a latch output: a would-be clock gate.
+        (Some(clock), _, _, Some(latch)) | (_, Some(clock), Some(latch), _) => (clock, latch),
+        // The clock and another term: an enable that no latch holds.
+        (Some(_), _, _, _) | (_, Some(_), _, _) => {
+            let (clock_term, enable) = match (term(x), term(y)) {
+                (Some(clock), enable) if port(x).is_some() => (clock, enable),
+                (_, Some(clock)) => (clock, term(x)),
+                _ => unreachable!("the clock is a term"),
+            };
+            let named = enable.is_some();
+            let enable = enable.unwrap_or_else(unnamed);
+            let detail = format!(
+                "{reads}, {}: a gated clock needs a latch that holds the enable while the \
+                 clock is active, and {}",
+                render(clock_term, enable),
+                if named {
+                    "no latch holds this enable"
+                } else {
+                    "no latch holds the other term"
+                }
+            );
+            return other(None, detail);
+        }
+        // A latch output without the clock, or neither.
+        _ => {
+            let latch = latch(x).or_else(|| latch(y)).map(|(state, _)| state);
+            let detail = match (term(x), term(y)) {
+                (Some(a), Some(b)) if latch.is_some() => format!(
+                    "{reads}, {}: a clock gate ANDs the clock with the latch output",
+                    render(a, b)
+                ),
+                _ => format!(
+                    "{reads}, and only a primary input or a clock gate can clock a flip-flop"
+                ),
+            };
+            return other(latch, detail);
+        }
+    };
+    let (clock_bit, clock_negated) = clock;
+    let clock = Clock::of_bit(lowering, clock_bit).expect("a port placeholder is a port bit");
+    let (latch_state, latch_negated) = latch;
+    let model = latches[latch_state].as_ref().expect("a latch found is one");
+    let latch_name = &lowering.states[latch_state].name;
+    let conjunction = |latch_negated: bool| {
+        format!(
+            "{} & {}",
+            text((clock.bit_name(), clock_negated)),
+            text((format!("`{latch_name}`"), latch_negated))
+        )
+    };
+    // The AND is on the clock itself for the rising edge, when the latch
+    // must be transparent while the clock is low, and on its complement for
+    // the falling edge, when it must be transparent while the clock is high.
+    let rising = !clock_negated;
+    let needed = if rising { "low" } else { "high" };
+    let transparent = if model.enable.falling { "low" } else { "high" };
+    let at_latch = |detail: String| Derived::Latch {
+        latch: latch_state,
+        diagnostic: Diagnostic::new(
+            DiagnosticKind::ClockGate,
+            Some(lowering.side()),
+            latch_name,
+            detail,
+        ),
+    };
+    if !model.enable.same_bit(clock) {
+        return at_latch(format!(
+            "it is transparent while {} is {transparent}, and the gate {} that clocks \
+             `{flip_flop}` needs a latch transparent while the clock {} is {needed}",
+            model.enable.bit_name(),
+            conjunction(latch_negated),
+            clock.bit_name()
+        ));
+    }
+    let read = render(
+        (clock.bit_name(), clock_negated),
+        (format!("`{latch_name}`"), latch_negated),
+    );
+    if inverted {
+        // The latch suits the AND on the clock when it is transparent while
+        // the clock is low, and the AND on its complement otherwise.
+        let suited = |negated: &str| format!("{negated}{} & `{latch_name}`", clock.bit_name());
+        let (suited, edge) = if model.enable.falling {
+            (suited(""), "rising")
+        } else {
+            (suited("!"), "falling")
+        };
+        return other(
+            Some(latch_state),
+            format!(
+                "{reads}, {read}: a flip-flop is clocked by the rising edge of its clock, and the \
+                 gate this latch suits is {suited}, which rises on the {edge} edge of {}",
+                clock.bit_name()
+            ),
+        );
+    }
+    if latch_negated {
+        return other(
+            Some(latch_state),
+            format!(
+                "{reads}, {read} with the latch output complemented: the gate is {}",
+                conjunction(false)
+            ),
+        );
+    }
+    if model.enable.falling != rising {
+        return at_latch(format!(
+            "it is transparent while the clock is {transparent}, and the gate {} that clocks \
+             `{flip_flop}` needs it transparent while the clock is {needed}",
+            conjunction(false)
+        ));
+    }
+    Derived::Gate {
+        latch: latch_state,
+        clock: Clock {
+            falling: !rising,
+            ..clock
+        },
+    }
+}
+
 /// Gives every input port bit of `lowering` a fresh placeholder variable,
 /// and returns them by bit index.
 fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> {
@@ -1198,7 +1882,7 @@ fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> 
 impl Controls {
     /// The literals that must not read the clock port.
     fn lits(&self) -> Vec<Lit> {
-        [Some(self.next), self.clear, self.preset]
+        [Some(self.next), self.clear, self.preset, self.enable]
             .into_iter()
             .flatten()
             .collect()
@@ -1218,6 +1902,7 @@ fn controls_of(
         next: Lit::ZERO,
         clear: None,
         preset: None,
+        enable: None,
     };
     for (kind, lit) in lowering.controls(aig, diagnostics, state) {
         match kind {
@@ -1286,8 +1971,27 @@ fn dependency_order(
     order
 }
 
+/// The pin the clock expression of a flip-flop reads, and the net it is
+/// tied to, when the expression is a pin alone that reads a net.
+fn clock_pin<'b>(
+    lowering: &Lowering<'b>,
+    instance: usize,
+    expr: &'b Expr,
+) -> Option<(&'b str, &'b str)> {
+    let instance = &lowering.instances[instance];
+    let names: Vec<&str> = expr.supports().into_iter().collect();
+    let [name] = names[..] else {
+        return None;
+    };
+    let Signal::Net(bit) = instance.pins.get(name)? else {
+        return None;
+    };
+    let (net, _) = lowering.module.location(*bit)?;
+    Some((name, net.name()))
+}
+
 /// Why the clock of a flip-flop is not a primary input, from the expression
-/// and the pin it reads.
+/// and the pin it reads, when the pin reads no net.
 fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String {
     let instance = &lowering.instances[instance];
     let cell = instance.cell_name;
@@ -1301,12 +2005,12 @@ fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String
             Some(Signal::Net(bit)) => match lowering.module.location(*bit) {
                 Some((net, Some(index))) => format!(
                     "the clock pin `{name}` of cell `{cell}` reads `{net}[{index}]`, and only a \
-                     primary input can clock a flip-flop",
+                     primary input or a clock gate can clock a flip-flop",
                     net = net.name()
                 ),
                 Some((net, None)) => format!(
                     "the clock pin `{name}` of cell `{cell}` reads `{}`, and only a primary \
-                     input can clock a flip-flop",
+                     input or a clock gate can clock a flip-flop",
                     net.name()
                 ),
                 None => format!("the clock pin `{name}` of cell `{cell}` reads nothing"),
@@ -1316,8 +2020,8 @@ fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String
             }
         },
         _ => format!(
-            "the clock expression `{expr}` of cell `{cell}` is not a clock pin alone, and a \
-             gated clock is not modelled"
+            "the clock expression `{expr}` of cell `{cell}` is not a clock pin alone, and only \
+             a primary input or a clock gate can clock a flip-flop"
         ),
     }
 }
@@ -1327,6 +2031,15 @@ fn nets<'a>(ports: &'a [Port<'a>], side: usize) -> impl Iterator<Item = &'a Net>
     ports
         .iter()
         .map(move |&port| if side == 0 { port.0 } else { port.1 })
+}
+
+/// The value a register takes at the edge when it is clocked through a gate
+/// that holds `enable`: `load` when the enable is true, and otherwise the
+/// `hold` it shows.
+fn enabled(aig: &mut Aig, enable: Lit, load: Lit, hold: Lit) -> Lit {
+    let load = aig.and(load, enable);
+    let hold = aig.and(hold, !enable);
+    aig.or(load, hold)
 }
 
 /// The value a register shows, or takes at the edge, when its controls are

@@ -16,6 +16,10 @@ use formal_lec::seq::{Polarity, Reset};
 use simulator::{sized, Simulator, Values};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
+const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
+const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
+const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
@@ -46,6 +50,9 @@ fn low(net: &str, bit: Option<i32>) -> Condition<'_> {
 struct Case {
     design: Design,
     cells: Library,
+    /// Whether the flip-flops are behind clock gates on `clk`, for the
+    /// simulator to step them.
+    clock_gated: bool,
 }
 
 impl Case {
@@ -53,6 +60,29 @@ impl Case {
         Self {
             design: Design::parse(source).expect("the netlist parses"),
             cells: Library::parse(CELLS).expect("the library parses"),
+            clock_gated: false,
+        }
+    }
+
+    /// One netlist clock-gated on the rising edge of `clk`, in the gold,
+    /// gate and clock-gate libraries of the fixtures.
+    fn clock_gated(source: &str) -> Self {
+        let body = |text: &str| {
+            text.split_once('{')
+                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+                .expect("a library group")
+                .to_owned()
+        };
+        Self {
+            design: Design::parse(source).expect("the netlist parses"),
+            cells: Library::parse(&format!(
+                "library ( all ) {{{}\n{}\n{}}}",
+                body(GOLD_CELLS),
+                body(CELLS),
+                body(CLOCK_GATE_CELLS)
+            ))
+            .expect("the merged library parses"),
+            clock_gated: true,
         }
     }
 
@@ -95,7 +125,23 @@ impl Case {
     }
 
     fn simulator(&self) -> Simulator<'_> {
-        Simulator::new(&self.design.modules()[0], &self.cells)
+        let simulator = Simulator::new(&self.design.modules()[0], &self.cells);
+        if self.clock_gated {
+            simulator.on_clock("clk", false)
+        } else {
+            simulator
+        }
+    }
+
+    /// The inputs of a cycle as the simulator reads a net in it: behind
+    /// clock gates, the clock at its idle level, which no compared net
+    /// reads.
+    fn given(&self, inputs: &Values) -> Values {
+        let mut given = inputs.clone();
+        if self.clock_gated {
+            given.insert("clk".to_owned(), sized(&[false]));
+        }
+        given
     }
 
     /// Replays a witness: every assumption holds in every cycle, every
@@ -131,7 +177,7 @@ impl Case {
                 }
             }
             let holds = |condition: &Condition<'_>| {
-                simulator.net(inputs, condition.net, condition.bit) == condition.value
+                simulator.net(&self.given(inputs), condition.net, condition.bit) == condition.value
             };
             for assumed in options.assume {
                 assert!(holds(assumed), "{assumed:?} in cycle {n}: {report:?}");
@@ -159,13 +205,11 @@ impl Case {
         let module = &self.design.modules()[0];
         let level = reset.map(|reset| (reset.input, reset.polarity == Polarity::ActiveHigh));
         let blank = self.simulator();
-        let registers = blank.registers();
-        let free: Vec<&String> = registers
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| {
-                level.is_none_or(|level| blank.reset_value(*index, level).is_none())
-            })
+        let set = level.map(|level| blank.reset_values(level));
+        let free: Vec<String> = blank
+            .flip_flops()
+            .into_iter()
+            .filter(|(index, _)| set.as_ref().is_none_or(|set| set[*index].is_none()))
             .map(|(_, name)| name)
             .collect();
         let ports: Vec<(&str, usize)> = module
@@ -206,7 +250,7 @@ impl Case {
                 let initial: Values = free
                     .iter()
                     .enumerate()
-                    .map(|(bit, name)| ((*name).clone(), sized(&[values >> bit & 1 == 1])))
+                    .map(|(bit, name)| (name.clone(), sized(&[values >> bit & 1 == 1])))
                     .collect();
                 self.simulator().started(&initial, level)
             })
@@ -218,7 +262,8 @@ impl Case {
             for trace in &traces {
                 for inputs in &inputs {
                     let holds = |condition: &Condition<'_>| {
-                        trace.net(inputs, condition.net, condition.bit) == condition.value
+                        trace.net(&self.given(inputs), condition.net, condition.bit)
+                            == condition.value
                     };
                     if !assume.iter().all(holds) {
                         continue;
@@ -439,7 +484,12 @@ fn every_verdict_to_depth_4_matches_an_exhaustive_search() {
 
 /// The kinds and names of the diagnostics of a check that gives no verdict.
 fn unknown(source: &str, require: &[Condition<'_>]) -> Vec<(DiagnosticKind, String)> {
-    let report = Case::new(source).check(&Options {
+    unknown_in(&Case::new(source), require)
+}
+
+/// [`unknown`] on a netlist already in its cells.
+fn unknown_in(case: &Case, require: &[Condition<'_>]) -> Vec<(DiagnosticKind, String)> {
+    let report = case.check(&Options {
         depth: 4,
         require,
         ..Options::default()
@@ -607,5 +657,80 @@ fn the_json_is_deterministic_and_its_lists_are_cut() {
             Report::Unknown { total: 2, truncated: true, diagnostics } if diagnostics.len() == 1
         ),
         "{report:?}"
+    );
+}
+
+#[test]
+fn a_clock_gated_netlist_is_checked_like_its_enable_multiplexers() {
+    // The clock-gated `enable_gate.v` and its reference `enable_gold.v`
+    // give the same verdict on the same conditions, each witness replays
+    // through the latch and the gated clock, and an exhaustive search on
+    // the simulator agrees.
+    let gated = Case::clock_gated(ENABLE_GATE);
+    let reference = Case::clock_gated(ENABLE_GOLD);
+    for (require, assume, depth, expected) in [
+        // Nothing loads while the enable is low.
+        (
+            &[low("count", Some(0)), low("held", Some(0))][..],
+            &[low("en", None)][..],
+            6,
+            Expected::Passed,
+        ),
+        // The counter loads in the second cycle after the reset, and the
+        // register, whose enable needs the low bit of the counter, in the
+        // fourth.
+        (
+            &[low("count", Some(0))][..],
+            &[][..],
+            6,
+            Expected::Violated(2, 0),
+        ),
+        (
+            &[low("held", Some(0))][..],
+            &[][..],
+            6,
+            Expected::Violated(3, 0),
+        ),
+        // An assumption nothing meets: the enable is high and low at once.
+        (
+            &[low("count", Some(0))][..],
+            &[high("en", None), low("en", None)][..],
+            6,
+            Expected::Contradictory(0),
+        ),
+    ] {
+        for case in [&gated, &reference] {
+            let found = case.run(Some(RESET), require, assume, depth);
+            assert_eq!(shape(&found), expected, "{require:?} under {assume:?}");
+            assert_eq!(
+                case.exhaustive(Some(RESET), require, assume, depth),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clock_gate_that_is_not_the_one_pattern_is_a_diagnostic() {
+    // A latch transparent on the other phase for the gate it feeds, and a
+    // latch output read as data: the diagnostics of the sequential checker,
+    // with no side as there is one netlist.
+    let wrong_phase = ENABLE_GATE.replace(".E(nclk), .Q(en_q))", ".E(clk), .Q(en_q))");
+    let found = unknown_in(&Case::clock_gated(&wrong_phase), &[high("count", Some(0))]);
+    assert_eq!(found, [(DiagnosticKind::ClockGate, "u_en".to_owned())]);
+
+    let read = ENABLE_GATE.replace("assign odd = count[3] ^ held[1];", "assign odd = en_q;");
+    let found = unknown_in(&Case::clock_gated(&read), &[high("odd", None)]);
+    assert_eq!(found, [(DiagnosticKind::ClockGate, "u_en".to_owned())]);
+
+    // The enable that no latch holds.
+    let unlatched = r#"module m (input clk, input rst_n, input en, input d, output q);
+        wire gclk;
+        an2 g (.A1(clk), .A2(en), .Z(gclk));
+        dfqr r (.D(d), .CP(gclk), .CDN(rst_n), .Q(q));
+    endmodule"#;
+    assert_eq!(
+        unknown(unlatched, &[high("q", None)]),
+        [(DiagnosticKind::GatedClock, "r".to_owned())]
     );
 }
