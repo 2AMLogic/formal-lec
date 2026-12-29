@@ -422,11 +422,13 @@ below.
   term, so `a && b[*2]` reads `a && b` twice. A range of either is one
   alternative per choice (#105).
 - Net names, constant bit and part selects, sized constants, `!`, `~`, `&&`,
-  `||`, `&`, `|`, `^`, `==`, `!=`, parentheses, `$past(e)`, `$past(e, n)`,
+  `||`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=`, parentheses, `$past(e)`, `$past(e, n)`,
   `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)`, and `$onehot(e)`,
   `$onehot0(e)` and `$countones(e)`, each with one argument. `$countones`
-  gives the 32 bits of an `int`. The operands of `&`, `|`, `^`, `==` and `!=`
-  must have one width, which is stricter than the standard.
+  gives the 32 bits of an `int`. Operands of different widths are zero
+  extended with the width context-determined, and a comparison of two signed
+  operands (both from `$countones`) is signed (IEEE Std 1800-2017, 11.6.1,
+  11.8.1, 11.8.2). Constants need a size and a base.
 
 **Named sequences and properties** (#155): `sequence ... endsequence` and
 `property ... endproperty` with untyped formal arguments are expanded as the

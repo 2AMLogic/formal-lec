@@ -928,7 +928,7 @@ pub enum DiagnosticKind {
     Condition,
     /// A property that cannot be read against the netlist: a name that is
     /// no net of the module, a select on a scalar, outside a net or against
-    /// its direction, or operands of different widths. `name` is the label
+    /// its direction. `name` is the label
     /// of the property, or `line N` at its line. Only
     /// [`crate::sva::bounded`] reports it.
     Property,
