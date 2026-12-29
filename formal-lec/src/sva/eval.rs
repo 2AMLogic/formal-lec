@@ -460,8 +460,14 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
         let mut firsts = Vec::new();
         // A leading `##d` is `##(d+1)` after the empty prefix.
         let lead = u64::from(position == 0);
-        for &after in &ends {
-            for later in u64::from(delay.min) + lead..=u64::from(delay.max) + lead {
+        // Without an upper bound, the earliest end of the prefix reaches
+        // every tick the later ones do.
+        let prefixes = match delay.max {
+            Some(_) => &ends[..],
+            None => &ends[..ends.len().min(1)],
+        };
+        for &after in prefixes {
+            for later in u64::from(delay.min) + lead..=delay.most().saturating_add(lead) {
                 // `empty ##0 s` does not match (16.9.2.1).
                 if later == 0 && after == start {
                     continue;
@@ -483,7 +489,7 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
                 if repetition.min == 0 && later > 0 {
                     step.next.push(first);
                 }
-                if repetition.max == 0 {
+                if repetition.max == Some(0) {
                     continue;
                 }
                 if first == ticks {
@@ -523,16 +529,25 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
 /// count. The first false read ends every longer count at its tick, and the
 /// end of the trace cuts them.
 fn consecutive(repetition: Repetition, holds: &[Option<bool>], firsts: &[usize], step: &mut Step) {
+    let most = usize::try_from(repetition.most()).unwrap_or(usize::MAX);
+    // The tick at which the last run read without an upper bound ended. A
+    // first read before it adds no end, no death and no cut of its own.
+    let mut scanned = 0;
     for &first in firsts {
-        for count in 1..=repetition.max as usize {
+        if repetition.max.is_none() && first < scanned {
+            continue;
+        }
+        for count in 1..=most {
             let Some(tick) = first
                 .checked_add(count - 1)
                 .filter(|&tick| tick < holds.len())
             else {
                 step.cut = true;
+                scanned = holds.len();
                 break;
             };
             if holds[tick] != Some(true) {
+                scanned = tick;
                 step.died = step.died.max(tick);
                 break;
             }
@@ -596,7 +611,8 @@ fn counting_known(
         return false;
     };
     let goto = repetition.kind == RepetitionKind::Goto;
-    let (min, max) = (repetition.min as usize, repetition.max as usize);
+    let max = usize::try_from(repetition.most()).unwrap_or(usize::MAX);
+    let min = repetition.min as usize;
     // The true ticks, and how many lie before each tick.
     let mut trues = Vec::new();
     let mut before = vec![0];

@@ -464,17 +464,10 @@ fn rejects(text: &str, kind: ErrorKind, line: usize) {
 fn unsupported_constructs_are_typed_errors_at_their_line() {
     use Construct::*;
     let bodies = [
-        ("a ##[1:$] b", DelayRange),
-        ("a ##[*] b", DelayRange),
-        ("a ##[+] b", DelayRange),
-        ("a ##[0:$] b", DelayRange),
-        ("a [+]", Repetition),
         ("a[->0] |-> b", Repetition),
         ("a[=0:2] |-> b", Repetition),
-        ("a[->1:$] |-> b", Repetition),
-        ("a[=$] |-> b", Repetition),
-        ("a[*]", Repetition),
-        ("a[*1:$]", Repetition),
+        ("a[->0:$] |-> b", Repetition),
+        ("a[=0:$] |-> b", Repetition),
         // The suffix ends a whole Boolean term of a sequence.
         ("a[*2] && b", Repetition),
         ("$past(a[*2])", Repetition),
@@ -563,11 +556,6 @@ fn delay_ranges_are_written_with_both_bounds_in_order() {
     rejects(
         "assert property (@(posedge clk) a\n##[3:2] b);",
         ErrorKind::Syntax,
-        2,
-    );
-    rejects(
-        "assert property (@(posedge clk) a\n##[1:$] b);",
-        ErrorKind::Unsupported(Construct::DelayRange),
         2,
     );
 }

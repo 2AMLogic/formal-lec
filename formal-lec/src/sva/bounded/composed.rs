@@ -8,7 +8,9 @@
 //! A residual is kept only while some length of match is left to it, the
 //! expressions taken to be free, so that `intersect` operands whose lengths
 //! can no longer agree do not keep an attempt alive. Counts are numbers in
-//! the residuals, so the work does not grow with the bounds written.
+//! the residuals, so the work does not grow with the bounds written. Each
+//! move of a residual taken or derived is charged to the [`Work`] of the
+//! property.
 //!
 //! This shares no matching code with the trace evaluator, only its sets of
 //! numbers.
@@ -18,7 +20,7 @@ use std::rc::Rc;
 
 use super::super::ends::{Ends, UNBOUNDED};
 use super::super::{Delay, Property, PropertyExpr, RepetitionKind, Sequence, SequenceExpr, Term};
-use super::{Compiler, Expr};
+use super::{Compiler, Expr, Work};
 use crate::aig::Lit;
 
 /// What one tick must read.
@@ -76,6 +78,7 @@ struct Pool<'p> {
     firsts: Vec<Id>,
     /// The cycle being stepped.
     now: i64,
+    work: Work,
 }
 
 impl<'p> Pool<'p> {
@@ -155,14 +158,15 @@ impl<'p> Pool<'p> {
     /// `prefix ##delay next` (16.9.2.1). Without a prefix, the delay is
     /// counted from the start.
     fn joined(&mut self, prefix: Option<Id>, delay: Delay, next: Id) -> Id {
-        let (min, max) = (u64::from(delay.min), u64::from(delay.max));
+        let (min, max) = (u64::from(delay.min), delay.most());
         let Some(prefix) = prefix else {
             let wait = self.ticks(Read::Any, min, max);
             return self.then(wait, next);
         };
         let fused = (min == 0).then(|| self.simplest(Node::Fuse(prefix, next)));
         let apart = (max > 0).then(|| {
-            let wait = self.ticks(Read::Any, min.max(1) - 1, max - 1);
+            let most = if max == UNBOUNDED { max } else { max - 1 };
+            let wait = self.ticks(Read::Any, min.max(1) - 1, most);
             let rest = self.then(wait, next);
             self.then(prefix, rest)
         });
@@ -175,10 +179,7 @@ impl<'p> Pool<'p> {
     fn term(&mut self, term: &'p Term) -> Id {
         let index = self.exprs.len();
         self.exprs.push(&term.expr);
-        let (min, max) = (
-            u64::from(term.repetition.min),
-            u64::from(term.repetition.max),
-        );
+        let (min, max) = (u64::from(term.repetition.min), term.repetition.most());
         if term.repetition.kind == RepetitionKind::Consecutive {
             return self.ticks(Read::True(index), min, max);
         }
@@ -293,6 +294,10 @@ impl<'p> Pool<'p> {
         while let Some(current) = pending.pop() {
             match self.derive(self.nodes[current]) {
                 Ok(moves) => {
+                    if !self.work.charge(moves.len()) {
+                        // Nothing this property gives from here on is used.
+                        return Vec::new().into();
+                    }
                     self.moves.insert(current, moves);
                 }
                 Err(operand) => pending.extend([current, operand]),
@@ -329,7 +334,15 @@ impl<'p> Pool<'p> {
                 }
             }
             Node::Fuse(a, b) => {
-                for (reads, rest) in self.operand_moves(a)?.iter() {
+                let (left, right) = (self.operand_moves(a)?, self.operand_moves(b));
+                // Refused before the product is built, not after.
+                let pairs = right
+                    .map_or(0, |right| right.len())
+                    .saturating_mul(left.len());
+                if !self.work.charge(pairs) {
+                    return Ok(Vec::new().into());
+                }
+                for (reads, rest) in left.iter() {
                     found.push((reads.clone(), self.simplest(Node::Fuse(*rest, b))));
                     // `a` can end with this tick, which `b` reads too.
                     if self.lengths[*rest].contains(0) {
@@ -345,6 +358,9 @@ impl<'p> Pool<'p> {
             }
             Node::Both(a, b) => {
                 let (left, right) = (self.operand_moves(a)?, self.operand_moves(b)?);
+                if !self.work.charge(left.len().saturating_mul(right.len())) {
+                    return Ok(Vec::new().into());
+                }
                 for (reads, x) in left.iter() {
                     for (more, y) in right.iter() {
                         found.push((union(reads, more), self.both(*x, *y)));
@@ -436,7 +452,13 @@ impl Attempt {
         let mut states = BTreeMap::new();
         let mut ended = Lit::ZERO;
         for (id, lit) in std::mem::take(&mut self.states) {
-            for (reads, rest) in pool.moves(id).iter() {
+            let moves = pool.moves(id);
+            // Past the limit the states are dropped: nothing this property
+            // gives from here on is used.
+            if !pool.work.charge(moves.len().max(1)) {
+                break;
+            }
+            for (reads, rest) in moves.iter() {
                 let mut taken = lit;
                 for &read in reads {
                     if taken == Lit::ZERO {
@@ -844,8 +866,11 @@ pub(super) struct Composed<'p> {
 }
 
 impl<'p> Composed<'p> {
-    pub(super) fn new(property: &'p Property, body: &'p PropertyExpr) -> Self {
-        let mut pool = Pool::default();
+    pub(super) fn new(property: &'p Property, body: &'p PropertyExpr, work: Work) -> Self {
+        let mut pool = Pool {
+            work,
+            ..Pool::default()
+        };
         let tree = Tree::new(body, &mut pool);
         let firsts = pool
             .firsts
@@ -866,6 +891,10 @@ impl<'p> Composed<'p> {
 
     pub(super) fn has_antecedent(&self) -> bool {
         self.antecedent
+    }
+
+    pub(super) fn exceeded(&self) -> bool {
+        self.pool.work.exceeded
     }
 
     fn enabled(&self, compiler: &mut Compiler<'_>, lit: Lit, start: usize, tick: i64) -> Lit {
@@ -919,6 +948,20 @@ impl<'p> Composed<'p> {
             }
         }
         failures
+    }
+
+    /// Per start, whether its attempt is still undecided after the last
+    /// cycle stepped, `tick`, and enabled through it.
+    pub(super) fn pending(&self, compiler: &mut Compiler<'_>, tick: i64) -> Vec<Lit> {
+        let mut pending = Vec::new();
+        for (start, value) in self.tree.values(compiler).into_iter().enumerate() {
+            let open = compiler.aig.and(!value.true_by, !value.false_by);
+            let open = self.enabled(compiler, open, start, tick);
+            if open != Lit::ZERO {
+                pending.push(open);
+            }
+        }
+        pending
     }
 
     /// Per start, whether its attempt has held by this cycle, nonvacuously

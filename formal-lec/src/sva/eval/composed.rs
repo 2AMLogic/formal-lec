@@ -208,12 +208,29 @@ fn joined(
     horizon: u64,
     operand: impl Fn(u64, u64) -> Ends,
 ) -> Ends {
-    let (min, max) = (u64::from(delay.min), u64::from(delay.max));
+    let (min, max) = (u64::from(delay.min), delay.most());
+    let open = delay.max.is_none();
     let mut found = Vec::new();
-    if leading {
-        for wait in min..=max {
-            found.push(operand(start.saturating_add(wait), horizon));
+    // An operand that starts at or past the horizon reads nothing: only the
+    // lengths of its matches count there, so all the waits of an open range
+    // that reach that far are one set.
+    let waits = |found: &mut Vec<Ends>, first: u64, from: u64| {
+        // `from` is the start of the operand after a wait of 0.
+        let last = if open {
+            first.max(horizon.saturating_sub(from))
+        } else {
+            max
+        };
+        for wait in first..=last {
+            found.push(operand(from.saturating_add(wait), horizon));
         }
+        if open {
+            let past = from.saturating_add(last).saturating_add(1);
+            found.push(Ends::range(past, UNBOUNDED).sum(&operand(0, 0)));
+        }
+    };
+    if leading {
+        waits(&mut found, min, start);
         return Ends::union(found);
     }
     // A prefix that ends this far out, and all after it, lies past every
@@ -225,18 +242,29 @@ fn joined(
             found.push(far.sum(&free.at_least(1)).less(1));
         }
         if max > 0 {
-            let waits = Ends::range(min.max(1) - 1, max - 1);
+            let most = if open { UNBOUNDED } else { max - 1 };
+            let waits = Ends::range(min.max(1) - 1, most);
             found.push(far.sum(&waits).sum(&free));
         }
     }
-    for after in prefix.through(horizon.saturating_add(1)) {
+    // Without an upper bound, the earliest end of the prefix reaches every
+    // tick the later ones do.
+    let prefixes = if open { 1 } else { usize::MAX };
+    for after in prefix.through(horizon.saturating_add(1)).take(prefixes) {
         // `##0` reads the last tick of the prefix again, and both sides have
         // to match at least one tick (16.9.2.1).
         if min == 0 && after > start {
             found.push(operand(after - 1, horizon).at_least(after));
         }
-        for wait in min.max(1)..=max {
-            found.push(operand(after.saturating_add(wait - 1), horizon));
+        if max > 0 {
+            // The operand starts `wait - 1` ticks after `after`.
+            if open {
+                waits(&mut found, min.max(1) - 1, after);
+            } else {
+                for wait in min.max(1)..=max {
+                    found.push(operand(after.saturating_add(wait - 1), horizon));
+                }
+            }
         }
     }
     Ends::union(found)
@@ -245,7 +273,7 @@ fn joined(
 /// The ends of one term from `from`. `holds` is its expression at each tick;
 /// an `x` is neither true nor false.
 fn term_ends(holds: &[Option<bool>], repetition: Repetition, from: u64, horizon: u64) -> Ends {
-    let (min, max) = (u64::from(repetition.min), u64::from(repetition.max));
+    let (min, max) = (u64::from(repetition.min), repetition.most());
     let read = |tick: u64| holds[tick as usize];
     let mut found = Vec::new();
     match repetition.kind {

@@ -27,7 +27,7 @@ pub const MAX_DEPTH: usize = 256;
 /// The most ways the delay ranges and repetitions of one property can
 /// choose their delays and counts: the product of `n - m + 1` over every
 /// `##[m:n]`, `[*m:n]`, `[->m:n]` and `[=m:n]` of its antecedent and its
-/// consequent. With only delay ranges and consecutive repetitions that is
+/// consequent, a range up to `$` counting 1. With only delay ranges and consecutive repetitions that is
 /// the number of obligations an attempt can have; after a goto or a
 /// non-consecutive repetition the obligations also grow with the trace.
 pub const MAX_EXPANSION: usize = 1 << 10;
@@ -999,28 +999,28 @@ impl<'a> Parser<'a> {
         let Some(line) = self.eat("[").then(|| self.tokens[self.pos - 1].line) else {
             return Ok(Delay::fixed(self.count("a constant delay")?));
         };
-        let unbounded = |found: &str| {
-            error(
-                line,
-                ErrorKind::Unsupported(Construct::DelayRange),
-                format!(
-                    "a delay range without a constant upper bound is not supported: found `{found}`"
-                ),
-            )
-        };
-        if matches!(self.peek().text, "*" | "+" | "$") {
-            return Err(unbounded(self.peek().text));
+        // `[*]` is `[0:$]` and `[+]` is `[1:$]` (16.7).
+        if let marker @ ("*" | "+") = self.peek().text {
+            self.pos += 1;
+            self.expect("]")?;
+            return Ok(Delay::at_least(u32::from(marker == "+")));
         }
         let min = self.count("a constant delay")?;
         self.expect(":")?;
-        if self.peek().text == "$" {
-            return Err(unbounded("$"));
-        }
-        let max = self.count("a constant delay")?;
+        let max = self.upper_bound("a constant delay")?;
         self.expect("]")?;
         let delay = Delay { min, max };
         delay.include_in(&mut self.expansion, line)?;
         Ok(delay)
+    }
+
+    /// The upper bound of a range: a constant, or `None` for `$`.
+    fn upper_bound(&mut self, wanted: &str) -> Result<Option<u32>, SvaError> {
+        if self.eat("$") {
+            Ok(None)
+        } else {
+            self.count(wanted).map(Some)
+        }
     }
 
     /// The `[*m:n]`, `[->m:n]` or `[=m:n]` after a Boolean term (IEEE Std
@@ -1031,38 +1031,25 @@ impl<'a> Parser<'a> {
         }
         let bracket = self.bump();
         let marker = self.bump();
-        let unsupported = |what: &str, found: &str| {
-            error(
-                marker.line,
-                ErrorKind::Unsupported(Construct::Repetition),
-                format!("{what} is not supported: found `{found}`"),
-            )
-        };
         let kind = match marker.text {
-            "*" => RepetitionKind::Consecutive,
             "->" => RepetitionKind::Goto,
             "=" => RepetitionKind::NonConsecutive,
-            // `[+]` reads one or more ticks, and `[*]` any number: neither
-            // has a constant count.
-            _ => return Err(unsupported("a repetition without a constant count", "+")),
+            _ => RepetitionKind::Consecutive,
         };
-        if kind == RepetitionKind::Consecutive && self.eat("]") {
-            return Err(unsupported("a repetition without a constant count", "*"));
-        }
-        let unbounded = || unsupported("a repetition without a constant bound", "$");
-        if self.peek().text == "$" {
-            return Err(unbounded());
-        }
-        let min = self.count("a constant count")?;
-        let max = if self.eat(":") {
-            if self.peek().text == "$" {
-                return Err(unbounded());
-            }
-            self.count("a constant count")?
+        // `[*]` is `[*0:$]` and `[+]` is `[*1:$]` (16.9.2).
+        let (min, max) = if marker.text == "+" || marker.text == "*" && self.peek().text == "]" {
+            self.expect("]")?;
+            (u32::from(marker.text == "+"), None)
         } else {
-            min
+            let min = self.count("a constant count")?;
+            let max = if self.eat(":") {
+                self.upper_bound("a constant count")?
+            } else {
+                Some(min)
+            };
+            self.expect("]")?;
+            (min, max)
         };
-        self.expect("]")?;
         let repetition = Repetition { kind, min, max };
         repetition.include_in(&mut self.expansion, bracket.line)?;
         // The repetition ends the term: no operator of an expression follows it.

@@ -1044,6 +1044,10 @@ pub enum DiagnosticKind {
     /// sampling clock declared on a combinational netlist. `name` is the
     /// clock the property names. Only [`crate::sva::bounded`] reports it.
     PropertyClock,
+    /// Matching a property with a range without an upper bound takes more
+    /// steps than the check allows. `name` is the property. Only
+    /// [`crate::sva::bounded`] reports it.
+    OpenRangeLimit,
 }
 
 /// One reason, with the name it is about.

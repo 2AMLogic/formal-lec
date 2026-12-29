@@ -160,10 +160,10 @@ impl SequenceExpr {
         let product = |ways: u64, more: u64| ways.saturating_mul(more);
         match self {
             Self::Chain(sequence) => sequence.terms.iter().fold(1, |ways, term| {
-                product(product(ways, term.delay.width()), term.repetition.width())
+                product(product(ways, term.delay.ways()), term.repetition.ways())
             }),
             Self::Concat(parts) => parts.iter().fold(1, |ways, (delay, part)| {
-                product(product(ways, delay.width()), part.alternatives())
+                product(product(ways, delay.ways()), part.alternatives())
             }),
             Self::And(of) | Self::Intersect(of) => of
                 .iter()
@@ -254,6 +254,20 @@ impl PropertyExpr {
                 node,
                 Node::Property(Self::Implication { .. } | Self::FollowedBy { .. })
             );
+        });
+        found
+    }
+
+    /// Whether a delay or a repetition anywhere in the property has no upper
+    /// bound.
+    pub(super) fn has_open_range(&self) -> bool {
+        let mut found = false;
+        walk(Node::Property(self), |node, _| match node {
+            Node::Sequence(SequenceExpr::Concat(parts)) => {
+                found |= parts.iter().any(|(delay, _)| delay.max.is_none());
+            }
+            Node::Sequence(SequenceExpr::Chain(sequence)) => found |= sequence.has_open_range(),
+            _ => {}
         });
         found
     }
@@ -610,7 +624,7 @@ impl SequenceExpr {
                 for (position, (delay, part)) in parts.iter().enumerate() {
                     if position > 0 {
                         write!(f, " {delay} ")?;
-                    } else if delay.max > 0 {
+                    } else if delay.max != Some(0) {
                         write!(f, "{delay} ")?;
                     }
                     // Only a single term stands bare: a longer chain in
