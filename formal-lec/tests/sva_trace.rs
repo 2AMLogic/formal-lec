@@ -20,7 +20,7 @@ use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, trace, Assertion, Limits, Options, Report};
 use formal_lec::sva::{parse, Directive, Item, Verdict};
 use simulator::Simulator;
-use vcd::Vcd;
+use vcd::{digit, Vcd};
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
@@ -91,15 +91,6 @@ fn violated(case: &Case, source: &str, options: Options<'_>) -> (Vec<Item>, Asse
     let result = single(check(&case.netlist(), &items, &options));
     assert!(matches!(result, Assertion::Violated { .. }), "{result:?}");
     (items, result)
-}
-
-/// The digit a bit of the simulator gives: `x` when it does not settle.
-fn digit(bit: Option<bool>) -> char {
-    match bit {
-        Some(true) => '1',
-        Some(false) => '0',
-        None => 'x',
-    }
 }
 
 /// The nets of the scope of `module` in `file`, over `ticks` ticks, as the

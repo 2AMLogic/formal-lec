@@ -17,7 +17,7 @@ use formal_lec::lec::{Held, Netlist};
 use formal_lec::seq::trace::{self, Error, Replay, CYCLE};
 use formal_lec::seq::{self, Limits, Options, Polarity, Report, Reset};
 use simulator::{side_inputs, Simulator, Values};
-use vcd::Vcd;
+use vcd::{digit, Vcd};
 
 const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
 const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -254,15 +254,6 @@ fn witness_of(report: &Report) -> Witness<'_> {
         initial_gold,
         initial_gate,
         cycles,
-    }
-}
-
-/// The digit a bit of the simulator gives: `x` when it does not settle.
-fn digit(bit: Option<bool>) -> char {
-    match bit {
-        Some(true) => '1',
-        Some(false) => '0',
-        None => 'x',
     }
 }
 
