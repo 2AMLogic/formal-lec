@@ -67,6 +67,8 @@
 //! assert_eq!(swept.stats, Stats { merged: 1, refuted: 0 });
 //! ```
 
+use std::collections::BTreeMap;
+
 use crate::aig::{Aig, Lit, Node};
 use crate::limit::Budget;
 use crate::sat::{self, Cnf, SolveResult, Solver};
@@ -222,6 +224,90 @@ pub(super) fn prove(
     Some(())
 }
 
+/// The sweep of a graph that grows, into one solver: [`prove`] for the cones
+/// a caller is about to ask about, one call after another. A node is compared
+/// once, with an earlier node of the cones swept so far.
+#[derive(Debug, Default)]
+pub(crate) struct Incremental {
+    /// The nodes compared already, by node ID.
+    seen: Vec<bool>,
+}
+
+impl Incremental {
+    /// Sweeps the nodes in the cones of `roots` that no earlier call did.
+    /// `encoder`, `cnf` and `solver` are one formula, as for [`prove`], with
+    /// every clause of `cnf` in `solver`. The solver may also hold facts that
+    /// `cnf` does not: what is proved then holds under them. `alias` is that
+    /// of [`Aig::aliased_classes`]. `None` when the budget ran out, which
+    /// leaves the formula whole.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sweep(
+        &mut self,
+        aig: &Aig,
+        roots: &[Lit],
+        alias: &BTreeMap<usize, Lit>,
+        encoder: &mut Encoder,
+        cnf: &mut Cnf,
+        solver: &mut Solver,
+        sink: &mut impl FnMut(&[sat::Lit]),
+        budget: &Budget,
+    ) -> Option<()> {
+        let nodes = aig.nodes();
+        self.seen.resize(nodes.len(), false);
+        // Fanins precede their fanouts, so one pass down marks the cones.
+        let mut fresh = vec![false; nodes.len()];
+        for root in roots {
+            fresh[root.node_id()] = true;
+        }
+        for id in (0..nodes.len()).rev() {
+            fresh[id] &= !self.seen[id];
+            if let (true, Node::And(lhs, rhs)) = (fresh[id], nodes[id]) {
+                fresh[lhs.node_id()] = true;
+                fresh[rhs.node_id()] = true;
+            }
+        }
+        if !fresh.contains(&true) {
+            return Some(());
+        }
+        // The constant leads the class of every node that is one.
+        let include: Vec<bool> = (0..nodes.len())
+            .map(|id| id == 0 || self.seen[id] || fresh[id])
+            .collect();
+        let mut classes = Classes::of(
+            aig.aliased_classes(SWEEP_SEED, alias, &include),
+            nodes.len(),
+        );
+        let mut prover = Prover {
+            aig,
+            variables: cnf.num_vars(),
+            clauses: cnf.clauses().len(),
+            encoder: std::mem::take(encoder),
+            cnf: std::mem::take(cnf),
+            solver: std::mem::take(solver),
+            budget,
+        };
+        let mut stats = Stats::default();
+        let mut finished = Some(());
+        for (id, node) in nodes.iter().enumerate() {
+            if !fresh[id] || !matches!(node, Node::And(..)) {
+                continue;
+            }
+            if settle(id, &mut classes, &mut prover, &mut stats, sink).is_none() {
+                finished = None;
+                break;
+            }
+        }
+        (*encoder, *cnf, *solver) = (prover.encoder, prover.cnf, prover.solver);
+        for (seen, fresh) in self.seen.iter_mut().zip(fresh) {
+            *seen |= fresh;
+        }
+        finished
+    }
+}
+
+/// The simulation seed of [`Incremental`].
+const SWEEP_SEED: u64 = 0;
+
 /// Compares node `id` with the leader of its class until a comparison is
 /// proved or the node leads its class. Returns the leader of a proved one.
 /// The outer `None` is a budget that ran out.
@@ -264,8 +350,11 @@ struct Classes {
 
 impl Classes {
     fn new(aig: &Aig, seed: u64) -> Self {
-        let classes = aig.simulation_classes(seed);
-        let mut class_of = vec![None; aig.nodes().len()];
+        Self::of(aig.simulation_classes(seed), aig.nodes().len())
+    }
+
+    fn of(classes: Vec<Vec<Lit>>, nodes: usize) -> Self {
+        let mut class_of = vec![None; nodes];
         for (index, class) in classes.iter().enumerate() {
             for member in class {
                 class_of[member.node_id()] = Some(index);

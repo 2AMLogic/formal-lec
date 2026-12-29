@@ -15,8 +15,9 @@ committed. `SKY130_PROBE_DIR` moves the work directory, `SKY130_PROBE_LIMIT`
 sets the time limit of each stage (600 s by default) and `YOSYS_BIN` names the
 Yosys to use. Exit status 0 means that the reduced block gave the expected
 result in both tools, for the pair and for the mutant; 1 that it did not; 2
-that the probe could not run. A run with the default limit takes about an hour
-on the host below, most of it in stages that reach the limit.
+that the probe could not run. A run with the default limit took about 13
+minutes [after #181](#seq-on-the-full-block-after-181), 10 of them in the one
+stage that reaches the limit, Yosys on the full block.
 
 ## The block
 
@@ -28,9 +29,10 @@ two sizes:
 - **reduced** (`PROBE_REDUCED`): four words, no shifts, no multiplier, and the
   CRC register takes the ALU result as it is.
 
-`comb` finishes on the full block ([measured](#comb-on-the-full-block-after-152)
-after issue #152). **The other comparisons of the full block did not finish**
-(see [Blockers](#blockers)).
+`formal-lec` finishes every comparison of the full block that the script makes:
+`comb` ([measured](#comb-on-the-full-block-after-152) after issue #152) and
+`seq` ([measured](#seq-on-the-full-block-after-181) after issue #181). Yosys
+`equiv_*` does not finish on it within 600 s.
 
 ## Recipes
 
@@ -111,7 +113,7 @@ The Yosys judge reads each side with the library, flattens it, applies
 | `formal-lec seq --depth 4` | **did not finish** | 600 s |
 | `formal-lec seq --induction 2` | **did not finish** | 600 s |
 
-No mutant of the full block is compared.
+This first measurement compared no mutant of the full block.
 
 ### `comb` on the full block after #152
 
@@ -154,6 +156,61 @@ reports the full pair equivalent. It was given both netlists with every
 flip-flop cut by instance name (`Q` an input, every other pin an output), and
 it reports the same netlist B with one `nand2_1` made a `nor2_1` as not
 equivalent. That cut is not part of the probe script.
+
+### `seq` on the full block after #181
+
+`seq` now sweeps the formulas it unrolls (see the documentation of
+`formal_lec::seq::induction`), and proposes the registers of one name first.
+
+- Date: 2026-12-29.
+- `formal-lec`: the sources of commit `de7eb27`, release build,
+  rustc 1.100.0.
+- Yosys and Liberty: as above.
+- Host: Intel Xeon Platinum 8488C, 16 vCPUs, 30 GiB, Ubuntu 24.04.4, Linux
+  7.0.0 x86_64. **The host was shared with other work** (one-minute load
+  average between about 50 and 110), so each time is one observation under
+  load, not a benchmark.
+- Command: `scripts/sky130-probe.sh`, default limit.
+
+| Stage | Result | Time |
+|---|---|---|
+| reduced, `seq --induction 2` | `equivalent`, `k` = 1 | 8.1 s |
+| reduced mutant, `seq --depth 3` | `non_equivalent` at cycle 3 | 1.4 s |
+| alumacc pair, `seq --depth 3` | `non_equivalent` at cycle 2 | 0.3 s |
+| full, `seq --depth 2` | `bounded_equivalent` to depth 2 (not a proof) | 1.2 s |
+| full, `seq --depth 4` | `bounded_equivalent` to depth 4 (not a proof) | 14.8 s |
+| full, `seq --induction 2` | `equivalent`, `k` = 1 | 37.4 s |
+| full mutant, `seq --depth 4` | `non_equivalent` at cycle 3, output `result` | 13.6 s |
+| full, Yosys `equiv_*` | **did not finish** | 600 s |
+
+Peak memory, from a separate run of the two full-block commands under
+`/usr/bin/time` on the same host: 453 MB for `--induction 2` (49.7 s) and 29 MB
+for `--depth 4` (13.5 s). The commands, run in `target/sky130-probe/run/`:
+
+```bash
+/usr/bin/time -f "%es %MkB" ../../release/formal-lec seq \
+  --gold full_a.v --gate full_b.v --gold-lib lib.lib --gate-lib lib.lib \
+  --reset rst_n --reset-polarity active-low --induction 2   # or --depth 4
+```
+
+Where the time of `--induction 2` goes, from that run with temporary timers and
+conflict counters in `formal-lec/src/seq/induction.rs` (not committed):
+
+| Part | Time | Conflicts |
+|---|---|---|
+| reading and lowering | 0.41 s | 0 |
+| unrolling 16 cycles from reset and simulating | 0.12 s | 0 |
+| base case: sweep and queries | 0.06 s | 0 |
+| candidate proof of the 207 registers of one name: sweep and queries | 2.78 s | 3,279 |
+| query of the outputs in the step | under 0.01 s | 0 |
+| certificate: the two shared sweeps | about 8 s, by difference | 3,371 |
+| certificate: 207 base parts | 0.01 s | 0 |
+| certificate: 207 step parts, with their proof checks | 37.7 s | 0 |
+| certificate: the outputs | 0.44 s | 0 |
+
+The certificate is most of the run: each step part takes its lemmas from the
+shared sweep and is checked on its own. The depths 0 to 4 of `--depth 4` had
+drawn 0, 0, 0, 397 and 3,255 conflicts by the start of each.
 
 ## Integrated clock gating cells
 
@@ -212,15 +269,17 @@ there, with `L="--gold-lib lib.lib --gate-lib lib.lib"` and
 
 See [the measurement after the fix](#comb-on-the-full-block-after-152).
 
-### 2. `seq` does not finish on the full block
+### 2. `seq` does not finish on the full block (fixed, #181)
+
+See [the measurement after the fix](#seq-on-the-full-block-after-181). What was
+filed:
 
 - Commands: `formal-lec seq --gold full_a.v --gate full_b.v $L --depth 4 $R`,
   and the same with `--induction 2` in place of `--depth 4`.
 - Observed: no output within 600 s for either; `--depth 2` answers in 0.4 s.
   There is no diagnostic.
-- Expected: a verdict, or a bounded `unknown` that says how far it got. Neither
-  command has a time or conflict limit of its own, so a caller gets no JSON
-  from a run it has to kill.
+- Expected: a verdict, or a bounded `unknown` that says how far it got. The
+  bounded `unknown` came first, with `--timeout` and `--max-conflicts` (#153).
 
 ### 3. Registers were matched by instance name only (fixed)
 

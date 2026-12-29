@@ -153,7 +153,12 @@
 //!
 //! # Candidates
 //!
-//! Simulation proposes the register equalities first, then a register of
+//! A register of each side with one name lead the list, where simulation
+//! does not tell them apart: a limit must not cut the pairs a comparison by
+//! name would make, and there is at most one for each register. When the
+//! limit cut the list, each `k` first tries these pairs alone, and takes
+//! them when the outputs follow; otherwise it goes on with the whole list.
+//! Of the rest, simulation proposes the register equalities first, then a register of
 //! the reference netlist against a net of the netlist under test, then the
 //! other way round, each side in register order and then in the order of
 //! its nets, equal before complemented. A net that is the same function of
@@ -162,6 +167,18 @@
 //! kept, the first in that order; `dropped` counts the candidates kept that
 //! the proof did not, and `candidates_cut` says whether the limit left
 //! some out, of a witness as of a proof or an inconclusive report.
+//!
+//! # Sweeping
+//!
+//! Two netlists of one design differ in structure, and a query over their
+//! unrollings can be hard only because the solver has to find the equal
+//! nodes inside them. Each formula is therefore swept
+//! ([`crate::lec::sweep`]) as it grows: simulation proposes pairs of nodes,
+//! the solver proves them, and what it proves stays for the queries and the
+//! cycles that follow. A step sweeps under what it assumes, and is built
+//! again when the set it assumes shrinks. The lemmas of a sweep open the
+//! refutations of the certificate, which takes from them those each part
+//! rests on. A sweep changes no verdict.
 //!
 //! # Certificate
 //!
@@ -244,11 +261,12 @@ use serde::{Deserialize, Serialize};
 use super::{placeholders, Formula, InitialState, Product, Reset, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Direction};
+use crate::lec::sweep::Incremental;
 use crate::lec::{self, Constraints, Diagnostic, DiagnosticKind, Held, Netlist, Side};
 use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::rup::{self, Rejection};
-use crate::sat::{self, Cnf, Proof, SolveResult, Solver};
-use crate::tseitin::Encoder;
+use crate::sat::{self, Cnf, Proof, SolveResult};
+use crate::trim::Trace;
 
 /// How many cycles from reset the simulation of the candidate equalities
 /// evaluates.
@@ -807,10 +825,10 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         [Vec::new(), Vec::new()]
     };
     let mut base = Unrolling::new(from_reset, nets.clone(), &budget);
-    let (candidates, candidates_cut) = if options.strengthen {
+    let (candidates, named, candidates_cut) = if options.strengthen {
         base.candidates(options.limits.candidates)
     } else {
-        (Vec::new(), false)
+        (Vec::new(), 0, false)
     };
     base.watch(&candidates);
     let mut step = Unrolling::new(from_any, nets, &budget);
@@ -842,6 +860,11 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
                 base.lower();
             }
             let any = base.any[cycle];
+            let mut roots = vec![any];
+            roots.extend(kept.iter().map(|&index| base.holds[index][cycle]));
+            if base.sweep(&roots).is_none() {
+                return stopped(Phase::Base, k, agreed, candidates_cut);
+            }
             match base.query(&[], any) {
                 Some(SolveResult::Sat(model)) => {
                     return difference(base, cycle, model, options.limits, candidates_cut)
@@ -852,34 +875,44 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             }
             agreed = checked;
             publish(stopped(Phase::Base, k, agreed, candidates_cut));
-            let mut refuted = Vec::new();
-            for index in kept.iter().copied() {
-                let holds = base.holds[index][cycle];
-                match base.query(&[], !holds) {
-                    // Some trace from reset breaks the equality: it is
-                    // false, and no proof may assume it.
-                    Some(SolveResult::Sat(_)) => refuted.push(index),
-                    Some(SolveResult::Unsat) => base.assume(holds),
-                    None => return stopped(Phase::Base, k, agreed, candidates_cut),
-                }
+            if base.drop_refuted(&mut kept, cycle).is_none() {
+                return stopped(Phase::Base, k, agreed, candidates_cut);
             }
-            kept.retain(|index| !refuted.contains(index));
         }
         // The step: cycles 0 to k from any state.
         while step.cycles() < k + 1 {
             step.lower();
         }
         publish(stopped(Phase::Step, k, agreed, candidates_cut));
-        // What the whole set proves together with the outputs.
-        let Some(set) = step.inductive(k, &kept, true) else {
-            return stopped(Phase::Step, k, agreed, candidates_cut);
-        };
-        proved = set;
-        let assumptions = step.assumptions(k, &proved);
-        let Some(result) = step.step_query(k, &assumptions, step.any[k]) else {
-            return stopped(Phase::Step, k, agreed, candidates_cut);
-        };
-        if let SolveResult::Unsat = result {
+        // Where the limit cut the candidates, the registers matched by name
+        // are tried first as the whole set: the outputs may follow from
+        // them alone, at a fraction of the certificate.
+        let matched: Vec<usize> = kept
+            .iter()
+            .copied()
+            .filter(|&index| index < named)
+            .collect();
+        let mut sets = vec![&kept];
+        if candidates_cut && !matched.is_empty() && matched.len() < kept.len() {
+            sets.insert(0, &matched);
+        }
+        let mut proof_found = false;
+        for set in sets {
+            // What the set proves together with the outputs.
+            let Some(set) = step.inductive(k, set, true) else {
+                return stopped(Phase::Step, k, agreed, candidates_cut);
+            };
+            proved = set;
+            let assumptions = step.assumptions(k, &proved);
+            let Some(result) = step.step_query(k, &assumptions, step.any[k]) else {
+                return stopped(Phase::Step, k, agreed, candidates_cut);
+            };
+            proof_found = matches!(result, SolveResult::Unsat);
+            if proof_found {
+                break;
+            }
+        }
+        if proof_found {
             publish(stopped(Phase::Certificate, k, agreed, candidates_cut));
             return equivalent(
                 (k, checked),
@@ -1096,45 +1129,65 @@ fn certificate(
             unrolling.product.aig.or(claim, lit)
         })
     };
+    let names: Vec<String> = proved
+        .iter()
+        .map(|&index| {
+            let equality = step.equality_name(index);
+            match equality.gold_bit {
+                Some(bit) => format!("bit {bit} of `{}`", equality.gold),
+                None => format!("`{}`", equality.gold),
+            }
+        })
+        .collect();
+    let mut base_claims: Vec<Lit> = proved
+        .iter()
+        .map(|&index| {
+            let violated: Vec<Lit> = (0..base_cycles)
+                .map(|cycle| !base.holds[index][cycle])
+                .collect();
+            disjunction(base, &violated)
+        })
+        .collect();
+    let any = base.any[..base_cycles].to_vec();
+    base_claims.push(disjunction(base, &any));
+    let mut step_claims: Vec<Lit> = proved.iter().map(|&index| !step.holds[index][k]).collect();
+    step_claims.push(step.any[k]);
+    let step_alias = step.aliases(proved);
+
+    let mut base_prover = Refuter::new(
+        &base.product.aig,
+        &[],
+        &base_claims,
+        &BTreeMap::new(),
+        &budget,
+    )?;
+    let mut step_prover = Refuter::new(
+        &step.product.aig,
+        &assumptions,
+        &step_claims,
+        &step_alias,
+        &budget,
+    )?;
     let mut parts = Vec::with_capacity(proved.len());
-    for &index in proved {
-        let equality = step.equality_name(index);
-        let named = match equality.gold_bit {
-            Some(bit) => format!("bit {bit} of `{}`", equality.gold),
-            None => format!("`{}`", equality.gold),
-        };
-        let violated: Vec<Lit> = (0..base_cycles)
-            .map(|cycle| !base.holds[index][cycle])
-            .collect();
-        let claim = disjunction(base, &violated);
-        let base_proof = refute(&base.product.aig, &[], claim, &budget, || {
-            format!("the base case for {named}")
+    for (part, &index) in proved.iter().enumerate() {
+        let base_proof = base_prover.refute(base_claims[part], || {
+            format!("the base case for {}", names[part])
         })?;
-        let step_proof = refute(
-            &step.product.aig,
-            &assumptions,
-            !step.holds[index][k],
-            &budget,
-            || format!("the step for {named}"),
-        )?;
+        let step_proof = step_prover.refute(step_claims[part], || {
+            format!("the step for {}", names[part])
+        })?;
         parts.push(Proved {
-            equality,
+            equality: step.equality_name(index),
             base: base_proof,
             step: step_proof,
         });
     }
-    let any = base.any[..base_cycles].to_vec();
-    let claim = disjunction(base, &any);
-    let base_proof = refute(&base.product.aig, &[], claim, &budget, || {
+    let base_proof = base_prover.refute(base_claims[proved.len()], || {
         "the base case for the outputs".to_owned()
     })?;
-    let step_proof = refute(
-        &step.product.aig,
-        &assumptions,
-        step.any[k],
-        &budget,
-        || "the step for the outputs".to_owned(),
-    )?;
+    let step_proof = step_prover.refute(step_claims[proved.len()], || {
+        "the step for the outputs".to_owned()
+    })?;
     Ok(Certificate {
         k,
         base_cycles,
@@ -1146,38 +1199,163 @@ fn certificate(
     })
 }
 
-/// A fresh formula over `aig`: the clauses that define the gates under
-/// `assumptions` and `claim`, `assumptions` as unit clauses, and `claim` as
-/// the last clause. It is solved once with every lemma kept, and the proof
-/// is returned only if [`rup::check`] accepts it as a refutation.
-fn refute(
-    aig: &Aig,
-    assumptions: &[Lit],
-    claim: Lit,
-    budget: &Budget,
-    what: impl Fn() -> String,
-) -> Result<Refutation, Uncertified> {
-    let mut cnf = Cnf::new();
-    let mut encoder = Encoder::new();
-    let mut encode = |root: Lit, cnf: &mut Cnf| encoder.encode(aig, root, cnf);
-    for &lit in assumptions {
-        let lit = encode(lit, &mut cnf);
-        cnf.add_clause(&[lit]);
+/// The refutations of several claims over one graph under one set of
+/// assumptions. The formula is swept once ([`Incremental`]) and each claim
+/// takes from the lemmas learnt those its own refutation rests on.
+struct Refuter<'a> {
+    aig: &'a Aig,
+    formula: Formula,
+    /// The assumptions, as literals of the formula.
+    units: Vec<sat::Lit>,
+    /// Per variable: the clauses of the formula that define it, each of
+    /// which names it first.
+    definitions: Vec<Vec<usize>>,
+    /// Every clause of the formula and every lemma, with what each rests on.
+    trace: Trace,
+    /// How many clauses of the formula `trace` holds.
+    traced: usize,
+}
+
+impl<'a> Refuter<'a> {
+    /// A fresh formula over `aig` with `assumptions` as unit clauses, swept
+    /// over their cones and those of `claims`.
+    fn new(
+        aig: &'a Aig,
+        assumptions: &[Lit],
+        claims: &[Lit],
+        alias: &BTreeMap<usize, Lit>,
+        budget: &Budget,
+    ) -> Result<Self, Uncertified> {
+        let mut formula = Formula::on(budget);
+        // Every definition is in the formula before the first lemma, and
+        // apart from the assumptions, which the formula of the sweep holds
+        // in the solver alone.
+        let units: Vec<sat::Lit> = assumptions
+            .iter()
+            .map(|&lit| formula.push(aig, lit))
+            .collect();
+        let roots: Vec<Lit> = assumptions.iter().chain(claims).copied().collect();
+        for &root in &roots {
+            formula.push(aig, root);
+        }
+        let mut trace = Trace::default();
+        for clause in formula.cnf.clauses() {
+            trace.clause(clause);
+        }
+        for &unit in &units {
+            formula.solver.add_clause(&[unit]);
+            trace.clause(&[unit]);
+        }
+        let traced = formula.cnf.clauses().len();
+        let mut lemmas = Vec::new();
+        formula
+            .sweep(
+                &mut Incremental::default(),
+                aig,
+                &roots,
+                alias,
+                &mut |lemma| lemmas.push(lemma.to_vec()),
+            )
+            .ok_or(Uncertified::Stopped)?;
+        for lemma in lemmas {
+            trace.lemma(&lemma);
+        }
+        Ok(Self {
+            aig,
+            formula,
+            units,
+            definitions: Vec::new(),
+            trace,
+            traced,
+        })
     }
-    let lit = encode(claim, &mut cnf);
-    cnf.add_clause(&[lit]);
-    let mut solver = Solver::from(&cnf);
-    let mut proof = Proof::new();
-    let result = solver
-        .solve_limited(&[], budget, |lemma| proof.add(lemma))
-        .ok_or(Uncertified::Stopped)?;
-    if let SolveResult::Sat(_) = result {
-        // The search found no model of the claim; the certificate must not.
-        return Err(Uncertified::Rejected(what(), Rejection::NoRefutation));
+
+    /// The definitions of every variable under `roots`, the assumptions, and
+    /// after them the assumptions and `claim`.
+    fn part(&mut self, claim: sat::Lit, lemmas: &[&[sat::Lit]]) -> Cnf {
+        let variable = |lit: sat::Lit| lit.to_dimacs().unsigned_abs() as usize - 1;
+        let clauses = self.formula.cnf.clauses();
+        self.definitions
+            .resize(self.formula.cnf.num_vars(), Vec::new());
+        // Index the clauses added since the last part.
+        let indexed = self
+            .definitions
+            .iter()
+            .filter_map(|ids| ids.last())
+            .max()
+            .map_or(0, |&id| id + 1);
+        for (id, clause) in clauses.iter().enumerate().skip(indexed) {
+            self.definitions[variable(clause[0])].push(id);
+        }
+        let mut seen = vec![false; self.definitions.len()];
+        let mut pending: Vec<usize> = lemmas
+            .iter()
+            .flat_map(|lemma| lemma.iter())
+            .chain(&self.units)
+            .chain([&claim])
+            .map(|&lit| variable(lit))
+            .collect();
+        let mut needed = BTreeSet::new();
+        while let Some(var) = pending.pop() {
+            if std::mem::replace(&mut seen[var], true) {
+                continue;
+            }
+            for &id in &self.definitions[var] {
+                needed.insert(id);
+                pending.extend(clauses[id].iter().map(|&lit| variable(lit)));
+            }
+        }
+        let mut cnf = Cnf::new();
+        for id in needed {
+            cnf.add_clause(&clauses[id]);
+        }
+        for &unit in &self.units {
+            cnf.add_clause(&[unit]);
+        }
+        cnf.add_clause(&[claim]);
+        cnf
     }
-    let proof = lec::refutation(&proof);
-    rup::check(&cnf, &proof).map_err(|rejection| Uncertified::Rejected(what(), rejection))?;
-    Ok(Refutation { cnf, proof })
+
+    /// The formula with `claim` as its last clause, and the refutation of it,
+    /// returned only if [`rup::check`] accepts it.
+    fn refute(&mut self, claim: Lit, what: impl Fn() -> String) -> Result<Refutation, Uncertified> {
+        let lit = self.formula.push(self.aig, claim);
+        for clause in &self.formula.cnf.clauses()[self.traced..] {
+            self.trace.clause(clause);
+        }
+        self.traced = self.formula.cnf.clauses().len();
+        let mut lemmas = Vec::new();
+        let result = self
+            .formula
+            .solver
+            .solve_limited(&[lit], &self.formula.budget, |lemma| {
+                lemmas.push(lemma.to_vec())
+            })
+            .ok_or(Uncertified::Stopped)?;
+        for lemma in lemmas {
+            self.trace.lemma(&lemma);
+        }
+        if let SolveResult::Sat(_) = result {
+            // The search found no model of the claim; the certificate must not.
+            return Err(Uncertified::Rejected(what(), Rejection::NoRefutation));
+        }
+        let lemmas: Vec<Vec<sat::Lit>> = self
+            .trace
+            .cone(&[!lit])
+            .into_iter()
+            .map(<[sat::Lit]>::to_vec)
+            .collect();
+        let borrowed: Vec<&[sat::Lit]> = lemmas.iter().map(Vec::as_slice).collect();
+        let cnf = self.part(lit, &borrowed);
+        let mut proof = Proof::new();
+        for lemma in borrowed {
+            proof.add(lemma);
+        }
+        proof.add(&[!lit]);
+        proof.add(&[]);
+        rup::check(&cnf, &proof).map_err(|rejection| Uncertified::Rejected(what(), rejection))?;
+        Ok(Refutation { cnf, proof })
+    }
 }
 
 /// A register or a named net of one side that an equality can name.
@@ -1345,6 +1523,11 @@ struct Unrolling<'a> {
     /// Per cycle, as far as a step has asked: the variables of the formula
     /// that hold its state.
     state_vars: Vec<Vec<sat::Lit>>,
+    /// What the formula has swept.
+    sweeper: Incremental,
+    /// The free state inputs that the facts of the formula hold equal, for
+    /// the simulation of the sweep ([`Aig::aliased_classes`]).
+    alias: BTreeMap<usize, Lit>,
 }
 
 impl<'a> Unrolling<'a> {
@@ -1364,6 +1547,8 @@ impl<'a> Unrolling<'a> {
             holds: Vec::new(),
             apart: BTreeMap::new(),
             state_vars: Vec::new(),
+            sweeper: Incremental::default(),
+            alias: BTreeMap::new(),
         }
     }
 
@@ -1519,7 +1704,10 @@ impl<'a> Unrolling<'a> {
     /// cycles is evaluated on 64 pseudorandom input traces, and two terms
     /// that agree in every one of those cycles, as complements or not, are
     /// a candidate. The order is that of the module documentation.
-    fn candidates(&mut self, limit: usize) -> (Vec<Candidate>, bool) {
+    ///
+    /// The number between the list and the flag is how many of the list are
+    /// pairs of registers of one name, which lead it.
+    fn candidates(&mut self, limit: usize) -> (Vec<Candidate>, usize, bool) {
         while self.cycles() < SIMULATED_CYCLES {
             self.lower();
         }
@@ -1546,6 +1734,36 @@ impl<'a> Unrolling<'a> {
         };
         let mut candidates = Vec::new();
         let mut cut = false;
+        // Registers of one name come first: they are what the limit must
+        // not cut, and there is at most one for each register.
+        let names: BTreeMap<&str, usize> = self.product.systems[1]
+            .registers
+            .iter()
+            .enumerate()
+            .map(|(index, register)| (register.name.as_str(), index))
+            .collect();
+        let mut named = BTreeSet::new();
+        for (index, register) in self.product.systems[0].registers.iter().enumerate() {
+            let Some(&other) = names.get(register.name.as_str()) else {
+                continue;
+            };
+            let (gold, inverted) = signature(0, Term::Register(index), false);
+            let (gate, gate_inverted) = signature(1, Term::Register(other), false);
+            if gold != gate {
+                continue;
+            }
+            if candidates.len() == limit {
+                cut = true;
+                break;
+            }
+            named.insert((index, other));
+            candidates.push(Candidate {
+                gold: Term::Register(index),
+                gate: Term::Register(other),
+                complemented: inverted ^ gate_inverted,
+            });
+        }
+        let matched = candidates.len();
         'search: for (gold_nets, gate_nets) in [(false, false), (false, true), (true, false)] {
             // The registers are read by what they hold at the start of a
             // cycle between themselves, and by what they show beside a net.
@@ -1558,6 +1776,11 @@ impl<'a> Unrolling<'a> {
             for &gold in terms[0].iter().filter(|term| term.is_net() == gold_nets) {
                 let (key, inverted) = signature(0, gold, output);
                 for &(gate, gate_inverted) in gate_terms.get(&key).into_iter().flatten() {
+                    if let (Term::Register(gold), Term::Register(gate)) = (gold, gate) {
+                        if named.contains(&(gold, gate)) {
+                            continue;
+                        }
+                    }
                     if candidates.len() == limit {
                         cut = true;
                         break 'search;
@@ -1570,7 +1793,7 @@ impl<'a> Unrolling<'a> {
                 }
             }
         }
-        (candidates, cut)
+        (candidates, matched, cut)
     }
 
     /// The literal that is 1 when the states of cycles `earlier` and
@@ -1649,7 +1872,8 @@ impl<'a> Unrolling<'a> {
     /// own step fails, until no step fails. With `outputs`, the step also
     /// assumes that the outputs agree, and the subset is proved only if the
     /// step of the outputs holds too. Without it, the subset is proved on
-    /// its own. `None` when the budget ran out.
+    /// its own. The formula is left with the assumptions of the subset as
+    /// facts, and swept under them. `None` when the budget ran out.
     fn inductive(&mut self, k: usize, candidates: &[usize], outputs: bool) -> Option<Vec<usize>> {
         let mut proved = candidates.to_vec();
         loop {
@@ -1658,11 +1882,41 @@ impl<'a> Unrolling<'a> {
                 // The first `k` assumptions are the agreement of the outputs.
                 assumptions.drain(..k);
             }
-            let mut failing = Vec::new();
-            for &index in &proved {
+            // A new formula, since the facts of the last one may no longer
+            // be assumed.
+            self.formula = Formula::on(&self.formula.budget);
+            self.sweeper = Incremental::default();
+            self.state_vars.clear();
+            for &lit in &assumptions {
+                self.assume(lit);
+            }
+            self.alias = self.aliases(&proved);
+            let mut roots = assumptions;
+            roots.push(self.any[k]);
+            roots.extend(proved.iter().map(|&index| self.holds[index][k]));
+            self.sweep(&roots)?;
+            // One model may break many candidates. It was found under more
+            // than what remains assumed once they go, so it breaks them
+            // still.
+            let mut open = proved.clone();
+            let mut failing = BTreeSet::new();
+            while let Some(&index) = open.first() {
+                let lits = self.push_holds(&open, k);
                 let broken = !self.holds[index][k];
-                if let SolveResult::Sat(_) = self.step_query(k, &assumptions, broken)? {
-                    failing.push(index);
+                match self.step_query(k, &[], broken)? {
+                    SolveResult::Sat(model) => {
+                        open.retain(|&other| {
+                            let holds = model.value(lits[&other]);
+                            if !holds {
+                                failing.insert(other);
+                            }
+                            holds
+                        });
+                        assert!(failing.contains(&index), "a model breaks its target");
+                    }
+                    SolveResult::Unsat => {
+                        open.remove(0);
+                    }
                 }
             }
             if failing.is_empty() {
@@ -1670,6 +1924,104 @@ impl<'a> Unrolling<'a> {
             }
             proved.retain(|index| !failing.contains(index));
         }
+    }
+
+    /// Removes from `kept` every candidate that some model of the formula
+    /// breaks in `cycle`, and assumes the others. `None` when the budget ran
+    /// out.
+    fn drop_refuted(&mut self, kept: &mut Vec<usize>, cycle: usize) -> Option<()> {
+        let mut open = kept.clone();
+        let mut refuted = BTreeSet::new();
+        while let Some(&index) = open.first() {
+            let lits = self.push_holds(&open, cycle);
+            let holds = self.holds[index][cycle];
+            match self.query(&[], !holds)? {
+                // Some trace from reset breaks each equality the model
+                // does: they are false, and no proof may assume them.
+                SolveResult::Sat(model) => {
+                    open.retain(|&other| {
+                        let holds = model.value(lits[&other]);
+                        if !holds {
+                            refuted.insert(other);
+                        }
+                        holds
+                    });
+                    assert!(refuted.contains(&index), "a model breaks its target");
+                }
+                SolveResult::Unsat => {
+                    self.assume(holds);
+                    open.remove(0);
+                }
+            }
+        }
+        kept.retain(|index| !refuted.contains(index));
+        Some(())
+    }
+
+    /// Defines in the formula that each of `candidates` holds in `cycle`, and
+    /// returns the literals.
+    fn push_holds(&mut self, candidates: &[usize], cycle: usize) -> BTreeMap<usize, sat::Lit> {
+        candidates
+            .iter()
+            .map(|&index| {
+                let lit = self.holds[index][cycle];
+                (index, self.formula.push(&self.product.aig, lit))
+            })
+            .collect()
+    }
+
+    /// The state inputs of cycle 0 that the equalities between registers of
+    /// `candidates` make one, each with the earlier literal it equals.
+    fn aliases(&self, candidates: &[usize]) -> BTreeMap<usize, Lit> {
+        let mut alias: BTreeMap<usize, Lit> = BTreeMap::new();
+        let root = |alias: &BTreeMap<usize, Lit>, mut lit: Lit| {
+            while let Some(&next) = alias.get(&lit.node_id()) {
+                lit = if lit.is_complemented() { !next } else { next };
+            }
+            lit
+        };
+        for &index in candidates {
+            let Candidate {
+                gold,
+                gate,
+                complemented,
+            } = self.candidates[index];
+            if gold.is_net() || gate.is_net() {
+                continue;
+            }
+            let gold = root(&alias, self.literal(0, gold, 0, false));
+            let gate = self.literal(1, gate, 0, false);
+            let gate = root(&alias, if complemented { !gate } else { gate });
+            if gold.node_id() == gate.node_id() {
+                continue;
+            }
+            let (early, late) = if gold.node_id() < gate.node_id() {
+                (gold, gate)
+            } else {
+                (gate, gold)
+            };
+            if matches!(self.product.aig.nodes()[late.node_id()], Node::Input) {
+                let early = if late.is_complemented() {
+                    !early
+                } else {
+                    early
+                };
+                alias.insert(late.node_id(), early);
+            }
+        }
+        alias
+    }
+
+    /// Sweeps the cones of `roots` into the formula. `None` when the budget
+    /// ran out.
+    fn sweep(&mut self, roots: &[Lit]) -> Option<()> {
+        self.formula.sweep(
+            &mut self.sweeper,
+            &self.product.aig,
+            roots,
+            &self.alias,
+            &mut |_| {},
+        )
     }
 
     /// Defines the literals in the formula and asks whether any

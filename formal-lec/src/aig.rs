@@ -216,28 +216,61 @@ impl Aig {
     /// members follow node order, and singletons are omitted. Matches are
     /// candidates only. They require proof before any nodes can be merged.
     pub fn simulation_classes(&self, seed: u64) -> Vec<Vec<Lit>> {
-        let words = self.simulate(seed);
-        let mut leaders = HashMap::new();
-        let mut classes = BTreeMap::new();
-        for (id, &word) in words.iter().enumerate() {
-            let lit = Lit::positive(id);
-            // A word and its inverse share a key. Allocate a class only
-            // when a second node matches the first.
-            let leader = *leaders.entry(word.min(!word)).or_insert(lit);
-            if leader != lit {
-                let member = if words[leader.node_id()] == word {
-                    lit
-                } else {
-                    !lit
-                };
-                classes
-                    .entry(leader)
-                    .or_insert_with(|| vec![leader])
-                    .push(member);
-            }
-        }
-        classes.into_values().collect()
+        classes_of(&self.simulate(seed), |_| true)
     }
+
+    /// [`Aig::simulation_classes`] of the nodes `include` names, by node ID,
+    /// with inputs that are known to be equal given one value: `alias` maps
+    /// the ID of an input to an earlier input it equals, perhaps as its
+    /// complement. It only shapes what is proposed.
+    pub(crate) fn aliased_classes(
+        &self,
+        mut seed: u64,
+        alias: &BTreeMap<usize, Lit>,
+        include: &[bool],
+    ) -> Vec<Vec<Lit>> {
+        let mut words = Vec::with_capacity(self.nodes.len());
+        for (id, &node) in self.nodes.iter().enumerate() {
+            let word = match node {
+                Node::Const0 => 0,
+                Node::Input => {
+                    let random = next_word(&mut seed);
+                    alias.get(&id).map_or(random, |lit| lit.value(&words))
+                }
+                Node::And(lhs, rhs) => lhs.value(&words) & rhs.value(&words),
+            };
+            words.push(word);
+        }
+        classes_of(&words, |id| include[id])
+    }
+}
+
+/// The classes of the nodes `include` names whose words agree, as they are or
+/// complemented.
+fn classes_of(words: &[u64], include: impl Fn(usize) -> bool) -> Vec<Vec<Lit>> {
+    let mut leaders = HashMap::new();
+    let mut classes = BTreeMap::new();
+    for (id, &word) in words.iter().enumerate() {
+        if !include(id) {
+            continue;
+        }
+        let lit = Lit::positive(id);
+        // A word and its inverse share a key. Allocate a class only
+        // when a second node matches the first.
+        let leader = *leaders.entry(word.min(!word)).or_insert(lit);
+        if leader != lit {
+            let member = if words[leader.node_id()] == word {
+                lit
+            } else {
+                !lit
+            };
+            classes
+                .entry(leader)
+                .or_insert_with(|| vec![leader])
+                .push(member);
+        }
+    }
+    classes.into_values().collect()
 }
 
 // SplitMix64 (Steele, Lea and Flood, Fast Splittable Pseudorandom Number

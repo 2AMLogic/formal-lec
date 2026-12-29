@@ -322,6 +322,7 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Direction, Net, Signal};
+use crate::lec::sweep::Incremental;
 use crate::lec::{
     self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
     Side, Solo,
@@ -792,6 +793,33 @@ impl Formula {
         }
     }
 
+    /// Merges, in the solver, the nodes in the cones of `roots` that compute
+    /// one function under what it holds, so that a query over them need not
+    /// find that out. It changes no answer. `sink` sees every clause learnt.
+    /// `None` when the budget ran out.
+    fn sweep(
+        &mut self,
+        sweeper: &mut Incremental,
+        aig: &Aig,
+        roots: &[Lit],
+        alias: &BTreeMap<usize, Lit>,
+        sink: &mut impl FnMut(&[sat::Lit]),
+    ) -> Option<()> {
+        let finished = sweeper.sweep(
+            aig,
+            roots,
+            alias,
+            &mut self.encoder,
+            &mut self.cnf,
+            &mut self.solver,
+            sink,
+            &self.budget,
+        );
+        // The sweep gives the solver every variable it adds.
+        self.synced = self.cnf.num_vars();
+        finished
+    }
+
     /// `None` when the budget ran out, which answers nothing.
     fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
         self.solver.solve_limited(assumptions, &self.budget, |_| {})
@@ -1217,6 +1245,7 @@ impl<'a> Product<'a> {
     /// Asks at each depth whether an output differs, and reports the first.
     fn search(mut self, options: &Options<'_>, budget: &Budget) -> Report {
         let mut formula = Formula::on(budget);
+        let mut sweeper = Incremental::default();
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
             let stopped = Report::stopped(
@@ -1236,6 +1265,16 @@ impl<'a> Product<'a> {
             );
             let found = {
                 let (differs, any) = self.difference();
+                let swept = formula.sweep(
+                    &mut sweeper,
+                    &self.aig,
+                    &[any],
+                    &BTreeMap::new(),
+                    &mut |_| {},
+                );
+                if swept.is_none() {
+                    return stopped;
+                }
                 let any = formula.push(&self.aig, any);
                 match formula.solve(&[any]) {
                     Some(SolveResult::Sat(model)) => {

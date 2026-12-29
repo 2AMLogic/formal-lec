@@ -2074,3 +2074,47 @@ fn replays_the_latch_only_sides_free_master_in_cycle_zero() {
     );
     case.replay(&report, 1);
 }
+
+#[test]
+fn a_cut_list_keeps_the_registers_of_one_name_and_tries_them_alone() {
+    let case = Case::gold_cells(FSM_BINARY, FSM_ONEHOT);
+    // Room for the two pairs of one name and no more: the net `run` is cut,
+    // and the two pairs prove the outputs at the same depth without it.
+    let report = case.check_with(
+        "rst_n",
+        false,
+        1,
+        16,
+        true,
+        Limits {
+            candidates: 2,
+            ..Limits::default()
+        },
+    );
+    let Report::Equivalent {
+        k,
+        equalities,
+        candidates_cut,
+        certificate,
+        ..
+    } = &report
+    else {
+        panic!("{report:?} is no proof")
+    };
+    assert!(*candidates_cut);
+    assert_eq!(*k, 2);
+    assert_eq!(
+        *equalities,
+        [
+            equality("state_reg_0", "state_reg_0", false),
+            equality("state_reg_1", "state_reg_1", false),
+        ]
+    );
+    let parts = certificate
+        .equalities()
+        .iter()
+        .flat_map(|proved| [&proved.base, &proved.step]);
+    for refutation in parts.chain([certificate.base(), certificate.step()]) {
+        assert_eq!(rup::check(refutation.cnf(), refutation.proof()), Ok(()));
+    }
+}
