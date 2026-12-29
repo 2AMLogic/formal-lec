@@ -325,6 +325,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The number of diagnostics found for this assertion.
         total: usize,
         /// Whether the diagnostic limit omitted any diagnostics.
@@ -338,6 +341,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The first cycle the assumptions prevent reaching.
         cycle: usize,
     },
@@ -347,6 +353,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The last cycle checked.
         depth: usize,
         /// Whether the antecedent could match under the full assumptions
@@ -361,6 +370,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The cycle the failing attempt starts at: the first start whose
         /// attempt can fail at `cycle`.
         start: usize,
@@ -403,6 +415,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The number of diagnostics found for this cover.
         total: usize,
         /// Whether the diagnostic limit omitted any diagnostics.
@@ -417,6 +432,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The first cycle the assumptions prevent reaching.
         cycle: usize,
     },
@@ -426,6 +444,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The last cycle searched.
         depth: usize,
     },
@@ -437,6 +458,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// The first start whose attempt can complete at `cycle`.
         start: usize,
         /// The first registers that start free, as in
@@ -613,6 +637,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     *result = Some(Assertion::Unknown {
                         property,
                         label: item.label.clone(),
+                        property_name: item.property_name.clone(),
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
@@ -631,6 +656,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     *result = Some(Cover::Unknown {
                         property,
                         label: item.label.clone(),
+                        property_name: item.property_name.clone(),
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
@@ -758,6 +784,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 *result = Some(Assertion::ContradictoryAssumptions {
                     property,
                     label: items[property].label.clone(),
+                    property_name: items[property].property_name.clone(),
                     cycle,
                 });
             }
@@ -770,6 +797,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 *result = Some(Assertion::BoundedPass {
                     property,
                     label: items[property].label.clone(),
+                    property_name: items[property].property_name.clone(),
                     depth: options.depth,
                     antecedent,
                 });
@@ -781,15 +809,18 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         if let Some(result) = cover_results.get_mut(cover.index) {
             let property = cover.property;
             let label = items[property].label.clone();
+            let property_name = items[property].property_name.clone();
             *result = Some(match contradiction {
                 Some(cycle) => Cover::ContradictoryAssumptions {
                     property,
                     label,
+                    property_name,
                     cycle,
                 },
                 None => Cover::NotReached {
                     property,
                     label,
+                    property_name,
                     depth: options.depth,
                 },
             });
@@ -867,6 +898,7 @@ impl Found {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            property_name: items[self.property].property_name.clone(),
             start: self.start,
             initial,
             initial_truncated,
@@ -886,6 +918,7 @@ impl Found {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            property_name: items[self.property].property_name.clone(),
             start: self.start,
             initial,
             initial_truncated,
