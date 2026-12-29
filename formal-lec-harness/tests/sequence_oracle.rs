@@ -135,7 +135,7 @@ fn yosys(
     let reset = reset.then_some(("rst_n", false, 1));
     let script = sequence_script(&design(pair.gold), &design(pair.gate), steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let (_, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &[

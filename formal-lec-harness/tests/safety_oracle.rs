@@ -176,7 +176,7 @@ fn yosys(program: &Path, run: &RunDir, case: &Case, steps: usize, prove: bool) -
         }
     }
     script.push_str(&format!(" {top}\n"));
-    let (_, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run.dir(),
         &[("cells.lib", CELLS), ("net.v", case.source)],

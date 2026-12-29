@@ -84,8 +84,13 @@
 //! become contradictory in the base case, the report is
 //! [`Report::ContradictoryAssumptions`] as for the bounded check, and no
 //! assertion is proved from there on. With only assumptions and a positive
-//! limit, the base covers their greatest history plus the limit. A window
-//! whose length cannot be represented gives a shared diagnostic.
+//! limit, the base covers their greatest known history plus the limit.
+//! Every bound assertion and assumption participates in this initialized
+//! search, even if its plan has no fixed span for the step. Such a plan
+//! adds no history to the requested base length. Its assertion, or every
+//! assertion if it is an assumption, cannot advance to the step. Covers
+//! receive a diagnostic and do not constrain the search. A window whose
+//! length cannot be represented gives a shared diagnostic.
 //!
 //! # Certificate
 //!
@@ -157,7 +162,7 @@ use super::bounded::{
 use super::{Directive, Expr, Item, Property};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::Module;
-use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
+use crate::lec::{Diagnostic, DiagnosticKind, Netlist};
 use crate::limit::Budget;
 use crate::rup::Rejection;
 use crate::sat::{self, SolveResult};
@@ -253,9 +258,9 @@ pub struct Proof {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Assertion {
-    /// The assertion was not proved: it could not be bound, with the
-    /// diagnostics saying why; or its proof was not certified; or the step
-    /// held at no `k` up to the limit, with no diagnostics.
+    /// Binding failed, the step was unsupported, certification failed, or
+    /// the step held at no `k` up to the limit. The report lists diagnostics
+    /// about assumptions shared by all assertions.
     Unknown {
         /// The index in the input items.
         property: usize,
@@ -264,8 +269,8 @@ pub enum Assertion {
         /// The largest `k` tried for this assertion: 0 when the assertion
         /// could not be bound or no `k` was tried.
         k: usize,
-        /// How many cycles from reset the base case covered for it: 0 when
-        /// the assertion could not be bound or no `k` was tried.
+        /// How many cycles from reset the base case covered for it, even
+        /// when an unsupported step left `k` at zero.
         base_cycles: usize,
         /// The number of diagnostics found for this assertion.
         total: usize,
@@ -372,6 +377,9 @@ pub enum Report {
         truncated: bool,
         /// The first results in item order, skipping assumptions.
         results: Vec<Assertion>,
+        /// Covers and assumptions outside the subset supported by the step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsupported: Option<Unsupported>,
     },
     /// No trace that ends in `cycle` meets the assumptions, while a shorter
     /// one does or `cycle` is 0. Nothing is said about the `assert`
@@ -391,6 +399,9 @@ pub enum Report {
         /// The first results in item order. Assertions that could be bound
         /// and had no earlier violation report the contradiction.
         results: Vec<Assertion>,
+        /// Covers and assumptions outside the subset supported by the step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsupported: Option<Unsupported>,
     },
     /// A shared input could not be bound or the requested induction window
     /// exceeds the supported cycle range.
@@ -402,6 +413,17 @@ pub enum Report {
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
     },
+}
+
+/// Shared diagnostics that can accompany results from the initialized prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsupported {
+    /// The number of distinct diagnostics before applying the limit.
+    pub total: usize,
+    /// Whether the diagnostic limit omitted any diagnostics.
+    pub truncated: bool,
+    /// The first diagnostics in sorted order.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Report {
@@ -538,18 +560,6 @@ fn run(
     refuter: Refuter<'_>,
 ) -> Summary {
     let mut diagnostics = Vec::new();
-    let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
-        return unknown(diagnostics, options.limits);
-    };
-    if let Some(item) = items.iter().find(|item| item.directive == Directive::Cover) {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::Property,
-            None,
-            name_of(item),
-            "k-induction does not check `cover property`; use the bounded check",
-        ));
-        return unknown(diagnostics, options.limits);
-    }
     let first_clock = items.first().map(sampling_clock);
     // Induction takes no limit: its queries always end.
     let budget = Budget::default();
@@ -578,46 +588,33 @@ fn run(
         first_violation: None,
         results: vec![None; total.min(options.max_results)],
     };
-    let mut base = Lowered::new(unrolling, module, items);
+    let mut base = Lowered::new(unrolling, items);
+    let mut unsupported = Vec::new();
     for (property, item) in items.iter().enumerate() {
-        let plan = bind(
-            module,
-            &mut base.unrolling,
-            &mut base.watched,
-            item,
-            clock.expect("each item supplies a sampling clock"),
-        )
-        .map(|()| Plan::new(&item.property))
-        .and_then(|plan| match plan.span() {
-            Some(_) => Ok(plan),
-            None => Err(vec![Diagnostic::new(
+        if item.directive == Directive::Cover {
+            unsupported.push(Diagnostic::new(
                 DiagnosticKind::Property,
                 None,
                 name_of(item),
-                "k-induction needs a fixed attempt window: empty matches, unbounded \
-                 delays or repetitions, goto and non-consecutive repetitions, and \
-                 composed properties are not supported",
-            )]),
-        });
-        match (item.directive, plan) {
-            (Directive::Cover, _) => unreachable!("covers are refused above"),
-            (Directive::Assume, Ok(plan)) => base.plans[property] = Some(plan),
-            (Directive::Assume, Err(found)) => diagnostics.extend(found),
-            (Directive::Assert, Ok(plan)) => base.plans[property] = Some(plan),
-            (Directive::Assert, Err(found)) => {
-                let index = asserted.iter().position(|&p| p == property);
-                if let Some(index) = index {
-                    run.outcomes[index] = Outcome::Unknown;
-                    if let Some(result) = run.results.get_mut(index) {
-                        *result = Some(Assertion::unknown(
-                            property,
-                            item,
-                            0,
-                            0,
-                            found,
-                            options.limits,
-                        ));
-                    }
+                "use the bounded check for `cover property`",
+            ));
+            continue;
+        }
+        if let Err(found) = base.bind(property, item, clock.expect("each item supplies a clock")) {
+            if item.directive == Directive::Assume {
+                diagnostics.extend(found);
+            } else {
+                let index = asserted.binary_search(&property).expect("an assertion");
+                run.outcomes[index] = Outcome::Unknown;
+                if let Some(result) = run.results.get_mut(index) {
+                    *result = Some(Assertion::unknown(
+                        property,
+                        item,
+                        0,
+                        0,
+                        found,
+                        options.limits,
+                    ));
                 }
             }
         }
@@ -631,23 +628,32 @@ fn run(
     let history: Vec<Option<usize>> = items
         .iter()
         .zip(&base.plans)
-        .map(|(item, plan)| plan.as_ref().map(|plan| history(plan, &item.property)))
+        .map(|(item, plan)| plan.as_ref().and_then(|plan| history(plan, &item.property)))
         .collect();
     let assumptions = base.assumptions.clone();
+    let assumptions_can_step = assumptions.iter().all(|&p| history[p].is_some());
+    for &property in &assumptions {
+        if history[property].is_none() {
+            unsupported.push(fixed_window_needed(&items[property]));
+        }
+    }
     let assumed = assumptions
         .iter()
-        .map(|&property| history[property].expect("a bound assumption"))
+        .filter_map(|&property| history[property])
         .max()
         .unwrap_or(0);
     let held = options.reset.map_or(0, |reset| reset.cycles);
     let mut depth = 0;
     let mut windows = Vec::with_capacity(items.len());
-    for (item, &own) in items.iter().zip(&history) {
-        let Some(own) = own else {
+    for (property, item) in items.iter().enumerate() {
+        if base.plans[property].is_none() {
             windows.push(None);
             continue;
-        };
-        let h = own.max(assumed);
+        }
+        let h = history[property].unwrap_or(0).max(assumed);
+        // Size the initialized prefix from known histories. Adding a plan
+        // without a fixed span must still preserve the reset-hold prefix.
+        // Only fixed-window items can use this window in the step below.
         let distinct = item.directive == Directive::Assert && options.distinct && h == 0;
         let Some(window) = Window::new(h, options.max_k, distinct, held) else {
             let diagnostic = Diagnostic::new(
@@ -669,9 +675,14 @@ fn run(
     // The base case: the bounded check from reset, without its vacuity.
     let mut contradiction = None;
     for cycle in 0..depth {
-        // Without an assumption there is no later contradiction to find, so
-        // nothing more is learned once every assertion has its result.
-        if assumptions.is_empty() && !run.outcomes.contains(&Outcome::Pending) {
+        // Keep the original horizon for shared assumptions: even after an
+        // early violation a later cycle may be the first contradiction.
+        // Otherwise only assertions still being searched require frames.
+        if assumptions.is_empty()
+            && !asserted
+                .iter()
+                .any(|&p| base.plans[p].is_some() && windows[p].is_some_and(|w| cycle < w.base))
+        {
             break;
         }
         let failures = base.lower();
@@ -702,6 +713,7 @@ fn run(
                 model,
             };
             run.outcomes[index] = Outcome::Violated;
+            base.plans[property] = None;
             if let Some(result) = run.results.get_mut(index) {
                 *result = Some(failure.witness(&base.unrolling, items, options.limits));
             }
@@ -723,23 +735,39 @@ fn run(
             }
         }
     }
-    if let Some(cycle) = contradiction {
-        for (index, &property) in asserted.iter().enumerate() {
-            if run.outcomes[index] == Outcome::Pending {
-                run.outcomes[index] = Outcome::Unknown;
-                if let Some(result) = run.results.get_mut(index) {
-                    *result = Some(Assertion::ContradictoryAssumptions {
-                        property,
-                        label: items[property].label.clone(),
-                        cycle,
-                    });
+    // Only assertions with a fixed window under fixed-window assumptions
+    // advance to the arbitrary-state step. Keep every base-case finding.
+    for (index, &property) in asserted.iter().enumerate() {
+        if run.outcomes[index] != Outcome::Pending {
+            continue;
+        }
+        if contradiction.is_none() && assumptions_can_step && history[property].is_some() {
+            continue;
+        }
+        run.outcomes[index] = Outcome::Unknown;
+        base.plans[property] = None;
+        if let Some(result) = run.results.get_mut(index) {
+            *result = Some(match contradiction {
+                Some(cycle) => Assertion::ContradictoryAssumptions {
+                    property,
+                    label: items[property].label.clone(),
+                    cycle,
+                },
+                None => {
+                    let item = &items[property];
+                    let diagnostics = if history[property].is_none() {
+                        vec![fixed_window_needed(item)]
+                    } else {
+                        Vec::new()
+                    };
+                    Assertion::unknown(property, item, 0, base.len(), diagnostics, options.limits)
                 }
-            }
+            });
         }
     }
 
     // The step, from any state.
-    if contradiction.is_none() && options.max_k > 0 && run.outcomes.contains(&Outcome::Pending) {
+    if options.max_k > 0 && run.outcomes.contains(&Outcome::Pending) {
         let mut diagnostics = Vec::new();
         let Some(unrolling) = Unrolling::from_any_state(
             netlist,
@@ -751,21 +779,12 @@ fn run(
         ) else {
             return unknown(diagnostics, options.limits);
         };
-        let mut any = Lowered::new(unrolling, module, items);
+        let mut any = Lowered::new(unrolling, items);
         for ((property, item), plan) in items.iter().enumerate().zip(&base.plans) {
-            // Every item that bound the base binds the step the same way.
-            // An assertion that did not has its result already.
+            // Bind only assumptions and assertions still awaiting a proof.
             if plan.is_some() {
-                let plan = bind(
-                    module,
-                    &mut any.unrolling,
-                    &mut any.watched,
-                    item,
-                    clock.expect("each item supplies a sampling clock"),
-                )
-                .map(|()| Plan::new(&item.property))
-                .expect("an item that binds from reset binds from any state");
-                any.plans[property] = Some(plan);
+                any.bind(property, item, clock.expect("each item supplies a clock"))
+                    .expect("an item that binds from reset binds from any state");
             }
         }
         let mut apart = DistinctStates::default();
@@ -875,6 +894,14 @@ fn run(
         .map(|result| result.expect("each assertion has a result"))
         .collect();
     let count = |outcome| run.outcomes.iter().filter(|o| **o == outcome).count();
+    let unsupported = (!unsupported.is_empty()).then(|| {
+        let total = bound_diagnostics(&mut unsupported, options.limits);
+        Unsupported {
+            total,
+            truncated: total > unsupported.len(),
+            diagnostics: unsupported,
+        }
+    });
     let report = match contradiction {
         Some(cycle) => Report::ContradictoryAssumptions {
             cycle,
@@ -883,6 +910,7 @@ fn run(
             unknown: count(Outcome::Unknown),
             truncated: results.len() < total,
             results,
+            unsupported,
         },
         None => Report::Checked {
             total,
@@ -890,6 +918,7 @@ fn run(
             unknown: count(Outcome::Unknown),
             truncated: results.len() < total,
             results,
+            unsupported,
         },
     };
     run.proofs.sort_unstable_by_key(|proof| proof.property);
@@ -904,22 +933,30 @@ fn run(
 
 /// The cycles of history an item needs: the span of its attempts, and the
 /// furthest cycle its sampled-value functions read back.
-fn history(plan: &Plan<'_>, property: &Property) -> usize {
+fn history(plan: &Plan<'_>, property: &Property) -> Option<usize> {
+    let span = plan.span()?;
     let lookback = expressions(property)
         .into_iter()
         .map(lookback)
         .max()
         .unwrap_or(0);
-    plan.span()
-        .expect("a bound item has a fixed window")
-        .saturating_add(lookback)
+    Some(span.saturating_add(lookback))
+}
+
+fn fixed_window_needed(item: &Item) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticKind::Property,
+        None,
+        name_of(item),
+        "the induction step needs a fixed attempt window for each assertion and assumption",
+    )
 }
 
 /// One unrolling with the items bound to it, and what survives of their
 /// compilation from cycle to cycle.
 struct Lowered<'a, 'p> {
     unrolling: Unrolling<'a>,
-    module: &'a Module,
+    module: Rc<Module>,
     /// Where each bit of the module that a property reads is in
     /// [`crate::seq::safety::Frame::watched`].
     watched: Vec<Option<usize>>,
@@ -938,11 +975,12 @@ struct Lowered<'a, 'p> {
 }
 
 impl<'a, 'p> Lowered<'a, 'p> {
-    fn new(unrolling: Unrolling<'a>, module: &'a Module, items: &[Item]) -> Self {
+    fn new(unrolling: Unrolling<'a>, items: &[Item]) -> Self {
+        let module = unrolling.module();
         Self {
             unrolling,
-            module,
             watched: vec![None; module.bit_count() as usize],
+            module,
             cache: BTreeMap::new(),
             disables: BTreeMap::new(),
             plans: (0..items.len()).map(|_| None).collect(),
@@ -955,6 +993,23 @@ impl<'a, 'p> Lowered<'a, 'p> {
             fails: vec![Vec::new(); items.len()],
             cycles: 0,
         }
+    }
+
+    fn bind(
+        &mut self,
+        property: usize,
+        item: &'p Item,
+        clock: (&str, bool),
+    ) -> Result<(), Vec<Diagnostic>> {
+        bind(
+            &self.module,
+            &mut self.unrolling,
+            &mut self.watched,
+            item,
+            clock,
+        )?;
+        self.plans[property] = Some(Plan::new(&item.property));
+        Ok(())
     }
 
     /// The cycles lowered so far.
@@ -972,15 +1027,16 @@ impl<'a, 'p> Lowered<'a, 'p> {
             disables: &mut self.disables,
             aig,
             frames,
-            module: self.module,
+            module: &self.module,
             watched: &self.watched,
         };
         let mut failures = Vec::with_capacity(self.plans.len());
         for (item, plan) in self.plans.iter_mut().enumerate() {
-            let fails = match plan {
-                Some(plan) => compiler.failures(plan, tick),
-                None => Vec::new(),
+            let Some(plan) = plan else {
+                failures.push(Vec::new());
+                continue;
             };
+            let fails = compiler.failures(plan, tick);
             let any = fails
                 .iter()
                 .fold(Lit::ZERO, |any, &(_, fail)| compiler.aig.or(any, fail));
@@ -1155,6 +1211,12 @@ mod tests {
         };
         let failing = "assert property (@(posedge clk) 1'b0 ##64 1'b1);";
         assert_eq!(frames(failing), 1);
+        // Once the long-window assertion fails, the remaining constant
+        // assertion only needs its own base, including the reset hold.
+        let holds = "assert property (@(posedge clk) 1'b1);";
+        for mixed in [format!("{failing}\n{holds}"), format!("{holds}\n{failing}")] {
+            assert_eq!(frames(&mixed), frames(holds));
+        }
         // An assumption may still contradict in a later cycle of the window.
         let assumed = format!("{failing}\nassume property (@(posedge clk) 1'b1);");
         assert!(frames(&assumed) > 64);

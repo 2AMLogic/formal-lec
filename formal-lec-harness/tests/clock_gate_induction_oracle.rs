@@ -229,16 +229,12 @@ fn yosys(
         Some(("rst_n", false, 1)),
     )
     .expect("the fixture modules are plain identifiers");
-    let (status, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &files(gold, gate),
         &script,
         format_args!("{name} by induction"),
-    );
-    assert!(
-        status.success(),
-        "{name} by induction: Yosys exited with {status}\n{script}{log}"
     );
     let outcome = parse_induction_outcome(&log)
         .unwrap_or_else(|| panic!("{name} by induction: no induction result in the log:\n{log}"));

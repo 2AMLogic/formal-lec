@@ -457,7 +457,11 @@ below.
   and the cycles the base case covered, or the diagnostics of an assertion
   that could not be bound. Contradictory assumptions report
   `contradictory_assumptions` as for the bounded check. A proof says
-  nothing about vacuity.
+  nothing about vacuity. The initialized prefix includes bound properties
+  even when the compiler has no fixed span for the induction step. Such
+  assumptions still constrain witnesses and can yield a contradiction.
+  The report lists unsupported assumptions and covers alongside the
+  assertion results.
 - **Certificate.** Every proof carries a base formula, whose one unit
   clause says that the assertion fails in some cycle of the base case on a
   trace that meets the assumptions through that cycle, and a step formula,

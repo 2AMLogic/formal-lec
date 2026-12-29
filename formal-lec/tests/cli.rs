@@ -4489,6 +4489,65 @@ fn a_property_proof_refuses_what_it_cannot_do() {
 }
 
 #[test]
+fn induction_keeps_base_witnesses_with_an_unsupported_step_or_cover() {
+    let dir = fresh("proof-mixed-prefix");
+    for (item, index) in [
+        ("later: cover property (@(posedge clk) req);", 0),
+        ("env: assume property (@(posedge clk) req or !req);", 1),
+    ] {
+        let fails = "now: assert property (@(posedge clk) 1'b0);";
+        let source = if index == 0 {
+            format!("{fails}\n{item}")
+        } else {
+            format!("{item}\n{fails}")
+        };
+        let vcd = dir.join(format!("prefix-{index}.vcd"));
+        let run = launch(
+            &proof(
+                "request_gate.v",
+                "mixed-prefix",
+                &source,
+                "1",
+                false,
+                "0",
+                &["--vcd", vcd.to_str().unwrap()],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        let json = run.json();
+        assert_eq!(json["results"][0]["verdict"], "violated");
+        assert_eq!(json["results"][0]["cycle"], 0);
+        assert_eq!(json["results"][0]["property"], index);
+        assert_eq!(json["unsupported"]["total"], 1);
+        assert_eq!(json["trace"]["property"], index);
+        assert_eq!(json["files"]["vcd"]["written"], true);
+        assert!(vcd.metadata().unwrap().len() > 0);
+    }
+}
+
+#[test]
+fn an_unsupported_cover_keeps_the_other_assertions_certificate() {
+    let run = launch(
+        &proof(
+            "request_gate.v",
+            "proof-with-cover",
+            "seen: cover property (@(posedge clk) req);\nassert property (@(posedge clk) 1'b1);",
+            "1",
+            false,
+            "0",
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    let json = run.json();
+    assert_eq!(json["unsupported"]["diagnostics"][0]["name"], "seen");
+    assert_eq!(json["results"][0]["verdict"], "proved");
+    assert_eq!(json["certificate"][0]["property"], 1);
+}
+
+#[test]
 fn a_proof_with_repetitions_or_stability_agrees_with_the_bounded_check() {
     let (mut proved, mut violated) = (0, 0);
     for body in [

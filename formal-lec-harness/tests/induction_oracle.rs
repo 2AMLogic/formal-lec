@@ -286,7 +286,7 @@ fn yosys(program: &Path, pair: &Pair, max_steps: usize) -> (InductionOutcome, Op
     let reset = pair.reset.then_some(("rst_n", false, 1));
     let script = induction_script(&design(pair.gold), &design(pair.gate), max_steps, reset)
         .expect("the fixture modules are plain identifiers");
-    let (_, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &[

@@ -1595,7 +1595,11 @@ fn proved_assertions<'a>(
     let code = match report {
         sva::induction::Report::Checked { violated: 1.., .. }
         | sva::induction::Report::ContradictoryAssumptions { violated: 1.., .. } => DIFFERENT,
-        sva::induction::Report::Checked { unknown: 0, .. } => NO_DIFFERENCE,
+        sva::induction::Report::Checked {
+            unknown: 0,
+            unsupported: None,
+            ..
+        } => NO_DIFFERENCE,
         _ => UNKNOWN,
     };
     let failed = failed(&[&drat, &dimacs, &vcd]);

@@ -192,14 +192,13 @@ fn miter(wrapper: &str) -> String {
 
 /// Runs `script` on the pair, with its files, and returns the log.
 fn yosys(program: &Path, source: &'static str, gate: &'static str, script: &str) -> String {
-    let (_, log) = yosys_run::run(
+    yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &inputs(source),
         script,
         format_args!("the scan bank {gate} under its hold"),
-    );
-    log
+    )
 }
 
 /// The combinational verdict of Yosys: how many `$equiv` cells of the

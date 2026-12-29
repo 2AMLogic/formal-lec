@@ -712,7 +712,7 @@ fn violable_observer(
         script.push_str(" -set-at 1 rst_n 0");
     }
     script.push_str(" -prove fail 0 observer\n");
-    let (status, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         dir,
         &[
@@ -722,10 +722,6 @@ fn violable_observer(
         ],
         &script,
         format_args!("{property} over {steps} cycles"),
-    );
-    assert!(
-        status.success(),
-        "Yosys exited with {status}\n{script}{log}"
     );
     if log.contains("SAT proof finished - model found: FAIL!") {
         true
@@ -1547,7 +1543,7 @@ fn yosys(program: &Path, dir: &Path, proof: &Proof) -> (Answer, Option<String>) 
         script.push_str(" -set-at 1 rst_n 0");
     }
     script.push_str(" -prove fail 0 observer\n");
-    let (_, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         dir,
         &[
@@ -1629,6 +1625,21 @@ fn with_yosys_present_property_proofs_agree_with_hand_written_observers() {
     let version = version.expect("a version line in a log");
     eprintln!("Yosys version: {version}");
     assert!(version.starts_with("Yosys "), "{version}");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "Yosys exited with exit status: 23")]
+fn a_failed_yosys_exit_rejects_an_induction_verdict() {
+    let dir = StubDir::new("failed-induction");
+    let program = dir.shell(
+        "yosys",
+        "echo 'Executing SAT pass'
+echo 'Induction step proven: SUCCESS!'
+echo 'late error after induction result' >&2
+exit 23",
+    );
+    yosys(&program, dir.dir(), &proofs()[0].0);
 }
 
 #[test]

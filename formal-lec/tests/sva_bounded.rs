@@ -4063,6 +4063,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
         assert_eq!(
             summary.report,
             induction::Report::Checked {
+                unsupported: None,
                 total: 1,
                 violated: 0,
                 unknown: 0,
@@ -4098,6 +4099,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
     assert_eq!(
         report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 1,
@@ -4159,6 +4161,7 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
         assert!(matches!(
             summary.report,
             induction::Report::Checked {
+                unsupported: None,
                 total: 1,
                 violated: 1,
                 unknown: 0,
@@ -4254,6 +4257,7 @@ fn induction_checks_shared_inputs_without_assertions() {
     let case = Case::new("module m(input req, output q); assign q = req; endmodule");
     let options = proving(2, true, None);
     let empty_report = induction::Report::Checked {
+        unsupported: None,
         total: 0,
         unknown: 0,
         violated: 0,
@@ -4272,6 +4276,7 @@ fn induction_checks_shared_inputs_without_assertions() {
             induction::check(&case.netlist(), &items, &options),
             induction::Report::ContradictoryAssumptions {
                 cycle,
+                unsupported: None,
                 total: 0,
                 unknown: 0,
                 violated: 0,
@@ -4301,6 +4306,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
     assert!(matches!(
         summary.report,
         induction::Report::Checked {
+            unsupported: None,
             total: 3,
             violated: 1,
             unknown: 0,
@@ -4400,6 +4406,7 @@ fn distinct_states_prove_what_plain_induction_cannot() {
     assert_eq!(
         summary.report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 0,
@@ -4418,6 +4425,7 @@ fn distinct_states_prove_what_plain_induction_cannot() {
     assert_eq!(
         report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 1,
@@ -4431,6 +4439,7 @@ fn distinct_states_prove_what_plain_induction_cannot() {
     assert_eq!(
         report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 1,
@@ -4480,6 +4489,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
     assert_eq!(
         summary.report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 0,
@@ -4528,6 +4538,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
     assert_eq!(
         summary.report,
         induction::Report::Checked {
+            unsupported: None,
             total: 1,
             violated: 0,
             unknown: 0,
@@ -4582,6 +4593,7 @@ fn a_proof_with_no_depth_to_try_and_a_cut_result_list_say_so() {
     assert_eq!(
         report,
         induction::Report::Checked {
+            unsupported: None,
             total: 3,
             violated: 0,
             unknown: 3,
@@ -4605,6 +4617,7 @@ fn a_proof_with_no_depth_to_try_and_a_cut_result_list_say_so() {
             unknown,
             truncated,
             results,
+            ..
         } = &summary.report
         else {
             panic!("{:?}", summary.report)
@@ -4657,6 +4670,7 @@ fn a_contradiction_in_the_base_case_keeps_the_earlier_violations() {
     assert_eq!(
         summary.report,
         induction::Report::ContradictoryAssumptions {
+            unsupported: None,
             cycle: 1,
             total: 2,
             violated: 1,
@@ -4795,14 +4809,100 @@ fn induction_reports_a_composed_property_as_not_supported() {
         ),
         "{report:?}"
     );
-    // An unsupported assumption withholds every result.
+    // The assumption can constrain the base, but prevents a proof step.
     let properties = items(
         "assume property (@(posedge clk) not (count == 2'b11));
          assert property (@(posedge clk) count != 2'b11);",
     );
     let report = induction::check(&case.netlist(), &properties, &proving(4, true, Some(RESET)));
     assert!(
-        matches!(report, induction::Report::Unknown { .. }),
+        matches!(&report, induction::Report::Checked { unsupported: Some(unsupported), .. }
+            if unsupported.total == 1 && unsupported.diagnostics[0].name == "line 1"),
         "{report:?}"
     );
+    assert_eq!(the_result(&report), unproved(1, None, 0, 5));
+
+    // The reset hold is part of the base even when this assumption
+    // prevents a step. The first free reset input can violate the assertion.
+    let properties = items(
+        "assume property (@(posedge clk) 1'b1 or 1'b0);
+         assert property (@(posedge clk) !rst_n);",
+    );
+    let report = induction::check(&case.netlist(), &properties, &proving(1, true, Some(RESET)));
+    let violation = the_result(&report);
+    assert!(matches!(
+        violation,
+        induction::Assertion::Violated { cycle: 1, .. }
+    ));
+    replay(&case, &violation, &properties, Some(RESET));
+}
+
+#[test]
+fn base_only_plans_constrain_witnesses_and_preserve_the_first_contradiction() {
+    let case = Case::new(REQUEST);
+    let properties = items(
+        "env: assume property (@(posedge clk) not req);
+         guard: assert property (@(posedge clk) !req);
+         fail: assert property (@(posedge clk) req or req);
+         stop: assume property (@(posedge clk) (##2 req) or (##2 req));",
+    );
+    let options = proving(3, true, None);
+    let summary = induction::check_with_summary(&case.netlist(), &properties, &options, true);
+    let induction::Report::ContradictoryAssumptions {
+        cycle: 2,
+        violated: 1,
+        unknown: 1,
+        results,
+        unsupported: Some(unsupported),
+        ..
+    } = &summary.report
+    else {
+        panic!("{:?}", summary.report)
+    };
+    assert_eq!(unsupported.total, 2);
+    assert!(matches!(
+        results[0],
+        induction::Assertion::ContradictoryAssumptions { property: 1, .. }
+    ));
+    assert!(matches!(
+        results[1],
+        induction::Assertion::Violated {
+            property: 2,
+            start: 0,
+            cycle: 0,
+            ..
+        }
+    ));
+    assert_eq!(summary.first_violation.as_ref(), Some(&results[1]));
+    replay(&case, &results[1], &properties, None);
+    assert!(summary.proofs.is_empty());
+}
+
+#[test]
+fn an_early_violation_keeps_the_shared_assumption_horizon() {
+    // c starts free and loads zero. This one-cycle assumption can hold at
+    // cycle 0, but never at cycle 1, after the long-window assertion failed.
+    let case = Case::new(REQUEST);
+    let properties = items(
+        "assume property (@(posedge clk) c);
+         assert property (@(posedge clk) 1'b0 ##64 1'b1);",
+    );
+    let report = induction::check(&case.netlist(), &properties, &proving(1, true, None));
+    assert!(
+        matches!(
+            report,
+            induction::Report::ContradictoryAssumptions {
+                cycle: 1,
+                violated: 1,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    let result = the_result(&report);
+    assert!(matches!(
+        result,
+        induction::Assertion::Violated { cycle: 0, .. }
+    ));
+    replay(&case, &result, &properties, None);
 }
