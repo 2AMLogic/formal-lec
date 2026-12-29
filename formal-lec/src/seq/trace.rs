@@ -9,9 +9,15 @@
 //!
 //! One scope per side, `gold` and `gate`. Each holds every named net of its
 //! module, in declaration order, as a `wire`: the input ports, the clock, the
-//! outputs and the internal wires. Then every register, as a `reg` named as
-//! the reports name it: by its instance, or `instance.symbol` when its cell
-//! holds several state groups. A bus keeps its declared range, `[3:0]` or
+//! outputs and the internal wires. A netlist with a hierarchy is read as
+//! [`crate::lec`] reads it, with every instance of a module expanded, so a
+//! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! A name the format cannot hold, such as the escaped identifier `$a`, or
+//! one that starts with a backslash, is written after a backslash, with `%`
+//! and any byte that is not printable ASCII as `%` and two hexadecimal digits.
+//!
+//! Then every register, as a `reg` named as the reports name it: by its
+//! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. The inputs are the same nets on both sides and carry the same
 //! values. The latch of a clock gate is no register and has no `reg`: its
@@ -144,9 +150,9 @@ use std::fmt;
 use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::Sequential;
-use crate::frontend::verilog::{Bit, Net};
+use crate::frontend::verilog::{Bit, Module, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
-use crate::vcd::{Dump, Type, Value, Variable, Writer};
+use crate::vcd::{reference, Dump, Type, Value, Variable, Writer};
 
 /// The time units one cycle of a trace takes. Cycle `n` starts at time
 /// `CYCLE * n`, and the clock returns to its idle level at `CYCLE * n +
@@ -225,6 +231,9 @@ pub enum Error {
     },
     /// The witness replays, but not to the difference the report names.
     Replay(Replay),
+    /// The conflicts of [`Options::budget`] ran out while the netlists were
+    /// lowered for the replay.
+    Stopped,
     /// The file cannot be written.
     Format(crate::vcd::Error),
 }
@@ -266,6 +275,7 @@ pub enum Replay {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped => write!(f, "the conflict limit stopped the replay"),
             Self::NoWitness => {
                 write!(
                     f,
@@ -378,6 +388,7 @@ pub fn vcd(
         initial_gate,
         cycles,
         truncated,
+        ..
     } = report
     else {
         return Err(Error::NoWitness);
@@ -406,8 +417,21 @@ pub fn vcd(
     }
 
     let mut diagnostics = Vec::new();
-    let Some(product) = Product::build(gold, gate, options, Start::FromReset, &mut diagnostics)
-    else {
+    // Lowering may ask the solver about controls, on the run's budget.
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = budget.stopped_queries();
+    let product = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    if budget.stopped_queries() != stopped {
+        return Err(Error::Stopped);
+    }
+    let Some(product) = product else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
     let index = product
@@ -460,6 +484,10 @@ struct Witness {
     /// Per cycle, per matched input port but the clock, its bits, most
     /// significant first.
     inputs: Vec<Vec<Vec<bool>>>,
+    /// Per side, per cycle, per port that side has alone, its bits, most
+    /// significant first: the ports the product lists for that side, in
+    /// its order.
+    solo: [Vec<Vec<Vec<bool>>>; 2],
 }
 
 impl Witness {
@@ -496,6 +524,18 @@ impl Witness {
                 starts[side].push(value);
             }
         }
+        // The value of the port `net` of cycle `cycle` under `name`.
+        let port = |cycle: usize, values: &BTreeMap<String, String>, name: String, net: &Net| {
+            let value = values.get(&name).ok_or_else(|| Error::Missing {
+                cycle: Some(cycle),
+                name: name.clone(),
+            })?;
+            bits(value, net.width()).ok_or_else(|| Error::Value {
+                name,
+                value: value.clone(),
+                width: net.width(),
+            })
+        };
         let inputs = cycles
             .iter()
             .enumerate()
@@ -503,20 +543,31 @@ impl Witness {
                 product
                     .inputs
                     .iter()
-                    .map(|(net, _)| {
-                        let value = values.get(net.name()).ok_or_else(|| Error::Missing {
-                            cycle: Some(cycle),
-                            name: net.name().to_owned(),
-                        })?;
-                        bits(value, net.width()).ok_or_else(|| Error::Value {
-                            name: net.name().to_owned(),
-                            value: value.clone(),
-                            width: net.width(),
-                        })
-                    })
+                    .map(|(net, _)| port(cycle, values, net.name().to_owned(), net))
                     .collect::<Result<Vec<_>, Error>>()
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let solo = std::array::from_fn(|side| {
+            cycles
+                .iter()
+                .enumerate()
+                .map(|(cycle, values)| {
+                    super::solos(&product.solo, side)
+                        .map(|solo| {
+                            port(
+                                cycle,
+                                values,
+                                lec::solo_name(solo.side, solo.net.name()),
+                                solo.net,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, Error>>()
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        });
+        let solo = match solo {
+            [gold, gate] => [gold?, gate?],
+        };
         if let Some((port, polarity, held)) = product.reset {
             let asserted = polarity == Polarity::ActiveHigh;
             for (cycle, values) in inputs.iter().enumerate().take(held) {
@@ -531,6 +582,7 @@ impl Witness {
         Ok(Self {
             initial: starts,
             inputs,
+            solo,
         })
     }
 }
@@ -560,12 +612,55 @@ struct Trace<'a> {
     variables: [Variables; 2],
 }
 
-/// The variables of one side of the file.
-struct Variables {
+/// The VCD variables for one module scope.
+pub(crate) struct Variables {
     /// One per named net of the module, in declaration order.
     nets: Vec<Variable>,
     /// One per register, in register order.
     registers: Vec<Variable>,
+}
+
+impl Variables {
+    /// Declares the module's nets in declaration order, then its registers
+    /// in the order used by the samples.
+    pub(crate) fn declare<'a>(
+        writer: &mut Writer,
+        scope: &str,
+        module: &Module,
+        register_names: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, crate::vcd::Error> {
+        writer.scope(&reference(scope))?;
+        let nets = module
+            .nets()
+            .iter()
+            .map(|net| {
+                let range = net.range().map(|range| (range.msb(), range.lsb()));
+                writer.variable(Type::Wire, &reference(net.name()), range)
+            })
+            .collect::<Result<_, _>>()?;
+        let registers = register_names
+            .map(|name| writer.variable(Type::Reg, &reference(name), None))
+            .collect::<Result<_, _>>()?;
+        writer.upscope()?;
+        Ok(Self { nets, registers })
+    }
+
+    /// Writes the net and register values from one evaluation of `nets`.
+    pub(crate) fn write(
+        &self,
+        dump: &mut Dump,
+        nets: &Nets,
+        sample: &[Value],
+    ) -> Result<(), crate::vcd::Error> {
+        for (variable, lits) in self.nets.iter().zip(&nets.lits) {
+            let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
+            dump.change(*variable, &bits)?;
+        }
+        for (variable, lit) in self.registers.iter().zip(&nets.registers) {
+            dump.change(*variable, &[sample[lit.node_id()]])?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Trace<'a> {
@@ -582,7 +677,8 @@ impl<'a> Trace<'a> {
             Nets::new(
                 netlists[index],
                 side,
-                super::nets(&product.inputs, index),
+                super::nets(&product.inputs, index)
+                    .chain(super::solos(&product.solo, index).map(|solo| solo.net)),
                 product
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
@@ -604,27 +700,15 @@ impl<'a> Trace<'a> {
         }
 
         let mut writer = Writer::new();
-        let sides: [Result<Variables, Error>; 2] = std::array::from_fn(|side| {
-            let module = product.systems[side].lowering.module;
-            writer.scope(if side == 0 { "gold" } else { "gate" })?;
-            let nets = module
-                .nets()
-                .iter()
-                .map(|net| {
-                    let range = net.range().map(|range| (range.msb(), range.lsb()));
-                    writer.variable(Type::Wire, net.name(), range)
-                })
-                .collect::<Result<_, _>>()?;
-            let registers = product.systems[side]
+        let mut declare = |side: usize, scope| {
+            let system = &product.systems[side];
+            let names = system
                 .registers
                 .iter()
-                .map(|register| writer.variable(Type::Reg, &register.name, None))
-                .collect::<Result<_, _>>()?;
-            writer.upscope()?;
-            Ok(Variables { nets, registers })
-        });
-        let [gold_side, gate_side] = sides;
-        let variables = [gold_side?, gate_side?];
+                .map(|register| register.name.as_str());
+            Variables::declare(&mut writer, scope, &system.lowering.flat, names)
+        };
+        let variables = [declare(0, "gold")?, declare(1, "gate")?];
         let dump = writer.end_definitions()?;
         Ok(Self {
             product,
@@ -660,6 +744,15 @@ impl<'a> Trace<'a> {
                 }
             }
         }
+        for side in 0..2 {
+            for (lits, value) in frame.solo[side].iter().zip(&witness.solo[side][cycle]) {
+                for (&lit, &bit) in lits.iter().zip(value) {
+                    if lit.node_id() != 0 {
+                        self.assignment[lit.node_id()] = bit != lit.is_complemented();
+                    }
+                }
+            }
+        }
         // The clock port of the product, which no function reads as data.
         let clock = self.product.clock.map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
@@ -681,8 +774,18 @@ impl<'a> Trace<'a> {
         if cycle == 0 {
             self.dump.dumpvars()?;
         }
+        // The ports of each side in the order its graph reads them: the
+        // matched ones, then those it has alone.
+        let inputs: [Vec<bool>; 2] = std::array::from_fn(|side| {
+            witness.inputs[cycle]
+                .iter()
+                .flatten()
+                .chain(witness.solo[side][cycle].iter().flatten())
+                .copied()
+                .collect()
+        });
         self.write(
-            &witness.inputs[cycle],
+            [&inputs[0], &inputs[1]],
             clock,
             &values,
             [&before[0], &before[1]],
@@ -692,7 +795,7 @@ impl<'a> Trace<'a> {
             // While the clock is idle the latch is transparent and shows
             // the enable of the cycle, which it holds at the next edge.
             self.write(
-                &witness.inputs[cycle],
+                [&inputs[0], &inputs[1]],
                 Some(!active),
                 &values,
                 [&held[0], &held[1]],
@@ -706,7 +809,7 @@ impl<'a> Trace<'a> {
     /// showing `held`, per side.
     fn write(
         &mut self,
-        inputs: &[Vec<bool>],
+        inputs: [&[bool]; 2],
         clock: Option<bool>,
         values: &[bool],
         held: [&[Lit]; 2],
@@ -720,14 +823,9 @@ impl<'a> Trace<'a> {
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
                 .collect();
-            let sample = nets.evaluate(inputs, clock, registers, &latches);
-            for (variable, lits) in variables.nets.iter().zip(&nets.lits) {
-                let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, &sample)).collect();
-                self.dump.change(*variable, &bits)?;
-            }
-            for (variable, lit) in variables.registers.iter().zip(&nets.registers) {
-                self.dump.change(*variable, &[sample[lit.node_id()]])?;
-            }
+            let sample =
+                nets.evaluate_slice(inputs[side].iter().copied(), clock, registers, &latches);
+            variables.write(&mut self.dump, nets, &sample)?;
         }
         Ok(())
     }
@@ -818,12 +916,9 @@ impl Nets {
                 Sequential::Latch { .. } => latches.push(lit),
             }
         }
-        let lits = lowering
-            .module
-            .nets()
-            .iter()
-            .map(|net| lowering.lower_net(&mut aig, diagnostics, net))
-            .collect();
+        // Every net of the flattened module, those below the compared
+        // module included, named by their path.
+        let lits = lowering.lower_nets(&mut aig, diagnostics);
         Some(Self {
             aig,
             inputs,
@@ -843,8 +938,20 @@ impl Nets {
         registers: impl Iterator<Item = bool>,
         latches: &[Value],
     ) -> Vec<Value> {
+        self.evaluate_slice(inputs.iter().flatten().copied(), clock, registers, latches)
+    }
+
+    /// As [`Nets::evaluate`], over the flat sequence of input bits
+    /// `inputs`: those of the witness ports, in order.
+    pub(crate) fn evaluate_slice(
+        &self,
+        inputs: impl IntoIterator<Item = bool>,
+        clock: Option<bool>,
+        registers: impl Iterator<Item = bool>,
+        latches: &[Value],
+    ) -> Vec<Value> {
         let mut values = vec![Value::Unknown; self.aig.nodes().len()];
-        for (lit, &bit) in self.inputs.iter().zip(inputs.iter().flatten()) {
+        for (lit, bit) in self.inputs.iter().zip(inputs) {
             values[lit.node_id()] = Value::from(bit);
         }
         if let Some((lit, level)) = self.clock.zip(clock) {

@@ -6,10 +6,16 @@
 //! when the checker proves it, fails the base case exactly when the checker
 //! reports a difference, and gives up at its limit exactly when the checker
 //! reports `Unknown`. The pairs where only one tool finishes are listed by
-//! the test: on the toggle pair run as plain induction with the checker's
+//! the test. On the toggle pair run as plain induction with the checker's
 //! limit of 10, Yosys proves at length 16 and the checker reports `Unknown`
-//! at its limit. The two tools then agree on the verdict of every pair.
-//! Without Yosys the test skips, with a message.
+//! at its limit. On the backward-retimed pair, `retime_bwd_gold.v` against
+//! `retime_bwd_gate.v`, the checker proves at `k = 1` by the equality of a
+//! register with a net, and Yosys gives up at 40 steps: its induction
+//! assumes nothing of the state, and the free-running counter keeps the
+//! states of a failing step apart. The forward-retimed pair Yosys proves at
+//! length 33, one past the counter's period, where the checker needs `k = 1`
+//! (Yosys 0.67+post, git b8e7da6f). The two tools then agree on the verdict
+//! of every pair. Without Yosys the test skips, with a message.
 
 use std::path::Path;
 
@@ -110,6 +116,9 @@ enum Finish {
     /// Yosys proves the pair at an induction length beyond the checker's
     /// limit, and the checker reports `Unknown` there.
     YosysAlone,
+    /// The checker proves the pair, and Yosys gives up at its limit of
+    /// steps without a verdict.
+    CheckerAlone,
 }
 
 const COUNTER: Pair = Pair {
@@ -138,7 +147,21 @@ const TOGGLE: Pair = Pair {
     finish: Finish::Both,
 };
 
-const PAIRS: [Pair; 8] = [
+/// A retimed pair in cells of the gold library: `retime_<direction>_gold.v`
+/// against the netlist named by the fixture.
+const RETIMED: Pair = Pair {
+    name: "retime_fwd_gold / retime_fwd_gate",
+    gold: include_str!("../../formal-lec/fixtures/lec/retime_fwd_gold.v"),
+    gold_cells: GOLD_CELLS,
+    gate: include_str!("../../formal-lec/fixtures/lec/retime_fwd_gate.v"),
+    gate_cells: GOLD_CELLS,
+    reset: true,
+    max_k: 16,
+    strengthen: true,
+    finish: Finish::Both,
+};
+
+const PAIRS: [Pair; 12] = [
     COUNTER,
     Pair {
         name: "counter_gold / counter_bug",
@@ -191,6 +214,28 @@ const PAIRS: [Pair; 8] = [
         max_k: 16,
         strengthen: true,
         finish: Finish::Both,
+    },
+    // The retimed pairs, each proved at `k = 1` by an equality of a
+    // register with a net, and the copy of each with the enable a retiming
+    // can lose, whose base case fails.
+    RETIMED,
+    Pair {
+        name: "retime_fwd_gold / retime_fwd_bug",
+        gate: include_str!("../../formal-lec/fixtures/lec/retime_fwd_bug.v"),
+        ..RETIMED
+    },
+    Pair {
+        name: "retime_bwd_gold / retime_bwd_gate",
+        gold: include_str!("../../formal-lec/fixtures/lec/retime_bwd_gold.v"),
+        gate: include_str!("../../formal-lec/fixtures/lec/retime_bwd_gate.v"),
+        finish: Finish::CheckerAlone,
+        ..RETIMED
+    },
+    Pair {
+        name: "retime_bwd_gold / retime_bwd_bug",
+        gold: include_str!("../../formal-lec/fixtures/lec/retime_bwd_gold.v"),
+        gate: include_str!("../../formal-lec/fixtures/lec/retime_bwd_bug.v"),
+        ..RETIMED
     },
 ];
 
@@ -268,7 +313,7 @@ fn with_yosys_present_induction_verdicts_agree_on_every_pair() {
         }
     };
     let mut version = None;
-    let mut alone = Vec::new();
+    let (mut yosys_alone, mut checker_alone) = (Vec::new(), Vec::new());
     for pair in &PAIRS {
         let ours = checker(pair);
         let (oracle, seen) = yosys(&program, pair, 40);
@@ -281,8 +326,12 @@ fn with_yosys_present_induction_verdicts_agree_on_every_pair() {
                 Finish::Both
             }
             (Report::Unknown { k, .. }, InductionOutcome::Proved) => {
-                alone.push((pair.name, *k));
+                yosys_alone.push((pair.name, *k));
                 Finish::YosysAlone
+            }
+            (Report::Equivalent { k, .. }, InductionOutcome::Unfinished) => {
+                checker_alone.push((pair.name, *k));
+                Finish::CheckerAlone
             }
             _ => panic!(
                 "{}: the checker says {ours:?} and Yosys {oracle:?}",
@@ -297,7 +346,8 @@ fn with_yosys_present_induction_verdicts_agree_on_every_pair() {
         eprintln!("{}: {ours:?} / {oracle:?}", pair.name);
     }
     // The cases where only one tool finishes, listed.
-    assert_eq!(alone, [("toggle_gold / toggle_gate, plain", 10)]);
+    assert_eq!(yosys_alone, [("toggle_gold / toggle_gate, plain", 10)]);
+    assert_eq!(checker_alone, [("retime_bwd_gold / retime_bwd_gate", 1)]);
     let version = version.expect("a version line in a log");
     eprintln!("Yosys version: {version}");
     assert!(version.starts_with("Yosys "), "{version}");

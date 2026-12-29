@@ -434,6 +434,14 @@ impl Library {
     pub fn cell(&self, name: &str) -> Option<&Cell> {
         self.cells.get(name)
     }
+    /// The cell whose group is named `name`, with that name as the
+    /// library holds it: the name lives as long as the library, whatever
+    /// borrows the cell.
+    pub(crate) fn cell_entry(&self, name: &str) -> Option<(&str, &Cell)> {
+        self.cells
+            .get_key_value(name)
+            .map(|(key, cell)| (key.as_str(), cell))
+    }
 }
 
 impl Cell {
@@ -441,6 +449,15 @@ impl Cell {
     /// `bundle` groups are not cell pins.
     pub fn pins(&self) -> impl Iterator<Item = (&str, &Pin)> {
         self.pins.iter().map(|(name, pin)| (name.as_str(), pin))
+    }
+
+    /// The pin whose group is named `name`, with that name as the cell
+    /// holds it: the name lives as long as the cell, whatever borrows the
+    /// pin.
+    pub(crate) fn pin_entry(&self, name: &str) -> Option<(&str, &Pin)> {
+        self.pins
+            .get_key_value(name)
+            .map(|(key, pin)| (key.as_str(), pin))
     }
 
     /// The pin whose group is named `name`.

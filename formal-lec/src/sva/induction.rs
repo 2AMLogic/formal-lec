@@ -158,9 +158,10 @@ use super::{Directive, Expr, Item, Property};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::Module;
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist, Side};
+use crate::limit::Budget;
 use crate::rup::Rejection;
 use crate::sat::{self, SolveResult};
-use crate::seq::induction::{refute, DistinctStates, Refutation};
+use crate::seq::induction::{refute_unlimited, DistinctStates, Refutation};
 use crate::seq::safety::{Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
@@ -449,7 +450,7 @@ pub fn check_with_summary(
         items,
         options,
         include_witness,
-        &mut |_, aig, assumptions, claim| refute(aig, assumptions, claim),
+        &mut |_, aig, assumptions, claim| refute_unlimited(aig, assumptions, claim),
     )
 }
 
@@ -461,7 +462,7 @@ enum Part {
 }
 
 /// Builds the refutation of `claim` over `aig` under `assumptions`, as
-/// [`refute`] does, for the part `part` of a certificate.
+/// [`crate::seq::induction`] does, for the part `part` of a certificate.
 type Refuter<'r> = &'r mut dyn FnMut(Part, &Aig, &[Lit], Lit) -> Result<Refutation, Rejection>;
 
 /// How one assertion ended.
@@ -540,10 +541,26 @@ fn run(
     let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
         return unknown(diagnostics, options.limits);
     };
+    if let Some(item) = items.iter().find(|item| item.directive == Directive::Cover) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::Property,
+            None,
+            name_of(item),
+            "k-induction does not check `cover property`; use the bounded check",
+        ));
+        return unknown(diagnostics, options.limits);
+    }
     let first_clock = items.first().map(sampling_clock);
-    let Some(unrolling) =
-        Unrolling::build(netlist, options.reset, &[], first_clock, &mut diagnostics)
-    else {
+    // Induction takes no limit: its queries always end.
+    let budget = Budget::default();
+    let Some(unrolling) = Unrolling::build(
+        netlist,
+        options.reset,
+        &[],
+        first_clock,
+        &budget,
+        &mut diagnostics,
+    ) else {
         return unknown(diagnostics, options.limits);
     };
     let clock = unrolling.clock().or(first_clock);
@@ -570,8 +587,20 @@ fn run(
             item,
             clock.expect("each item supplies a sampling clock"),
         )
-        .map(|()| Plan::new(&item.property));
+        .map(|()| Plan::new(&item.property))
+        .and_then(|plan| match plan.span() {
+            Some(_) => Ok(plan),
+            None => Err(vec![Diagnostic::new(
+                DiagnosticKind::Property,
+                None,
+                name_of(item),
+                "k-induction needs a fixed attempt window: empty matches, unbounded \
+                 delays or repetitions, and goto and non-consecutive repetitions \
+                 are not supported",
+            )]),
+        });
         match (item.directive, plan) {
+            (Directive::Cover, _) => unreachable!("covers are refused above"),
             (Directive::Assume, Ok(plan)) => base.plans[property] = Some(plan),
             (Directive::Assume, Err(found)) => diagnostics.extend(found),
             (Directive::Assert, Ok(plan)) => base.plans[property] = Some(plan),
@@ -650,7 +679,7 @@ fn run(
             .iter()
             .flat_map(|&property| failures[property].iter().map(|(_, fail)| !*fail))
             .collect();
-        if !base.unrolling.assume(&assumed) {
+        if !base.unrolling.assume(&assumed).expect(ENDS) {
             contradiction = Some(cycle);
             break;
         }
@@ -662,6 +691,7 @@ fn run(
             let Some((first, model)) = base
                 .unrolling
                 .first_true(fails.iter().map(|&(_, fail)| fail))
+                .expect(ENDS)
             else {
                 continue;
             };
@@ -711,9 +741,14 @@ fn run(
     // The step, from any state.
     if contradiction.is_none() && options.max_k > 0 && run.outcomes.contains(&Outcome::Pending) {
         let mut diagnostics = Vec::new();
-        let Some(unrolling) =
-            Unrolling::from_any_state(netlist, options.reset, &[], first_clock, &mut diagnostics)
-        else {
+        let Some(unrolling) = Unrolling::from_any_state(
+            netlist,
+            options.reset,
+            &[],
+            first_clock,
+            &budget,
+            &mut diagnostics,
+        ) else {
             return unknown(diagnostics, options.limits);
         };
         let mut any = Lowered::new(unrolling, module, items);
@@ -875,7 +910,9 @@ fn history(plan: &Plan<'_>, property: &Property) -> usize {
         .map(lookback)
         .max()
         .unwrap_or(0);
-    plan.span().saturating_add(lookback)
+    plan.span()
+        .expect("a bound item has a fixed window")
+        .saturating_add(lookback)
 }
 
 /// One unrolling with the items bound to it, and what survives of their
@@ -983,6 +1020,8 @@ impl Failure {
         }
     }
 }
+
+const ENDS: &str = "a query without a limit ends";
 
 /// The report of a check that could not be run.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
@@ -1093,7 +1132,7 @@ mod tests {
         reject: Option<Part>,
     ) -> impl FnMut(Part, &Aig, &[Lit], Lit) -> Result<Refutation, Rejection> {
         move |part, aig, assumptions, claim| {
-            let proof = refute(aig, assumptions, claim)?;
+            let proof = refute_unlimited(aig, assumptions, claim)?;
             match reject {
                 Some(reject) if reject == part => Err(Rejection::NoRefutation),
                 _ => Ok(proof),

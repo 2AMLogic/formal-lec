@@ -68,6 +68,7 @@
 //! ```
 
 use crate::aig::{Aig, Lit, Node};
+use crate::limit::Budget;
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -151,8 +152,14 @@ fn image(images: &[Lit], lit: Lit) -> Lit {
 
 /// Sweeps `aig` with the candidates that simulation under `seed` proposes.
 pub fn sweep(aig: &Aig, seed: u64) -> Swept {
+    sweep_within(aig, seed, &Budget::default()).expect("a budget without a limit lasts")
+}
+
+/// [`sweep`] on the conflicts of `budget`. `None` when it ran out: a
+/// comparison left unanswered merges nothing.
+pub fn sweep_within(aig: &Aig, seed: u64, budget: &Budget) -> Option<Swept> {
     let mut classes = Classes::new(aig, seed);
-    let mut prover = Prover::new(aig);
+    let mut prover = Prover::new(aig, budget);
     let mut stats = Stats::default();
     let mut swept = Aig::new();
     let mut images = Vec::with_capacity(aig.nodes().len());
@@ -161,37 +168,87 @@ pub fn sweep(aig: &Aig, seed: u64) -> Swept {
             Node::Const0 => Lit::ZERO,
             Node::Input => swept.new_input(),
             Node::And(lhs, rhs) => {
-                // A refuted comparison moves the node to another class, and
-                // so to another leader or to none.
-                let proved = match forced_merge(id) {
-                    Some(leader) => Some(leader),
-                    None => loop {
-                        let Some((node, leader)) = classes.candidate(id) else {
-                            break None;
-                        };
-                        let Some(values) = prover.separate(node, leader) else {
-                            break Some(leader);
-                        };
-                        stats.refuted += 1;
-                        classes.refine(&values);
-                    },
-                };
-                match proved {
-                    Some(leader) => {
-                        stats.merged += 1;
-                        image(&images, leader)
-                    }
+                match settle(id, &mut classes, &mut prover, &mut stats, &mut |_| {})? {
+                    Some(leader) => image(&images, leader),
                     None => swept.and(image(&images, lhs), image(&images, rhs)),
                 }
             }
         };
         images.push(lit);
     }
-    Swept {
+    Some(Swept {
         aig: swept,
         stats,
         images,
+    })
+}
+
+/// Asks the queries of [`sweep`] of a solver that holds `cnf`, the formula
+/// `encoder` wrote over `aig`, without building a swept graph. `sink` sees
+/// every clause the solver learns and every implication between two nodes
+/// that a query proves, in the order of derivation, each in the variables of
+/// `cnf`. Each follows by unit propagation from `cnf` and the clauses before
+/// it, so together they open a refutation that needs no trust in the sweep.
+/// The solver keeps what it learned, and `cnf` and `encoder` gain the
+/// definitions of the cones the queries reached. The queries draw on
+/// `budget`: `None` when it ran out, and `encoder`, `cnf` and `solver` are
+/// then left empty.
+pub(super) fn prove(
+    aig: &Aig,
+    seed: u64,
+    encoder: &mut Encoder,
+    cnf: &mut Cnf,
+    solver: &mut Solver,
+    sink: &mut impl FnMut(&[sat::Lit]),
+    budget: &Budget,
+) -> Option<()> {
+    let mut classes = Classes::new(aig, seed);
+    let mut prover = Prover {
+        aig,
+        variables: cnf.num_vars(),
+        clauses: cnf.clauses().len(),
+        encoder: std::mem::take(encoder),
+        cnf: std::mem::take(cnf),
+        solver: std::mem::take(solver),
+        budget,
+    };
+    let mut stats = Stats::default();
+    for (id, node) in aig.nodes().iter().enumerate() {
+        if matches!(node, Node::And(..)) {
+            settle(id, &mut classes, &mut prover, &mut stats, sink)?;
+        }
     }
+    (*encoder, *cnf, *solver) = (prover.encoder, prover.cnf, prover.solver);
+    Some(())
+}
+
+/// Compares node `id` with the leader of its class until a comparison is
+/// proved or the node leads its class. Returns the leader of a proved one.
+/// The outer `None` is a budget that ran out.
+fn settle(
+    id: usize,
+    classes: &mut Classes,
+    prover: &mut Prover<'_>,
+    stats: &mut Stats,
+    sink: &mut impl FnMut(&[sat::Lit]),
+) -> Option<Option<Lit>> {
+    // A refuted comparison moves the node to another class, and so to
+    // another leader or to none.
+    let proved = match forced_merge(id) {
+        Some(leader) => Some(leader),
+        None => loop {
+            let Some((node, leader)) = classes.candidate(id) else {
+                break None;
+            };
+            let Some(values) = prover.separate(node, leader, sink)? else {
+                break Some(leader);
+            };
+            stats.refuted += 1;
+            classes.refine(&values);
+        },
+    };
+    stats.merged += usize::from(proved.is_some());
+    Some(proved)
 }
 
 /// The candidates that are still open: classes of nodes that no assignment
@@ -271,12 +328,14 @@ struct Prover<'a> {
     /// How many variables and clauses of `cnf` the solver holds.
     variables: usize,
     clauses: usize,
+    budget: &'a Budget,
 }
 
 impl<'a> Prover<'a> {
-    fn new(aig: &'a Aig) -> Self {
+    fn new(aig: &'a Aig, budget: &'a Budget) -> Self {
         Self {
             aig,
+            budget,
             encoder: Encoder::new(),
             cnf: Cnf::new(),
             solver: Solver::new(),
@@ -308,12 +367,22 @@ impl<'a> Prover<'a> {
 
     /// The value of every node under an assignment that gives `lhs` and
     /// `rhs` different values. `None` when there is none, which proves the
-    /// two equal.
-    fn separate(&mut self, lhs: Lit, rhs: Lit) -> Option<Vec<bool>> {
+    /// two equal. The outer `None` is a budget that ran out, which proves
+    /// nothing. `sink` sees what the solver learns, and the implications
+    /// that are proved.
+    fn separate(
+        &mut self,
+        lhs: Lit,
+        rhs: Lit,
+        sink: &mut impl FnMut(&[sat::Lit]),
+    ) -> Option<Option<Vec<bool>>> {
         let (lhs_var, rhs_var) = (self.encode(lhs), self.encode(rhs));
         for (set, clear) in [(lhs_var, rhs_var), (rhs_var, lhs_var)] {
             let assumptions = [set, !clear];
-            if let SolveResult::Sat(model) = self.solver.solve_with_assumptions(&assumptions) {
+            let result = self
+                .solver
+                .solve_limited(&assumptions, self.budget, &mut *sink)?;
+            if let SolveResult::Sat(model) = result {
                 // An input outside every encoded cone is free: take 0.
                 let values = self.aig.evaluate(|input| {
                     self.encoder
@@ -324,13 +393,14 @@ impl<'a> Prover<'a> {
                     lhs.eval(&values) != rhs.eval(&values),
                     "a model of a difference separates the two nodes"
                 );
-                return Some(values);
+                return Some(Some(values));
             }
             // The formula only defines gates, so it implies the implication
             // that it cannot break.
+            sink(&[!set, clear]);
             self.solver.add_clause(&[!set, clear]);
         }
-        None
+        Some(None)
     }
 }
 

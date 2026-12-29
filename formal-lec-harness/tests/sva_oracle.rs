@@ -15,6 +15,9 @@
 //! The reset port is held at its level in the first cycle. A register the
 //! reset does not set is left free, as the checker leaves it.
 //!
+//! A cover is compared the same way, its observer raising `fail` in the
+//! cycles in which an attempt succeeds.
+//!
 //! The proof by `k`-induction, `formal_lec::sva::induction`, is compared
 //! the same way with `sat -tempinduct -seq 1 -maxsteps 40`: a proof of the
 //! checker is a proof of Yosys, a violation is a failed base case whose
@@ -32,7 +35,7 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Assertion, Options, Report};
+use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::induction;
 use formal_lec::sva::parse;
 use formal_lec_harness::oracle::{
@@ -45,9 +48,11 @@ mod yosys_run;
 use support::StubDir;
 
 const CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
+const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
 const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../../formal-lec/fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../../formal-lec/fixtures/lec/safety_pair.v");
+const FSM: &str = include_str!("../../formal-lec/fixtures/lec/fsm_onehot.v");
 const HOLD: &str = include_str!("../../formal-lec/fixtures/lec/hold_gate.v");
 const REQUEST: &str = include_str!("../../formal-lec/fixtures/lec/request_gate.v");
 const ISLAND: &str = include_str!("../../formal-lec/fixtures/lec/island_gate.v");
@@ -57,6 +62,8 @@ const ISLAND: &str = include_str!("../../formal-lec/fixtures/lec/island_gate.v")
 struct Case {
     /// The netlist under test, with every net the property reads a port.
     netlist: String,
+    /// The library of its cells.
+    cells: &'static str,
     /// The module `observer`.
     observer: &'static str,
     /// The property, as the checker reads it.
@@ -77,10 +84,20 @@ fn pipe_with_r0() -> String {
     .replace("    wire r0;\n", "")
 }
 
+/// The one-hot controller with its state as a port, in the gold cells.
+fn fsm_with_state() -> String {
+    FSM.replace(
+        "    output wire done\n",
+        "    output wire done,\n    output wire [2:0] state\n",
+    )
+    .replace("    wire [2:0] state;\n", "")
+}
+
 fn cases() -> Vec<Case> {
     let case =
         |netlist: String, observer: &'static str, property: &'static str, reset, depth| Case {
             netlist,
+            cells: CELLS,
             observer,
             property,
             reset,
@@ -234,7 +251,7 @@ endmodule",
         ),
         // d ##1 d |=> r0
         case(
-            pipe,
+            pipe.clone(),
             "module observer (input clk, input rst_n, input d, output fail);
     wire q, r0;
     pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
@@ -299,12 +316,306 @@ endmodule",
             false,
             6,
         ),
+        // $stable(count): unknown before the first cycle, so the count has
+        // changed in cycle 0 whatever it is.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg first = 1'b1;
+    reg [3:0] c = 4'b0000;
+    always @(posedge clk) begin
+        first <= 1'b0;
+        c <= count;
+    end
+    assign fail = first | count != c;
+endmodule",
+            "$stable(count)",
+            true,
+            4,
+        ),
+        // en |=> $stable(count): the clear holds the count in cycle 1, and
+        // `en` in cycle 1 makes it change in cycle 2.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg a = 1'b0;
+    reg [3:0] c = 4'b0000;
+    always @(posedge clk) begin
+        a <= en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "en |=> $stable(count)",
+            true,
+            4,
+        ),
+        // !en |=> $stable(count): a count that is not enabled holds.
+        case(
+            PAIR.to_owned(),
+            "module observer (input clk, input en, input keep, output fail);
+    wire [1:0] count;
+    pair dut (.clk(clk), .en(en), .keep(keep), .count(count));
+    reg a = 1'b0;
+    reg [1:0] c = 2'b00;
+    always @(posedge clk) begin
+        a <= !en;
+        c <= count;
+    end
+    assign fail = a & count != c;
+endmodule",
+            "!en |=> $stable(count)",
+            false,
+            6,
+        ),
+        // $onehot0(state) on the controller whose state is at most one hot.
+        Case {
+            netlist: fsm_with_state(),
+            cells: GOLD_CELLS,
+            observer: "module observer (input clk, input rst_n, input go, input step, output fail);
+    wire [2:0] state;
+    fsm dut (.clk(clk), .rst_n(rst_n), .go(go), .step(step), .busy(), .done(), .state(state));
+    assign fail = (state[0] & state[1]) | (state[1] & state[2]) | (state[0] & state[2]);
+endmodule",
+            property: "$onehot0(state)",
+            reset: true,
+            depth: 12,
+        },
+        // $onehot(state): the reset state is all zeros, with no bit set.
+        Case {
+            netlist: fsm_with_state(),
+            cells: GOLD_CELLS,
+            observer: "module observer (input clk, input rst_n, input go, input step, output fail);
+    wire [2:0] state;
+    fsm dut (.clk(clk), .rst_n(rst_n), .go(go), .step(step), .busy(), .done(), .state(state));
+    assign fail = state != 3'b001 && state != 3'b010 && state != 3'b100;
+endmodule",
+            property: "$onehot(state)",
+            reset: true,
+            depth: 12,
+        },
+        // disable iff (!rst_n) d[*2] |=> r0: d held for two cycles out of
+        // reset, r0 one cycle after, the attempt disabled from its start
+        // through its decision.
+        case(
+            pipe.clone(),
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg past = 1'b0;
+    reg due = 1'b0;
+    reg held_1 = 1'b0;
+    reg held_2 = 1'b0;
+    always @(posedge clk) begin
+        past <= d;
+        due <= past & d;
+        held_1 <= rst_n;
+        held_2 <= held_1;
+    end
+    assign fail = due & !r0 & rst_n & held_1 & held_2;
+endmodule",
+            "disable iff (!rst_n) d[*2] |=> r0",
+            true,
+            8,
+        ),
+        // d[*2] |-> q: q is two cycles behind d, so it is still the free or
+        // reset register when d has been held for two cycles.
+        case(
+            pipe,
+            "module observer (input clk, input rst_n, input d, output fail);
+    wire q, r0;
+    pipe dut (.clk(clk), .rst_n(rst_n), .d(d), .q(q), .r0(r0));
+    reg past = 1'b0;
+    always @(posedge clk) past <= d;
+    assign fail = past & d & !q;
+endmodule",
+            "d[*2] |-> q",
+            true,
+            8,
+        ),
+        // en[*3] |-> count == 4'd3: three enabled cycles have counted two
+        // by the third, the reset holding the first at zero.
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg one = 1'b0;
+    reg two = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        two <= one;
+    end
+    assign fail = en & one & two & count != 4'd3;
+endmodule",
+            "en[*3] |-> count == 4'd3",
+            true,
+            8,
+        ),
+        // rst_n |-> count < 3'd5
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(count < 3'd5);
+endmodule",
+            "rst_n |-> count < 3'd5",
+            true,
+            10,
+        ),
+        // rst_n |-> count <= 4'd5
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(count <= 4'd5);
+endmodule",
+            "rst_n |-> count <= 4'd5",
+            true,
+            10,
+        ),
+        // rst_n && count > 2'd2 |-> count >= 8'd4
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & count > 2'd2 & !(count >= 8'd4);
+endmodule",
+            "rst_n && count > 2'd2 |-> count >= 8'd4",
+            true,
+            8,
+        ),
+        // rst_n |-> ~count[1:0] >= 4'd14
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(~count[1:0] >= 4'd14);
+endmodule",
+            "rst_n |-> ~count[1:0] >= 4'd14",
+            true,
+            8,
+        ),
+        // rst_n |-> ~(en & count[1:0]) != 4'he
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(~(en & count[1:0]) != 4'he);
+endmodule",
+            "rst_n |-> ~(en & count[1:0]) != 4'he",
+            true,
+            8,
+        ),
+        // ~en == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = !(~en == 4'd0);
+endmodule",
+            "~en == 4'd0",
+            true,
+            8,
+        ),
+        // ~(!en) == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = !(~(!en) == 4'd0);
+endmodule",
+            "~(!en) == 4'd0",
+            true,
+            8,
+        ),
+        // rst_n |-> $countones(count) <= 2'd2
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = rst_n & !(ones <= 2'd2);
+endmodule",
+            "rst_n |-> $countones(count) <= 2'd2",
+            true,
+            10,
+        ),
+        // ~$countones(count) < $countones(count)
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = !(~ones < ones);
+endmodule",
+            "~$countones(count) < $countones(count)",
+            true,
+            8,
+        ),
+        // ~$countones(count) > 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = !(~ones > 4'd0);
+endmodule",
+            "~$countones(count) > 4'd0",
+            true,
+            8,
+        ),
+        // rst_n |-> ~$countones(count) >= $countones(count)
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = rst_n & !(~ones >= ones);
+endmodule",
+            "rst_n |-> ~$countones(count) >= $countones(count)",
+            true,
+            8,
+        ),
     ]
 }
 
 fn checker(case: &Case) -> Assertion {
     let design = Design::parse(&case.netlist).expect("the netlist parses");
-    let library = Library::parse(CELLS).expect("the library parses");
+    let library = Library::parse(case.cells).expect("the library parses");
     let items = parse(&format!(
         "assert property (@(posedge clk) {});",
         case.property
@@ -361,6 +672,7 @@ fn violable(program: &Path, dir: &Path, case: &Case, steps: usize) -> bool {
     violable_observer(
         program,
         dir,
+        case.cells,
         &case.netlist,
         case.observer,
         case.reset,
@@ -371,9 +683,11 @@ fn violable(program: &Path, dir: &Path, case: &Case, steps: usize) -> bool {
 
 /// Whether `fail` can be 1 within `steps` cycles of the observer of a
 /// property, with the reset port held in the first cycle when `reset`.
+#[allow(clippy::too_many_arguments)]
 fn violable_observer(
     program: &Path,
     dir: &Path,
+    cells: &str,
     netlist: &str,
     observer: &str,
     reset: bool,
@@ -402,7 +716,7 @@ fn violable_observer(
         program,
         dir,
         &[
-            ("cells.lib", CELLS),
+            ("cells.lib", cells),
             ("net.v", netlist),
             ("observer.v", observer),
         ],
@@ -472,9 +786,172 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             Some(2),
             None,
             Some(1),
-            Some(1)
+            Some(1),
+            // $stable(count) fails in cycle 0 by the first-cycle rule; with
+            // `en` it fails first in cycle 2, as the clear holds the count
+            // in cycle 1. The state is at most one hot from the reset state
+            // of all zeros, and exactly one hot in no cycle of the reset.
+            Some(0),
+            Some(2),
+            None,
+            None,
+            Some(0),
+            None,
+            Some(1),
+            Some(2),
+            // Out of reset the count is 0 in cycle 1 and one more each
+            // enabled cycle: 5 in cycle 6, 6 in cycle 7, 3 in cycle 4.
+            Some(6),
+            Some(7),
+            Some(4),
+            // `~count[1:0]` in four bits is below 14 from a count of 2.
+            Some(3),
+            // `~(en & count[1:0])` is 4'he at a count of 1.
+            Some(2),
+            // In four bits `~en` is never 0, and neither is `~(!en)`.
+            Some(0),
+            Some(0),
+            // Three bits of the count are first set at 7.
+            Some(8),
+            // Signed, `~n < n` always holds, and `~n >= n` never does; as an
+            // unsigned number `~n` is large.
+            None,
+            None,
+            Some(1),
         ]
     );
+}
+
+/// Covers of the gate counter, each with an observer that raises `fail`
+/// where an attempt succeeds, and the cycle of the first success.
+fn cover_cases() -> Vec<(Case, usize)> {
+    let case = |observer, property, depth| Case {
+        netlist: COUNTER.to_owned(),
+        cells: CELLS,
+        observer,
+        property,
+        reset: true,
+        depth,
+    };
+    vec![
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = count == 4'd5;
+endmodule",
+                "count == 4'd5",
+                10,
+            ),
+            6,
+        ),
+        // The request, then the count one or two cycles later.
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg one = 1'b0;
+    reg two = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd3;
+        two <= one;
+    end
+    assign fail = (one | two) & count == 4'd5;
+endmodule",
+                "count == 4'd3 ##[1:2] count == 4'd5",
+                10,
+            ),
+            6,
+        ),
+        // A success of the implication needs its antecedent: the consequent
+        // alone, or a vacuous attempt, raises nothing.
+        (
+            case(
+                "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    reg due = 1'b0;
+    always @(posedge clk) due <= count == 4'd2 & !en;
+    assign fail = due & count == 4'd2;
+endmodule",
+                "count == 4'd2 && !en |=> count == 4'd2",
+                10,
+            ),
+            4,
+        ),
+    ]
+}
+
+#[test]
+fn the_cover_cases_hit_at_the_hand_computed_cycle_and_agree_with_yosys() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            None
+        }
+    };
+    let dir = StubDir::new("cover-observers");
+    for (mut case, expected) in cover_cases() {
+        let library = Library::parse(case.cells).expect("the library parses");
+        let design = Design::parse(&case.netlist).expect("the netlist parses");
+        let items = parse(&format!(
+            "cover property (@(posedge clk) {});",
+            case.property
+        ))
+        .expect("the property parses");
+        // At the hit, and at a depth one cycle short of it.
+        for depth in [case.depth, expected - 1] {
+            case.depth = depth;
+            let report = check(
+                &Netlist {
+                    design: &design,
+                    library: &library,
+                    top: None,
+                },
+                &items,
+                &Options {
+                    depth,
+                    reset: Some(Reset {
+                        input: "rst_n",
+                        polarity: Polarity::ActiveLow,
+                        cycles: 1,
+                    }),
+                    ..Options::default()
+                },
+            );
+            let Report::Checked {
+                covers: Some(covers),
+                ..
+            } = &report
+            else {
+                panic!("expected a cover: {report:?}")
+            };
+            let found = match &covers.results[0] {
+                Cover::Reached { cycle, .. } => Some(*cycle),
+                Cover::NotReached { .. } => None,
+                other => panic!("undecided: {other:?}"),
+            };
+            assert_eq!(found, (depth >= expected).then_some(expected), "{report:?}");
+            if let Some(program) = &program {
+                match found {
+                    Some(cycle) => {
+                        assert!(!violable(program, dir.dir(), &case, cycle), "{report:?}");
+                        assert!(violable(program, dir.dir(), &case, cycle + 1), "{report:?}");
+                    }
+                    None => assert!(
+                        !violable(program, dir.dir(), &case, depth + 1),
+                        "{report:?}"
+                    ),
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -504,6 +981,7 @@ fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
     let dir = StubDir::new("naive");
     let Case {
         netlist,
+        cells,
         property,
         reset,
         depth,
@@ -511,6 +989,7 @@ fn with_yosys_present_an_observer_without_the_first_cycle_rule_disagrees() {
     } = cases().remove(5);
     let naive = Case {
         netlist,
+        cells,
         property,
         reset,
         depth,
@@ -567,6 +1046,229 @@ fn an_existing_oracle_directory_keeps_its_contents() {
     fs::write(&marker, "keep").unwrap();
     assert!(std::panic::catch_unwind(|| StubDir::new("collision")).is_err());
     assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+}
+
+/// One case of the zero-lower-bound, goto and non-consecutive repetitions
+/// on the gate counter.
+struct Repeated {
+    /// The properties, the judged one last.
+    source: &'static str,
+    /// The declarations and logic of the observer after the counter. It
+    /// raises `fail` where the judged attempt fails, or succeeds for a
+    /// cover, and no assumption has failed yet.
+    logic: &'static str,
+    /// The first such cycle within the depth.
+    expected: Option<usize>,
+}
+
+/// `en ##1 !en[*0:2] ##1 en` ends where `en` was last high one to three
+/// cycles before. `en[->n]` and `en[=n]` from some start have ended by a
+/// cycle when `en` has been high `n` times from cycle 0.
+const REPEATED: &[Repeated] = &[
+    Repeated {
+        source: "assert property (@(posedge clk) en[->3] |-> count != 4'd2);",
+        logic: "reg [1:0] seen = 2'd0;
+    always @(posedge clk) if (en && seen != 2'd2) seen <= seen + 2'd1;
+    assign fail = en & seen == 2'd2 & count == 4'd2;",
+        expected: Some(3),
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en[=2] |=> count != 4'd3);",
+        logic: "reg [1:0] seen = 2'd0;
+    always @(posedge clk) if (en && seen != 2'd2) seen <= seen + 2'd1;
+    reg due = 1'b0;
+    always @(posedge clk) due <= seen == 2'd2 | (seen == 2'd1 & en);
+    assign fail = due & count == 4'd3;",
+        expected: Some(4),
+    },
+    // The empty match of a `|=>` antecedent obliges every cycle, and that of
+    // a `|->` antecedent nothing.
+    Repeated {
+        source: "assert property (@(posedge clk) en[*0:2] |=> en);",
+        logic: "assign fail = !en;",
+        expected: Some(0),
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en[*0:2] |-> en);",
+        logic: "assign fail = 1'b0;",
+        expected: None,
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en ##1 !en[*0:2] ##1 en |-> count != 4'd3);",
+        logic: "reg one = 1'b0, two = 1'b0, three = 1'b0;
+    reg low1 = 1'b0, low2 = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        two <= one;
+        three <= two;
+        low1 <= !en;
+        low2 <= low1;
+    end
+    assign fail = en & (one | (low1 & two) | (low1 & low2 & three)) & count == 4'd3;",
+        expected: Some(4),
+    },
+    // After `en`, the cycle after the first without it has it again.
+    Repeated {
+        source: "assert property (@(posedge clk) en |-> !en[->1] ##1 en);",
+        logic: "reg waiting = 1'b0;
+    reg due = 1'b0;
+    wire active = en | waiting;
+    always @(posedge clk) begin
+        waiting <= active & en;
+        due <= active & !en;
+    end
+    assign fail = due & !en;",
+        expected: Some(2),
+    },
+    // At most one `en` in all: the count reaches 1 and never 2.
+    Repeated {
+        source: "assume property (@(posedge clk) en[->2] |-> 1'b0);
+            assert property (@(posedge clk) count != 4'd2);",
+        logic: "reg seen = 1'b0, broken = 1'b0;
+    wire breaks = broken | (seen & en);
+    always @(posedge clk) begin
+        seen <= seen | en;
+        broken <= breaks;
+    end
+    assign fail = !breaks & count == 4'd2;",
+        expected: None,
+    },
+    Repeated {
+        source: "assume property (@(posedge clk) en[=1] |=> !en);
+            assert property (@(posedge clk) count != 4'd1);",
+        logic: "reg seen = 1'b0, broken = 1'b0;
+    wire breaks = broken | (seen & en);
+    always @(posedge clk) begin
+        seen <= seen | en;
+        broken <= breaks;
+    end
+    assign fail = !breaks & count == 4'd1;",
+        expected: Some(2),
+    },
+    // The empty match makes this assumption forbid `en` altogether.
+    Repeated {
+        source: "assume property (@(posedge clk) en[*0:1] |=> !en);
+            assert property (@(posedge clk) count == 4'd0);",
+        logic: "reg broken = 1'b0;
+    wire breaks = broken | en;
+    always @(posedge clk) broken <= breaks;
+    assign fail = !breaks & count != 4'd0;",
+        expected: None,
+    },
+    Repeated {
+        source: "cover property (@(posedge clk) en[->3] ##1 !en);",
+        logic: "reg [1:0] seen = 2'd0;
+    reg last = 1'b0;
+    always @(posedge clk) begin
+        if (en && seen != 2'd3) seen <= seen + 2'd1;
+        last <= en;
+    end
+    assign fail = last & seen == 2'd3 & !en;",
+        expected: Some(3),
+    },
+    // The attempt is decided at the third `en` from its start, with the
+    // count at 2 in each cycle after the second.
+    Repeated {
+        source: "cover property (@(posedge clk) en[=2] |-> ##1 count == 4'd2);",
+        logic: "assign fail = en & count == 4'd2;",
+        expected: Some(3),
+    },
+    // The count is 1 where the attempt starts, by the empty match, and `en`
+    // is low there, or the count would have to stay 1 through `en`.
+    Repeated {
+        source: "cover property (@(posedge clk) en[*0:2] |=> count == 4'd1);",
+        logic: "assign fail = !en & count == 4'd1;",
+        expected: Some(2),
+    },
+];
+
+#[test]
+fn zero_goto_and_non_consecutive_repetitions_agree_with_yosys() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            None
+        }
+    };
+    let dir = StubDir::new("repetition-observers");
+    let library = Library::parse(CELLS).expect("the library parses");
+    let design = Design::parse(COUNTER).expect("the netlist parses");
+    for repeated in REPEATED {
+        let depth = 8;
+        let report = check(
+            &Netlist {
+                design: &design,
+                library: &library,
+                top: None,
+            },
+            &parse(repeated.source).expect("the properties parse"),
+            &Options {
+                depth,
+                reset: Some(Reset {
+                    input: "rst_n",
+                    polarity: Polarity::ActiveLow,
+                    cycles: 1,
+                }),
+                ..Options::default()
+            },
+        );
+        let Report::Checked {
+            results, covers, ..
+        } = &report
+        else {
+            panic!("expected results: {report:?}")
+        };
+        let found = match (results.first(), covers) {
+            (Some(Assertion::Violated { cycle, .. }), None) => Some(*cycle),
+            (Some(Assertion::BoundedPass { .. }), None) => None,
+            (None, Some(covers)) => match &covers.results[0] {
+                Cover::Reached { cycle, .. } => Some(*cycle),
+                other => panic!("not reached: {other:?}"),
+            },
+            _ => panic!("unexpected results: {report:?}"),
+        };
+        assert_eq!(found, repeated.expected, "{}: {report:?}", repeated.source);
+        let Some(program) = &program else {
+            continue;
+        };
+        let observer = format!(
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    {}
+endmodule",
+            repeated.logic
+        );
+        let case = Case {
+            netlist: COUNTER.to_owned(),
+            cells: CELLS,
+            observer: observer.leak(),
+            property: repeated.source,
+            reset: true,
+            depth,
+        };
+        match found {
+            Some(cycle) => {
+                assert!(
+                    !violable(program, dir.dir(), &case, cycle),
+                    "{}",
+                    repeated.source
+                );
+                assert!(
+                    violable(program, dir.dir(), &case, cycle + 1),
+                    "{}",
+                    repeated.source
+                );
+            }
+            None => assert!(
+                !violable(program, dir.dir(), &case, depth + 1),
+                "{}",
+                repeated.source
+            ),
+        }
+    }
 }
 
 /// One proof case: a netlist, the property file as the checker reads it,
@@ -866,6 +1568,7 @@ fn yosys(program: &Path, dir: &Path, proof: &Proof) -> (Answer, Option<String>) 
             while !violable_observer(
                 program,
                 dir,
+                CELLS,
                 &proof.netlist,
                 &proof.observer,
                 proof.reset,

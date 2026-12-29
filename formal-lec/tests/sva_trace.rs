@@ -25,6 +25,11 @@ use vcd::Vcd;
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
+/// A two-bit enabled shift register kept as a hierarchy of three modules,
+/// and the same register as Yosys writes it after `flatten`.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -43,6 +48,14 @@ impl Case {
         Self {
             design: Design::parse(source).expect("the netlist parses"),
             cells: Library::parse(CELLS).expect("the library parses"),
+        }
+    }
+
+    /// A netlist in the gold library, which the simulator is not run on.
+    fn in_gold_cells(source: &str) -> Self {
+        Self {
+            design: Design::parse(source).expect("the netlist parses"),
+            cells: Library::parse(GOLD_CELLS).expect("the library parses"),
         }
     }
 
@@ -740,4 +753,162 @@ fn two_traces_of_one_result_are_the_same_bytes_with_no_date_and_no_host() {
     assert!(first.starts_with("$version formal-lec "));
     assert!(!first.contains("$date"));
     assert_eq!(Vcd::parse(&first).date(), None);
+}
+
+#[test]
+fn traces_a_violation_on_a_hierarchical_netlist_and_replays_it_on_the_flattened_form() {
+    let (hier, flat) = (
+        Case::in_gold_cells(SHIFT_HIER),
+        Case::in_gold_cells(SHIFT_FLAT),
+    );
+    let options = Options {
+        depth: 4,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    let (items, result) = violated(
+        &hier,
+        "p_hold: assert property (@(posedge clk) disable iff (!rst_n) en == 1'b0 |=> q != $past(q));",
+        options,
+    );
+    let text = trace::vcd(&hier.netlist(), &items, &options, &result).unwrap();
+    let file = Vcd::parse(&text);
+    // One scope, named as the module: every net of the top module in
+    // declaration order, then the nets below each instance by their path,
+    // then every register by its path.
+    let names: Vec<&str> = file.variables().iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "clk", "rst_n", "en", "d", "q", "both", "s", "u0.nq", "u0.nq_i", "u0.c.nq", "u0.c.nxt",
+            "u1.nq", "u1.nq_i", "u1.c.nq", "u1.c.nxt", "u0.c.r", "u1.c.r",
+        ]
+    );
+    assert_eq!(file.variables()[file.find("shift.q")].range, Some((1, 0)));
+    // The attempt fails in the trace as reported, read over the nets of
+    // the top module, which the property names and both forms hold.
+    fails_as_reported(&file, hier.module(), &items, &result);
+    // Every net the flattened form shares with the trace, and every
+    // register, replays in the simulator on the flattened form, which
+    // Yosys names as the flattening does.
+    let Assertion::Violated {
+        initial, cycles, ..
+    } = &result
+    else {
+        panic!("{result:?} carries no witness");
+    };
+    let module = flat.module();
+    let mut simulator = Simulator::new(module, &flat.cells)
+        .on_clock("clk", false)
+        .started(initial, Some(("rst_n", false)));
+    assert_eq!(simulator.registers(), ["u0.c.r", "u1.c.r"]);
+    let shared = [
+        "clk", "rst_n", "en", "d", "q", "both", "s", "u0.nq", "u0.nq_i", "u0.c.nq", "u0.c.nxt",
+        "u1.nq", "u1.nq_i", "u1.c.nq", "u1.c.nxt",
+    ];
+    for (cycle, inputs) in cycles.iter().enumerate() {
+        let start = CYCLE * cycle as u64;
+        for (level, time) in [(true, start), (false, start + CYCLE / 2)] {
+            let mut given = inputs.clone();
+            given.insert("clk".to_owned(), format!("1'b{}", u8::from(level)));
+            for name in shared {
+                let net = module.net(name).expect("a net of the flattened form");
+                let variable = file.find(&format!("shift.{name}"));
+                let digits: String = net
+                    .bits()
+                    .map(|bit| module.location(bit).expect("the bit is in the module").1)
+                    .map(|index| digit(simulator.net_value(&given, name, index)))
+                    .collect();
+                assert_eq!(file.value(variable, time), digits, "{name} at {time}");
+            }
+            let shown = simulator.shows(&given);
+            for (name, value) in simulator.registers().iter().zip(&shown) {
+                let variable = file.find(&format!("shift.{name}"));
+                assert_eq!(file.value(variable, time), digit(Some(*value)).to_string());
+            }
+        }
+        simulator.step(inputs);
+    }
+}
+
+#[test]
+fn a_name_the_format_cannot_hold_is_spelled_after_a_backslash() {
+    let case = Case::in_gold_cells(
+        "module \\$m  (input d, input clk, output y);
+            stage \\$stage  (.d(d), .clk(clk), .y(y));
+        endmodule
+        module stage (input d, input clk, output y); DFF r (.D(d), .CK(clk), .Q(y)); endmodule",
+    );
+    let netlist = Netlist {
+        top: Some("$m"),
+        ..case.netlist()
+    };
+    let items = parse("assert property (@(posedge clk) y == 1'b0);").expect("the property parses");
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let result = single(check(&netlist, &items, &options));
+    let text = trace::vcd(&netlist, &items, &options, &result).expect("the trace is written");
+    let file = Vcd::parse(&text);
+    assert_eq!(file.variables()[file.find("\\$m.\\$stage.r")].kind, "reg");
+}
+
+#[test]
+fn counterexamples_and_covers_of_the_unbounded_repetitions_replay() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 8,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    for source in [
+        "assert property (@(posedge clk) en[->2] |-> 1'b0);",
+        "assert property (@(posedge clk) en[=1] |=> !en);",
+        "assert property (@(posedge clk) en[*0:2] |=> !en);",
+        "assume property (@(posedge clk) en |-> !en[->1] ##1 en);\n\
+         assert property (@(posedge clk) en[->3] |-> count != 4'd2);",
+    ] {
+        let (items, result) = violated(&case, source, options);
+        let file = trace::vcd(&case.netlist(), &items, &options, &result)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let file = Vcd::parse(&file);
+        fails_as_reported(&file, case.module(), &items, &result);
+    }
+    for source in [
+        "cover property (@(posedge clk) en[->3] ##1 !en);",
+        "cover property (@(posedge clk) en[=2] |-> ##1 count == 4'd2);",
+        "cover property (@(posedge clk) en[*0:2] |=> count == 4'd1);",
+    ] {
+        let items = parse(source).unwrap();
+        let summary =
+            formal_lec::sva::bounded::check_with_summary(&case.netlist(), &items, &options, true);
+        let reached = summary.first_reached.expect(source);
+        // The file is given only for a witness the evaluator accepts.
+        trace::cover_vcd(&case.netlist(), &items, &options, &reached)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[test]
+fn a_counterexample_of_a_comparison_across_widths_replays() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 8,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    for body in [
+        "rst_n |-> count < 3'd2",
+        "rst_n |-> ~count[1:0] >= 4'd14",
+        "rst_n |-> $countones(count) <= 1'b1",
+    ] {
+        let (items, result) = violated(
+            &case,
+            &format!("assert property (@(posedge clk) {body});"),
+            options,
+        );
+        let text = trace::vcd(&case.netlist(), &items, &options, &result).unwrap();
+        fails_as_reported(&Vcd::parse(&text), case.module(), &items, &result);
+    }
 }

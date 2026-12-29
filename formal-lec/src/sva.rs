@@ -13,43 +13,151 @@
 //! A list of items, with `//` and `/* */` comments (16.14.1, 16.14.2):
 //!
 //! ```text
-//! item     = [ label ":" ] ("assert" | "assume") "property"
+//! item     = [ label ":" ] ("assert" | "assume" | "cover") "property"
 //!            "(" "@" "(" ("posedge" | "negedge") clock ")"
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
-//! body     = sequence [ ("|->" | "|=>") sequence ]
-//! sequence = [ delay ] boolean { delay boolean }
-//! delay    = "##" N | "##" "[" N ":" N "]"
+//! body       = sequence [ ("|->" | "|=>") sequence ]
+//! sequence   = [ delay ] term { delay term }
+//! term       = ( boolean | instance ) [ repetition ]
+//! delay      = "##" N | "##" "[" N ":" N "]"
+//! repetition = ( "[*" | "[->" | "[=" ) N [ ":" N ] "]"
+//! ```
+//!
+//! The clocking event of an `item` may be left out when the property it names
+//! has one. Between the items may stand declarations of named sequences and
+//! properties (16.8, 16.12):
+//!
+//! ```text
+//! sequence   = "sequence" name [ formals ] ";" sequence [ ";" ]
+//!              "endsequence" [ ":" name ]
+//! property   = "property" name [ formals ] ";"
+//!              [ "@" "(" ("posedge" | "negedge") clock ")" ]
+//!              [ "disable" "iff" "(" boolean ")" ] body [ ";" ]
+//!              "endproperty" [ ":" name ]
+//! formals    = "(" [ [ "untyped" ] formal { "," [ "untyped" ] formal } ] ")"
+//! instance   = name [ "(" [ actual { "," actual } ] ")" ]
+//! actual     = value | "." formal "(" value ")"
+//! value      = net [ select ] | sized-constant
 //! ```
 //!
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
-//! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
-//! parentheses, `$past(e)`, `$past(e, n)`, `$rose(e)` and `$fell(e)`. The
-//! binary operators bind in the order written here, `==` and `!=` tightest
-//! (11.3.2). `N` and `n` are unsigned decimal numbers below 2^32, and `n` is
-//! at least 1 (16.9.3). A range `##[m:n]` has `m <= n`.
+//! constants (5.7.1), `!`, `~`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&`, `^`,
+//! `|`, `&&`, `||`, parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
+//! `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)` (16.9.3), and the
+//! bit vector functions `$onehot(e)`, `$onehot0(e)` and `$countones(e)`
+//! (20.7). The last five take one argument: a further argument of any of
+//! them, a gate or a clocking event, is not accepted. The binary operators
+//! bind in the order written here, the four relational operators tightest,
+//! then `==` and `!=`, and each level associates to the left (11.3.2, Table
+//! 11-2). So `a == b < c` is `a == (b < c)`. `N` and
+//! `n` are unsigned decimal numbers below 2^32; the ticks of `$past(e, n)`
+//! are at least 1 (16.9.3). A range `##[m:n]` and a repetition of any of
+//! the three kinds have `m <= n`. A consecutive repetition may have
+//! `m = 0` ([`Repetition`], 16.9.2). `[->0]`, `[->0:n]`, `[=0]` and
+//! `[=0:n]` are not accepted: **that is a choice of this subset**, not a
+//! rule of the standard.
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
-//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`),
-//! repetition, `disable iff` anywhere but right after the clock and
-//! `default disable iff`, local variables, named sequences and properties,
-//! `cover` and `restrict`, liveness operators, the other sequence and
+//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`), a
+//! repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`, `[->m:$]`,
+//! `[=m:$]`), a goto or non-consecutive repetition with a zero lower bound,
+//! a repetition inside an expression or on a parenthesized sequence, an
+//! empty match where none is allowed (below), `disable iff` anywhere but
+//! right after the clock and
+//! `default disable iff`, local variables,
+//! `cover sequence`, `restrict`, liveness operators, the other sequence and
 //! property operators, parenthesized sequences, action blocks and every
 //! other system function. Labels must be distinct.
+//!
+//! # Named sequences and properties
+//!
+//! [`parse`] expands every name, so an [`Item`] holds the property written
+//! out, and everything below applies to that. [`Item::property_name`] keeps
+//! the name of the property a statement uses. Expansion works on the syntax
+//! tree, so nothing regroups as it would in pasted text.
+//!
+//! - A name may be used before or after its declaration. Sequences and
+//!   properties share one set of names, apart from labels and nets. A bare
+//!   identifier that names no declaration is a net.
+//! - Formal arguments are untyped, without defaults, and every one is given
+//!   an actual: by position, then by name (16.8.1). A formal hides a
+//!   declaration of its name. An actual for a clock is a net name without a
+//!   select. A select is applied to a net actual that has none, or to a
+//!   constant actual, inside its range `[size-1:0]`.
+//! - A sequence stands where a term does, never inside a Boolean expression.
+//!   The delay written before it adds to the one it starts with: `a ##2 s`,
+//!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only
+//!   on a sequence that is a single Boolean with no delay or repetition.
+//! - A named sequence is one operand, and it is written out term by term.
+//!   Where the terms it starts with can match no tick (below), the two differ:
+//!   `a ##0 s`, with `s` the sequence `b[*0] ##1 c`, is `a ##0 c`, while
+//!   `a ##0 b[*0] ##1 c` never matches. Such a use is refused: one where the
+//!   delay written before `s`, after a term, or the delay after those empty
+//!   terms, under a `##`, can be 0. So is `r ##0 s` where `r` can match no
+//!   tick and `s` starts with a delay that can be above 0: `a[*0] ##0 s`,
+//!   with `s` the sequence `##1 b`, never matches, while the two delays
+//!   written out as one would.
+//! - A property stands as the whole body of a statement or declaration, or
+//!   as the consequent of an implication. As a consequent it is a sequence:
+//!   an implication there, or a `disable iff` of its own, is an error, and a
+//!   clocking event of its own has to be the one already written around it.
+//!   `disable iff` is not nested (16.12), and one property has one clock.
+//! - Recursion, direct or mutual, is not supported.
+//! - Every declaration is checked, whether or not it is used.
+//!
+//! Left out, as errors of the kind [`ErrorKind::Unsupported`]: typed and
+//! local variable formals, default arguments, other actuals (a sequence, a
+//! property or an expression), local variables, a clocking event or `disable
+//! iff` in a sequence declaration, and declarations inside a Verilog module.
+//! A use that SystemVerilog or this reader does not allow is an
+//! [`ErrorKind::BadReference`].
+//!
+//! ```
+//! use formal_lec::sva::parse;
+//!
+//! let items = parse(
+//!     "sequence s(x); ##1 x; endsequence
+//!      property p; @(posedge clk) req ##2 s(ack); endproperty
+//!      assert property (p);",
+//! )
+//! .unwrap();
+//! assert_eq!(items[0].to_string(), "assert property (@(posedge clk) req ##3 ack);");
+//! assert_eq!(items[0].property_name.as_deref(), Some("p"));
+//! ```
 //!
 //! # Booleans and widths
 //!
 //! - A net of a trace is two-valued. `~`, `&`, `^` and `|` work bit by bit
-//!   (11.4.8); `!`, `&&`, `||`, `==` and `!=` give one bit (11.4.5, 11.4.7).
+//!   (11.4.8); `!`, `&&`, `||`, `<`, `<=`, `>`, `>=`, `==` and `!=` give one
+//!   bit (11.4.4, 11.4.5, 11.4.7).
 //! - A multi-bit value used as a Boolean, by `!`, `&&`, `||` or as a term of
 //!   a sequence, is true when any of its bits is 1 (11.4.7, 16.6, 12.4).
-//! - The two operands of `==`, `!=`, `&`, `^` and `|` must have one width.
-//!   **This is stricter than the standard**, which extends the shorter operand
-//!   (11.6): a difference in width is an error here, so that no context width
-//!   has to be guessed at. No accepted expression has another value than the
-//!   standard gives it.
+//! - The operands of the relational operators, `==`, `!=`, `&`, `^` and `|`
+//!   may have different widths. The shorter is zero extended, and the width
+//!   is context-determined (11.6.1, Table 11-21; 11.8.2): that of a
+//!   comparison, the wider of its two sides, reaches down through `~`, `&`,
+//!   `^` and `|` to their operands, which are extended *before* the operators
+//!   apply. For a one-bit `a`, `~a == 4'd0` is false for both values of `a`,
+//!   as `~a` is read in four bits there. The width does not reach into a
+//!   self-determined operand: the result of `!`, `&&`, `||`, an equality or a
+//!   relational operator, or a sampled value or bit vector function, and the
+//!   argument of such a function. Those are evaluated at their own width and
+//!   then extended, so `~(!a) == 4'd0` is false (the `~` is applied to four
+//!   bits) and `$past(~a) == 4'd0` is true where `a` was 1 (`~a` is one bit).
+//!   A term, a `disable iff` condition and an operand of `!`, `&&` or `||`
+//!   are self-determined too: `~a` alone is one bit.
+//! - A comparison is signed when both operands are signed, and unsigned
+//!   otherwise (11.8.1). The only signed values are those of `$countones`,
+//!   alone or through `$past`, `~`, `&`, `^` and `|` of signed operands. So
+//!   `~$countones(a) < $countones(b)` is true, its left side being negative.
 //! - A constant with an `x` or `z` digit, one without a size and a signed one
-//!   are errors.
+//!   are errors: `$countones(v) <= 2` is written `$countones(v) <= 32'd2`, or
+//!   with a narrower unsigned constant such as `4'd2`.
+//! - `$rose`, `$fell`, `$stable`, `$changed`, `$onehot` and `$onehot0` give
+//!   one bit, which is never `x`. `$countones` gives the 32 bits of the `int`
+//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and `4'hf` compared
+//!   with it is extended with zeros.
 //!
 //! # Time
 //!
@@ -62,6 +170,12 @@
 //!   `$past(e, 1)` (16.9.3).
 //! - `$rose(e)` is true when the least significant bit of `e` is 1 and was not
 //!   1 one tick earlier; `$fell(e)` when it is 0 and was not 0 (16.9.3).
+//! - `$stable(e)` is true when the whole value of `e` is what it was one tick
+//!   earlier, each bit equal to the bit it was, an `x` equal to an `x`; and
+//!   `$changed(e)` when it is not (16.9.3).
+//! - `$countones(e)` is the number of bits of `e` that are 1: a bit that is
+//!   `x` is not counted. `$onehot(e)` is true when exactly one bit is 1, and
+//!   `$onehot0(e)` when at most one is (20.7).
 //!
 //! # Before the first tick
 //!
@@ -77,10 +191,20 @@
 //!   `a & 1'b0`, has that value at tick 0;
 //! - at tick 0, `$rose(a)` is true exactly when `a` is 1 (`x` to 1 is a rise),
 //!   and `$fell(a)` exactly when `a` is 0 (`x` to 0 is a fall);
-//! - a `$rose` or `$fell` before tick 0 is false: nothing changes there.
+//! - at tick 0, `$stable(a)` is false and `$changed(a)` true, since `a` is
+//!   known where `$past(a)` is `x`; `$stable(1'b1)` is true there, and so is
+//!   `$stable($past(a))`, whose two sides are both `x`;
+//! - at tick 0, `$countones($past(a))` is 0, so `$onehot($past(a))` is false
+//!   and `$onehot0($past(a))` true;
+//! - before tick 0 nothing has a value but its default, so nothing changes
+//!   there: a `$rose`, `$fell` or `$changed` before tick 0 is false and a
+//!   `$stable` is true. So `$past($rose(a))` is false at tick 0 and
+//!   `$past($stable(a))` is true.
 //!
-//! An `x` can arise in no other way. `4'b0` compared with a value holding an
-//! `x` is false as soon as one known bit differs (11.4.5).
+//! An `x` can arise in no other way. `4'b0` compared by `==` with a value
+//! holding an `x` is false as soon as one known bit differs (11.4.5), a bit
+//! that the extension of an operand adds included. A relational operator is
+//! `x` when any bit of either extended operand is `x` (11.4.4).
 //!
 //! # Sequences and implication
 //!
@@ -90,11 +214,19 @@
 //! - `##[m:n]` is the same with every delay from `m` to `n` (16.9.2): the
 //!   attempt has one alternative per choice of a delay for each range of
 //!   the sequence, and `##[m:m]` is `##m`.
+//! - `b[*n]` reads `b` at `n` ticks in a row, and is `b ##1 b ##1 ... b`
+//!   with `n` terms (16.9.2). `b[*m:n]` is the same with every count from
+//!   `m` to `n`: one more alternative per count, as a range has one per
+//!   delay, and `[*n:n]` is `[*n]`. The repetition follows the whole
+//!   Boolean term before it: `a && b[*2]` reads `a && b` twice, and `!a[*2]`
+//!   reads `!a` twice.
 //! - An attempt of a sequence holds as soon as one alternative has matched
 //!   every term, and fails only when no alternative can match any more: at
 //!   the tick at which its last alternative reads a false term (16.12.2). So
 //!   `a ##[1:3] b`, with `b` false at the first two ticks and true at the
 //!   third, holds, and fails at the third tick when `b` is false there too.
+//!   So `b[*2:3]` holds where `b` is true at two ticks in a row, however
+//!   `b` reads at the third, and fails at the first false tick of `b`.
 //!   An alternative that would read past the end of the trace keeps the
 //!   attempt pending, unless another has matched.
 //! - `r |-> s` starts `s` at the tick at which the match of `r` ends;
@@ -105,12 +237,58 @@
 //!   which one of them fails, is pending while one of them is, and holds
 //!   when all of them do. So an antecedent with a range is vacuous only
 //!   when none of its alternatives can match; one whose last alternative
-//!   lies past the end of the trace keeps the attempt pending.
+//!   lies past the end of the trace keeps the attempt pending. A range
+//!   repetition `b[*2:3]` matches at the second and again at the third of
+//!   three ticks of `b`, and each match is an obligation of its own.
+//!
+//! # Goto and non-consecutive repetition
+//!
+//! - `b[->m:n]` is `(!b[*0:$] ##1 b)[*m:n]` (16.9.2): from the first tick it
+//!   reads, it waits for ticks at which `b` is true, any number of other
+//!   ticks between them, and ends at each of the `m`th to the `n`th. So
+//!   `req |-> ack[->1]` obliges nothing but to see `ack` eventually, and
+//!   `a ##1 b[->2] ##1 c` reads `c` right after the second `b`.
+//! - `b[=m:n]` is `b[->m:n] ##1 !b[*0:$]` (16.9.2): it ends at *every* tick
+//!   by which `b` has been true `m` to `n` times, those after the last
+//!   counted `b` at which `b` is false included.
+//! - The waits have no bound, even with constant counts. A goto repetition
+//!   of a `b` that is never `x` never fails: an attempt that waits for it is
+//!   pending. A non-consecutive one fails at the tick at which `b` is true
+//!   for the `n + 1`th time.
+//! - A wait is a tick at which `!b` is true. At a tick at which `b` is `x`
+//!   (below) neither `b` nor `!b` is, so every alternative that reads it ends
+//!   there, and `$past(a)[->1]` fails at tick 0.
+//! - In an antecedent every end is an obligation, each trailing tick of a
+//!   `[=…]` included, and the antecedent is undecided, so the attempt is
+//!   pending, while another end can still come.
+//!
+//! # Empty matches
+//!
+//! `b[*0]` matches no tick, and `b[*0:n]` is one alternative per count from
+//! 0 to `n`. An empty match fuses with its neighbours as 16.9.2.1 says:
+//! `empty ##0 s` and `s ##0 empty` do not match, and for `d >= 1`,
+//! `empty ##d s` is `##(d-1) s` and `s ##d empty` is `s ##(d-1) 1'b1`. A
+//! leading `##d` is a delay after an empty prefix of one tick more, so
+//! `##0 b[*0]` is empty and `##d b[*0]` reads `d` ticks of `1'b1`.
+//!
+//! Where a whole sequence may match no tick is restricted by its position
+//! (16.12.22, 16.9.2.1), and each breach is an error, judged from the delays
+//! and repetitions alone, whatever the expressions read:
+//!
+//! - a sequence used as a property, the body of an item or a consequent,
+//!   admits no empty match and at least one non-empty one;
+//! - the antecedent of `|->` admits a non-empty match, and an empty match
+//!   of it starts nothing;
+//! - the antecedent of `|=>` admits some match. An empty one starts the
+//!   consequent at the attempt's own tick, since `r |=> s` is
+//!   `r ##1 1'b1 |-> s`.
+//!
+//! So `b[*0:2] ##1 c` is accepted, and `assert property (… b[*0:2]);` is not.
 //!
 //! # Disable condition
 //!
-//! `disable iff (d)` stands right after the clock, on `assert` and `assume`
-//! alike (16.12.12). One attempt of the body starts at every tick as
+//! `disable iff (d)` stands right after the clock, on `assert`, `assume` and
+//! `cover` alike (16.12.12). One attempt of the body starts at every tick as
 //! before; the condition decides whether its verdict counts:
 //!
 //! - `d` true at the tick an attempt starts at: the attempt is disabled,
@@ -154,16 +332,26 @@
 //!   vacuous. A pending attempt is neither a failure nor a pass: a sequence
 //!   used as a property of `assert` or `assume` is weak (16.12.2).
 //!
-//! `assert` and `assume` items are judged alike; what an assumption restricts
-//! is for [`bounded`], which chooses the traces.
+//! `assert`, `assume` and `cover` items are judged alike. What an assumption
+//! restricts, and what reaches a cover (an attempt that is
+//! [`Verdict::Holds`], never a vacuous or a pending one), is for [`bounded`],
+//! which chooses the traces.
 //!
 //! # Limits
 //!
 //! Source of more than [`MAX_TOKENS`] tokens, constants of more than
 //! [`MAX_CONSTANT_BITS`] bits together, parentheses, unary operators, calls
 //! or an expression tree nested more than [`MAX_DEPTH`] deep, and delay
-//! ranges with more than [`MAX_EXPANSION`] alternatives in one property are
-//! errors of the kind [`ErrorKind::Limit`].
+//! ranges and repetitions with more than [`MAX_EXPANSION`] alternatives in
+//! one property (the product of the widths of every `##[m:n]`, `[*m:n]`,
+//! `[->m:n]` and `[=m:n]` over its antecedent and consequent) are errors of
+//! the kind
+//! [`ErrorKind::Limit`].
+//!
+//! Those limits hold for a property as expanded; the constants of the
+//! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of
+//! declarations each using the next is at most [`MAX_DEPTH`] references long,
+//! and what the uses of names copy is bounded by [`MAX_EXPANDED_SIZE`].
 //!
 //! ```
 //! use formal_lec::sva::{parse, Trace, Verdict};
@@ -195,22 +383,44 @@
 //!     [Verdict::Holds, Verdict::Vacuous, Verdict::Vacuous, Verdict::Vacuous],
 //! );
 //! ```
+//!
+//! A repetition:
+//!
+//! ```
+//! use formal_lec::sva::{parse, Trace, Verdict};
+//!
+//! // `ack` at the third tick in a row of `req`.
+//! let items = parse("assert property (@(posedge clk) req[*3] |-> ack);").unwrap();
+//! let mut trace = Trace::new(4);
+//! trace.add_bit("req", &[true, true, true, false]).unwrap();
+//! trace.add_bit("ack", &[false, false, false, true]).unwrap();
+//! // The request is held from tick 0, and no acknowledgement comes at tick 2.
+//! // Every later attempt reads `req` false, and is vacuous.
+//! assert_eq!(
+//!     items[0].property.evaluate(&trace).unwrap(),
+//!     [Verdict::Fails { tick: 2 }, Verdict::Vacuous, Verdict::Vacuous, Verdict::Vacuous],
+//! );
+//! ```
 
 pub mod bounded;
 mod eval;
+mod expand;
 pub mod induction;
 mod parse;
 
 use std::fmt;
 
 pub use eval::{Trace, TraceError, Verdict};
+pub use expand::MAX_EXPANDED_SIZE;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
 
-/// Whether an item states a property to check or one to take as given.
+/// Whether an item states a property to check, one to take as given, or one
+/// to reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Directive {
     Assert,
     Assume,
+    Cover,
 }
 
 /// The clock edge a property names.
@@ -220,16 +430,20 @@ pub enum Edge {
     Negedge,
 }
 
-/// One `assert property` or `assume property` statement.
+/// One `assert property`, `assume property` or `cover property` statement.
 ///
-/// Two items are equal when they say the same thing; their lines are not
-/// compared. Printing a parsed item and reading it again gives an equal one.
+/// Two items are equal when they say the same thing; neither their lines nor
+/// the named properties they were written with are compared. An item prints
+/// with every name expanded, and reading that again gives an equal one.
 #[derive(Clone, Debug)]
 pub struct Item {
     /// The one-based line the item starts on.
     pub line: usize,
     pub label: Option<String>,
     pub directive: Directive,
+    /// The named property the statement uses, when it uses one. `property`
+    /// is its expansion.
+    pub property_name: Option<String>,
     pub property: Property,
 }
 
@@ -278,11 +492,68 @@ impl Body {
         antecedent.into_iter().chain(std::iter::once(consequent))
     }
 
-    fn validate_delays(&self) -> Result<(), SvaError> {
+    /// Checks where a sequence may match no tick (IEEE Std 1800-2017,
+    /// 16.12.22, 16.9.2.1), with the line of its first term. A sequence
+    /// built in Rust with no term is left as [`Sequence`] describes it.
+    fn validate_matches(&self) -> Result<(), SvaError> {
+        let refuse = |sequence: &Sequence, message: &str| {
+            let line = sequence.terms.first().map_or(1, |term| term.expr.line());
+            Err(error(line, ErrorKind::Syntax, message))
+        };
+        let property = match self {
+            Self::Sequence(sequence) => sequence,
+            Self::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            } => {
+                if !antecedent.terms.is_empty() {
+                    let matches = antecedent.matches();
+                    if *overlapping && !matches.nonempty {
+                        return refuse(
+                            antecedent,
+                            "the antecedent of `|->` has no match of one or more ticks",
+                        );
+                    }
+                    if !matches.empty && !matches.nonempty {
+                        return refuse(antecedent, "the antecedent of `|=>` has no match");
+                    }
+                }
+                consequent
+            }
+        };
+        if !property.terms.is_empty() {
+            let matches = property.matches();
+            if matches.empty {
+                return refuse(
+                    property,
+                    "a sequence used as a property must not admit an empty match",
+                );
+            }
+            if !matches.nonempty {
+                return refuse(property, "the sequence has no match");
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the delay ranges and repetitions against the limit shared by
+    /// both sequences, with the line of each term's expression, and then the
+    /// empty matches.
+    fn validate_terms(&self) -> Result<(), SvaError> {
+        self.validate_expansion()?;
+        self.validate_matches()
+    }
+
+    /// The first part of [`Self::validate_terms`], which alone holds for a
+    /// named sequence: where it may match no tick depends on where it is used.
+    fn validate_expansion(&self) -> Result<(), SvaError> {
         let mut expansion = 1;
         for sequence in self.sequences() {
             for term in &sequence.terms {
-                term.delay.include_in(&mut expansion, term.expr.line())?;
+                let line = term.expr.line();
+                term.delay.include_in(&mut expansion, line)?;
+                term.repetition.include_in(&mut expansion, line)?;
             }
         }
         Ok(())
@@ -298,6 +569,41 @@ pub struct Sequence {
     pub terms: Vec<Term>,
 }
 
+/// Which lengths of match a sequence admits for some trace.
+#[derive(Clone, Copy)]
+struct Matches {
+    empty: bool,
+    nonempty: bool,
+}
+
+impl Sequence {
+    /// The matches its delays and repetitions allow, taking every expression
+    /// to be free to read either way, by the fusion rules of 16.9.2.1.
+    fn matches(&self) -> Matches {
+        // The empty prefix, one tick before the first: see the delay below.
+        let mut prefix = Matches {
+            empty: true,
+            nonempty: false,
+        };
+        for (position, term) in self.terms.iter().enumerate() {
+            // A leading `##d` is `##(d+1)` after the empty prefix.
+            let lead = u64::from(position == 0);
+            let (min, max) = (
+                u64::from(term.delay.min) + lead,
+                u64::from(term.delay.max) + lead,
+            );
+            let none = term.repetition.min == 0;
+            let some = term.repetition.max > 0;
+            prefix = Matches {
+                empty: prefix.empty && none && min <= 1 && max >= 1,
+                nonempty: prefix.nonempty && (some || none && max >= 1)
+                    || prefix.empty && (some && max >= 1 || none && max >= 2),
+            };
+        }
+        prefix
+    }
+}
+
 /// One term of a sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Term {
@@ -305,6 +611,8 @@ pub struct Term {
     /// the start of the sequence for the first term, where it is 0 when
     /// nothing is written.
     pub delay: Delay,
+    /// How often the expression is read: once without a repetition.
+    pub repetition: Repetition,
     pub expr: Expr,
 }
 
@@ -316,6 +624,43 @@ pub struct Delay {
     /// The fewest ticks.
     pub min: u32,
     /// The most ticks.
+    pub max: u32,
+}
+
+/// Which of the three repetitions of 16.9.2 a term carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepetitionKind {
+    /// `[*m:n]`: true at each of `m` to `n` ticks in a row.
+    Consecutive,
+    /// `[->m:n]`: ends at the `m`th to the `n`th tick at which the
+    /// expression is true, any other ticks before each.
+    Goto,
+    /// `[=m:n]`: as [`Self::Goto`], and then at each following tick at which
+    /// the expression stays false.
+    NonConsecutive,
+}
+
+impl RepetitionKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Consecutive => "*",
+            Self::Goto => "->",
+            Self::NonConsecutive => "=",
+        }
+    }
+}
+
+/// How often a term is read (IEEE Std 1800-2017, 16.9.2): `[*N]`, or every
+/// count from `min` to `max` for `[*min:max]`, where the attempt has one
+/// alternative per count, and the same with `->` and `=`. A parsed
+/// repetition has `min <= max`, and `min >= 1` unless it is consecutive.
+/// `[*N:N]` is `[*N]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repetition {
+    pub kind: RepetitionKind,
+    /// The smallest count.
+    pub min: u32,
+    /// The largest count.
     pub max: u32,
 }
 
@@ -331,15 +676,12 @@ impl Delay {
     /// How many delays the range counts from `min` to `max`, or zero for
     /// an empty range.
     pub fn width(self) -> u64 {
-        self.max
-            .checked_sub(self.min)
-            .map_or(0, |span| u64::from(span) + 1)
+        width(self.min, self.max)
     }
 
     /// Count this range against the limit shared by both sequences.
     fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
-        let width = self.width();
-        if width == 0 {
+        if self.width() == 0 {
             return Err(error(
                 line,
                 ErrorKind::Syntax,
@@ -349,18 +691,77 @@ impl Delay {
                 ),
             ));
         }
-        *expansion = expansion.saturating_mul(width);
-        if *expansion > MAX_EXPANSION as u64 {
+        count_alternatives(self.width(), expansion, line)
+    }
+}
+
+impl Repetition {
+    /// One read: the term of a sequence written without a repetition.
+    pub const ONCE: Self = Self {
+        kind: RepetitionKind::Consecutive,
+        min: 1,
+        max: 1,
+    };
+
+    /// Whether this is a consecutive repetition that reads at least once.
+    fn is_plain(self) -> bool {
+        self.kind == RepetitionKind::Consecutive && self.min > 0
+    }
+
+    /// How many counts the range takes from `min` to `max`, or zero for an
+    /// empty range.
+    pub fn width(self) -> u64 {
+        width(self.min, self.max)
+    }
+
+    /// Count this range against the limit shared by both sequences.
+    fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
+        if self.min == 0 && self.kind != RepetitionKind::Consecutive {
             return Err(error(
                 line,
-                ErrorKind::Limit,
+                ErrorKind::Unsupported(Construct::Repetition),
                 format!(
-                    "the delay ranges of the property have more than {MAX_EXPANSION} alternatives"
+                    "a goto or non-consecutive repetition with a zero lower bound is not supported: found {self}"
                 ),
             ));
         }
-        Ok(())
+        if self.width() == 0 {
+            return Err(error(
+                line,
+                ErrorKind::Syntax,
+                format!(
+                    "the repetition [{}{}:{}] is empty: the first bound exceeds the second",
+                    self.kind.marker(),
+                    self.min,
+                    self.max
+                ),
+            ));
+        }
+        count_alternatives(self.width(), expansion, line)
     }
+}
+
+/// How many numbers a range counts from `min` to `max`, or zero for an
+/// empty range.
+fn width(min: u32, max: u32) -> u64 {
+    max.checked_sub(min).map_or(0, |span| u64::from(span) + 1)
+}
+
+/// Multiply the `width` ways of a delay range or a repetition into the
+/// alternatives of the property so far, and refuse more than
+/// [`MAX_EXPANSION`].
+fn count_alternatives(width: u64, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
+    *expansion = expansion.saturating_mul(width);
+    if *expansion > MAX_EXPANSION as u64 {
+        return Err(error(
+            line,
+            ErrorKind::Limit,
+            format!(
+                "the delay ranges and repetitions of the property have more than {MAX_EXPANSION} alternatives"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A Boolean expression. Lines are not compared.
@@ -369,9 +770,61 @@ pub struct Expr {
     kind: ExprKind,
     line: usize,
     height: usize,
+    /// The value of every bit above the width of the expression when its
+    /// context is wider (11.6, 11.8.2): see [`ExprKind::extension`].
+    extension: bool,
+    /// Whether the expression is signed (11.8.1): see [`ExprKind::signed`].
+    signed: bool,
+}
+
+impl ExprKind {
+    /// The bit that stands above the width of an expression with this root
+    /// in a wider context. The standard extends the operands before it
+    /// applies the operators (11.8.2). `~`, `&`, `^` and `|` work bit by
+    /// bit, so they give one constant at every bit above their operands:
+    /// 0 for an operand that is zero extended, inverted by each `~`. Every
+    /// other expression is self-determined (11.6.1): it is evaluated at its
+    /// own width and zero extended.
+    fn extension(&self) -> bool {
+        match self {
+            Self::BitNot(a) => !a.extension,
+            Self::Binary(BinaryOp::And, a, b) => a.extension & b.extension,
+            Self::Binary(BinaryOp::Xor, a, b) => a.extension ^ b.extension,
+            Self::Binary(BinaryOp::Or, a, b) => a.extension | b.extension,
+            _ => false,
+        }
+    }
+
+    /// Only `$countones` gives a signed value, an `int` (20.7). `$past`
+    /// and `~` keep the sign of their operand, and `&`, `^` and `|` give a
+    /// signed value when both operands are signed (11.8.1). A net, a select,
+    /// an accepted constant and every one-bit result are unsigned.
+    /// Every signed value is `INT_BITS` wide, so a signed comparison needs
+    /// no extension. A wider unsigned context zero-extends `$countones`
+    /// before applying any surrounding bitwise operators.
+    fn signed(&self) -> bool {
+        match self {
+            Self::CountOnes(_) => true,
+            Self::BitNot(a) | Self::Past(a, _) => a.signed,
+            Self::Binary(BinaryOp::And | BinaryOp::Xor | BinaryOp::Or, a, b) => {
+                a.signed && b.signed
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Expr {
+    fn new(kind: ExprKind, line: usize, height: usize) -> Self {
+        Self {
+            extension: kind.extension(),
+            signed: kind.signed(),
+            kind,
+            line,
+            height,
+        }
+    }
+
     pub fn kind(&self) -> &ExprKind {
         &self.kind
     }
@@ -400,6 +853,10 @@ pub enum Select {
 /// A binary operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
     Equal,
     NotEqual,
     And,
@@ -410,7 +867,11 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    const ALL: [BinaryOp; 7] = [
+    const ALL: [BinaryOp; 11] = [
+        BinaryOp::Less,
+        BinaryOp::LessEqual,
+        BinaryOp::Greater,
+        BinaryOp::GreaterEqual,
         BinaryOp::Equal,
         BinaryOp::NotEqual,
         BinaryOp::And,
@@ -423,6 +884,10 @@ impl BinaryOp {
     /// The operator as written.
     pub fn symbol(self) -> &'static str {
         match self {
+            BinaryOp::Less => "<",
+            BinaryOp::LessEqual => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEqual => ">=",
             BinaryOp::Equal => "==",
             BinaryOp::NotEqual => "!=",
             BinaryOp::And => "&",
@@ -433,9 +898,10 @@ impl BinaryOp {
         }
     }
 
-    /// Higher binds tighter (IEEE 1800-2017, 11.3.2).
+    /// Higher binds tighter (IEEE 1800-2017, 11.3.2, Table 11-2).
     fn precedence(self) -> u8 {
         match self {
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => 7,
             BinaryOp::Equal | BinaryOp::NotEqual => 6,
             BinaryOp::And => 5,
             BinaryOp::Xor => 4,
@@ -464,7 +930,22 @@ pub enum ExprKind {
     Past(Box<Expr>, Option<u32>),
     Rose(Box<Expr>),
     Fell(Box<Expr>),
+    /// `$stable`: the value is what it was one tick earlier.
+    Stable(Box<Expr>),
+    /// `$changed`: the value is not what it was one tick earlier.
+    Changed(Box<Expr>),
+    /// `$onehot`: exactly one bit is 1.
+    OneHot(Box<Expr>),
+    /// `$onehot0`: at most one bit is 1.
+    OneHot0(Box<Expr>),
+    /// `$countones`: the number of bits that are 1, in the 32 bits of an
+    /// `int`.
+    CountOnes(Box<Expr>),
 }
+
+/// The width of the `int` that `$countones` returns (IEEE Std 1800-2017,
+/// 20.7).
+const INT_BITS: usize = 32;
 
 /// What is wrong with a property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,12 +959,14 @@ pub enum ErrorKind {
     BadConstant,
     /// A limit of the reader is exceeded.
     Limit,
+    /// A declaration or a use of a name that SystemVerilog, or this reader,
+    /// does not allow: an unknown or a repeated name, recursion, wrong
+    /// arguments, or a name where it cannot stand.
+    BadReference,
     /// A name that is no net of the trace.
     UnknownNet,
     /// A select on a scalar, outside a range or against its direction.
     BadSelect,
-    /// Operands of different widths.
-    WidthMismatch,
 }
 
 /// A construct that is recognized and not accepted.
@@ -491,11 +974,16 @@ pub enum ErrorKind {
 pub enum Construct {
     /// A delay range without an upper bound: `##[*]`, `##[+]` or `##[m:$]`.
     DelayRange,
+    /// A repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`), a
+    /// goto or non-consecutive one with a zero lower bound (`[->0]`, `[=0]`),
+    /// or one inside an expression.
     Repetition,
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
     LocalVariable,
-    /// A named sequence or property, declared or instantiated.
+    /// A form of named sequence or property outside the subset: a typed or
+    /// defaulted formal argument, an actual argument that is neither a net
+    /// name nor a sized constant, or a use whose expansion is not accepted.
     NamedSequence,
     Cover,
     Liveness,
@@ -536,6 +1024,7 @@ impl fmt::Display for Item {
         let directive = match self.directive {
             Directive::Assert => "assert",
             Directive::Assume => "assume",
+            Directive::Cover => "cover",
         };
         write!(f, "{directive} property ({});", self.property)
     }
@@ -574,6 +1063,9 @@ impl fmt::Display for Sequence {
                 write!(f, "{} ", term.delay)?;
             }
             write!(f, "{}", term.expr)?;
+            if term.repetition != Repetition::ONCE {
+                write!(f, "{}", term.repetition)?;
+            }
         }
         Ok(())
     }
@@ -589,12 +1081,23 @@ impl fmt::Display for Delay {
     }
 }
 
+impl fmt::Display for Repetition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let marker = self.kind.marker();
+        if self.min == self.max {
+            write!(f, "[{marker}{}]", self.min)
+        } else {
+            write!(f, "[{marker}{}:{}]", self.min, self.max)
+        }
+    }
+}
+
 impl Expr {
     /// Writes the expression with the parentheses it needs where an operator
     /// of at least `precedence` is expected, and no others, so that what is
     /// printed nests no deeper than what was read.
     fn write(&self, f: &mut fmt::Formatter<'_>, precedence: u8) -> fmt::Result {
-        const UNARY: u8 = 7;
+        const UNARY: u8 = 8;
         match &self.kind {
             ExprKind::Net { name, select } => match select {
                 None => write!(f, "{name}"),
@@ -646,18 +1149,22 @@ impl Expr {
                 }
                 write!(f, ")")
             }
-            ExprKind::Rose(operand) => {
-                write!(f, "$rose(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
-            ExprKind::Fell(operand) => {
-                write!(f, "$fell(")?;
-                operand.write(f, 0)?;
-                write!(f, ")")
-            }
+            ExprKind::Rose(operand) => call(f, "$rose", operand),
+            ExprKind::Fell(operand) => call(f, "$fell", operand),
+            ExprKind::Stable(operand) => call(f, "$stable", operand),
+            ExprKind::Changed(operand) => call(f, "$changed", operand),
+            ExprKind::OneHot(operand) => call(f, "$onehot", operand),
+            ExprKind::OneHot0(operand) => call(f, "$onehot0", operand),
+            ExprKind::CountOnes(operand) => call(f, "$countones", operand),
         }
     }
+}
+
+/// A system function with one argument, without a second one.
+fn call(f: &mut fmt::Formatter<'_>, name: &str, operand: &Expr) -> fmt::Result {
+    write!(f, "{name}(")?;
+    operand.write(f, 0)?;
+    write!(f, ")")
 }
 
 impl fmt::Display for Expr {

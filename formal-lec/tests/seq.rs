@@ -4,36 +4,34 @@
 //! which shares nothing with the checker. A pair reported bounded equivalent
 //! is also sampled on it over whole traces from reset.
 
+#[path = "common/pair.rs"]
+mod pair;
 #[path = "common/simulator.rs"]
 mod simulator;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{
-    check as check_combinational, DiagnosticKind, Limits as CombinationalLimits, Netlist,
-    Report as CombinationalReport, Side,
+    check as check_combinational, Constraints, DiagnosticKind, Held, Limits as CombinationalLimits,
+    Netlist, Report as CombinationalReport, Side,
 };
 use formal_lec::seq::{check, Limits, Options, Polarity, Report, Reset};
-use simulator::{sized, Simulator, Values};
+use pair::{
+    on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE,
+    COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD, ENABLE_FALL_ICG,
+    ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
+    REGBANK_SCAN, REGBANK_SCAN_BUG,
+};
+use simulator::{side_inputs, Simulator, Values};
 
-const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
-const GATE_CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
-const ADDER8_GOLD: &str = include_str!("../fixtures/lec/adder8_gold.v");
-const ADDER8_GATE: &str = include_str!("../fixtures/lec/adder8_gate.v");
-const COUNTER_GOLD: &str = include_str!("../fixtures/lec/counter_gold.v");
-const COUNTER_GATE: &str = include_str!("../fixtures/lec/counter_gate.v");
-const COUNTER_BUG: &str = include_str!("../fixtures/lec/counter_bug.v");
-const COUNTER_LATE: &str = include_str!("../fixtures/lec/counter_late.v");
-const FSM_BINARY: &str = include_str!("../fixtures/lec/fsm_binary.v");
-const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
-const CLOCK_GATE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_cells.lib");
-const ENABLE_GOLD: &str = include_str!("../fixtures/lec/enable_gold.v");
-const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
-const ENABLE_ICG: &str = include_str!("../fixtures/lec/enable_icg.v");
-const ENABLE_BUG: &str = include_str!("../fixtures/lec/enable_bug.v");
-const ENABLE_FALL_GOLD: &str = include_str!("../fixtures/lec/enable_fall_gold.v");
-const ENABLE_FALL_GATE: &str = include_str!("../fixtures/lec/enable_fall_gate.v");
-const ENABLE_FALL_ICG: &str = include_str!("../fixtures/lec/enable_fall_icg.v");
+/// A two-bit enabled shift register kept as a hierarchy of three modules.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+/// `SHIFT_HIER` as Yosys writes it after `flatten`, unedited.
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// `SHIFT_HIER` with a fault in the register, two levels down.
+const SHIFT_HIER_BUG: &str = include_str!("../fixtures/lec/shift_hier_bug.v");
+/// `SHIFT_HIER_BUG` flattened the same way.
+const SHIFT_FLAT_BUG: &str = include_str!("../fixtures/lec/shift_flat_bug.v");
 
 /// A library beside the gold one: a flip-flop that sets, one that clears
 /// from a pin, one with both controls, one whose clear reads its own state,
@@ -87,49 +85,7 @@ type Recorded = (DiagnosticKind, Option<Side>, String);
 /// One recorded diagnostic with its detail.
 type RecordedDiagnostic = (DiagnosticKind, Option<Side>, String, String);
 
-/// A reference netlist and a netlist under test, each with its library.
-struct Case {
-    gold: Design,
-    gold_cells: Library,
-    gate: Design,
-    gate_cells: Library,
-    /// Whether the flip-flops are clocked on the falling edge of `clk`, for
-    /// the simulator to step them; `None` when they are not.
-    falling: Option<bool>,
-}
-
-/// The simulator of one side, stepping its registers on the edges of `clk`
-/// when `falling` names the active one.
-fn on_clock<'s>(simulator: Simulator<'s>, falling: Option<bool>) -> Simulator<'s> {
-    match falling {
-        Some(falling) => simulator.on_clock("clk", falling),
-        None => simulator,
-    }
-}
-
 impl Case {
-    fn new(gold: &str, gold_cells: &str, gate: &str, gate_cells: &str) -> Self {
-        Self {
-            gold: Design::parse(gold).expect("the gold netlist parses"),
-            gold_cells: Library::parse(gold_cells).expect("the gold library parses"),
-            gate: Design::parse(gate).expect("the gate netlist parses"),
-            gate_cells: Library::parse(gate_cells).expect("the gate library parses"),
-            falling: None,
-        }
-    }
-
-    /// Both netlists in cells of the gold library.
-    fn gold_cells(gold: &str, gate: &str) -> Self {
-        Self::new(gold, GOLD_CELLS, gate, GOLD_CELLS)
-    }
-
-    /// Both netlists in the gold and gate libraries with the clock-gate
-    /// cells of [`CLOCK_GATE_CELLS`] and the further `cells`, for a gate
-    /// side clock-gated on the edge of `clk` that `falling` names.
-    fn clock_gated(gold: &str, gate: &str, falling: bool) -> Self {
-        Self::with_cells(gold, gate, falling, "")
-    }
-
     /// The gold netlist in the gold library and the gate netlist in `cells`,
     /// on the rising edge of `clk`.
     fn cells(gold: &str, gate: &str, cells: &Library) -> Self {
@@ -142,30 +98,6 @@ impl Case {
         }
     }
 
-    fn with_cells(gold: &str, gate: &str, falling: bool, cells: &str) -> Self {
-        let body = |text: &str| {
-            text.split_once('{')
-                .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
-                .expect("a library group")
-                .to_owned()
-        };
-        let library = Library::parse(&format!(
-            "library ( all ) {{{}\n{}\n{}\n{}}}",
-            body(GOLD_CELLS),
-            body(GATE_CELLS),
-            body(CLOCK_GATE_CELLS),
-            cells
-        ))
-        .expect("the merged library parses");
-        Self {
-            gold: Design::parse(gold).expect("the gold netlist parses"),
-            gate: Design::parse(gate).expect("the gate netlist parses"),
-            gold_cells: library.clone(),
-            gate_cells: library,
-            falling: Some(falling),
-        }
-    }
-
     /// The diagnostics of a check from the reset to depth 4 that gives no
     /// verdict: kind, side, name and detail of each.
     fn refusals(&self) -> Vec<(DiagnosticKind, Option<Side>, String, String)> {
@@ -173,6 +105,8 @@ impl Case {
             total,
             truncated,
             diagnostics,
+            limit: None,
+            ..
         } = self.check("rst_n", false, 1, 4)
         else {
             panic!("the pair gives a verdict");
@@ -214,21 +148,6 @@ impl Case {
         }
     }
 
-    fn netlists(&self) -> (Netlist<'_>, Netlist<'_>) {
-        (
-            Netlist {
-                design: &self.gold,
-                library: &self.gold_cells,
-                top: None,
-            },
-            Netlist {
-                design: &self.gate,
-                library: &self.gate_cells,
-                top: None,
-            },
-        )
-    }
-
     /// The sequential report for a reset on `input`, active high or low,
     /// held for `cycles` cycles, compared to `depth` and listing at most
     /// `listed` cycles of a witness.
@@ -259,6 +178,7 @@ impl Case {
                     },
                     cycles,
                 }),
+                ..Options::default()
             },
         )
     }
@@ -297,6 +217,8 @@ impl Case {
             total,
             truncated,
             diagnostics,
+            limit: None,
+            ..
         } = self.check(input, active_high, cycles, 4)
         else {
             panic!("the pair gives a verdict");
@@ -342,6 +264,7 @@ impl Case {
             initial_gate,
             cycles,
             truncated,
+            ..
         } = report
         else {
             panic!("{report:?} carries no witness");
@@ -364,65 +287,24 @@ impl Case {
             if n < reset_cycles {
                 assert_eq!(inputs["rst_n"], "1'b0", "reset is held in cycle {n}");
             }
-            let values: Vec<Values> = both
+            let mut values: Vec<Values> = both
                 .iter_mut()
-                .map(|simulator| simulator.step(inputs))
+                .enumerate()
+                .map(|(side, simulator)| simulator.step(&side_inputs(inputs, side)))
                 .collect();
+            // An output one netlist has alone is compared by nothing.
+            let compared: Vec<String> = values[0]
+                .keys()
+                .filter(|name| values[1].contains_key(*name))
+                .cloned()
+                .collect();
+            values[0].retain(|name, _| compared.contains(name));
+            values[1].retain(|name, _| compared.contains(name));
             if n == *cycle {
                 assert_eq!(values[0][output], *gold);
                 assert_eq!(values[1][output], *gate);
                 assert_ne!(gold, gate);
             } else {
-                assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
-            }
-        }
-    }
-
-    /// Runs `traces` pseudorandom traces of `depth + 1` cycles on both
-    /// netlists from one cycle of reset, and confirms that every output
-    /// agrees in every cycle.
-    fn agrees_on_traces(&self, depth: usize, traces: usize) {
-        let mut seed = 0x5eed_u64;
-        let mut draw = || {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            seed >> 40 & 1 == 1
-        };
-        let ports: Vec<(String, usize)> = self.gold.modules()[0]
-            .inputs()
-            .filter(|net| net.name() != "clk")
-            .map(|net| (net.name().to_owned(), net.width()))
-            .collect();
-        for _ in 0..traces {
-            let reset = Some(("rst_n", false));
-            let mut both = [
-                on_clock(
-                    Simulator::new(&self.gold.modules()[0], &self.gold_cells),
-                    self.falling,
-                )
-                .started(&Values::new(), reset),
-                on_clock(
-                    Simulator::new(&self.gate.modules()[0], &self.gate_cells),
-                    self.falling,
-                )
-                .started(&Values::new(), reset),
-            ];
-            for n in 0..=depth {
-                let inputs: Values = ports
-                    .iter()
-                    .map(|(name, width)| {
-                        let bits: Vec<bool> = (0..*width)
-                            .map(|_| n != 0 || name != "rst_n")
-                            .map(|free| free && draw())
-                            .collect();
-                        (name.clone(), sized(&bits))
-                    })
-                    .collect();
-                let values: Vec<Values> = both
-                    .iter_mut()
-                    .map(|simulator| simulator.step(&inputs))
-                    .collect();
                 assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
             }
         }
@@ -434,7 +316,10 @@ fn holds_the_counter_equivalent_to_depth_20() {
     let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_GATE, GATE_CELLS);
     assert_eq!(
         case.after_reset(20),
-        Report::BoundedEquivalent { depth: 20 }
+        Report::BoundedEquivalent {
+            depth: 20,
+            constraints: Constraints::default()
+        }
     );
     assert_eq!(
         case.after_reset(20).to_json(),
@@ -475,9 +360,18 @@ fn cycle_numbers_count_the_reset_cycles() {
     case.differing(2, 20, 4);
     assert_eq!(
         case.check("rst_n", false, 2, 3),
-        Report::BoundedEquivalent { depth: 3 }
+        Report::BoundedEquivalent {
+            depth: 3,
+            constraints: Constraints::default()
+        }
     );
-    assert_eq!(case.after_reset(2), Report::BoundedEquivalent { depth: 2 });
+    assert_eq!(
+        case.after_reset(2),
+        Report::BoundedEquivalent {
+            depth: 2,
+            constraints: Constraints::default()
+        }
+    );
     case.differing(1, 3, 3);
 }
 
@@ -487,7 +381,13 @@ fn reports_every_depth_below_the_first_difference_as_bounded_equivalent() {
     // The fault shows in the step that leaves the count 3, the fifth cycle
     // from reset.
     for depth in 0..5 {
-        assert_eq!(case.after_reset(depth), Report::BoundedEquivalent { depth });
+        assert_eq!(
+            case.after_reset(depth),
+            Report::BoundedEquivalent {
+                depth,
+                constraints: Constraints::default()
+            }
+        );
     }
     case.agrees_on_traces(4, 4);
     for depth in [5, 6, 9] {
@@ -505,7 +405,10 @@ fn compares_a_pair_whose_registers_differ() {
     ));
     assert_eq!(
         case.after_reset(12),
-        Report::BoundedEquivalent { depth: 12 }
+        Report::BoundedEquivalent {
+            depth: 12,
+            constraints: Constraints::default()
+        }
     );
     case.agrees_on_traces(12, 12);
 }
@@ -516,7 +419,10 @@ fn compares_a_pair_without_registers_at_every_depth() {
     let (gold, gate) = case.netlists();
     assert_eq!(
         check(&gold, &gate, &Options::default()),
-        Report::BoundedEquivalent { depth: 0 }
+        Report::BoundedEquivalent {
+            depth: 0,
+            constraints: Constraints::default()
+        }
     );
     assert_eq!(
         check(
@@ -527,7 +433,10 @@ fn compares_a_pair_without_registers_at_every_depth() {
                 ..Options::default()
             }
         ),
-        Report::BoundedEquivalent { depth: 5 }
+        Report::BoundedEquivalent {
+            depth: 5,
+            constraints: Constraints::default()
+        }
     );
 }
 
@@ -545,7 +454,10 @@ fn a_register_and_its_complement_are_equivalent_from_reset() {
     let case = Case::more_cells(gold, gate);
     assert_eq!(
         case.after_reset(10),
-        Report::BoundedEquivalent { depth: 10 }
+        Report::BoundedEquivalent {
+            depth: 10,
+            constraints: Constraints::default()
+        }
     );
     // Without a reset both registers start free, and the part at once.
     let Report::NonEquivalent {
@@ -747,7 +659,13 @@ fn reports_flip_flops_whose_clear_and_preset_can_both_be_active() {
     // With the preset tied inactive the two can never be active together.
     let tied = source.replace(".SN(rst_n)", ".SN(1'b1)");
     let case = Case::more_cells(&tied, &tied);
-    assert_eq!(case.after_reset(6), Report::BoundedEquivalent { depth: 6 });
+    assert_eq!(
+        case.after_reset(6),
+        Report::BoundedEquivalent {
+            depth: 6,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 #[test]
@@ -771,7 +689,10 @@ fn a_control_may_read_another_register_but_not_a_circle() {
     let case = Case::more_cells(chain, same);
     assert_eq!(
         case.after_reset(12),
-        Report::BoundedEquivalent { depth: 12 }
+        Report::BoundedEquivalent {
+            depth: 12,
+            constraints: Constraints::default()
+        }
     );
     case.agrees_on_traces(12, 12);
 
@@ -935,7 +856,10 @@ fn compares_outputs_by_name_whatever_order_the_ports_are_declared_in() {
     let case = Case::gold_cells(gold, same);
     assert_eq!(
         case.without_reset(2),
-        Report::BoundedEquivalent { depth: 2 }
+        Report::BoundedEquivalent {
+            depth: 2,
+            constraints: Constraints::default()
+        }
     );
 
     // Only `x` differs, and it is declared last on the gate side.
@@ -989,7 +913,10 @@ fn holds_a_clock_gated_netlist_equivalent_to_its_enable_multiplexers() {
         let case = Case::clock_gated(ENABLE_GOLD, gate, false);
         assert_eq!(
             case.after_reset(20),
-            Report::BoundedEquivalent { depth: 20 }
+            Report::BoundedEquivalent {
+                depth: 20,
+                constraints: Constraints::default()
+            }
         );
         assert_eq!(
             case.after_reset(20).to_json(),
@@ -999,7 +926,10 @@ fn holds_a_clock_gated_netlist_equivalent_to_its_enable_multiplexers() {
         let swapped = Case::clock_gated(gate, ENABLE_GOLD, false);
         assert_eq!(
             swapped.after_reset(20),
-            Report::BoundedEquivalent { depth: 20 }
+            Report::BoundedEquivalent {
+                depth: 20,
+                constraints: Constraints::default()
+            }
         );
         case.agrees_on_traces(20, 8);
     }
@@ -1008,7 +938,10 @@ fn holds_a_clock_gated_netlist_equivalent_to_its_enable_multiplexers() {
         let case = Case::clock_gated(ENABLE_FALL_GOLD, gate, true);
         assert_eq!(
             case.after_reset(20),
-            Report::BoundedEquivalent { depth: 20 }
+            Report::BoundedEquivalent {
+                depth: 20,
+                constraints: Constraints::default()
+            }
         );
         case.agrees_on_traces(20, 8);
     }
@@ -1051,7 +984,13 @@ fn finds_and_replays_a_wrong_enable_term_behind_a_clock_gate() {
         .to_json()
         .contains(r#""initial_gold":{},"initial_gate":{}"#));
     assert!(!report.to_json().contains("\"clk\""));
-    assert_eq!(case.after_reset(1), Report::BoundedEquivalent { depth: 1 });
+    assert_eq!(
+        case.after_reset(1),
+        Report::BoundedEquivalent {
+            depth: 1,
+            constraints: Constraints::default()
+        }
+    );
 }
 
 /// A module over `clk`, a second clock `ck2`, the reset, the enable and the
@@ -1504,5 +1443,381 @@ fn reports_every_fault_of_the_outputs_of_a_design_without_a_clock_gate() {
         ),
         (4, 2, 2),
         "{found:?}"
+    );
+}
+
+fn in_cells<'a>(design: &'a Design, cells: &'a Library) -> Netlist<'a> {
+    Netlist {
+        design,
+        library: cells,
+        top: None,
+    }
+}
+
+#[test]
+fn unrolls_a_hierarchy_whose_clock_and_reset_pass_through_two_levels_of_ports() {
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| in_cells(design, &cells);
+    let (hier, flat, bug) = (
+        Design::parse(SHIFT_HIER).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+        Design::parse(SHIFT_HIER_BUG).unwrap(),
+    );
+    // The clock and the reset reach each flip-flop through the ports of
+    // `stage` and `bit_cell`: every flip-flop is clocked by `clk` itself,
+    // and `rst_n` clears them. No `GatedClock`, `MultipleClocks` or
+    // `ResetPort` diagnostic stands in the way.
+    let reset = Options {
+        depth: 8,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        ..Options::default()
+    };
+    assert_eq!(
+        check(&side(&hier), &side(&flat), &reset),
+        Report::BoundedEquivalent {
+            depth: 8,
+            constraints: Constraints::default()
+        }
+    );
+    assert_eq!(
+        check(&side(&flat), &side(&hier), &reset),
+        Report::BoundedEquivalent {
+            depth: 8,
+            constraints: Constraints::default()
+        }
+    );
+    // Without a reset every register starts free, on each side apart, and
+    // the witness names each one by its path: the two sides part at once
+    // on the free values, as any pair with a free register does.
+    let free = Options {
+        depth: 8,
+        ..Options::default()
+    };
+    let report = check(&side(&hier), &side(&flat), &free);
+    let Report::NonEquivalent {
+        cycle: 0,
+        initial_gold,
+        initial_gate,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}");
+    };
+    let registers = ["u0.c.r", "u1.c.r"];
+    assert_eq!(initial_gold.keys().collect::<Vec<_>>(), registers);
+    assert_eq!(initial_gate.keys().collect::<Vec<_>>(), registers);
+    assert_ne!(
+        initial_gold, initial_gate,
+        "the free values are the solver's, apart"
+    );
+
+    // The faulty register loads without the enable. The reset releases
+    // into a cycle with the enable low and data at the input, and the
+    // outputs part in the next cycle.
+    let report = check(&side(&bug), &side(&flat), &reset);
+    let Report::NonEquivalent {
+        cycle,
+        output,
+        cycles,
+        truncated,
+        initial_gold,
+        initial_gate,
+        ..
+    } = &report
+    else {
+        panic!("{report:?} carries no witness");
+    };
+    assert_eq!((output.as_str(), *truncated), ("q", false));
+    assert_eq!(cycles.len(), cycle + 1);
+    assert!(
+        initial_gold.is_empty() && initial_gate.is_empty(),
+        "the reset sets every register"
+    );
+    // The witness replays on the flattened forms in the simulator, which
+    // reads no hierarchy: the one Yosys flattened from the faulty design
+    // for gold, and the reference for gate.
+    let (flat_bug, flat_good) = (
+        Design::parse(SHIFT_FLAT_BUG).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+    );
+    let mut both = [
+        Simulator::new(&flat_bug.modules()[0], &cells)
+            .on_clock("clk", false)
+            .started(initial_gold, Some(("rst_n", false))),
+        Simulator::new(&flat_good.modules()[0], &cells)
+            .on_clock("clk", false)
+            .started(initial_gate, Some(("rst_n", false))),
+    ];
+    assert_eq!(
+        both[0].registers(),
+        ["u0.c.r", "u1.c.r"],
+        "the registers are named by their path"
+    );
+    for (n, inputs) in cycles.iter().enumerate() {
+        let values: Vec<Values> = both.iter_mut().map(|s| s.step(inputs)).collect();
+        if n == *cycle {
+            assert_ne!(values[0][output], values[1][output]);
+        } else {
+            assert_eq!(values[0], values[1], "cycle {n} under {inputs:?}");
+        }
+    }
+}
+
+/// The options of a check from the reset, `rst_n` low for one cycle, to
+/// `depth`, under `held` and `ignored`.
+fn scan_options<'a>(
+    depth: usize,
+    held: &'a [Held<&'a str>],
+    ignored: &'a [&'a str],
+) -> Options<'a> {
+    Options {
+        depth,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        held,
+        ignored,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_scan_inserted_bank_is_bounded_equivalent_with_the_scan_enable_held_off() {
+    let case = scan_bank(REGBANK_SCAN);
+    let (gold, gate) = case.netlists();
+    // Without a hold the two cannot be unrolled together: the scan pins
+    // and the scan output are on one side alone.
+    let Report::Unknown { diagnostics, .. } = check(&gold, &gate, &scan_options(4, &[], &[]))
+    else {
+        panic!("the scan pins are unmatched");
+    };
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.side, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (DiagnosticKind::UnmatchedInput, Some(Side::Gate), "scan_en"),
+            (DiagnosticKind::UnmatchedInput, Some(Side::Gate), "scan_in"),
+            (
+                DiagnosticKind::UnmatchedOutput,
+                Some(Side::Gate),
+                "scan_out"
+            ),
+        ]
+    );
+    // Held off, the scan pins no longer tell the two apart, and the report
+    // says what the traces were held to.
+    let (held, ignored) = scan_off();
+    let report = check(&gold, &gate, &scan_options(12, &held, &ignored));
+    assert_eq!(
+        report,
+        Report::BoundedEquivalent {
+            depth: 12,
+            constraints: Constraints {
+                held: held
+                    .iter()
+                    .map(|held| Held {
+                        input: held.input.to_owned(),
+                        bit: held.bit,
+                        value: held.value.to_owned(),
+                    })
+                    .collect(),
+                ignored: ignored.iter().map(|name| name.to_string()).collect(),
+            },
+        }
+    );
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"bounded_equivalent","depth":12,"constraints":{"held":[{"input":"scan_en","value":"1'b0"},{"input":"scan_in","value":"1'b0"}],"ignored":["scan_out"]}}"#
+    );
+    // A report made without a hold or an ignore does not mention them.
+    let plain = Case::new(ADDER8_GOLD, GOLD_CELLS, ADDER8_GATE, GATE_CELLS);
+    let (gold, gate) = plain.netlists();
+    assert_eq!(
+        check(&gold, &gate, &Options::default()).to_json(),
+        r#"{"verdict":"bounded_equivalent","depth":0}"#
+    );
+}
+
+#[test]
+fn a_free_scan_enable_parts_the_bank_and_the_witness_holds_only_what_was_held() {
+    // The scan input is held and the scan output left out, so the two can
+    // be unrolled, but the scan enable is left free: the chain shifts the
+    // registers apart.
+    let case = scan_bank(REGBANK_SCAN);
+    let (gold, gate) = case.netlists();
+    let held = [Held {
+        input: "scan_in",
+        bit: None,
+        value: "1'b0",
+    }];
+    let report = check(
+        &gold,
+        &gate,
+        &scan_options(8, &held, &["scan_out", "scan_en"]),
+    );
+    let Report::NonEquivalent {
+        cycle,
+        cycles,
+        constraints,
+        ..
+    } = &report
+    else {
+        panic!("a free scan enable shifts the chain: {report:?}");
+    };
+    assert_eq!(*cycle, 2, "{report:?}");
+    for inputs in cycles {
+        assert_eq!(inputs["gate.scan_in"], "1'b0");
+        assert!(!inputs.contains_key("scan_out"));
+    }
+    // The chain is selected in the cycle whose edge loads it: the one
+    // before the difference, whatever the cycles before held.
+    assert_eq!(cycles[1]["gate.scan_en"], "1'b1");
+    assert_eq!(cycles[1]["en"], "1'b1");
+    assert_eq!(constraints.held.len(), 1);
+    assert_eq!(constraints.ignored, ["scan_out", "scan_en"]);
+    // The witness replays on both netlists, each under its own ports.
+    case.replay(&report, 1);
+}
+
+#[test]
+fn a_wrong_scan_polarity_parts_the_bank_with_the_scan_enable_held_off() {
+    let case = scan_bank(REGBANK_SCAN_BUG);
+    let (gold, gate) = case.netlists();
+    let (held, ignored) = scan_off();
+    let report = check(&gold, &gate, &scan_options(8, &held, &ignored));
+    let Report::NonEquivalent {
+        cycle,
+        cycles,
+        constraints,
+        ..
+    } = &report
+    else {
+        panic!("the scan multiplexers have the wrong polarity: {report:?}");
+    };
+    assert_eq!(*cycle, 2);
+    // Every cycle of the witness shows the held inputs at their constants.
+    for inputs in cycles {
+        assert_eq!(inputs["gate.scan_en"], "1'b0");
+        assert_eq!(inputs["gate.scan_in"], "1'b0");
+        // The clock is no input of a trace.
+        assert_eq!(inputs.len(), 5);
+    }
+    assert_eq!(constraints.held.len(), 2);
+    case.replay(&report, 1);
+    // Held high, the faulty bank is the one that equals its reference.
+    let high = [Held {
+        input: "scan_en",
+        bit: None,
+        value: "1'b1",
+    }];
+    assert!(matches!(
+        check(
+            &gold,
+            &gate,
+            &scan_options(8, &high, &["scan_in", "scan_out"])
+        ),
+        Report::BoundedEquivalent { .. }
+    ));
+}
+
+#[test]
+fn a_held_input_of_both_sides_is_held_on_both_in_every_cycle() {
+    // The counter fault shows only when the enable is set: held low, the
+    // two counts stay at 0 together.
+    let case = Case::new(COUNTER_GOLD, GOLD_CELLS, COUNTER_BUG, GATE_CELLS);
+    let (gold, gate) = case.netlists();
+    assert!(matches!(
+        check(&gold, &gate, &scan_options(8, &[], &[])),
+        Report::NonEquivalent { .. }
+    ));
+    let held = [Held {
+        input: "en",
+        bit: None,
+        value: "1'b0",
+    }];
+    let report = check(&gold, &gate, &scan_options(8, &held, &[]));
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"bounded_equivalent","depth":8,"constraints":{"held":[{"input":"en","value":"1'b0"}]}}"#
+    );
+    // Held high, the fault is back, and every cycle of its witness shows
+    // the enable set.
+    let held = [Held {
+        input: "en",
+        bit: None,
+        value: "1'b1",
+    }];
+    let report = check(&gold, &gate, &scan_options(8, &held, &[]));
+    assert!(matches!(&report, Report::NonEquivalent { cycle: 3, .. }));
+    let Report::NonEquivalent { cycles, .. } = &report else {
+        unreachable!()
+    };
+    assert!(cycles.iter().all(|inputs| inputs["en"] == "1'b1"));
+    case.replay(&report, 1);
+}
+
+#[test]
+fn the_clock_port_is_neither_held_nor_ignored_and_the_reset_is_not_held() {
+    let case = scan_bank(REGBANK_SCAN);
+    let (gold, gate) = case.netlists();
+    let (held, ignored) = scan_off();
+    let mut clock = held.clone();
+    clock.push(Held {
+        input: "clk",
+        bit: None,
+        value: "1'b0",
+    });
+    let report = check(&gold, &gate, &scan_options(4, &clock, &ignored));
+    let Report::Unknown { diagnostics, .. } = report else {
+        panic!("the clock cannot be held: {report:?}");
+    };
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str(), diagnostic.detail.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            DiagnosticKind::HeldInput,
+            "clk",
+            "the port is the clock port, which toggles once in each cycle by definition, and cannot \
+             be held"
+        )]
+    );
+    let mut reset = held.clone();
+    reset.push(Held {
+        input: "rst_n",
+        bit: None,
+        value: "1'b0",
+    });
+    let report = check(&gold, &gate, &scan_options(4, &reset, &ignored));
+    let Report::Unknown { diagnostics, .. } = report else {
+        panic!("the reset is not held by a hold: {report:?}");
+    };
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(DiagnosticKind::HeldInput, "rst_n")]
+    );
+    assert!(diagnostics[0].detail.contains("reset input"));
+    let report = check(&gold, &gate, &scan_options(4, &held, &["scan_out", "clk"]));
+    let Report::Unknown { diagnostics, .. } = report else {
+        panic!("the clock cannot be ignored: {report:?}");
+    };
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(DiagnosticKind::IgnoredPort, "clk")]
     );
 }

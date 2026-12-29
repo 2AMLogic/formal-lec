@@ -496,8 +496,8 @@ impl<'a> Simulator<'a> {
                 bits[bit.index() as usize] = Some(level);
             }
         }
-        // An acyclic module settles in as many rounds as it has statements.
-        for _ in 0..=self.module.connections().len() + self.elements.len() {
+        // Every round but the last learns a bit, so their number bounds them.
+        for _ in 0..=bits.len() {
             let known = bits.iter().flatten().count();
             for connection in self.module.connections() {
                 match connection {
@@ -529,7 +529,12 @@ impl<'a> Simulator<'a> {
                             }
                         }
                     }
+                    // The state elements drive their pins below, in
+                    // instance order.
                     Connection::Instance { .. } => {}
+                    Connection::Positional { .. } => {
+                        unreachable!("a fixture connects a cell by name")
+                    }
                 }
             }
             for (instance, (cell, pins)) in self.instances.iter().enumerate() {
@@ -652,4 +657,26 @@ fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     Some(a? ^ b?)
+}
+
+/// The inputs of one side's netlist: a port one netlist has alone is named
+/// `gold.x` or `gate.x` in a witness, and that side reads its own under
+/// `x`; the other side's is dropped.
+#[allow(dead_code)]
+pub fn side_inputs(inputs: &Values, side: usize) -> Values {
+    let (own, other) = if side == 0 {
+        ("gold.", "gate.")
+    } else {
+        ("gate.", "gold.")
+    };
+    inputs
+        .iter()
+        .filter(|(name, _)| !name.starts_with(other))
+        .map(|(name, value)| {
+            (
+                name.strip_prefix(own).unwrap_or(name).to_owned(),
+                value.clone(),
+            )
+        })
+        .collect()
 }

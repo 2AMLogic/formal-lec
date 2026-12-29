@@ -5,8 +5,8 @@
 //! `Fn` fails at tick `n`.
 
 use formal_lec::sva::{
-    parse, Construct, ErrorKind, Item, SvaError, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
-    MAX_EXPANSION, MAX_TOKENS,
+    parse, Body, Construct, ErrorKind, Item, SvaError, Trace, Verdict, MAX_CONSTANT_BITS,
+    MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS,
 };
 
 fn source(body: &str) -> String {
@@ -243,6 +243,138 @@ fn first_tick_of_sampled_value_functions() {
 }
 
 #[test]
+fn stable_and_changed() {
+    // The first tick compares a known value with x: changed. A constant and
+    // an expression without a net are stable there.
+    for values in ["0", "1"] {
+        let a: &[(&str, &str)] = &[("a", values)];
+        check("$stable(a)", a, "F0");
+        check("$changed(a)", a, "H");
+        check("$stable(1'b1)", a, "H");
+        check("$changed(1'b1)", a, "F0");
+        check("$stable($past(a))", a, "H");
+        check("$changed($past(a))", a, "F0");
+        // Before tick 0 nothing changes: that is what $past reads at tick 0.
+        check("$past($stable(a))", a, "H");
+        check("$past($changed(a))", a, "F0");
+    }
+    // tick              0 1 2 3 4
+    let a: &[(&str, &str)] = &[("a", "01101")];
+    // a is 0 1 1 0 1 and $past(a) is x 0 1 1 0: the same value as one tick
+    // earlier at tick 2 only.
+    check("$stable(a)", a, "F0 F1 H F3 F4");
+    check("$changed(a)", a, "H H F2 H H");
+    check("$past($stable(a))", a, "H F1 F2 H F4");
+    check("$past($changed(a))", a, "F0 H H F3 H");
+    // $past(a) is x 0 1 1 0 and $past($past(a)) is x x 0 1 1: equal where
+    // both are x, at tick 0, and at tick 3.
+    check("$stable($past(a))", a, "H F1 F2 H F4");
+    check("$changed($past(a))", a, "F0 H H F3 H");
+    // A value that does not depend on a net never changes.
+    check("$stable(a & 1'b0)", a, "H H H H H");
+    // The same verdicts with both sides complemented, on every trace.
+    alike("$changed(a)", "!$stable(a)");
+    alike("$stable(~a)", "$stable(a)");
+    alike("$changed(a ^ b)", "$changed(~(a ^ b))");
+    // On a vector every bit counts: v is 0000 0001 0110 1111.
+    let trace = buses();
+    assert_eq!(judge("$stable(v)", &trace), "F0 F1 F2 F3");
+    assert_eq!(judge("$changed(v)", &trace), "H H H H");
+    // v[2:1] is 00 00 11 11: the same at tick 1 as one tick earlier.
+    assert_eq!(judge("$stable(v[2:1])", &trace), "F0 H F2 H");
+    // x equals x: $past(v) | 4'b0001 is xxx1 at tick 0, and again at tick 1,
+    // where it reads tick 0; then 0001, which it reads at tick 3.
+    assert_eq!(judge("$stable($past(v) | 4'b0001)", &trace), "H F1 H F3");
+    // A disable condition reads it like any other expression: $changed(r)
+    // is true at tick 0 and, r staying 0, false at tick 1.
+    let trace = scalars(&[("a", "11"), ("b", "00"), ("r", "00")]);
+    assert_eq!(judge("disable iff ($changed(r)) a |-> b", &trace), "V F1");
+}
+
+#[test]
+fn onehot_onehot0_and_countones() {
+    // v is 0000 0001 0110 1111: 0, 1, 2 and 4 of its bits are 1.
+    let trace = buses();
+    let check = |body: &str, expected: &str| assert_eq!(judge(body, &trace), expected, "{body}");
+    check("$onehot(v)", "F0 H F2 F3");
+    check("$onehot0(v)", "H H F2 F3");
+    // As a Boolean, a count is true when it is not 0.
+    check("$countones(v)", "F0 H H H");
+    // The count has the 32 bits of an int, and compares with 32-bit
+    // constants only.
+    check("$countones(v) == 32'd0", "H F1 F2 F3");
+    check("$countones(v) == 32'd1", "F0 H F2 F3");
+    check("$countones(v) == 32'd2", "F0 F1 H F3");
+    check("$countones(v) == 32'd3", "F0 F1 F2 F3");
+    check("$countones(v) == 32'd4", "F0 F1 F2 H");
+    check("$countones(v) != 32'd2", "H H F2 H");
+    // So ~$countones(v) is all ones where no bit of v is 1, and never 1.
+    check("~$countones(v) == 32'hffff_ffff", "H F1 F2 F3");
+    check("~$countones(v) == 32'd1", "F0 F1 F2 F3");
+    // v[2:1] is 00 00 11 11.
+    check("$countones(v[2:1]) == 32'd2", "F0 F1 H H");
+    check("$onehot(v[2:1])", "F0 F1 F2 F3");
+    // A constant argument.
+    check("$countones(4'b1011) == 32'd3", "H H H H");
+    check("$onehot(4'b0100)", "H H H H");
+    check("$onehot0(4'b0101)", "F0 F1 F2 F3");
+    // A scalar is a count of 0 or 1.
+    let a: &[(&str, &str)] = &[("a", "01")];
+    assert_eq!(judge("$onehot(a)", &scalars(a)), "F0 H");
+    assert_eq!(judge("$onehot0(a)", &scalars(a)), "H H");
+    assert_eq!(judge("$countones(a) == 32'd1", &scalars(a)), "F0 H");
+    // Before the first tick, $past(v) is xxxx: no bit is 1, which is at
+    // most one. $past(v) is xxxx 0000 0001 0110.
+    check("$onehot($past(v))", "F0 F1 H F3");
+    check("$onehot0($past(v))", "H H H F3");
+    check("$countones($past(v))", "F0 F1 H H");
+    check("$countones($past(v)) == 32'd0", "H H F2 F3");
+    // An x is not counted: $past(v) | 4'b0001 is xxx1 at tick 0, with one
+    // bit known to be 1, and $past(v) | 4'b0011 is xx11 there, with two.
+    check("$onehot($past(v) | 4'b0001)", "H H H F3");
+    check("$countones($past(v) | 4'b0001) == 32'd1", "H H H F3");
+    check("$onehot0($past(v) | 4'b0011)", "F0 F1 F2 F3");
+    // Before tick 0 the functions judge the default value, which has no 1:
+    // $onehot is false there, $onehot0 true, and the count 0.
+    check("$past($onehot(v))", "F0 F1 H F3");
+    check("$past($onehot0(v))", "H H H F3");
+    check("$past($countones(v)) == 32'd0", "H H F2 F3");
+    check("$past($countones(v)) == 32'd1", "F0 F1 H F3");
+    // By the clause, on every trace: exactly one, and at most one.
+    alike("$onehot(a ^ b)", "$countones(a ^ b) == 32'd1");
+    alike(
+        "$onehot0(a ^ b)",
+        "$countones(a ^ b) == 32'd0 || $countones(a ^ b) == 32'd1",
+    );
+}
+
+#[test]
+fn stable_changed_onehot_and_countones_take_one_argument() {
+    // A second argument of a bit vector function is not SystemVerilog: a
+    // syntax error at its line.
+    for body in ["$onehot(a, b)", "$onehot0(a, 1)", "$countones(v, 1'b1)"] {
+        rejects(&source(body), ErrorKind::Syntax, 1);
+    }
+    // No argument at all is no expression.
+    for name in [
+        "$stable",
+        "$changed",
+        "$onehot",
+        "$onehot0",
+        "$countones",
+        "$past",
+    ] {
+        rejects(&source(&format!("{name}()")), ErrorKind::Syntax, 1);
+    }
+    // Other system functions stay unsupported, at their line.
+    rejects(
+        "assert property (@(posedge clk) a);\nassert property (@(posedge clk) $countbits(a, 1));",
+        ErrorKind::Unsupported(Construct::Other),
+        2,
+    );
+}
+
+#[test]
 fn a_known_differing_bit_decides_a_comparison_with_x() {
     // At tick 0, $past(v) | 4'b0001 is xxx1.
     let trace = buses();
@@ -336,18 +468,25 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a ##[*] b", DelayRange),
         ("a ##[+] b", DelayRange),
         ("a ##[0:$] b", DelayRange),
-        ("a[*2]", Repetition),
         ("a [+]", Repetition),
-        ("a[->1] |-> b", Repetition),
-        ("a[=2]", Repetition),
-        ("(a)[*2]", Repetition),
-        ("$rose(a)[*2]", Repetition),
+        ("a[->0] |-> b", Repetition),
+        ("a[=0:2] |-> b", Repetition),
+        ("a[->1:$] |-> b", Repetition),
+        ("a[=$] |-> b", Repetition),
+        ("a[*]", Repetition),
+        ("a[*1:$]", Repetition),
+        // The suffix ends a whole Boolean term of a sequence.
+        ("a[*2] && b", Repetition),
+        ("$past(a[*2])", Repetition),
+        ("(a[*2])", Repetition),
+        ("disable iff (a[*2]) b", Repetition),
+        // A parenthesized sequence, repetition or not.
+        ("(a ##1 b)[*2]", Other),
         ("disable iff (r) disable iff (q) a", DisableIff),
         ("a |-> disable iff (r) b", DisableIff),
         ("a disable iff (r)", DisableIff),
         ("(a, x = b) |-> c", LocalVariable),
         ("(a && b, x++) |-> c", LocalVariable),
-        ("s1(a) |-> b", NamedSequence),
         ("s_eventually a", Liveness),
         ("a |-> eventually b", Liveness),
         ("a until b", Liveness),
@@ -361,10 +500,14 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a |-> b |-> c", Other),
         ("a #-# b", Other),
         ("a === b", Other),
-        ("a < b", Other),
         ("a.b", Other),
-        ("$stable(a)", Other),
+        ("$isunknown(a)", Other),
         ("$past(a, 1, en)", Other),
+        ("$rose(a, en)", Other),
+        ("$fell(a, en)", Other),
+        ("$stable(a, en)", Other),
+        ("$stable(a, 1)", Other),
+        ("$changed(a, @(posedge clk))", Other),
         ("a |-> @(posedge c2) b", Other),
     ];
     for (body, construct) in bodies {
@@ -373,9 +516,9 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         rejects(&text, ErrorKind::Unsupported(construct), 3);
     }
     let statements = [
-        ("cover property (@(posedge clk) a);", Cover),
-        ("sequence s; a ##1 b; endsequence", NamedSequence),
-        ("property p; a; endproperty", NamedSequence),
+        ("cover sequence (@(posedge clk) a);", Cover),
+        ("endsequence", NamedSequence),
+        ("endproperty", NamedSequence),
         ("int x;", LocalVariable),
         ("restrict property (@(posedge clk) a);", Other),
         ("default disable iff (r);", Other),
@@ -546,6 +689,337 @@ fn delay_ranges_in_an_antecedent() {
 }
 
 #[test]
+fn repetitions_are_written_with_constant_bounds() {
+    // The suffix follows the whole Boolean term, after an operand of any
+    // kind, and a range of one count is that count.
+    assert_eq!(item("(a)[*2]"), item("a[*2]"));
+    assert_eq!(item("a[*2:2] ##1 b[*1:1]"), item("a[*2] ##1 b"));
+    for body in [
+        "a[*2:1]",
+        "a[*1:]",
+        "a[*:]",
+        "a[*1",
+        "a[*1:2] ]",
+        "a[*b:2]",
+        "a[*1:2'b01]",
+        "a[*1:2:3]",
+    ] {
+        rejects(&source(body), ErrorKind::Syntax, 1);
+    }
+    // The error of a repetition names the line it is on.
+    rejects(
+        "assert property (@(posedge clk) a\n[*3:2]);",
+        ErrorKind::Syntax,
+        2,
+    );
+    rejects(
+        "assert property (@(posedge clk) a\n##1 b[->0:2]);",
+        ErrorKind::Unsupported(Construct::Repetition),
+        2,
+    );
+    rejects(
+        "assert property (@(posedge clk) a[*4294967296]);",
+        ErrorKind::Limit,
+        1,
+    );
+}
+
+#[test]
+fn repetitions_are_bounded_in_how_they_expand() {
+    let bound = u32::try_from(MAX_EXPANSION).unwrap();
+    // The width of a repetition counts with the widths of the delay ranges,
+    // over the antecedent and the consequent together, and the error is at
+    // the range that crosses the limit.
+    for (body, line) in [
+        (format!("a[*1:{}]", bound + 1), 1),
+        ("a[*1:32] ##1 b[*1:33]".to_string(), 1),
+        ("a ##[0:31] b[*1:33]".to_string(), 1),
+        ("a[*1:31] |-> b[*1:34]\n##1 c".to_string(), 1),
+        ("a[*1:4294967295]".to_string(), 1),
+        ("a[*2:4294967295]".to_string(), 1),
+    ] {
+        rejects(&source(&body), ErrorKind::Limit, line);
+    }
+    for body in [
+        format!("a[*1:{}]", bound),
+        "a[*1:32] ##1 b[*1:32]".to_string(),
+        "a ##[0:31] b[*1:32]".to_string(),
+        "a[*1:31] |-> b[*1:32] ##1 c".to_string(),
+        "a[*4294967295]".to_string(),
+        "a[*4294967294:4294967295]".to_string(),
+    ] {
+        let items = parse(&source(&body)).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let trace = scalars(&[("a", "1"), ("b", "1"), ("c", "1")]);
+        items[0].property.evaluate(&trace).unwrap();
+    }
+}
+
+#[test]
+fn huge_repetitions_do_not_overflow() {
+    let a: &[(&str, &str)] = &[("a", "11")];
+    // No attempt of a count near 2^32 is decided on any trace.
+    check("a[*4294967295]", a, "P P");
+    check("a[*4294967294:4294967295]", a, "P P");
+    check("a ##4294967295 a[*2]", a, "P P");
+    check("a[*2] ##4294967295 a", a, "P P");
+    check("a[*4294967295] |-> a", a, "P P");
+    check("a |-> a[*4294967295]", a, "P P");
+    // A term that is false is decided at its first read, whatever the count.
+    check("$past(a, 4294967295)[*4294967295]", a, "F0 F1");
+}
+
+#[test]
+fn repetition_in_a_sequence() {
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "11101")];
+    // b[*3] reads b at s, s+1 and s+2: it holds from 0 and 1, fails at the
+    // first false read from 2 and 3, and is cut from 4.
+    check("b[*3]", b, "H F3 F3 F3 P");
+    // b[*2:3] holds as soon as two reads hold, as from 1, even though the
+    // third read fails there.
+    check("b[*2:3]", b, "H H F3 F3 P");
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "11011")];
+    // From 0, two reads hold and the third fails: the attempt holds. From
+    // 3, two reads hold and the third lies past the end.
+    check("b[*2:3]", b, "H F2 F2 H P");
+    // A term after the repetition. The obligation of the two-read match
+    // fails from 0, and the one of the three-read match holds.
+    // tick         0 1 2 3 4
+    let bc: &[(&str, &str)] = &[("b", "11101"), ("c", "00011")];
+    check("b[*2:3] ##1 c", bc, "H H F3 F3 P");
+    // Every obligation fails: at the tick the last one dies.
+    let bc: &[(&str, &str)] = &[("b", "11101"), ("c", "00101")];
+    check("b[*2:3] ##1 c", bc, "H F3 F3 F3 P");
+    // A delay range before a repetition: b twice, one or two ticks later.
+    // tick         0 1 2 3 4
+    let b: &[(&str, &str)] = &[("b", "01100")];
+    check("##[1:2] b[*2]", b, "H F3 F4 P P");
+    // The whole Boolean term is repeated, whatever its operands.
+    let ab: &[(&str, &str)] = &[("a", "10110"), ("b", "01111")];
+    check("a && b[*2]", ab, "F0 F1 H F4 F4");
+    check("(a && b)[*2]", ab, "F0 F1 H F4 F4");
+    // A constant term reads no net: the attempt from 2 is cut before `1'b0`.
+    check("1'b1[*3] ##1 1'b0", b, "F3 F4 P P P");
+}
+
+#[test]
+fn repetition_in_an_antecedent() {
+    // tick         0 1 2 3 4
+    // From 0, b is held twice, and three times from 1: one obligation of
+    // the consequent at 2, then two, at 2 and 3.
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11011")];
+    check("a ##1 b[*2:3] |-> c", abc, "F2 V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01100"), ("c", "11101")];
+    check("a ##1 b[*2:3] |-> c", abc, "H V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11101")];
+    // Two obligations: c at 2 holds, c at 3 fails.
+    check("a ##1 b[*2:3] |-> c", abc, "F3 V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11110")];
+    check("a ##1 b[*2:3] |-> c", abc, "H V V V V");
+    // The same one tick later for `|=>`: c at 3 and at 4.
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11111")];
+    check("a ##1 b[*2:3] |=> c", abc, "H V V V V");
+    let abc: &[(&str, &str)] = &[("a", "10000"), ("b", "01110"), ("c", "11001")];
+    check("a ##1 b[*2:3] |=> c", abc, "F3 V V V V");
+    // A repeated first term of the antecedent.
+    // tick         0 1 2 3 4
+    let bc: &[(&str, &str)] = &[("b", "11100"), ("c", "11011")];
+    // From 0 the antecedent matches at 1 and at 2; the second obligation
+    // fails. From 1 it matches at 2 only, and that obligation fails.
+    check("b[*2:3] |-> c", bc, "F2 F2 V V V");
+    // One tick later, the obligation of the match at 1 fails and the one of
+    // the match at 2 holds.
+    check("b[*2:3] |=> c", bc, "F2 H V V V");
+    // Every antecedent alternative false is vacuous; one that lies past the
+    // end keeps the attempt pending, with or without an obligation that
+    // already holds.
+    let bc: &[(&str, &str)] = &[("b", "101"), ("c", "111")];
+    check("b[*2:3] |-> c", bc, "V V P");
+    let bc: &[(&str, &str)] = &[("b", "11"), ("c", "01")];
+    check("b[*2:3] |-> c", bc, "P P");
+    let bc: &[(&str, &str)] = &[("b", "10"), ("c", "01")];
+    check("b[*2:3] |-> c", bc, "V V");
+    // A repetition in the consequent.
+    // tick         0 1 2 3 4
+    let abc: &[(&str, &str)] = &[("a", "11110"), ("b", "11100")];
+    check("a |-> b[*2:3]", abc, "H H F3 F3 V");
+    check("a |=> b[*2:3]", abc, "H F3 F3 F4 V");
+    // A consequent holds once one of its alternatives has matched, though
+    // a longer one lies past the end.
+    let abc: &[(&str, &str)] = &[("a", "10"), ("b", "11")];
+    check("a |-> b[*2:3]", abc, "H V");
+}
+
+#[test]
+fn repetition_under_a_disable_condition() {
+    // disable iff (r) a |-> b[*3]: the attempt from 0 reads b at 0, 1 and 2.
+    let case = |b: &str, r: &str| {
+        let trace = scalars(&[("a", "10000"), ("b", b), ("r", r)]);
+        judge("disable iff (r) a |-> b[*3]", &trace)
+    };
+    // Nothing is disabled while the condition is false.
+    assert_eq!(case("11011", "00000"), "F2 V V V V");
+    assert_eq!(case("11101", "00000"), "H V V V V");
+    // True while the attempt is pending, through the tick of its last read,
+    // rescues a failure and discards a match alike.
+    assert_eq!(case("11011", "01000"), "V V V V V");
+    assert_eq!(case("11011", "00100"), "V V V V V");
+    assert_eq!(case("11101", "00100"), "V V V V V");
+    // True only after the attempt is decided: the verdict stands.
+    assert_eq!(case("11011", "00010"), "F2 V V V V");
+    assert_eq!(case("11101", "00010"), "H V V V V");
+    // A pending attempt, cut by the end of the trace, is disabled too.
+    let trace = scalars(&[("a", "10"), ("b", "11"), ("r", "01")]);
+    assert_eq!(judge("disable iff (r) a |-> b[*3]", &trace), "V V");
+}
+
+/// Two spellings of a range repetition, combined as the obligations of one
+/// antecedent: both must hold, the earliest failure fails, and what is
+/// undecided keeps the attempt pending.
+fn both(first: Verdict, second: Verdict) -> Verdict {
+    match (first, second) {
+        (Verdict::Fails { tick: a }, Verdict::Fails { tick: b }) => {
+            Verdict::Fails { tick: a.min(b) }
+        }
+        (Verdict::Fails { tick }, _) | (_, Verdict::Fails { tick }) => Verdict::Fails { tick },
+        (Verdict::Pending, _) | (_, Verdict::Pending) => Verdict::Pending,
+        (Verdict::Vacuous, Verdict::Vacuous) => Verdict::Vacuous,
+        _ => Verdict::Holds,
+    }
+}
+
+/// Two spellings combined as the alternatives of one attempt, behind an
+/// antecedent with a single match: either may hold, both must fail for the
+/// attempt to fail, and an undecided one keeps it pending.
+fn either(first: Verdict, second: Verdict) -> Verdict {
+    match (first, second) {
+        (Verdict::Holds, _) | (_, Verdict::Holds) => Verdict::Holds,
+        (Verdict::Fails { tick: a }, Verdict::Fails { tick: b }) => {
+            Verdict::Fails { tick: a.max(b) }
+        }
+        (Verdict::Pending, _) | (_, Verdict::Pending) => Verdict::Pending,
+        (Verdict::Vacuous, Verdict::Vacuous) => Verdict::Vacuous,
+        // Behind one antecedent, either both spellings are vacuous or neither.
+        _ => unreachable!(),
+    }
+}
+
+/// A body with a range repetition `[*m:n]`, and its two spellings `[*m]`
+/// and `[*n]`, on every trace of up to five ticks over three nets: the
+/// verdicts of the body are those of the spellings, combined. A disable
+/// condition is left out: it aborts the attempt of the body while either
+/// spelling is still pending, which no combination of decided spellings
+/// says.
+fn alternatives(body: &str, short: &str, long: &str, combine: fn(Verdict, Verdict) -> Verdict) {
+    let (body, short, long) = (item(body), item(short), item(long));
+    let (shown, shown_short, shown_long) = (body.to_string(), short.to_string(), long.to_string());
+    for length in 0..=5 {
+        for pattern in 0..1u32 << (3 * length) {
+            let mut trace = Trace::new(length);
+            for (net, name) in ["a", "b", "c"].into_iter().enumerate() {
+                let values: Vec<bool> = (0..length)
+                    .map(|tick| pattern >> (net * length + tick) & 1 == 1)
+                    .collect();
+                trace.add_bit(name, &values).unwrap();
+            }
+            let of_short = short.property.evaluate(&trace).unwrap();
+            let of_long = long.property.evaluate(&trace).unwrap();
+            let expected: Vec<Verdict> = of_short
+                .iter()
+                .zip(&of_long)
+                .map(|(&first, &second)| combine(first, second))
+                .collect();
+            assert_eq!(
+                body.property.evaluate(&trace).unwrap(),
+                expected,
+                "{shown}, against {shown_short} giving {of_short:?} and {shown_long} giving {of_long:?}, length {length}, pattern {pattern}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fixed_repetition_is_its_written_out_sequence() {
+    alike("b[*3]", "b ##1 b ##1 b");
+    alike("b[*2]", "b ##1 b");
+    alike("b[*1]", "b");
+    alike("b[*2:2]", "b[*2]");
+    alike("b[*3] |-> a", "b ##1 b ##1 b |-> a");
+    alike("b[*3] |=> a", "b ##1 b ##1 b |=> a");
+    alike("a |-> b[*3]", "a |-> b ##1 b ##1 b");
+    alike("a |=> b[*2] ##1 a", "a |=> b ##1 b ##1 a");
+    alike("a ##1 b[*2] |-> a ##2 a", "a ##1 b ##1 b |-> a ##2 a");
+    alike("##[1:2] a[*2]", "##[1:2] a ##1 a");
+    alike(
+        "a ##[0:1] b[*3] ##[2:3] a",
+        "a ##[0:1] b ##1 b ##1 b ##[2:3] a",
+    );
+    alike("a && b[*2]", "a && b ##1 a && b");
+    alike("a && b[*2]", "(a && b)[*2]");
+    alike("!a[*2] |-> b", "!a ##1 !a |-> b");
+    alike("$rose(a)[*2] |-> b", "$rose(a) ##1 $rose(a) |-> b");
+    alike("$stable(a)[*2] |-> b", "$stable(a) ##1 $stable(a) |-> b");
+    alike(
+        "$countones(4'b0101)[*2] |-> b",
+        "$countones(4'b0101) ##1 $countones(4'b0101) |-> b",
+    );
+    alike(
+        "disable iff (b) a[*3] |-> b",
+        "disable iff (b) a ##1 a ##1 a |-> b",
+    );
+    alike(
+        "disable iff (a) a ##1 b[*2:2]",
+        "disable iff (a) a ##1 b ##1 b",
+    );
+}
+
+#[test]
+fn a_range_repetition_is_its_written_out_alternatives() {
+    // As a bare sequence, and as a consequent behind an antecedent with one
+    // match, either spelling may hold.
+    alternatives("b[*2:3]", "b[*2]", "b[*3]", either);
+    alternatives("b[*1:3]", "b[*1]", "b[*3]", either);
+    alternatives("##[1:2] b[*2:3]", "##[1:2] b[*2]", "##[1:2] b[*3]", either);
+    alternatives("a |-> b[*2:3]", "a |-> b[*2]", "a |-> b[*3]", either);
+    alternatives("a |=> b[*2:3]", "a |=> b[*2]", "a |=> b[*3]", either);
+    alternatives(
+        "a |-> b[*2:3] ##1 c",
+        "a |-> b[*2] ##1 c",
+        "a |-> b[*3] ##1 c",
+        either,
+    );
+    alternatives(
+        "a |-> b ##[1:2] c[*2:3]",
+        "a |-> b ##[1:2] c[*2]",
+        "a |-> b ##[1:2] c[*3]",
+        either,
+    );
+    // As an antecedent, every match of either spelling is an obligation,
+    // so both must hold.
+    alternatives("b[*2:3] |-> c", "b[*2] |-> c", "b[*3] |-> c", both);
+    alternatives("b[*2:3] |=> c", "b[*2] |=> c", "b[*3] |=> c", both);
+    alternatives(
+        "a ##1 b[*2:3] |-> c",
+        "a ##1 b[*2] |-> c",
+        "a ##1 b[*3] |-> c",
+        both,
+    );
+    alternatives(
+        "a ##[1:2] b[*2:3] |=> c",
+        "a ##[1:2] b[*2] |=> c",
+        "a ##[1:2] b[*3] |=> c",
+        both,
+    );
+    alternatives(
+        "a ##1 b[*2:3] ##1 c |-> b",
+        "a ##1 b[*2] ##1 c |-> b",
+        "a ##1 b[*3] ##1 c |-> b",
+        both,
+    );
+}
+
+#[test]
 fn disable_iff_disables_an_attempt_that_is_still_pending() {
     // a |=> b ##1 c: the attempt from 0 reads b in 1 and c in 2.
     let case = |b: &str, c: &str, r: &str| {
@@ -646,11 +1120,11 @@ fn the_disable_condition_is_read_like_any_other_expression() {
         .unwrap_err();
     assert_eq!((error.kind, error.line), (ErrorKind::UnknownNet, 1));
     // The condition is bound before the trace length matters, like the body.
-    let error = item("disable iff (v == 3'b0)\na |-> b")
+    let error = item("disable iff (v[4] == 3'b0)\na |-> b")
         .property
         .evaluate(&trace)
         .unwrap_err();
-    assert_eq!((error.kind, error.line), (ErrorKind::WidthMismatch, 1));
+    assert_eq!((error.kind, error.line), (ErrorKind::BadSelect, 1));
 }
 
 /// Two bodies give the same verdicts on every trace of up to six ticks
@@ -684,6 +1158,9 @@ fn bad_constants_and_syntax() {
         "a == 1'bx",
         "a == 4'hz",
         "a == 4'sd1",
+        "a < 1",
+        "a >= 4'sd1",
+        "$countones(a) <= 2",
         "a == 2'd4",
         "a == 0'b0",
     ] {
@@ -712,9 +1189,6 @@ fn binding_errors_name_their_line() {
     let trace = buses();
     let cases = [
         ("nothing", ErrorKind::UnknownNet),
-        ("v == 3'b0", ErrorKind::WidthMismatch),
-        ("v != w[0]", ErrorKind::WidthMismatch),
-        ("v & 1'b1", ErrorKind::WidthMismatch),
         ("v[4]", ErrorKind::BadSelect),
         ("v[0:1]", ErrorKind::BadSelect),
         ("w[1:0]", ErrorKind::BadSelect),
@@ -751,7 +1225,14 @@ fn long_and_deep_input_is_an_error_not_an_overflow() {
         source(&format!("{}a{}", open.repeat(n), close.repeat(n)))
     };
     let trace = scalars(&[("a", "1")]);
-    for (open, close) in [("(", ")"), ("!", ""), ("$past(", ")"), ("$rose(", ")")] {
+    for (open, close) in [
+        ("(", ")"),
+        ("!", ""),
+        ("$past(", ")"),
+        ("$rose(", ")"),
+        ("$stable(", ")"),
+        ("$countones(", ")"),
+    ] {
         // A leaf counts towards the height of the tree, parentheses do not.
         let most = if open == "(" {
             MAX_DEPTH
@@ -785,6 +1266,12 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "##3 a ##0 b |-> ##1 c",
         "a |=> b ##2 !c",
         "a || b && c | d ^ e & f == g",
+        "a || b && c | d ^ e & f == g < h",
+        "a < b <= c > d >= e",
+        "a < (b <= c) && (a == b) < c && a == (b == c) > d",
+        "(a & b) < ~c && ~(a < b) != !(c >= d)",
+        "a <= b |-> c >= d",
+        "a > b |=> c < d",
         "(a || b) && (c | d) ^ e & (f != g)",
         "a & (b & c) & d",
         "(a == b) == (c == d)",
@@ -792,9 +1279,17 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "v[3] == w[7:4] && v[0:0] != 8'd200",
         "v == 70'h3f_0000_0000_0000_0001 || v == 3'o5 || v == 5'b0",
         "$past(a) && $past(a ^ b, 7) && $rose(!a) && $fell($past(b, 1))",
+        "$stable(a) && $changed($past(v, 2) ^ w[1:2]) && $onehot(v) && !$onehot0($past(v))",
+        "$countones(v | 4'hf) == 32'd3 && $countones($rose(a)) != 32'h0",
+        "disable iff ($stable(r) || $changed(q[1])) a ##[1:1] b",
         "disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c",
         "disable iff ($past(r, 2) || !q[1] && v[3:2] == 2'b01) a ##[1:1] b",
         "disable iff ((r)) a ##[4294967294:4294967295] b",
+        "a[*3] ##1 b[*2:4] |-> ##[1:2] c[*1:3] ##0 d",
+        "a && b[*2:3] |=> !a[*2]",
+        "$rose(a)[*2] |-> $past(b, 3)[*1:2]",
+        "(a)[*2] ##1 v[3:2][*4] ##2 w[*4294967295]",
+        "disable iff (r) 1'b1[*2:5] ##1 a[*4294967294:4294967295]",
     ];
     for body in bodies {
         for text in [
@@ -806,8 +1301,8 @@ fn printing_and_reading_again_gives_the_same_tree() {
             assert_eq!(parse(&printed).unwrap(), first, "{printed}");
         }
     }
-    // A range of one delay prints as that delay, and the first term keeps a
-    // range that starts at 0.
+    // A range of one delay or one count prints as that delay or count, and
+    // the first term keeps a range that starts at 0.
     assert_eq!(
         item("disable iff (r) ##[1:3] a ##[0:2] b |=> ##[2:2] c").to_string(),
         "assert property (@(posedge clk) disable iff (r) ##[1:3] a ##[0:2] b |=> ##2 c);"
@@ -820,12 +1315,172 @@ fn printing_and_reading_again_gives_the_same_tree() {
         item("##[0:1] a").to_string(),
         "assert property (@(posedge clk) ##[0:1] a);"
     );
+    // A repetition of one count prints as nothing, a range of one count as
+    // that count, and the parentheses around a Boolean term do not come back.
+    assert_eq!(
+        item("a[*3:3] ##1 (b && c)[*1:1] |-> ##[1:2] d[*1]").to_string(),
+        "assert property (@(posedge clk) a[*3] ##1 b && c |-> ##[1:2] d);"
+    );
+    assert_eq!(
+        item("disable iff ((r)) a[*4294967294:4294967295] ##[1:1] (b)[*1:2]").to_string(),
+        "assert property (@(posedge clk) disable iff (r) a[*4294967294:4294967295] ##1 b[*1:2]);"
+    );
     // The comparison is not blind to grouping, to the operator, to a bound
-    // of a range, or to the disable condition.
+    // of a range, to a repetition or to the disable condition.
     assert_ne!(item("a & (b & c)"), item("(a & b) & c"));
     assert_ne!(item("a |-> b"), item("a |=> b"));
     assert_ne!(item("a ##[1:2] b"), item("a ##[1:3] b"));
     assert_ne!(item("a ##[1:2] b"), item("a ##[2:2] b"));
+    assert_ne!(item("a[*2]"), item("a[*3]"));
+    assert_ne!(item("a[*2:3]"), item("a[*2:4]"));
+    assert_ne!(item("a[*2:3]"), item("a[*3:3]"));
+    assert_ne!(item("a[*2]"), item("a"));
+    assert_ne!(item("a && b[*2]"), item("a && b"));
+    assert_ne!(item("a ##1 b[*2]"), item("a[*2] ##1 b"));
     assert_ne!(item("disable iff (r) a"), item("a"));
     assert_ne!(item("disable iff (r) a"), item("disable iff (!r) a"));
+}
+
+#[test]
+fn relational_operators_bind_tighter_than_equality_and_associate_left() {
+    let same = |a: &str, b: &str| assert_eq!(item(a), item(b), "{a} and {b}");
+    for op in ["<", "<=", ">", ">="] {
+        same(&format!("a == b {op} c"), &format!("a == (b {op} c)"));
+        same(&format!("a {op} b != c"), &format!("(a {op} b) != c"));
+        same(&format!("a & b {op} c"), &format!("a & (b {op} c)"));
+        same(&format!("!a {op} ~b"), &format!("(!a) {op} (~b)"));
+        same(&format!("a {op} b {op} c"), &format!("(a {op} b) {op} c"));
+        assert_ne!(
+            item(&format!("a {op} b {op} c")),
+            item(&format!("a {op} (b {op} c)"))
+        );
+    }
+    same("a < b <= c > d >= e", "(((a < b) <= c) > d) >= e");
+    // The arrows are still read as arrows.
+    for (body, overlapping) in [("a<=b|->c>=d", true), ("a<=b|=>c>=d", false)] {
+        let Body::Implication {
+            overlapping: found, ..
+        } = item(body).property.body
+        else {
+            panic!("{body}")
+        };
+        assert_eq!(found, overlapping);
+    }
+}
+
+/// Whether `body` holds at tick 0 of a one-tick trace of the one-bit `a`,
+/// the descending `v[3:0]` and the ascending `w[0:2]`.
+fn holds(body: &str, a: bool, v: &str, w: &str) -> bool {
+    let mut trace = Trace::new(1);
+    trace.add_bit("a", &[a]).unwrap();
+    trace.add_bus("v", (3, 0), vec![bits(v)]).unwrap();
+    trace.add_bus("w", (0, 2), vec![bits(w)]).unwrap();
+    item(body).property.evaluate(&trace).unwrap()[0] == Verdict::Holds
+}
+
+#[test]
+fn the_width_of_a_comparison_reaches_its_operands() {
+    for a in [false, true] {
+        let is = |body: &str, expected: bool| {
+            assert_eq!(holds(body, a, "0101", "011"), expected, "{body}, a = {a}");
+        };
+        // `~a` is read in four bits: 1111 or 1110.
+        is("~a == 4'd0", false);
+        is("~a < 4'd2", false);
+        is("4'd2 > ~a", false);
+        is("~a >= 4'he", true);
+        is("~~a == 4'd1", a);
+        is("(~a & 4'b1100) == 4'b1100", true);
+        is("(~a ^ v) == 4'b1010", !a);
+        is("(a | ~w[2]) == 4'b1110", !a);
+        // The fill of an inner operator carries through the outer one.
+        is("(~a | w[0:1]) == 4'hf", a || !a);
+        is("(~a & w[0:1]) == 4'h0", a);
+        // A self-determined result is extended before an outer `~`.
+        is("~(!a) == 4'd0", false);
+        is("~(a == 1'b1) > 4'hd", true);
+        is("~(a < 1'b1) > 4'hd", true);
+        is("~(a && a) > 4'hd", true);
+        is("~$rose(a) > 4'hd", true);
+        is("~$onehot(a) > 4'hd", true);
+        is("$past(~a, 1) == 4'd0", false);
+        // At the top level, and under `!`, `&&` and `||`, `~a` is one bit.
+        is("~a", !a);
+        is("~a && 1'b1", !a);
+        is("!~a", a);
+        is("~a || 4'd0", !a);
+    }
+}
+
+#[test]
+fn relational_operators_compare_unequal_widths_unsigned() {
+    let is = |body: &str, expected: bool| {
+        assert_eq!(holds(body, true, "0101", "011"), expected, "{body}");
+    };
+    // v is 5 and w is 3; v[1:0] is 1 and w[0:1] is 1.
+    is("w < v", true);
+    is("w > v", false);
+    is("v <= w", false);
+    is("v >= w", true);
+    is("v[1:0] <= w[0:1]", true);
+    is("v[1:0] >= w[0:1]", true);
+    is("v[1:0] < w[0:1]", false);
+    is("v[1:0] > w[0:1]", false);
+    is("v[3:2] < w[1:2]", true);
+    is("a < v", true);
+    is("v < 3'd5", false);
+    is("v <= 3'd5", true);
+    is("v > 8'd4", true);
+    is("v < 40'h80_0000_0000", true);
+    is("v == 8'd5", true);
+    is("w != 1'b1", true);
+}
+
+#[test]
+fn comparisons_of_counts_are_signed_only_between_two_counts() {
+    let is = |body: &str, expected: bool| {
+        assert_eq!(holds(body, true, "0101", "011"), expected, "{body}");
+    };
+    // $countones(v) is 2 and $countones(w) is 2.
+    is("$countones(v) <= 4'd2", true);
+    is("$countones(v) < 4'd2", false);
+    is("$countones(v) == 4'd2", true);
+    is("$countones(v) <= $countones(w)", true);
+    // Both signed: ~2 is -3.
+    is("~$countones(v) < $countones(w)", true);
+    is("$countones(w) > ~$countones(v)", true);
+    is("~$countones(v) >= $countones(w)", false);
+    is("$past(~$countones(a), 1) < $countones(w)", true);
+    is("(~$countones(v) & ~$countones(w)) < $countones(w)", true);
+    is("(~$countones(v) | $countones(w)) < $countones(w)", true);
+    is("(~$countones(v) ^ $countones(a)) < $countones(w)", true);
+    // One unsigned operand makes the comparison unsigned.
+    is("~$countones(v) < 4'd2", false);
+    is("~$countones(v) > v", true);
+    is("(~$countones(v) | 1'b0) < $countones(w)", false);
+    is("~$countones(v) < $onehot(w)", false);
+    // The count is extended, with zeros, before `~` applies.
+    is("~$countones(v) == 40'hff_ffff_fffd", true);
+}
+
+#[test]
+fn before_the_first_tick_an_unknown_bit_makes_a_relation_unknown() {
+    let trace = buses();
+    let first = |body: &str| item(body).property.evaluate(&trace).unwrap()[0];
+    let fails = Verdict::Fails { tick: 0 };
+    for body in [
+        "$past(v) < 4'd1",
+        "$past(v) >= 4'd0",
+        "($past(v) | 4'b1000) > 4'd0",
+        "$past(v[0]) <= 4'hf",
+    ] {
+        assert_eq!(first(body), fails, "{body}");
+        assert_eq!(first(&format!("!({body})")), fails, "!({body})");
+    }
+    // A known bit decides an equality, one added by extension too.
+    assert_eq!(first("$past(v[0]) != 4'b0010"), Verdict::Holds);
+    assert_eq!(first("!(~$past(v[0]) == 4'd0)"), Verdict::Holds);
+    // Every bit of `$past(v) & 1'b0` is 0, those extended included.
+    assert_eq!(first("($past(v) & 4'd0) <= 1'b0"), Verdict::Holds);
+    assert_eq!(first("$countones($past(v)) < 1'b1"), Verdict::Holds);
 }

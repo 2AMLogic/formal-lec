@@ -1,11 +1,14 @@
 //! The property reader: a lexer and a recursive descent parser for the
 //! subset in the [module documentation](super).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use super::expand::{
+    expand, formal, Actual, Chain, Declaration, Instance, Spec, Statement, Step, Unit,
+};
 use super::{
-    error, BinaryOp, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
-    Property, Select, Sequence, SvaError, Term,
+    error, BinaryOp, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
+    Repetition, RepetitionKind, Select, SvaError,
 };
 use crate::frontend::verilog::constant_bits;
 
@@ -19,9 +22,12 @@ pub const MAX_CONSTANT_BITS: usize = 1 << 20;
 /// greatest height of an expression tree.
 pub const MAX_DEPTH: usize = 256;
 
-/// The most ways the delay ranges of one property can choose their delays:
-/// the product of `n - m + 1` over every `##[m:n]` of its antecedent and
-/// its consequent, which is the number of obligations an attempt can have.
+/// The most ways the delay ranges and repetitions of one property can
+/// choose their delays and counts: the product of `n - m + 1` over every
+/// `##[m:n]`, `[*m:n]`, `[->m:n]` and `[=m:n]` of its antecedent and its
+/// consequent. With only delay ranges and consecutive repetitions that is
+/// the number of obligations an attempt can have; after a goto or a
+/// non-consecutive repetition the obligations also grow with the trace.
 pub const MAX_EXPANSION: usize = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,31 +220,67 @@ fn lex(text: &str) -> Result<Vec<Token<'_>>, SvaError> {
     Ok(tokens)
 }
 
-/// Reads every item of `source`. The first construct outside the accepted
-/// subset stops the read at its line.
+/// Reads every item of `source`, with the named sequences and properties it
+/// declares expanded into the items that use them. The first construct outside
+/// the accepted subset stops the read at its line: what is wrong with the text
+/// of a declaration or a statement first, in source order, and then what is
+/// wrong with a use of a name.
 pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
+    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source))?;
+    // A name may be used before its declaration, so every declared name is
+    // found before anything is read.
+    let declared = tokens
+        .windows(2)
+        .filter(|pair| matches!(pair[0].text, "sequence" | "property"))
+        .filter(|pair| is_name(pair[1]))
+        .map(|pair| pair[1].text)
+        .collect();
     let mut parser = Parser {
-        tokens: lex(source.strip_prefix('\u{feff}').unwrap_or(source))?,
+        tokens,
         pos: 0,
         constant_bits: 0,
         expansion: 1,
+        declared,
+        formals: BTreeMap::new(),
     };
-    let mut items = Vec::new();
+    let mut declarations = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut statements = Vec::new();
     let mut labels = BTreeSet::new();
     while parser.peek().kind != Kind::Eof {
-        let item = parser.item()?;
-        if let Some(label) = &item.label {
+        if matches!(parser.peek().text, "sequence" | "property") {
+            let declaration = parser.declaration()?;
+            if !names.insert(declaration.name) {
+                return Err(error(
+                    declaration.line,
+                    ErrorKind::BadReference,
+                    format!("the name {} is declared twice", declaration.name),
+                ));
+            }
+            declarations.push(declaration);
+            continue;
+        }
+        let statement = parser.statement()?;
+        if let Some(label) = &statement.label {
             if !labels.insert(label.clone()) {
                 return Err(error(
-                    item.line,
+                    statement.line,
                     ErrorKind::Syntax,
                     format!("the label {label} is used twice"),
                 ));
             }
         }
-        items.push(item);
+        statements.push(statement);
     }
-    Ok(items)
+    expand(&declarations, statements)
+}
+
+/// Whether `token` is a word that may name a net, a label or a declaration.
+fn is_name(token: Token<'_>) -> bool {
+    token.kind == Kind::Word
+        && !token.text.starts_with('$')
+        && reserved(token.text).is_none()
+        && !GRAMMAR_WORDS.contains(&token.text)
 }
 
 struct Parser<'a> {
@@ -246,9 +288,13 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     constant_bits: usize,
-    /// The ways the delay ranges of the item being read can choose their
-    /// delays so far.
+    /// The ways the delay ranges and repetitions of the item being read can
+    /// choose their delays and counts so far.
     expansion: u64,
+    /// The names of every sequence and property the source declares.
+    declared: BTreeSet<&'a str>,
+    /// The formal arguments of the declaration being read, by position.
+    formals: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -294,7 +340,7 @@ impl<'a> Parser<'a> {
             "##" => Some((Construct::Other, "a parenthesized sequence")),
             "|->" | "|=>" => Some((Construct::Other, "a nested or parenthesized implication")),
             "[" if matches!(self.text_at(1), "*" | "+" | "->" | "=") => {
-                Some((Construct::Repetition, "repetition"))
+                Some((Construct::Repetition, "a repetition inside an expression"))
             }
             "=" => Some((
                 Construct::LocalVariable,
@@ -302,9 +348,9 @@ impl<'a> Parser<'a> {
             )),
             "," => Some((Construct::LocalVariable, "a sequence match item")),
             "@" => Some((Construct::Other, "a second clocking event")),
-            "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<="
-            | ">=" | "<<" | ">>" | "^~" | "~^" | "~&" | "~|" | "<" | ">" | "+" | "-" | "*"
-            | "/" | "%" | "?" | "{" | "." | "[" => Some((Construct::Other, "this operator")),
+            "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<<"
+            | ">>" | "^~" | "~^" | "~&" | "~|" | "+" | "-" | "*" | "/" | "%" | "?" | "{" | "."
+            | "[" => Some((Construct::Other, "this operator")),
             "disable" => Some((
                 Construct::DisableIff,
                 "`disable iff` anywhere but right after the clocking event",
@@ -333,20 +379,17 @@ impl<'a> Parser<'a> {
     /// A word that may name a net or a label.
     fn name(&mut self, wanted: &str) -> Result<&'a str, SvaError> {
         let token = self.peek();
-        if token.kind != Kind::Word
-            || token.text.starts_with('$')
-            || reserved(token.text).is_some()
-            || GRAMMAR_WORDS.contains(&token.text)
-        {
+        if !is_name(token) {
             return Err(self.unexpected(wanted));
         }
         self.pos += 1;
         Ok(token.text)
     }
 
-    fn item(&mut self) -> Result<Item, SvaError> {
+    fn statement(&mut self) -> Result<Statement, SvaError> {
         let line = self.peek().line;
         self.expansion = 1;
+        self.formals.clear();
         let label = if self.text_at(1) == ":" {
             let label = self.name("a label")?.to_string();
             self.expect(":")?;
@@ -358,81 +401,337 @@ impl<'a> Parser<'a> {
             Directive::Assert
         } else if self.eat("assume") {
             Directive::Assume
-        } else if self.peek().text == "property" {
+        } else if self.eat("cover") {
+            Directive::Cover
+        } else {
+            return Err(self.unexpected("`assert`, `assume` or `cover`"));
+        };
+        if directive == Directive::Cover && self.peek().text == "sequence" {
             return Err(error(
                 self.peek().line,
-                ErrorKind::Unsupported(Construct::NamedSequence),
-                "a named property is not supported",
+                ErrorKind::Unsupported(Construct::Cover),
+                "`cover sequence` is not supported: write `cover property`",
             ));
-        } else {
-            return Err(self.unexpected("`assert` or `assume`"));
-        };
+        }
         self.expect("property")?;
         self.expect("(")?;
-        self.expect("@")?;
-        self.expect("(")?;
-        let edge = if self.eat("posedge") {
-            Edge::Posedge
-        } else if self.eat("negedge") {
-            Edge::Negedge
-        } else {
-            return Err(self.unexpected("`posedge` or `negedge`"));
-        };
-        let clock = self.name("the clock name")?.to_string();
+        let spec = self.spec()?;
         self.expect(")")?;
+        self.expect(";")?;
+        Ok(Statement {
+            line,
+            label,
+            directive,
+            spec,
+        })
+    }
+
+    /// `sequence ... endsequence` or `property ... endproperty`.
+    fn declaration(&mut self) -> Result<Declaration<'a>, SvaError> {
+        let keyword = self.bump();
+        let property = keyword.text == "property";
+        self.expansion = 1;
+        self.formals.clear();
+        let name = self.name("the name of the declaration")?;
+        if self.eat("(") && !self.eat(")") {
+            loop {
+                self.formal_argument()?;
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        self.expect(";")?;
+        if !property {
+            let clock = self.peek().text == "@";
+            if clock || self.peek().text == "disable" {
+                return Err(error(
+                    self.peek().line,
+                    ErrorKind::Unsupported(if clock {
+                        Construct::Other
+                    } else {
+                        Construct::DisableIff
+                    }),
+                    format!(
+                        "`{}` in a sequence declaration is not supported",
+                        self.peek().text
+                    ),
+                ));
+            }
+        }
+        let spec = if property {
+            self.spec()?
+        } else {
+            Spec {
+                clock: None,
+                disable: None,
+                first: self.sequence()?,
+                then: None,
+            }
+        };
+        self.eat(";");
+        let end = if property {
+            "endproperty"
+        } else {
+            "endsequence"
+        };
+        self.expect(end)?;
+        if self.eat(":") {
+            let line = self.peek().line;
+            if self.name("the name of the declaration")? != name {
+                return Err(error(
+                    line,
+                    ErrorKind::Syntax,
+                    format!("the name after `{end}` is not {name}"),
+                ));
+            }
+        }
+        let formals = std::mem::take(&mut self.formals);
+        Ok(Declaration {
+            line: keyword.line,
+            name,
+            property,
+            formals,
+            spec,
+        })
+    }
+
+    /// One untyped formal argument without a default, with or without the
+    /// keyword `untyped`.
+    fn formal_argument(&mut self) -> Result<(), SvaError> {
+        self.eat("untyped");
+        let token = self.peek();
+        let unsupported = |construct, what: &str| {
+            Err(error(
+                token.line,
+                ErrorKind::Unsupported(construct),
+                format!("{what} is not supported: found `{}`", token.text),
+            ))
+        };
+        if token.text == "local" {
+            return unsupported(Construct::LocalVariable, "a local variable argument");
+        }
+        let next = self.tokens.get(self.pos + 1);
+        if matches!(token.text, "sequence" | "property" | "[")
+            || reserved(token.text) == Some(Construct::LocalVariable)
+            || token.kind == Kind::Word
+                && next.is_some_and(|next| next.kind == Kind::Word || next.text == "[")
+        {
+            return unsupported(Construct::NamedSequence, "a typed formal argument");
+        }
+        let name = self.name("a formal argument")?;
+        if self.peek().text == "=" {
+            return unsupported(Construct::NamedSequence, "a default argument value");
+        }
+        let position = self.formals.len();
+        if self.formals.insert(name, position).is_some() {
+            return Err(error(
+                token.line,
+                ErrorKind::BadReference,
+                format!("the formal argument {name} is written twice"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The clocking event, the disable condition and the body of a statement
+    /// or of a property declaration. The first two may be left to a property
+    /// the body names.
+    fn spec(&mut self) -> Result<Spec, SvaError> {
+        let clock = if self.eat("@") {
+            self.expect("(")?;
+            let edge = if self.eat("posedge") {
+                Edge::Posedge
+            } else if self.eat("negedge") {
+                Edge::Negedge
+            } else {
+                return Err(self.unexpected("`posedge` or `negedge`"));
+            };
+            let token = self.peek();
+            let name = self.name("the clock name")?;
+            let name = match self.formals.get(name) {
+                Some(&position) => formal(position),
+                None if self.declared.contains(name) => {
+                    return Err(misplaced(name, token.line, "as a clock"))
+                }
+                None => name.to_string(),
+            };
+            self.expect(")")?;
+            Some((edge, name))
+        } else {
+            None
+        };
         let disable = if self.eat("disable") {
+            let line = self.tokens[self.pos - 1].line;
             self.expect("iff")?;
             self.expect("(")?;
             let condition = self.expression(0, 0)?;
             self.expect(")")?;
+            if clock.is_none() && self.peek().text == "@" {
+                return Err(error(
+                    line,
+                    ErrorKind::Unsupported(Construct::DisableIff),
+                    "`disable iff` anywhere but right after the clocking event is not supported",
+                ));
+            }
             Some(condition)
         } else {
             None
         };
-        let antecedent = self.sequence()?;
-        let body = match self.peek().text {
+        let first = self.sequence()?;
+        let then = match self.peek().text {
             arrow @ ("|->" | "|=>") => {
                 self.pos += 1;
-                Body::Implication {
-                    antecedent,
-                    overlapping: arrow == "|->",
-                    consequent: self.sequence()?,
-                }
+                Some((arrow == "|->", self.sequence()?))
             }
-            _ => Body::Sequence(antecedent),
+            _ => None,
         };
-        self.expect(")")?;
-        self.expect(";")?;
-        Ok(Item {
-            line,
-            label,
-            directive,
-            property: Property {
-                edge,
-                clock,
-                disable,
-                body,
-            },
+        Ok(Spec {
+            clock,
+            disable,
+            first,
+            then,
         })
     }
 
-    fn sequence(&mut self) -> Result<Sequence, SvaError> {
-        let first = if self.peek().text == "##" {
+    fn sequence(&mut self) -> Result<Chain, SvaError> {
+        let mut steps = Vec::new();
+        let mut delayed = self.peek().text == "##";
+        let mut delay = if delayed {
             self.delay()?
         } else {
             Delay::fixed(0)
         };
-        let mut terms = vec![Term {
-            delay: first,
-            expr: self.expression(0, 0)?,
-        }];
-        while self.peek().text == "##" {
-            terms.push(Term {
-                delay: self.delay()?,
-                expr: self.expression(0, 0)?,
+        loop {
+            let token = self.peek();
+            let instance = is_name(token)
+                && !self.formals.contains_key(token.text)
+                && (self.declared.contains(token.text) || self.text_at(1) == "(");
+            let unit = if instance {
+                Unit::Instance(self.instance()?)
+            } else {
+                Unit::Expr(self.expression(0, 0)?)
+            };
+            // The repetition stands after the whole Boolean term, so it is
+            // read once the expression is complete.
+            let repeated =
+                self.peek().text == "[" && matches!(self.text_at(1), "*" | "+" | "->" | "=");
+            let repetition = self.repetition()?;
+            if instance {
+                let next = self.peek().text;
+                if next == "[" || BinaryOp::ALL.iter().any(|op| op.symbol() == next) {
+                    return Err(misplaced(
+                        token.text,
+                        token.line,
+                        "as an operand or with a select",
+                    ));
+                }
+            }
+            steps.push(Step {
+                delayed,
+                delay,
+                repeated,
+                repetition,
+                unit,
+            });
+            if self.peek().text != "##" {
+                return Ok(steps);
+            }
+            delayed = true;
+            delay = self.delay()?;
+        }
+    }
+
+    /// A use of a declared name, with its actual arguments.
+    fn instance(&mut self) -> Result<Instance, SvaError> {
+        let token = self.bump();
+        if !self.declared.contains(token.text) {
+            return Err(undeclared(token.text, token.line));
+        }
+        let mut actuals = Vec::new();
+        if self.eat("(") && !self.eat(")") {
+            loop {
+                let actual = if self.eat(".") {
+                    let name = self.name("a formal argument")?.to_string();
+                    self.expect("(")?;
+                    let value = self.actual()?;
+                    self.expect(")")?;
+                    Actual {
+                        name: Some(name),
+                        value,
+                    }
+                } else {
+                    Actual {
+                        name: None,
+                        value: self.actual()?,
+                    }
+                };
+                actuals.push(actual);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            if self.peek().text != ")" {
+                return Err(self.bad_actual());
+            }
+            self.pos += 1;
+        }
+        Ok(Instance {
+            name: token.text.to_string(),
+            actuals,
+            line: token.line,
+        })
+    }
+
+    fn bad_actual(&self) -> SvaError {
+        let token = self.peek();
+        error(
+            token.line,
+            ErrorKind::Unsupported(Construct::NamedSequence),
+            format!(
+                "an actual argument other than a net name, with an optional constant select, or a sized constant is not supported: found `{}`",
+                token.text
+            ),
+        )
+    }
+
+    /// A net name with an optional select, a formal argument of the
+    /// declaration being read, or a sized constant.
+    fn actual(&mut self) -> Result<Expr, SvaError> {
+        let token = self.peek();
+        let kind = if token.kind == Kind::Number {
+            ExprKind::Const(self.constant()?)
+        } else if self.formals.contains_key(token.text)
+            || is_name(token) && !self.declared.contains(token.text)
+        {
+            self.net()?
+        } else {
+            return Err(self.bad_actual());
+        };
+        if !matches!(self.peek().text, "," | ")") {
+            return Err(self.bad_actual());
+        }
+        Self::node(kind, token.line)
+    }
+
+    /// A net, or a formal argument, with its select.
+    fn net(&mut self) -> Result<ExprKind, SvaError> {
+        let token = self.peek();
+        let name = self.name("a Boolean expression")?;
+        let position = self.formals.get(name).copied();
+        if position.is_none() && self.declared.contains(name) {
+            return Err(misplaced(name, token.line, "inside an expression"));
+        }
+        if self.peek().text == "(" {
+            return Err(match position {
+                Some(_) => misplaced(name, token.line, "as a formal argument with arguments"),
+                None => undeclared(name, token.line),
             });
         }
-        Ok(Sequence { terms })
+        let name = position.map_or_else(|| name.to_string(), formal);
+        let select = self.select()?;
+        Ok(ExprKind::Net { name, select })
     }
 
     /// The `##` before a term: a constant delay or a range of constants.
@@ -465,6 +764,65 @@ impl<'a> Parser<'a> {
         Ok(delay)
     }
 
+    /// The `[*m:n]`, `[->m:n]` or `[=m:n]` after a Boolean term (IEEE Std
+    /// 1800-2017, 16.9.2), or one read when nothing is written.
+    fn repetition(&mut self) -> Result<Repetition, SvaError> {
+        if self.peek().text != "[" || !matches!(self.text_at(1), "*" | "+" | "->" | "=") {
+            return Ok(Repetition::ONCE);
+        }
+        let bracket = self.bump();
+        let marker = self.bump();
+        let unsupported = |what: &str, found: &str| {
+            error(
+                marker.line,
+                ErrorKind::Unsupported(Construct::Repetition),
+                format!("{what} is not supported: found `{found}`"),
+            )
+        };
+        let kind = match marker.text {
+            "*" => RepetitionKind::Consecutive,
+            "->" => RepetitionKind::Goto,
+            "=" => RepetitionKind::NonConsecutive,
+            // `[+]` reads one or more ticks, and `[*]` any number: neither
+            // has a constant count.
+            _ => return Err(unsupported("a repetition without a constant count", "+")),
+        };
+        if kind == RepetitionKind::Consecutive && self.eat("]") {
+            return Err(unsupported("a repetition without a constant count", "*"));
+        }
+        let unbounded = || unsupported("a repetition without a constant bound", "$");
+        if self.peek().text == "$" {
+            return Err(unbounded());
+        }
+        let min = self.count("a constant count")?;
+        let max = if self.eat(":") {
+            if self.peek().text == "$" {
+                return Err(unbounded());
+            }
+            self.count("a constant count")?
+        } else {
+            min
+        };
+        self.expect("]")?;
+        let repetition = Repetition { kind, min, max };
+        repetition.include_in(&mut self.expansion, bracket.line)?;
+        // The repetition ends the term: no operator of an expression follows it.
+        if let Some(op) = BinaryOp::ALL
+            .into_iter()
+            .find(|op| op.symbol() == self.peek().text)
+        {
+            return Err(error(
+                self.peek().line,
+                ErrorKind::Unsupported(Construct::Repetition),
+                format!(
+                    "a repetition applies to the whole Boolean term before it, so `{}` cannot follow it",
+                    op.symbol()
+                ),
+            ));
+        }
+        Ok(repetition)
+    }
+
     fn count(&mut self, wanted: &str) -> Result<u32, SvaError> {
         let token = self.peek();
         if token.kind != Kind::Number || self.tokens[self.pos + 1].kind == Kind::Based {
@@ -488,13 +846,18 @@ impl<'a> Parser<'a> {
             | ExprKind::BitNot(a)
             | ExprKind::Past(a, _)
             | ExprKind::Rose(a)
-            | ExprKind::Fell(a) => a.height,
+            | ExprKind::Fell(a)
+            | ExprKind::Stable(a)
+            | ExprKind::Changed(a)
+            | ExprKind::OneHot(a)
+            | ExprKind::OneHot0(a)
+            | ExprKind::CountOnes(a) => a.height,
             ExprKind::Binary(_, a, b) => a.height.max(b.height),
         };
         if height > MAX_DEPTH {
             return Err(too_deep(line));
         }
-        Ok(Expr { kind, line, height })
+        Ok(Expr::new(kind, line, height))
     }
 
     /// An expression of operators that bind at least as tightly as
@@ -542,14 +905,14 @@ impl<'a> Parser<'a> {
                 let depth = nested(self)?;
                 let inner = self.expression(0, depth)?;
                 self.expect(")")?;
-                self.no_suffix()?;
                 return Ok(inner);
             }
-            "$past" | "$rose" | "$fell" => {
+            name @ ("$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$onehot"
+            | "$onehot0" | "$countones") => {
                 let depth = nested(self)?;
                 self.expect("(")?;
                 let argument = Box::new(self.expression(0, depth)?);
-                let kind = match token.text {
+                let kind = match name {
                     "$past" => {
                         let ticks = if self.eat(",") {
                             let ticks = self.count("a constant number of ticks")?;
@@ -567,18 +930,32 @@ impl<'a> Parser<'a> {
                         ExprKind::Past(argument, ticks)
                     }
                     "$rose" => ExprKind::Rose(argument),
-                    _ => ExprKind::Fell(argument),
+                    "$fell" => ExprKind::Fell(argument),
+                    "$stable" => ExprKind::Stable(argument),
+                    "$changed" => ExprKind::Changed(argument),
+                    "$onehot" => ExprKind::OneHot(argument),
+                    "$onehot0" => ExprKind::OneHot0(argument),
+                    _ => ExprKind::CountOnes(argument),
                 };
-                // Further arguments, a gate or a clock, are not accepted.
+                // A further argument is not accepted: a gate or a clock of a
+                // sampled value function, which the standard allows, or a
+                // second argument of a bit vector function, which it does not.
                 if self.peek().text == "," {
-                    return Err(error(
-                        self.peek().line,
-                        ErrorKind::Unsupported(Construct::Other),
-                        format!("this argument of {} is not supported", token.text),
-                    ));
+                    let line = self.peek().line;
+                    return Err(match name {
+                        "$onehot" | "$onehot0" | "$countones" => error(
+                            line,
+                            ErrorKind::Syntax,
+                            format!("{name} takes one argument: found a second"),
+                        ),
+                        _ => error(
+                            line,
+                            ErrorKind::Unsupported(Construct::Other),
+                            format!("this argument of {name} is not supported"),
+                        ),
+                    });
                 }
                 self.expect(")")?;
-                self.no_suffix()?;
                 kind
             }
             text if text.starts_with('$') => {
@@ -596,30 +973,9 @@ impl<'a> Parser<'a> {
                     "a constant needs a size",
                 ))
             }
-            _ => {
-                let name = self.name("a Boolean expression")?.to_string();
-                if self.peek().text == "(" {
-                    return Err(error(
-                        token.line,
-                        ErrorKind::Unsupported(Construct::NamedSequence),
-                        format!("the named sequence or property {name} is not supported"),
-                    ));
-                }
-                let select = self.select()?;
-                self.no_suffix()?;
-                ExprKind::Net { name, select }
-            }
+            _ => self.net()?,
         };
         Self::node(kind, token.line)
-    }
-
-    /// Refuses a select or repetition after an operand.
-    fn no_suffix(&self) -> Result<(), SvaError> {
-        if self.peek().text == "[" {
-            Err(self.unexpected("an operator"))
-        } else {
-            Ok(())
-        }
     }
 
     fn select(&mut self) -> Result<Option<Select>, SvaError> {
@@ -660,6 +1016,23 @@ impl<'a> Parser<'a> {
         }
         Ok(bits)
     }
+}
+
+fn undeclared(name: &str, line: usize) -> SvaError {
+    error(
+        line,
+        ErrorKind::BadReference,
+        format!("no sequence or property {name} is declared"),
+    )
+}
+
+/// A declared name, or a formal argument, where it cannot stand.
+fn misplaced(name: &str, line: usize, place: &str) -> SvaError {
+    error(
+        line,
+        ErrorKind::BadReference,
+        format!("{name} cannot be used {place}"),
+    )
 }
 
 fn too_deep(line: usize) -> SvaError {

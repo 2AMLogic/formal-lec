@@ -44,6 +44,10 @@ pub enum EvalError {
     StateElements { instance: String, count: usize },
     /// A pin a connection names that the cell lacks.
     UnknownPin { instance: String, pin: String },
+    /// A cell instance whose pins are connected by position, which the
+    /// evaluator does not read: only a module of the design has its ports
+    /// in a known order.
+    Positional { instance: String },
 }
 
 impl fmt::Display for EvalError {
@@ -64,6 +68,9 @@ impl fmt::Display for EvalError {
                     f,
                     "instance `{instance}` names pin `{pin}`, which its cell lacks"
                 )
+            }
+            EvalError::Positional { instance } => {
+                write!(f, "instance `{instance}` connects its pins by position")
             }
         }
     }
@@ -106,24 +113,33 @@ impl<'a> Evaluator<'a> {
     pub fn state_elements(&self) -> Result<Vec<StateElement<'a>>, EvalError> {
         let mut elements = Vec::new();
         for connection in self.module.connections() {
-            if let Connection::Instance { name, cell, pins } = connection {
-                let cell = self.library.cell(cell).ok_or(EvalError::UnknownCell {
-                    instance: name.clone(),
-                })?;
-                match cell.sequential() {
-                    [] => continue,
-                    [sequential] => elements.push(StateElement {
-                        instance: name.as_str(),
-                        cell,
-                        pins,
-                        sequential,
-                    }),
-                    many => {
-                        return Err(EvalError::StateElements {
-                            instance: name.clone(),
-                            count: many.len(),
-                        })
-                    }
+            let (name, cell, pins) = match connection {
+                Connection::Instance { name, cell, pins } => (name, cell, pins),
+                // Which pins these connect is unknown, so whether the
+                // instance holds state cannot be said either.
+                Connection::Positional { name, .. } => {
+                    return Err(EvalError::Positional {
+                        instance: name.clone(),
+                    })
+                }
+                Connection::Gate { .. } | Connection::Assign { .. } => continue,
+            };
+            let cell = self.library.cell(cell).ok_or(EvalError::UnknownCell {
+                instance: name.clone(),
+            })?;
+            match cell.sequential() {
+                [] => continue,
+                [sequential] => elements.push(StateElement {
+                    instance: name.as_str(),
+                    cell,
+                    pins,
+                    sequential,
+                }),
+                many => {
+                    return Err(EvalError::StateElements {
+                        instance: name.clone(),
+                        count: many.len(),
+                    })
                 }
             }
         }
@@ -253,6 +269,11 @@ impl<'a> Evaluator<'a> {
                                 bits[target.index() as usize] = Some(value);
                             }
                         }
+                    }
+                    Connection::Positional { name, .. } => {
+                        return Err(EvalError::Positional {
+                            instance: name.clone(),
+                        });
                     }
                 }
             }
@@ -427,23 +448,56 @@ fn cell_expr_value(
     state: &Values,
     expr: &Expr,
 ) -> Option<bool> {
+    let depth = cell.pins().count();
+    pin_expr_value(bits, cell, instance, pins, state, expr, depth)
+}
+
+/// [`cell_expr_value`], entering at most `depth` functions of other pins.
+fn pin_expr_value(
+    bits: &[Option<bool>],
+    cell: &Cell,
+    instance: &str,
+    pins: &[PinConnection],
+    state: &Values,
+    expr: &Expr,
+    depth: usize,
+) -> Option<bool> {
     let read = |name: &str| match cell.resolve(name)? {
         Reference::State(element) => {
-            let held = digits(&state[instance], 1).ok()?;
+            let held = digits(state.get(instance)?, 1).ok()?;
             Some(held[0] == (element.symbols()[0] == name))
         }
-        Reference::Pin(_) => {
-            let connection = pins.iter().find(|connection| connection.pin == name)?;
-            signal_value(bits, *connection.bits.first()?)
-        }
+        // A pin with a function has that value whether or not it is tied to
+        // a net.
+        Reference::Pin(pin) => match pin.function() {
+            Some(function) => pin_expr_value(
+                bits,
+                cell,
+                instance,
+                pins,
+                state,
+                function,
+                depth.checked_sub(1)?,
+            ),
+            None => {
+                let connection = pins.iter().find(|connection| connection.pin == name)?;
+                signal_value(bits, *connection.bits.first()?)
+            }
+        },
     };
     let known = expr.supports().into_iter().all(|name| read(name).is_some());
     known.then(|| expr.evaluate(|name| read(name).expect("every support is known")))
 }
 
+/// The complement of a one-bit value.
+pub fn complement(value: &str) -> Result<String, EvalError> {
+    Ok(sized(&[!digits(value, 1)?[0]]))
+}
+
 /// Replays a witness of the checker: both sides are evaluated under its
-/// assignment, and the endpoint must take the values it reports, which must
-/// differ.
+/// assignment, each with its own state and at its own endpoint
+/// ([`Witness::revised_endpoint`]), and the two must take the values it
+/// reports, which must differ.
 pub fn replay_witness(
     gold: &Evaluator<'_>,
     gate: &Evaluator<'_>,
@@ -452,14 +506,23 @@ pub fn replay_witness(
     let gold_bits = gold
         .settle(&witness.inputs, &witness.state)
         .map_err(|error| ReplayError::Gold(error.to_string()))?;
+    let gate_state = witness.revised_state();
+    let (gate_endpoint, complemented) = witness.revised_endpoint();
     let gate_bits = gate
-        .settle(&witness.inputs, &witness.state)
+        .settle(&witness.inputs, gate_state)
         .map_err(|error| ReplayError::Gate(error.to_string()))?;
     let gold_value = gold
         .endpoint_value(&gold_bits, &witness.state, &witness.endpoint)
         .map_err(|error| ReplayError::Gold(error.to_string()))?;
     let gate_value = gate
-        .endpoint_value(&gate_bits, &witness.state, &witness.endpoint)
+        .endpoint_value(&gate_bits, gate_state, &gate_endpoint)
+        .and_then(|value| {
+            if complemented {
+                complement(&value)
+            } else {
+                Ok(value)
+            }
+        })
         .map_err(|error| ReplayError::Gate(error.to_string()))?;
     if gold_value != witness.gold || gate_value != witness.gate {
         return Err(ReplayError::Values {
@@ -648,6 +711,17 @@ mod tests {
             side.settle(&short, &state),
             Err(EvalError::Inputs { .. })
         ));
+    }
+
+    #[test]
+    fn a_connection_by_position_is_an_error_wherever_state_is_asked_for() {
+        let side =
+            evaluator("module m (input d, input ck, output q); DFF r0 (d, ck, q); endmodule");
+        let error = EvalError::Positional {
+            instance: "r0".to_owned(),
+        };
+        assert_eq!(side.sequential(), Err(error.clone()));
+        assert_eq!(side.endpoints().unwrap_err(), error);
     }
 
     #[test]

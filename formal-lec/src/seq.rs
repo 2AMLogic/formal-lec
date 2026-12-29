@@ -47,6 +47,22 @@
 //! witness shows the two initial values. Without a reset, and with a reset
 //! held for no cycle, every register starts free.
 //!
+//! # Held inputs and ignored ports
+//!
+//! A netlist after scan insertion equals the one it came from only while
+//! the scan enable is low, and it has ports the other lacks. As for
+//! [`crate::lec`], [`Options::held`] holds input bits, or whole inputs, at
+//! a constant, and [`Options::ignored`] leaves ports out: a held input is
+//! held in every cycle of every trace, a held input may exist on one side
+//! alone, an ignored output is not compared, and an ignored input is a free
+//! input of each side that has it. A verdict made under a hold or an ignore
+//! is a statement about the netlists with it, and every report that gives
+//! one states them in its [`Constraints`]; the witness of a difference
+//! shows a held input at its constant in every cycle, and a port one netlist
+//! has alone as `gold.x` or `gate.x`. The clock port can be neither held
+//! nor ignored, and the reset is held by [`Options::reset`] alone: a hold
+//! that names either is a [`DiagnosticKind::HeldInput`] diagnostic.
+//!
 //! # Flip-flops
 //!
 //! The `clear` and `preset` of a cell are asynchronous, and they act within
@@ -101,7 +117,7 @@
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
-//! use formal_lec::lec::Netlist;
+//! use formal_lec::lec::{Constraints, Netlist};
 //! use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 //!
 //! let library = Library::parse(
@@ -158,7 +174,10 @@
 //!     reset: Some(Reset { input: "rst_n", polarity: Polarity::ActiveLow, cycles: 1 }),
 //!     ..Options::default()
 //! };
-//! assert_eq!(check(&side(&gold), &side(&gate), &options), Report::BoundedEquivalent { depth: 8 });
+//! assert_eq!(
+//!     check(&side(&gold), &side(&gate), &options),
+//!     Report::BoundedEquivalent { depth: 8, constraints: Constraints::default() }
+//! );
 //! ```
 //!
 //! # Supported designs
@@ -254,8 +273,10 @@ use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Net, Signal};
 use crate::lec::{
-    self, Diagnostic, DiagnosticKind, EndpointKind, Lowering, Netlist, Side, StateElement,
+    self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
+    Side, Solo, StateElement,
 };
+use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -304,16 +325,28 @@ pub struct Options<'a> {
     pub limits: Limits,
     /// The reset. `None` asserts none, so every register starts free.
     pub reset: Option<Reset<'a>>,
+    /// The inputs held at a constant in every cycle of every trace, as
+    /// [`Held`] gives them, for the whole comparison.
+    pub held: &'a [Held<&'a str>],
+    /// The ports left out of the comparison, by name: an output that is not
+    /// compared, and an input that each side reads as its own.
+    pub ignored: &'a [&'a str],
+    /// The conflicts the whole run may spend. `None` for no limit. A budget
+    /// is one run's: what it has spent stays spent.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Default for Options<'_> {
-    /// The options of [`check`]: depth 0, the default [`Limits`], and no
-    /// reset.
+    /// The options of [`check`]: depth 0, the default [`Limits`], no
+    /// reset, nothing held and nothing ignored.
     fn default() -> Self {
         Self {
             depth: 0,
             limits: Limits::default(),
             reset: None,
+            held: &[],
+            ignored: &[],
+            budget: None,
         }
     }
 }
@@ -331,6 +364,10 @@ pub enum Report {
     BoundedEquivalent {
         /// The last cycle whose outputs were compared.
         depth: usize,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// An output differs, first at `cycle`.
     NonEquivalent {
@@ -351,10 +388,16 @@ pub enum Report {
         initial_gate: InitialState,
         /// The inputs of every cycle from the first to the one that differs,
         /// each a value for every input port but the clock, most significant
-        /// bit first. The list is cut at [`Limits::cycles`].
+        /// bit first: the matched ports by name, with a held input at its
+        /// constant, then a port one netlist has alone as `gold.x` or
+        /// `gate.x`. The list is cut at [`Limits::cycles`].
         cycles: Vec<BTreeMap<String, String>>,
         /// Whether `cycles` leaves out some cycles.
         truncated: bool,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// The netlists could not be compared.
     Unknown {
@@ -364,10 +407,45 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check and how far it got. `None`, and
+        /// left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
+/// How far a bounded check got when a limit stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// What the check was doing.
+    pub phase: Phase,
+    /// The depth that was asked for.
+    pub depth: usize,
+    /// The last cycle up to which the outputs were shown to agree in every
+    /// trace: no difference exists in cycles `0` to this one. `None`, `null`
+    /// in the JSON, when not even cycle 0 was settled.
+    pub equivalent_through: Option<usize>,
+}
+
 impl Report {
+    /// The `Unknown` report of a check a limit stopped.
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
+        Self::Unknown {
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            limit: Some(limit),
+            constraints,
+        }
+    }
+
     /// The report as compact JSON. Fields keep their declared order and maps
     /// are sorted by name, so equal reports give equal text.
     pub fn to_json(&self) -> String {
@@ -377,15 +455,39 @@ impl Report {
 
 /// Compares `gold` with `gate` over every trace up to the depth of `options`.
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> Report {
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = Stopped {
+        hit: Limit::Conflicts,
+        phase: Phase::Build,
+        depth: options.depth,
+        equivalent_through: None,
+    };
+    let given = Constraints::given(options.held, options.ignored);
+    budget.publish(Snapshot::Seq(Report::stopped(stopped, given.clone())));
     let mut diagnostics = Vec::new();
-    match Product::build(gold, gate, options, Start::FromReset, &mut diagnostics) {
-        Some(product) => product.search(options),
+    let product = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    // Lowering asks the solver about controls: what it built on a stopped
+    // query is not to be relied on.
+    if budget.exhausted() {
+        return Report::stopped(stopped, given);
+    }
+    match product {
+        Some(product) => product.search(options, &budget),
         None => {
             let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
             Report::Unknown {
                 total,
                 truncated: total > diagnostics.len(),
                 diagnostics,
+                limit: None,
+                constraints: Constraints::default(),
             }
         }
     }
@@ -417,9 +519,10 @@ enum Initial {
 /// One flip-flop of one side.
 struct Register {
     /// Its name: the instance, or `instance.symbol` when the cell holds
-    /// several groups. No two share one: the reader rejects a repeated
-    /// instance name and an escaped identifier, so no instance is named
-    /// with a `.`.
+    /// several groups. Below the compared module the instance is named by
+    /// its path, joined with a dot. No two share one: the reader rejects a
+    /// repeated name, and the flattening reports a path that an escaped
+    /// identifier of the compared module already spells the same way.
     name: String,
     /// Its state element.
     state: usize,
@@ -488,6 +591,9 @@ struct Cycle {
 struct Frame {
     /// The input ports, in port order, and their bits.
     inputs: Vec<Vec<Lit>>,
+    /// Per side: the ports that side has alone, in the order of
+    /// [`Product::solo`] for that side, and their bits.
+    solo: [Vec<Vec<Lit>>; 2],
     /// Per side: the outputs in the order of the matched pairs, so that one
     /// index names the same port on both sides, and the next value of each
     /// register.
@@ -515,6 +621,9 @@ pub(crate) enum Start {
 struct Product<'a> {
     aig: Aig,
     inputs: Vec<Port<'a>>,
+    /// The input ports that are matched by nothing: held by one side
+    /// alone, or ignored and read by each side that has it.
+    solo: Vec<Solo<'a>>,
     outputs: Vec<Port<'a>>,
     reset: Option<(usize, Polarity, usize)>,
     clock: Option<Clock<'a>>,
@@ -522,6 +631,9 @@ struct Product<'a> {
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
     start: Start,
+    /// The inputs held and the ports ignored, as resolved against the
+    /// modules.
+    constraints: Resolved<'a>,
     frames: Vec<Frame>,
 }
 
@@ -532,6 +644,8 @@ struct Formula {
     solver: Solver,
     /// How many of the formula's variables the solver has been given.
     synced: usize,
+    /// What every query of this formula draws on.
+    budget: Budget,
 }
 
 impl Default for Formula {
@@ -541,6 +655,7 @@ impl Default for Formula {
             encoder: Encoder::new(),
             solver: Solver::new(),
             synced: 0,
+            budget: Budget::default(),
         }
     }
 }
@@ -563,14 +678,24 @@ impl Formula {
         lit
     }
 
-    fn solve(&mut self, assumptions: &[sat::Lit]) -> SolveResult {
-        self.solver.solve_with_assumptions(assumptions)
+    fn on(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            ..Self::default()
+        }
     }
 
-    /// Whether any assignment sets every literal of `lits`.
-    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> bool {
+    /// `None` when the budget ran out, which answers nothing.
+    fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
+        self.solver.solve_limited(assumptions, &self.budget, |_| {})
+    }
+
+    /// Whether any assignment sets every literal of `lits`, or `None` when
+    /// the budget ran out.
+    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> Option<bool> {
         let assumptions: Vec<sat::Lit> = lits.iter().map(|&lit| self.push(aig, lit)).collect();
-        matches!(self.solve(&assumptions), SolveResult::Sat(_))
+        let result = self.solve(&assumptions)?;
+        Some(matches!(result, SolveResult::Sat(_)))
     }
 }
 
@@ -583,6 +708,7 @@ impl<'a> Product<'a> {
         gate: &Netlist<'a>,
         options: &Options<'_>,
         start: Start,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
@@ -590,17 +716,33 @@ impl<'a> Product<'a> {
         let gold = Lowering::new(gold, Side::Gold, diagnostics);
         let gate = Lowering::new(gate, Side::Gate, diagnostics);
         let (gold, gate) = (gold?, gate?);
+        // A hold or an ignore that cannot be applied is the whole report:
+        // the ports it names are then not matched, and to report them
+        // would hide the reason.
+        let constraints = lec::resolve(
+            options.held,
+            options.ignored,
+            gold.module,
+            gate.module,
+            options.reset.map(|reset| reset.input),
+            diagnostics,
+        )?;
+        let mut solo = Vec::new();
         let mut inputs = lec::match_ports(
             DiagnosticKind::UnmatchedInput,
             gold.module.inputs(),
             gate.module.inputs(),
+            &constraints,
             diagnostics,
+            &mut solo,
         );
         let outputs = lec::match_ports(
             DiagnosticKind::UnmatchedOutput,
             gold.module.outputs(),
             gate.module.outputs(),
+            &constraints,
             diagnostics,
+            &mut Vec::new(),
         );
         if !diagnostics.is_empty() {
             return None;
@@ -641,8 +783,8 @@ impl<'a> Product<'a> {
                 (net, polarity)
             })
         };
-        let gold = System::analyse(gold, &mut aig, reset_of(0), diagnostics);
-        let gate = System::analyse(gate, &mut aig, reset_of(1), diagnostics);
+        let gold = System::analyse(gold, &mut aig, reset_of(0), budget, diagnostics);
+        let gate = System::analyse(gate, &mut aig, reset_of(1), budget, diagnostics);
         let systems = [gold?, gate?];
         if let (Some(gold), Some(gate)) = (systems[0].clock, systems[1].clock) {
             if !gold.matches(gate) {
@@ -661,6 +803,33 @@ impl<'a> Product<'a> {
         // The clock port is omitted from the witness, so compared functions
         // cannot depend on any bit of that port.
         let clock = systems.iter().find_map(|system| system.clock);
+        if let Some(clock) = clock {
+            let before = diagnostics.len();
+            let port = clock.port.name();
+            if constraints.is_ignored(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::IgnoredPort,
+                    None,
+                    port,
+                    "the port is the clock port, the time reference of every trace, and cannot be \
+                     ignored",
+                ));
+            }
+            if constraints.holds(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::HeldInput,
+                    None,
+                    port,
+                    "the port is the clock port, which toggles once in each cycle by definition, \
+                     and cannot be held",
+                ));
+            }
+            // The clock port must stay a matched input, which the step
+            // below takes for granted: stop before it is looked up.
+            if diagnostics.len() > before {
+                return None;
+            }
+        }
         let clock_port = clock.map(|clock| {
             let index = inputs
                 .iter()
@@ -717,12 +886,14 @@ impl<'a> Product<'a> {
         Some(Self {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
             clock,
             systems,
             initial,
             start,
+            constraints,
             frames: Vec::new(),
         })
     }
@@ -732,15 +903,18 @@ impl<'a> Product<'a> {
         let Product {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
             systems,
             initial,
             start,
+            constraints,
             frames,
             ..
         } = self;
-        // From any state the reset port is no special input.
+        // From any state the reset port is no special input; a held input
+        // is held in every cycle of either unrolling.
         let reset = match start {
             Start::FromReset => *reset,
             Start::AnyState => None,
@@ -749,18 +923,44 @@ impl<'a> Product<'a> {
             aig,
             inputs.iter().map(|(gold, _)| *gold),
             reset,
+            constraints,
             frames.len(),
         );
+        // A held input one side has alone is its constant in the cycle, and
+        // an ignored input a variable of that side's own.
+        let mut frame_solo = |side: usize| {
+            solos(solo, side)
+                .map(|solo| {
+                    solo.net
+                        .bits()
+                        .enumerate()
+                        .map(|(position, _)| {
+                            if constraints.is_ignored(solo.net.name()) {
+                                aig.new_input()
+                            } else {
+                                lec::literal(constraints.constant(solo.net.name(), position).expect(
+                                    "an input one side has alone is held at every bit, or ignored",
+                                ))
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         let mut frame = Frame {
             inputs: frame_inputs,
+            solo: [frame_solo(0), frame_solo(1)],
             outputs: vec![Vec::new(); 2],
             state: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
             latches: vec![Vec::new(); 2],
         };
         for (side, system) in systems.iter_mut().enumerate() {
+            let alone = solos(solo, side).map(|solo| solo.net);
             system.begin_cycle(
-                nets(inputs, side).zip(&frame.inputs),
+                nets(inputs, side)
+                    .zip(&frame.inputs)
+                    .chain(alone.zip(&frame.solo[side])),
                 frames.last().map(|last| last.next[side].as_slice()),
                 &initial[side],
                 *start,
@@ -776,10 +976,20 @@ impl<'a> Product<'a> {
     }
 
     /// Asks at each depth whether an output differs, and reports the first.
-    fn search(mut self, options: &Options<'_>) -> Report {
-        let mut formula = Formula::default();
+    fn search(mut self, options: &Options<'_>, budget: &Budget) -> Report {
+        let mut formula = Formula::on(budget);
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
+            let stopped = Report::stopped(
+                Stopped {
+                    hit: Limit::Conflicts,
+                    phase: Phase::Search,
+                    depth: options.depth,
+                    equivalent_through: depth.checked_sub(1),
+                },
+                self.constraints.given.clone(),
+            );
+            budget.publish(Snapshot::Seq(stopped.clone()));
             self.lower_frame(&mut diagnostics);
             assert!(
                 diagnostics.is_empty(),
@@ -789,15 +999,20 @@ impl<'a> Product<'a> {
                 let (differs, any) = self.difference();
                 let any = formula.push(&self.aig, any);
                 match formula.solve(&[any]) {
-                    SolveResult::Sat(model) => {
-                        Some(self.first_differing(&mut formula, &differs, model))
+                    Some(SolveResult::Sat(model)) => {
+                        let Some(found) = self.first_differing(&mut formula, &differs, model)
+                        else {
+                            return stopped;
+                        };
+                        Some(found)
                     }
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
-                    SolveResult::Unsat => {
+                    Some(SolveResult::Unsat) => {
                         formula.solver.add_clause(&[!any]);
                         None
                     }
+                    None => return stopped,
                 }
             };
             if let Some((output, model)) = found {
@@ -806,6 +1021,7 @@ impl<'a> Product<'a> {
         }
         Report::BoundedEquivalent {
             depth: options.depth,
+            constraints: self.constraints.given.clone(),
         }
     }
 
@@ -836,26 +1052,24 @@ impl<'a> Product<'a> {
     /// The first output, in the gold netlist's port order, that differs under
     /// some model of `differs`, with that model. `differs` is what
     /// [`Product::difference`] returned for the last cycle lowered, whose
-    /// disjunction has the model `model`.
+    /// disjunction has the model `model`. `None` when the budget ran out.
     fn first_differing(
         &mut self,
         formula: &mut Formula,
         differs: &[Lit],
         model: sat::Model,
-    ) -> (usize, sat::Model) {
+    ) -> Option<(usize, sat::Model)> {
         // A single output is the one that did.
-        (differs.len() == 1)
-            .then_some((0, model))
-            .or_else(|| {
-                differs.iter().enumerate().find_map(|(index, differs)| {
-                    let differs = formula.push(&self.aig, *differs);
-                    match formula.solve(&[differs]) {
-                        SolveResult::Sat(model) => Some((index, model)),
-                        SolveResult::Unsat => None,
-                    }
-                })
-            })
-            .expect("a cycle whose outputs differ has an output that differs")
+        if differs.len() == 1 {
+            return Some((0, model));
+        }
+        for (index, differs) in differs.iter().enumerate() {
+            let differs = formula.push(&self.aig, *differs);
+            if let SolveResult::Sat(model) = formula.solve(&[differs])? {
+                return Some((index, model));
+            }
+        }
+        unreachable!("a cycle whose outputs differ has an output that differs")
     }
 
     /// The value each register of `side` holds at the start of cycle `cycle`,
@@ -897,6 +1111,13 @@ impl<'a> Product<'a> {
                     .iter()
                     .zip(&self.inputs)
                     .map(|(lits, (gold, _))| (gold.name().to_owned(), word(lits)))
+                    .chain((0..2).flat_map(|side| {
+                        solos(&self.solo, side)
+                            .zip(&frame.solo[side])
+                            .map(|(solo, lits)| {
+                                (lec::solo_name(solo.side, solo.net.name()), word(lits))
+                            })
+                    }))
                     .collect()
             })
             .collect();
@@ -909,6 +1130,7 @@ impl<'a> Product<'a> {
             initial_gate: initial(1),
             cycles,
             truncated: span > limits.cycles,
+            constraints: self.constraints.given.clone(),
         }
     }
 }
@@ -973,13 +1195,15 @@ impl<'a> Clock<'a> {
 }
 
 /// The literals of the input ports in cycle `cycle`: a new variable for
-/// every bit, but the asserting level for the reset port while it is held.
-/// `reset` is the reset port as an index into `ports`, its polarity and the
-/// number of cycles it is held.
+/// every bit, but the asserting level for the reset port while it is held,
+/// and the constant of every bit that `constraints` holds. `reset` is the
+/// reset port as an index into `ports`, its polarity and the number of
+/// cycles it is held.
 fn cycle_inputs<'a>(
     aig: &mut Aig,
     ports: impl Iterator<Item = &'a Net>,
     reset: Option<(usize, Polarity, usize)>,
+    constraints: &Resolved<'a>,
     cycle: usize,
 ) -> Vec<Vec<Lit>> {
     ports
@@ -989,7 +1213,11 @@ fn cycle_inputs<'a>(
                 .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
                 .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh));
             net.bits()
-                .map(|_| held.unwrap_or_else(|| aig.new_input()))
+                .enumerate()
+                .map(|(position, _)| {
+                    held.or_else(|| constraints.constant(net.name(), position).map(lec::literal))
+                        .unwrap_or_else(|| aig.new_input())
+                })
                 .collect()
         })
         .collect()
@@ -1032,7 +1260,7 @@ impl<'a> System<'a> {
         free: &[Option<Lit>],
         start: Start,
     ) {
-        let mut given = vec![None; self.lowering.module.bit_count() as usize];
+        let mut given = vec![None; self.lowering.flat.bit_count() as usize];
         for (net, lits) in inputs {
             for (bit, lit) in net.bits().zip(lits) {
                 given[bit.index() as usize] = Some(*lit);
@@ -1183,7 +1411,8 @@ impl<'a> System<'a> {
             .map(|index| {
                 let latch = self.gates[index];
                 let enable = self.enable(aig, diagnostics, latch);
-                self.lowering.state_lits[latch] = enable;
+                // What was lowered before now may have read the latch.
+                self.lowering.settle_state(latch, enable);
                 enable
             })
             .collect();
@@ -1247,6 +1476,7 @@ impl<'a> System<'a> {
         mut lowering: Lowering<'a>,
         aig: &mut Aig,
         reset: Option<(&'a Net, Polarity)>,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let side = lowering.side();
@@ -1295,7 +1525,7 @@ impl<'a> System<'a> {
             let model = lowering.states[state].model;
             let instance = lowering.states[state].instance;
             let cell_name = lowering.instances[instance].cell_name;
-            let instance_name = lowering.instances[instance].name;
+            let instance_name = lowering.instances[instance].name.clone();
             let name = lowering.states[state].name.clone();
             let Sequential::FlipFlop { clocked_on, .. } = model else {
                 // A latch clocks nothing.
@@ -1377,7 +1607,7 @@ impl<'a> System<'a> {
                         diagnostics.push(Diagnostic::new(
                             DiagnosticKind::UnsupportedCell,
                             Some(side),
-                            instance_name,
+                            instance_name.as_str(),
                             format!(
                                 "the `{attribute}` of cell `{cell_name}` reads the state of its own cell"
                             ),
@@ -1554,7 +1784,7 @@ impl<'a> System<'a> {
         system.port_placeholders = placeholders(&mut system.lowering, aig);
         let ports: Vec<&Net> = system.lowering.module.outputs().collect();
         let cycle = system.lower_cycle(aig, diagnostics, &ports);
-        let mut scratch = Formula::default();
+        let mut scratch = Formula::on(budget);
         let asserted = reset.map(|(net, polarity)| {
             let bit = net.bits().next().expect("a reset port is one bit");
             let placeholder = system.port_placeholders[bit.index() as usize]
@@ -1571,7 +1801,7 @@ impl<'a> System<'a> {
                 .cell_name;
             let (clear, preset) = (control.clear, control.preset);
             if let (Some(clear), Some(preset)) = (clear, preset) {
-                if scratch.satisfiable(aig, &[clear, preset]) {
+                if scratch.satisfiable(aig, &[clear, preset]) == Some(true) {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::ClearAndPreset,
                         Some(side),
@@ -1586,11 +1816,13 @@ impl<'a> System<'a> {
             // The reset sets a register whose control it makes active,
             // whatever the inputs and the other registers hold.
             if let Some(asserted) = asserted {
-                if clear.is_some_and(|clear| !scratch.satisfiable(aig, &[asserted, !clear])) {
+                if clear.is_some_and(|clear| {
+                    scratch.satisfiable(aig, &[asserted, !clear]) == Some(false)
+                }) {
                     register.initial = Initial::Reset(Lit::ZERO);
-                } else if preset
-                    .is_some_and(|preset| !scratch.satisfiable(aig, &[asserted, !preset]))
-                {
+                } else if preset.is_some_and(|preset| {
+                    scratch.satisfiable(aig, &[asserted, !preset]) == Some(false)
+                }) {
                     register.initial = Initial::Reset(Lit::ONE);
                 }
             }
@@ -1969,7 +2201,7 @@ fn derive<'a>(
 /// Gives every input port bit of `lowering` a fresh placeholder variable,
 /// and returns them by bit index.
 fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> {
-    let bits = lowering.module.bit_count() as usize;
+    let bits = lowering.flat.bit_count() as usize;
     let mut placeholders = vec![None; bits];
     lowering.restart(|bit| {
         let lit = aig.new_input();
@@ -2073,8 +2305,8 @@ fn dependency_order(
 
 /// The pin the clock expression of a flip-flop reads, and the net it is
 /// tied to, when the expression is a pin alone that reads a net.
-fn clock_pin<'b>(
-    lowering: &Lowering<'b>,
+fn clock_pin<'a, 'b>(
+    lowering: &'b Lowering<'a>,
     instance: usize,
     expr: &'b Expr,
 ) -> Option<(&'b str, &'b str)> {
@@ -2086,7 +2318,7 @@ fn clock_pin<'b>(
     let Signal::Net(bit) = instance.pins.get(name)? else {
         return None;
     };
-    let (net, _) = lowering.module.location(*bit)?;
+    let (net, _) = lowering.flat.location(*bit)?;
     Some((name, net.name()))
 }
 
@@ -2102,7 +2334,7 @@ fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String
                 "the clock pin `{name}` of cell `{cell}` is tied to the constant 1'b{}",
                 u8::from(*value)
             ),
-            Some(Signal::Net(bit)) => match lowering.module.location(*bit) {
+            Some(Signal::Net(bit)) => match lowering.flat.location(*bit) {
                 Some((net, Some(index))) => format!(
                     "the clock pin `{name}` of cell `{cell}` reads `{net}[{index}]`, and only a \
                      primary input or a clock gate can clock a flip-flop",
@@ -2131,6 +2363,12 @@ fn nets<'a>(ports: &'a [Port<'a>], side: usize) -> impl Iterator<Item = &'a Net>
     ports
         .iter()
         .map(move |&port| if side == 0 { port.0 } else { port.1 })
+}
+
+/// The input ports that are matched by nothing and that the side `side`
+/// has, in the order the product lists them.
+fn solos<'a>(solo: &'a [Solo<'a>], side: usize) -> impl Iterator<Item = &'a Solo<'a>> + 'a {
+    solo.iter().filter(move |solo| solo.side.index() == side)
 }
 
 /// The value a register takes at the edge when it is clocked through a gate

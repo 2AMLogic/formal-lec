@@ -19,10 +19,11 @@ use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::rup;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
+use formal_lec::sva::bounded::{check, Antecedent, Assertion, Cover, Limits, Options, Report};
 use formal_lec::sva::induction;
 use formal_lec::sva::{
-    parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
+    parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Repetition,
+    RepetitionKind, Select, Trace, Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -34,6 +35,12 @@ const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+/// A two-bit enabled shift register kept as a hierarchy of three modules,
+/// and the same register as Yosys writes it after `flatten`.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// The controller whose state is at most one hot, in the gold cells.
+const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -109,6 +116,37 @@ fn empty_public_sequences_match_without_reading_a_sample() {
     }
 }
 
+/// An empty consequent built in Rust is timed as overlapping, which must not
+/// drop the empty match that `|=>` starts it on.
+#[test]
+fn an_empty_match_under_non_overlapping_reaches_an_empty_consequent() {
+    let case = Case::new(PAIR);
+    let mut items = items("cover property (@(posedge clk) en[*0] |=> en);");
+    let Body::Implication { consequent, .. } = &mut items[0].property.body else {
+        unreachable!()
+    };
+    consequent.terms.clear();
+    let mut trace = Trace::new(1);
+    trace.add_bit("en", &[false]).unwrap();
+    assert_eq!(
+        items[0].property.evaluate(&trace).unwrap(),
+        [Verdict::Holds]
+    );
+    let options = Options::default();
+    let report = check(&case.netlist(), &items, &options);
+    let Report::Checked {
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(covers.results[..], [Cover::Reached { .. }]),
+        "{report:?}"
+    );
+}
+
 #[test]
 fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
     let case = Case::new(PAIR);
@@ -131,7 +169,7 @@ fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
 }
 
 #[test]
-fn both_checkers_reject_invalid_delays_in_public_properties() {
+fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
     let case = Case::new(PAIR);
     let options = Options {
         depth: 2,
@@ -153,22 +191,89 @@ fn both_checkers_reject_invalid_delays_in_public_properties() {
             Body::Implication { consequent, .. } => consequent,
         };
         sequence.terms[0].delay = delay;
-        let error = property.evaluate(&Trace::new(3)).unwrap_err();
-        assert_eq!(error.kind, kind);
-        assert_eq!(property.evaluate(&Trace::new(0)).unwrap_err(), error);
-        assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
-        let report = check(&case.netlist(), &items, &options);
-        let Assertion::Unknown { diagnostics, .. } = single(report) else {
-            panic!("invalid delay accepted: {delay:?}");
-        };
-        assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
-        assert_eq!(diagnostics[0].detail, error.to_string());
-
-        items[0].directive = Directive::Assume;
-        let report = check(&case.netlist(), &items, &options);
-        assert!(matches!(report, Report::Unknown { diagnostics, .. }
-            if diagnostics[0].detail == error.to_string()));
+        checkers_refuse(&case, &mut items, &options, kind);
     }
+    // A repetition is checked the same way, with the line of its term.
+    for (body, repetition, kind) in [
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Goto,
+                min: 0,
+                max: 2,
+            },
+            ErrorKind::Unsupported(Construct::Repetition),
+        ),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 2,
+                max: 1,
+            },
+            ErrorKind::Syntax,
+        ),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 1025,
+            },
+            ErrorKind::Limit,
+        ),
+        (
+            "##[0:31] 1'b1 |-> 1'b1",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 33,
+            },
+            ErrorKind::Limit,
+        ),
+        (
+            "1'b1[*1:31] |-> 1'b1[*1:33]",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: 34,
+            },
+            ErrorKind::Limit,
+        ),
+    ] {
+        let mut items = one(body);
+        let property = &mut items[0].property;
+        let sequence = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { consequent, .. } => consequent,
+        };
+        sequence.terms[0].repetition = repetition;
+        checkers_refuse(&case, &mut items, &options, kind);
+    }
+}
+
+/// A property built in Rust with an invalid delay or repetition gives the
+/// same error in the evaluator, read back from its printed form, and as a
+/// diagnostic in both directives.
+fn checkers_refuse(case: &Case, items: &mut [Item], options: &Options<'_>, kind: ErrorKind) {
+    let error = items[0].property.evaluate(&Trace::new(3)).unwrap_err();
+    assert_eq!(error.kind, kind);
+    assert_eq!(
+        items[0].property.evaluate(&Trace::new(0)).unwrap_err(),
+        error
+    );
+    assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
+    let report = check(&case.netlist(), items, options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("invalid delay or repetition accepted: {error}");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+    assert_eq!(diagnostics[0].detail, error.to_string());
+
+    items[0].directive = Directive::Assume;
+    let report = check(&case.netlist(), items, options);
+    assert!(matches!(report, Report::Unknown { diagnostics, .. }
+        if diagnostics[0].detail == error.to_string()));
 }
 
 /// A verdict without its witness.
@@ -292,6 +397,7 @@ impl Case {
             depth,
             reset,
             limits: limits(),
+            budget: None,
         };
         let report = check(&self.netlist(), &items, &options);
         if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
@@ -349,6 +455,7 @@ impl Case {
             cycle,
             property,
             label,
+            property_name,
             start,
             initial,
             initial_truncated,
@@ -361,6 +468,7 @@ impl Case {
         assert!(!truncated && !initial_truncated, "{report:?}");
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
+        assert_eq!(property_name, &items[*property].property_name, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
         for (n, inputs) in cycles.iter().enumerate() {
             if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
@@ -687,7 +795,12 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         | ExprKind::BitNot(a)
         | ExprKind::Past(a, _)
         | ExprKind::Rose(a)
-        | ExprKind::Fell(a) => visit(a, f),
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a)
+        | ExprKind::CountOnes(a) => visit(a, f),
         ExprKind::Binary(_, a, b) => {
             visit(a, f);
             visit(b, f);
@@ -709,6 +822,7 @@ fn against_exhaustive(case: &Case, reset: Option<Reset<'_>>, bodies: &[&str], ma
                 depth,
                 reset,
                 limits: limits(),
+                budget: None,
             };
             let report = single(check(&case.netlist(), &items, &options));
             if matches!(report, Assertion::Violated { .. }) {
@@ -918,6 +1032,184 @@ fn delay_ranges_match_an_exhaustive_search() {
 }
 
 #[test]
+fn repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[*2]",
+            "en[*3]",
+            "!en[*2]",
+            "!en[*3]",
+            "en && wrap[*2]",
+            "en[*2:3]",
+            "en[*1:3] ##1 !en",
+            "en[*2:3] ##1 !en",
+            "##[1:2] en[*2]",
+            "##[0:1] !en[*2:3]",
+            "en ##[1:2] !en[*2]",
+            "en ##[1:2] !en[*2:3]",
+            "en[*2] |-> !wrap",
+            "en[*3] |-> !wrap",
+            "en[*2] |=> !wrap",
+            "en[*1:2] |-> count == $past(count)",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |-> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |=> count == $past(count)",
+            "en |-> !en[*2]",
+            "en |=> !en[*2]",
+            "en |=> !en[*2] ##1 en",
+            "en |-> ##[0:1] !en[*2]",
+            "en |-> ##[1:2] !en[*2:3] ##1 en",
+            "count == 4'd3 |-> ##[1:2] count[*2]",
+            "count == 4'd3 ##1 wrap[*1:2] |-> 1'b0",
+            "$rose(en)[*2] |-> 1'b0",
+            "$rose(en) |-> en[*2]",
+            "$fell(en) |=> !en[*2:3]",
+            "$past(en)[*2] |-> !wrap",
+            "$past(en)[*1:2] |-> !wrap",
+            "1'b1[*3] ##1 1'b0",
+            "1'b1[*2:3] ##1 1'b0",
+            "1'b1[*2:4] ##1 1'b0",
+            "1'b1 ##[0:1] 1'b1[*2:4] ##[0:1] 1'b0",
+            "1'b1 ##[0:1] 1'b1[*1:2] ##[0:1] 1'b1[*1:2] ##[0:1] 1'b0",
+            "##[3:3] 1'b1[*2] ##[0:1] 1'b0",
+            "en[*1024]",
+            "en[*1:1024] |-> !wrap",
+            "en ##[0:31] !en[*1:32]",
+            // No count near 2^32 is reached within the depth: the attempt
+            // stays pending, in bounded work. A range up to 2^32 is a limit
+            // error, as `en[*1:1024]` is the widest range accepted.
+            "en[*4294967295]",
+            "en[*4294967294:4294967295]",
+            "##[1:2] en[*4294967295]",
+            "en[*4294967295] |-> !wrap",
+            "en |-> !en[*4294967295]",
+            "en ##1 en[*4294967295] |=> !wrap",
+            "disable iff (en) en[*4294967295] ##1 !en",
+        ],
+        4,
+    );
+    let bodies = [
+        "d[*2]",
+        "d[*3]",
+        "d[*2:3]",
+        "d[*1:2] ##1 r0",
+        "d[*2] |=> r0",
+        "d[*2] |-> r0",
+        "d[*2] |-> q",
+        "d |-> d[*2]",
+        "d |-> ##[0:1] r0[*2]",
+        "d ##[1:2] d[*2:3] |=> r0",
+        "d[*2:3] ##1 r0 |-> q",
+        "r0[*2] |-> q",
+        "$fell(d)[*2] |=> r0",
+        "disable iff (d) d[*2] |=> r0",
+        "disable iff (q) r0[*1:2] |-> q",
+        "disable iff ($rose(d)) d ##[1:2] r0[*2]",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[*2]",
+            "en[*2:3] ##1 !en",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en[*2] ##1 !en |-> count == $past(count)",
+            "en ##[0:2] !en[*1:3] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> ##[0:1] count[*1:2]",
+            "count == 2'b11 |-> ##[1:2] count[*2:3]",
+            "full |-> step[*1:2]",
+            "$rose(en) |-> count[0][*2:3]",
+            "disable iff (keep) en[*2] |-> step",
+            "disable iff (count == 2'b11) count == 2'b11[*2:3] |=> count == 2'b11",
+            "disable iff ($past(en)) en[*1:3] |-> count == $past(count)",
+            "disable iff (en) en[*2:3] ##1 !en ##1 !en",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn zero_goto_and_non_consecutive_repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[->1]",
+            "en[->2] ##1 wrap",
+            "!en[=1] ##1 en",
+            "en[=2] ##0 !en",
+            "en[*0:2] ##1 !en",
+            "en ##1 !en[*0:2] ##1 en",
+            "en ##0 !wrap[*0:1] ##0 en",
+            "en ##2 wrap[*0] ##1 !en",
+            "##1 en[*0:2] ##2 en",
+            "en |-> !en[->1] ##1 en",
+            "en |=> en[=1] ##1 !en",
+            "en[->1] |-> count == $past(count)",
+            "en[->2] |=> !en",
+            "en[=1] |-> count == 4'd0",
+            "en[=1:2] |=> count != 4'd0",
+            "en[*0:2] |-> count == $past(count)",
+            "en[*0:2] |=> count == $past(count)",
+            "en[*0] |=> !en",
+            "en[*0:1] ##2 wrap[*0:1] |-> !en[=1]",
+            "$rose(en)[->2] |-> 1'b0",
+            "en ##[0:2] !en[->1:2] |=> en[*0:2] ##1 !en",
+            // The older forms through the same state machines.
+            "1'b1[*0] ##1 en ##[1:2] !en[*2] |-> !wrap",
+            "1'b1[*0:1] ##1 en[*2:3] ##1 !en",
+            "en[->4000000000]",
+            "en[=4000000000] |-> !wrap",
+            "##4294967295 en[->1]",
+            "en[*0:1023] ##1 !en",
+            "disable iff (en) !en[->1] ##1 1'b0",
+            "disable iff (en) en[=1] |-> 1'b0",
+            "disable iff ($past(en)) en[*0:2] |=> !en[->1]",
+            // Unknown at the first cycles: neither counted nor waited through.
+            "$past(en)[->1]",
+            "$past(en)[=1]",
+            "$past(en, 2)[->1:2] ##1 !en",
+            "$past(en)[=1:2] |-> wrap",
+            "##1 $past(en, 3)[->1] |=> en",
+            "en |-> $past(en, 2)[=1]",
+        ],
+        5,
+    );
+    let bodies = [
+        "d[->1] |-> r0",
+        "d[->2] |=> r0",
+        "d[=1] |-> q",
+        "d[=1:2] ##1 r0 |-> q",
+        "d[*0:2] ##1 r0 |=> q",
+        "d[*0:2] |=> r0",
+        "d |-> r0[->1] ##1 !q",
+        "d |=> r0[=1] ##1 q",
+        "d ##1 r0[*0:2] ##1 q",
+        "disable iff (q) d[=1] |-> r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 5);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 5);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[->2] |-> count == $past(count)",
+            "en[=1] |=> count == $past(count)",
+            "en ##1 !en[*0:2] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> en[->1] ##1 count == 2'b00",
+            "disable iff (keep) en[=1] |-> step",
+        ],
+        5,
+    );
+}
+
+#[test]
 fn a_disable_condition_matches_an_exhaustive_search() {
     against_exhaustive(
         &Case::new(COUNTER),
@@ -947,6 +1239,11 @@ fn a_disable_condition_matches_an_exhaustive_search() {
             "disable iff (en) en |-> ##[1:2] 1'b0",
             "disable iff (!en) en ##[1:3] !en ##[1:3] !en",
             "disable iff (count == 4'd0) count == 4'd0 |-> ##[0:1] 1'b0",
+            "disable iff (en) en[*2] ##1 !en",
+            "disable iff (!en) en[*3] |-> !wrap",
+            "disable iff (wrap) en ##[1:2] !en[*2:3]",
+            "disable iff (count[1]) 1'b1[*3] ##1 1'b0",
+            "disable iff (count == 4'd2) en[*2:3] ##1 !en ##1 en",
         ],
         4,
     );
@@ -974,7 +1271,7 @@ fn a_disable_condition_matches_an_exhaustive_search() {
 }
 
 #[test]
-fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() {
+fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhaustive_search() {
     let case = Case::new(COUNTER);
     let all = items(
         "assume property (@(posedge clk) en ##[1:2] !en);
@@ -982,11 +1279,24 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         assume property (@(posedge clk) disable iff (!rst_n) en |=> !wrap);
         assume property (@(posedge clk) disable iff (1'b1) 1'b0);
         assume property (@(posedge clk) disable iff (en) 1'b0);
+        assume property (@(posedge clk) en[*2] ##1 !en);
+        assume property (@(posedge clk) disable iff (en) en[*3] |-> !wrap);
+        assume property (@(posedge clk) en |-> !en[->1] ##1 1'b0);
+        assume property (@(posedge clk) en[=1] |-> en);
+        assume property (@(posedge clk) disable iff (!rst_n) en[*0:1] |=> !en[*0:1] ##1 en);
         assert property (@(posedge clk) en |-> !wrap);
         assert property (@(posedge clk) !wrap);
         assert property (@(posedge clk) en ##2 !en);
         assert property (@(posedge clk) en |-> ##[1:2] !en);
-        assert property (@(posedge clk) 1'b0);",
+        assert property (@(posedge clk) 1'b0);
+        assert property (@(posedge clk) en[*2] |-> !wrap);
+        assert property (@(posedge clk) en[*2:3] ##1 !en);
+        assert property (@(posedge clk) disable iff (count == 4'd0) en[*3] |-> !wrap);
+        assert property (@(posedge clk) en ##[1:2] !en[*2:3] |=> !wrap);
+        assert property (@(posedge clk) en[->2] |-> !wrap);
+        assert property (@(posedge clk) en |-> !en[->1] ##1 !wrap);
+        assert property (@(posedge clk) en[=1] |=> count == $past(count));
+        assert property (@(posedge clk) en[*0:2] |=> !wrap);",
     );
     let judged = case.judge(&all, Some(RESET), 5);
     for assumes in [
@@ -999,10 +1309,19 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         &[0, 2],
         &[1, 3, 4],
         &[2, 4],
+        &[5],
+        &[6],
+        &[1, 5],
+        &[2, 5, 6],
+        &[7],
+        &[8],
+        &[9],
+        &[1, 7, 9],
+        &[5, 8],
     ] {
         let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
-        chosen.extend_from_slice(&all[5..]);
-        let verdicts: Vec<_> = (5..all.len())
+        chosen.extend_from_slice(&all[10..]);
+        let verdicts: Vec<_> = (10..all.len())
             .map(|index| expected(&judged, index, assumes, 4))
             .collect();
         for depth in 0..=4 {
@@ -1040,6 +1359,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: Some("a".to_owned()),
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1080,6 +1400,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 20,
             antecedent: Antecedent::Matches
         }
@@ -1115,6 +1436,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1150,6 +1472,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1167,6 +1490,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
         }
@@ -1191,6 +1515,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
         }
@@ -1215,6 +1540,7 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
     let vacuous = |depth| Assertion::BoundedPass {
         property: 0,
         label: None,
+        property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
     };
@@ -1323,6 +1649,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: None,
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1428,6 +1755,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     assert_eq!(
         check(&case.netlist(), &items, &options).to_json(),
@@ -1449,6 +1777,14 @@ fn a_final_disable_preserves_only_attempts_decided_while_enabled() {
         ("##[0:2] 1'b1 |-> 1'b1", Disabled),
         ("1'b0 ##2 1'b1 |=> 1'b0", NeverMatches),
         ("1'b1 |-> ##[0:2] 1'b1", Matches),
+        // A repeated antecedent term is pending until its longest count is
+        // read, so it is disabled by the condition one tick later.
+        ("1'b1[*2] |-> 1'b1", Disabled),
+        ("1'b1[*2] |=> 1'b1", Disabled),
+        ("1'b1[*1:2] |-> 1'b1", Disabled),
+        ("1'b1[*1:1] |-> 1'b1", Matches),
+        ("1'b0[*2:3] ##1 1'b1 |=> 1'b0", NeverMatches),
+        ("1'b1[*2:2] |-> 1'b1", Disabled),
     ] {
         let source = format!(
             "assume property (@(posedge clk) ##1 r);
@@ -1489,15 +1825,59 @@ fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool
     if !enabled {
         return Antecedent::Disabled;
     }
-    let formal_lec::sva::Body::Implication { antecedent, .. } = body.body else {
+    let formal_lec::sva::Body::Implication {
+        antecedent,
+        overlapping,
+        ..
+    } = body.body
+    else {
         return Antecedent::None;
     };
+    // The antecedent's non-empty matches are those of the sequence that
+    // ends in `##0 1'b1`.
     let mut trigger = item.property.clone();
-    trigger.body = formal_lec::sva::Body::Sequence(antecedent);
-    if trigger
-        .evaluate(prefixes.last().unwrap())
-        .unwrap()
-        .contains(&Verdict::Holds)
+    trigger.body = formal_lec::sva::Body::Sequence(antecedent.clone());
+    let mut last = antecedent.terms[0].clone();
+    let parsed = one("1'b1").remove(0).property.body;
+    let formal_lec::sva::Body::Sequence(parsed) = parsed else {
+        unreachable!()
+    };
+    last.expr = parsed.terms[0].expr.clone();
+    last.delay = Delay::fixed(0);
+    last.repetition = parsed.terms[0].repetition;
+    let mut matched = false;
+    // An empty match of a `|=>` antecedent is one for every enabled start.
+    if !overlapping {
+        let mut empty = item.property.clone();
+        empty.body = formal_lec::sva::Body::Implication {
+            antecedent: antecedent.clone(),
+            overlapping: true,
+            consequent: parsed.clone(),
+        };
+        let only_empty = antecedent.terms.iter().all(|term| term.repetition.max == 0);
+        let may_be_empty =
+            only_empty || (antecedent.terms.len() == 1 && antecedent.terms[0].repetition.min == 0);
+        matched = may_be_empty && reset.iter().any(|&r| !r);
+        if only_empty {
+            return if matched {
+                Antecedent::Matches
+            } else {
+                Antecedent::NeverMatches
+            };
+        }
+    }
+    trigger.body = match trigger.body {
+        formal_lec::sva::Body::Sequence(mut sequence) => {
+            sequence.terms.push(last);
+            formal_lec::sva::Body::Sequence(sequence)
+        }
+        other => other,
+    };
+    if matched
+        || trigger
+            .evaluate(prefixes.last().unwrap())
+            .unwrap()
+            .contains(&Verdict::Holds)
     {
         Antecedent::Matches
     } else {
@@ -1516,6 +1896,24 @@ fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
         "a |-> ##[0:3] !a",
         "a ##[0:1] 1'b1 |=> ##1 1'b1",
         "##2 a |-> a",
+        "a[*2:3] |-> 1'b1",
+        "##[0:1] a[*1:2] |=> ##[0:3] a",
+        "a[*2] |-> ##[0:3] !a",
+        "a[*1:2] |-> 1'b1",
+        "a[*2:3] ##1 !a |=> ##[0:3] a",
+        "a ##[0:1] a[*1:2] |=> ##[0:3] !a",
+        "a ##1 a[*2] |-> ##[0:3] !a",
+        "a[*1:2] ##1 a[*1:2] |-> ##[0:3] !a",
+        "##[0:1] a[*2] ##[0:1] a[*2] |=> ##[0:3] !a",
+        "a ##1 !a[*2:3] ##1 a[*1:2] |=> ##[0:3] !a",
+        "a[->1] |-> 1'b1",
+        "a[->2] |=> ##[0:3] !a",
+        "a[=1] |-> ##[0:3] !a",
+        "a ##1 a[*0] ##1 !a |-> 1'b1",
+        "a[*0:2] |-> 1'b1",
+        "a[*0] |=> ##[0:3] !a",
+        "##2 a[*0:1] ##1 a[->1] |-> 1'b1",
+        "a[*0:1] ##1 a[=1] |=> ##[0:3] !a",
     ]
     .iter()
     .flat_map(|body| one(&format!("disable iff (r) {body}")))
@@ -1652,6 +2050,7 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
         }
@@ -1766,6 +2165,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -1834,6 +2234,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -1864,6 +2265,193 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             0
         )),
         Expected::Passed
+    );
+}
+
+#[test]
+fn sampled_value_and_bit_vector_functions_match_an_exhaustive_search() {
+    // Arguments of one bit (`en`), four (`count` of the counter) and two
+    // (`count` of the pair), at every depth from 0, so at cycle 0 too.
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "$stable(en)",
+            "$changed(en)",
+            "$onehot(en)",
+            "$onehot0(en)",
+            "$countones(en) == 32'd1",
+            "$stable(count)",
+            "$changed(count)",
+            "$onehot(count)",
+            "$onehot0(count)",
+            "$countones(count) == 32'd1",
+            "$countones(count) == 32'd2",
+            "$countones(count) == 32'd3",
+            "$countones(count) != 32'd0",
+            "$stable($past(en)) |-> 1'b0",
+            "$changed($past(en)) |-> 1'b0",
+            "$past($stable(en)) |-> 1'b0",
+            "$past($changed(en)) |-> 1'b0",
+            "$onehot($past(count)) |-> 1'b0",
+            "$onehot0($past(count)) |-> 1'b0",
+            "$countones($past(count)) == 32'd0 |-> 1'b0",
+            "$onehot(count[3:2]) |-> $onehot0(count[1:0])",
+            "$countones(count) == 32'd3 |-> 1'b0",
+            "$countones(count) == 32'd2 |-> 1'b0",
+            "!en |=> $stable(count)",
+            "!en |-> $stable(count)",
+            "en |=> $changed(count)",
+            "$changed(en) |=> $countones(count) == 32'd1",
+        ],
+        4,
+    );
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "$stable(count)",
+            "$changed(count)",
+            "$onehot(count)",
+            "$onehot0(count)",
+            "$countones(count) == 32'd2",
+            "$countones(count) == 32'd1",
+            "$onehot(count) |=> $onehot0(count)",
+            "$changed(count) |-> $countones(count) == 32'd1",
+            "$countones(count) == 32'd2 |-> 1'b0",
+            "!en |=> $stable(count)",
+            "en |=> $stable(count)",
+            "$stable(count) |-> $past(count) == count",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn the_first_cycle_rule_of_stable_changed_and_the_bit_vector_functions_decides_verdicts() {
+    let case = Case::new(COUNTER);
+    // The reset clears the count at the edge that ends cycle 0, so the count
+    // is 0 in cycles 0 and 1, and `en` is free in every cycle.
+    for (body, cycle, start) in [
+        // At cycle 0 `en` is known where its past is unknown: changed.
+        ("$changed(en) |-> 1'b0", 0, 0),
+        ("$changed(count) |-> 1'b0", 0, 0),
+        // From cycle 1 on both values are known: `en` is free and can equal
+        // its past, and the count is 0 in cycles 0 and 1.
+        ("$stable(en) |-> 1'b0", 1, 1),
+        ("$stable(count) |-> 1'b0", 1, 1),
+        // A constant is stable everywhere.
+        ("$stable(1'b1) |-> 1'b0", 0, 0),
+        // Two unknown values are equal, so `$past(en)` is stable in cycle 0,
+        // and changed in cycle 1, where it is known and its past is not.
+        ("$stable($past(en)) |-> 1'b0", 0, 0),
+        ("$changed($past(en)) |-> 1'b0", 1, 1),
+        // Before cycle 0 nothing changes: that is what `$past` reads there.
+        ("$past($stable(en)) |-> 1'b0", 0, 0),
+        ("$past($changed(en)) |-> 1'b0", 1, 1),
+        // The unknown count has no bit that is 1: at most one, not exactly
+        // one. The count is 1 first in cycle 2, so `$onehot(count)` holds
+        // there and `$onehot($past(count))` one cycle later.
+        ("$onehot0($past(count)) |-> 1'b0", 0, 0),
+        ("$countones($past(count)) == 32'd0 |-> 1'b0", 0, 0),
+        ("$onehot0(count) |-> 1'b0", 0, 0),
+        ("$onehot($past(count)) |-> 1'b0", 3, 3),
+        ("$onehot(count) |-> 1'b0", 2, 2),
+        // Two bits of the count are 1 first when it is 3, in cycle 4.
+        ("$countones(count) == 32'd2 |-> 1'b0", 4, 4),
+    ] {
+        let report = case.run(
+            &format!("assert property (@(posedge clk) {body});"),
+            Some(RESET),
+            4,
+        );
+        assert!(
+            matches!(
+                &report,
+                Assertion::Violated {
+                    cycle: at,
+                    start: from,
+                    ..
+                } if *at == cycle && *from == start
+            ),
+            "{body}: {report:?}"
+        );
+    }
+    // Five bits of a four-bit count are never 1.
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) $countones(count) == 32'd5 |-> 1'b0);",
+            Some(RESET),
+            4
+        )),
+        Expected::Passed
+    );
+}
+
+#[test]
+fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
+    let cells = Library::parse(GOLD_CELLS).expect("the library parses");
+    let fsm = Case::with_cells(FSM_ONEHOT, cells.clone(), false);
+    let invariant = "assert property (@(posedge clk) $onehot0(state));";
+    // The reset state is all zeros and the controller reaches only 000, 001
+    // and 010, so at most one bit of `state` is 1 in every one of the 13
+    // cycles.
+    assert_eq!(
+        fsm.run(invariant, Some(RESET), 12),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            property_name: None,
+            depth: 12,
+            antecedent: Antecedent::None,
+        }
+    );
+    // Exactly one bit is no invariant of this netlist: the idle state sets
+    // none, so the attempt of cycle 0 fails there.
+    let report = fsm.run(
+        "assert property (@(posedge clk) $onehot(state));",
+        Some(RESET),
+        12,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // The count says the same as `$onehot0`.
+    let count = "assert property (@(posedge clk) $countones(state) == 32'd0 \
+                 || $countones(state) == 32'd1);";
+    assert_eq!(shape(&fsm.run(count, Some(RESET), 12)), Expected::Passed);
+    // One wrong next-state gate: DONE is entered whenever the controller is
+    // in RUN. The reset holds it in IDLE through cycle 0; with `go` in
+    // cycle 1 it is in RUN in cycle 2, and in 011 in cycle 3. The witness
+    // replays.
+    let wrong = Case::with_cells(
+        &FSM_ONEHOT.replace("assign nxt[1] = run & step;", "assign nxt[1] = run;"),
+        cells,
+        false,
+    );
+    let report = wrong.run(invariant, Some(RESET), 12);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 3,
+                start: 3,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        shape(&wrong.run(count, Some(RESET), 12)),
+        Expected::Violated(3)
     );
 }
 
@@ -1907,6 +2495,7 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
         Assertion::BoundedPass {
             property: 1,
             label: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2060,6 +2649,8 @@ fn assertions_have_independent_results_in_item_order() {
         unknown: 0,
         truncated: false,
         results,
+        covers: None,
+        limit: None,
     } = case.batch(source, None, 1)
     else {
         panic!("expected four results");
@@ -2075,6 +2666,7 @@ fn assertions_have_independent_results_in_item_order() {
         Assertion::BoundedPass {
             property: 3,
             label: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None
         }
@@ -2095,6 +2687,7 @@ fn assertions_have_independent_results_in_item_order() {
             property: 1,
             cycle: 0,
             label: None,
+            property_name: None,
             start: 0,
             ..
         }
@@ -2121,6 +2714,7 @@ fn assertions_have_independent_results_in_item_order() {
                 Assertion::BoundedPass {
                     property: index + 1,
                     label: None,
+                    property_name: None,
                     depth,
                     antecedent
                 }
@@ -2142,6 +2736,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -2155,6 +2750,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -2310,7 +2906,8 @@ fn a_latch_in_a_flip_flop_control_is_a_shared_diagnostic() {
         };
         let report = check(&netlist, &one("q"), &Options::default());
         assert!(
-            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics }
+            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics, limit: None,
+}
             if diagnostics[0].kind == DiagnosticKind::Latch
                 && diagnostics[0].name == "l"
                 && diagnostics[0].side.is_none()),
@@ -2488,6 +3085,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated: false,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2497,6 +3095,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             Assertion::ContradictoryAssumptions {
                 property: 1,
                 label: Some("due".into()),
+                property_name: None,
                 cycle: 1,
             }
         );
@@ -2522,6 +3121,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2559,6 +3159,8 @@ fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() 
             unknown,
             truncated,
             results,
+            covers: None,
+            limit: None,
         } = check(&case.netlist(), &items, &options)
         else {
             panic!("expected results");
@@ -2623,12 +3225,6 @@ fn invalid_assertion_bindings_have_typed_diagnostics() {
         ),
         (
             "posedge clk",
-            "count == 3'b000",
-            DiagnosticKind::Property,
-            "4 and 3 bits",
-        ),
-        (
-            "posedge clk",
             "en[0]",
             DiagnosticKind::Property,
             "is a scalar",
@@ -2682,6 +3278,8 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         unknown,
         truncated,
         results,
+        covers: None,
+        limit: None,
     } = case.batch(source, None, 0)
     else {
         panic!("expected results");
@@ -2691,9 +3289,11 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     let Assertion::Unknown {
         property: 0,
         label: Some(label),
+        property_name: None,
         total: 2,
         truncated: false,
         diagnostics,
+        limit: None,
     } = &results[0]
     else {
         panic!("expected a diagnostic result: {:?}", results[0]);
@@ -2735,12 +3335,13 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results }
-            if matches!(results.as_slice(),
-                [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
-                    if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
-    ));
+            report,
+            Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results, covers: None, limit: None,
+    }
+                if matches!(results.as_slice(),
+                    [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
+                        if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
+        ));
 }
 
 #[test]
@@ -2760,13 +3361,14 @@ fn an_invalid_assumption_withholds_all_assertion_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Unknown { total: 2, truncated: true, diagnostics }
-            if diagnostics.len() == 1
-                && diagnostics[0].kind == DiagnosticKind::Property
-                && diagnostics[0].name == "broken"
-                && diagnostics[0].detail.contains("absent")
-    ));
+            report,
+            Report::Unknown { total: 2, truncated: true, diagnostics, limit: None,
+    }
+                if diagnostics.len() == 1
+                    && diagnostics[0].kind == DiagnosticKind::Property
+                    && diagnostics[0].name == "broken"
+                    && diagnostics[0].detail.contains("absent")
+        ));
 }
 
 #[test]
@@ -2801,6 +3403,7 @@ fn the_report_is_bounded() {
                 cycles: 3,
                 ..Limits::default()
             },
+            budget: None,
         },
     ));
     let Assertion::Violated {
@@ -2831,6 +3434,7 @@ fn the_report_is_bounded() {
                 registers: 0,
                 ..Limits::default()
             },
+            budget: None,
         },
     ));
     assert!(
@@ -2848,6 +3452,7 @@ fn the_report_is_bounded() {
             depth: 20,
             reset: Some(RESET),
             limits: Limits::default(),
+            budget: None,
         },
     ));
     assert!(
@@ -2873,8 +3478,8 @@ fn the_json_is_deterministic_and_round_trips() {
             max_results: 100,
             depth,
             reset: Some(RESET),
-            limits: limits(),
-        };
+            limits: limits(), budget: None,
+};
         let report = check(&case.netlist(), &items, &options);
         let again = check(&case.netlist(), &items, &options);
         assert_eq!(report.to_json(), again.to_json(), "{source}");
@@ -2887,6 +3492,7 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     assert_eq!(
         check(&case.netlist(), &asserted, &options).to_json(),
@@ -2909,6 +3515,7 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 16,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     let json = check(&case.netlist(), &items, &options).to_json();
     assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
@@ -2937,7 +3544,9 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
+            limit: None,
         }
     );
     let assumed =
@@ -2950,7 +3559,8 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
         }
     );
 }
@@ -2966,6 +3576,7 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
         depth: 10,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
     };
     let Assertion::Violated {
         cycle,
@@ -3092,6 +3703,170 @@ fn a_property_that_reads_a_latch_or_a_gated_clock_of_a_clock_gate_is_a_diagnosti
     );
 }
 
+fn in_cells<'a>(design: &'a Design, cells: &'a Library) -> Netlist<'a> {
+    Netlist {
+        design,
+        library: cells,
+        top: None,
+    }
+}
+
+#[test]
+fn judges_a_property_on_a_hierarchical_netlist_as_on_its_flattened_form() {
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| in_cells(design, &cells);
+    let (hier, flat) = (
+        Design::parse(SHIFT_HIER).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+    );
+    let options = Options {
+        depth: 6,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    // The reset is a free input once released, so the properties of the
+    // register are disabled while it is asserted.
+    for (body, holds) in [
+        // The register holds while the enable is low.
+        ("disable iff (!rst_n) en == 1'b0 |=> q == $past(q)", true),
+        ("disable iff (!rst_n) en == 1'b0 |=> q != $past(q)", false),
+        // It takes the input on the cycle the enable is high.
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b1 |=> q[0] == 1'b1",
+            true,
+        ),
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b0 |=> q[0] == 1'b1",
+            false,
+        ),
+        ("disable iff (!rst_n) both |-> q == 2'b11", true),
+        // The reset is asynchronous, and clears within the cycle.
+        ("!rst_n |-> q == 2'b00", true),
+        ("!rst_n |-> q == 2'b01", false),
+    ] {
+        let items = one(body);
+        let on_hier = single(check(&side(&hier), &items, &options));
+        let on_flat = single(check(&side(&flat), &items, &options));
+        assert_eq!(on_hier, on_flat, "{body}");
+        assert_eq!(
+            matches!(on_hier, Assertion::BoundedPass { .. }),
+            holds,
+            "{body}: {on_hier:?}"
+        );
+    }
+    // A name that is no net of the top module is still a diagnostic.
+    let report = check(&side(&hier), &one("nxt == 1'b1"), &options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("a net that does not exist is bound");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+}
+
+/// Every verdict of the compiled comparisons is the evaluator's, on every
+/// value of the inputs at cycle 0, and on every pair of values at cycles 0
+/// and 1.
+#[test]
+fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
+    let case = Case::new(
+        "module m (input a, input [1:0] v, input [0:2] w, output q); assign q = a; endmodule",
+    );
+    let bodies = [
+        "~a == 4'd0",
+        "~a < 4'd2",
+        "~(!a) == 4'd0",
+        "~a",
+        "~a && v",
+        "a < v",
+        "v <= w",
+        "w > v",
+        "v >= w[1:2]",
+        "v[1] != w",
+        "w[0:1] == v",
+        "(~a & w) < v",
+        "(~v ^ w) >= 4'd5",
+        "(v | ~w[2]) > w",
+        "~(v & w) <= 4'd12",
+        "~(a == v) > 2'd2",
+        "$countones(w) <= v",
+        "$countones(v) == $countones(w)",
+        "~$countones(v) < $countones(w)",
+        "~$countones(v) > $countones(w)",
+        "~$countones(v) >= w",
+        "(~$countones(v) | $countones(a)) <= $countones(w)",
+        "$past(~$countones(v)) < $countones(w)",
+        "$past(v) < w",
+        "!($past(v) < w)",
+        "$past(v) <= 3'd7",
+        "~$past(a) == 4'd0",
+        "!(~$past(a) == 4'd0)",
+        "($past(w[0:1]) | 3'd4) != v",
+        "!(($past(w[0:1]) | 3'd4) == v)",
+        "$past(~a) > v",
+        "a < v <= w == a",
+    ];
+    // `bits` holds `a`, then `v` from bit 1, then `w[0:2]` from bit 3.
+    let pin = |bits: u32| {
+        format!(
+            "a == 1'd{} && v == 2'd{} && w == 3'd{}",
+            bits & 1,
+            bits >> 1 & 3,
+            bits >> 3
+        )
+    };
+    let column = |values: &[u32], from: u32, width: u32| -> Vec<Vec<bool>> {
+        values
+            .iter()
+            .map(|bits| {
+                (from..from + width)
+                    .rev()
+                    .map(|i| bits >> i & 1 == 1)
+                    .collect()
+            })
+            .collect()
+    };
+    let one_tick = (0..64).map(|bits| vec![bits]);
+    let two_ticks = (0..64 * 64).map(|pair| vec![pair % 64, pair / 64]);
+    for values in one_tick.chain(two_ticks) {
+        let depth = values.len() - 1;
+        let pins: Vec<String> = values.iter().map(|&bits| pin(bits)).collect();
+        let source: String = bodies
+            .iter()
+            .map(|body| {
+                format!(
+                    "assert property (@(posedge clk) {} |-> {body});\n",
+                    pins.join(" ##1 ")
+                )
+            })
+            .collect();
+        let items = items(&source);
+        let mut trace = Trace::new(values.len());
+        trace
+            .add_bit(
+                "a",
+                &values.iter().map(|bits| bits & 1 == 1).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        trace.add_bus("v", (1, 0), column(&values, 1, 2)).unwrap();
+        trace.add_bus("w", (0, 2), column(&values, 3, 3)).unwrap();
+        let options = Options {
+            depth,
+            ..Options::default()
+        };
+        let Report::Checked { results, .. } = check(&case.netlist(), &items, &options) else {
+            panic!("expected results")
+        };
+        for ((item, result), body) in items.iter().zip(&results).zip(&bodies) {
+            // Only the attempt from cycle 0 reads every pinned cycle.
+            let expected = match item.property.evaluate(&trace).unwrap()[0] {
+                Verdict::Holds => Expected::Passed,
+                Verdict::Fails { tick } => Expected::Violated(tick),
+                other => panic!("{body} on {values:?}: {other:?}"),
+            };
+            assert_eq!(shape(result), expected, "{body} on {values:?}");
+        }
+    }
+}
+
 // The proof by `k`-induction, `formal_lec::sva::induction`, on the same
 // simulator and exhaustive search.
 
@@ -3130,6 +3905,7 @@ fn bounded(result: &induction::Assertion) -> Assertion {
         cycle: *cycle,
         property: *property,
         label: label.clone(),
+        property_name: None,
         start: *start,
         initial: initial.clone(),
         initial_truncated: *initial_truncated,
@@ -3149,6 +3925,7 @@ fn replay(case: &Case, result: &induction::Assertion, items: &[Item], reset: Opt
         max_results: 100,
         limits: limits(),
         reset,
+        budget: None,
     };
     case.replay(&bounded(result), items, &options);
 }
@@ -3390,6 +4167,7 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            property_name: None,
             depth: 2,
             antecedent: Antecedent::Matches
         }
@@ -3550,7 +4328,8 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
                 property: 1,
                 label: Some(_),
                 depth: 2,
-                antecedent: Antecedent::Matches
+                antecedent: Antecedent::Matches,
+                ..
             },
             Assertion::Violated {
                 property: 2,

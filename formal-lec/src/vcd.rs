@@ -78,6 +78,7 @@
 //! );
 //! ```
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -245,6 +246,28 @@ fn writable(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('$')
         && name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+/// The spelling of the Verilog name `name` in a trace of this library. A
+/// name the format can hold, that starts with no backslash and has no square
+/// bracket, is itself. Any other, such as the escaped identifier `$stage.r`
+/// or `data[0]`, is written after a backslash, as Verilog writes it, with
+/// `%`, `[`, `]` and every byte that is not printable ASCII but space as `%`
+/// and two hexadecimal digits: a VCD reader takes `data[0]` and `data[00]`
+/// both for bit 0 of `data`. No two names are spelled alike.
+pub(crate) fn reference(name: &str) -> Cow<'_, str> {
+    if writable(name) && !name.starts_with('\\') && !name.contains(['[', ']']) {
+        return Cow::Borrowed(name);
+    }
+    let mut spelled = "\\".to_owned();
+    for byte in name.bytes() {
+        if (0x21..=0x7e).contains(&byte) && !b"%[]".contains(&byte) {
+            spelled.push(char::from(byte));
+        } else {
+            spelled.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Cow::Owned(spelled)
 }
 
 /// Builds the header of a VCD file, then gives its [`Dump`].
@@ -445,6 +468,39 @@ impl Dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verilog_names_are_spelled_apart_and_writable() {
+        let names = [
+            "u.r",
+            "$u.r",
+            "\\$u.r",
+            "a%b",
+            "\\a%b",
+            "\u{e9}",
+            "\\%C3%A9",
+            "data[0]",
+            "data[00]",
+            "data%5B0%5D",
+        ];
+        let spelled: Vec<_> = names.iter().map(|name| reference(name)).collect();
+        assert_eq!(
+            spelled,
+            [
+                "u.r",
+                "\\$u.r",
+                "\\\\$u.r",
+                "a%b",
+                "\\\\a%25b",
+                "\\%C3%A9",
+                "\\\\%25C3%25A9",
+                "\\data%5B0%5D",
+                "\\data%5B00%5D",
+                "data%5B0%5D"
+            ]
+        );
+        assert!(spelled.iter().all(|name| writable(name)));
+    }
 
     #[test]
     fn identifier_codes_are_distinct_as_long_as_they_grow() {
