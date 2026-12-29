@@ -38,7 +38,45 @@ struct Pair {
     reset: bool,
 }
 
-const PAIRS: [Pair; 5] = [
+/// Two registers whose next state is written with conditionals,
+/// concatenations and replications.
+const EXPRESSIONS_GOLD: &str = "module expressions_gold (input clk, input rst_n,\n  \
+    input s, input a, output q0, output q1);\n  wire d0, d1;\n  \
+    assign {d1, d0} = s ? {a, q1} : {2{q0 ~^ a}};\n  \
+    DFFR r0 (.D(d0), .CK(clk), .RN(rst_n), .Q(q0));\n  DFFR r1 (.D(d1), .CK(clk), .RN(rst_n), .Q(q1));\n\
+    endmodule\n";
+/// The same next state, one bitwise operator at a time.
+const EXPRESSIONS_GATE: &str = "module expressions_gate (input clk, input rst_n,\n  \
+    input s, input a, output q0, output q1);\n  wire d0, d1;\n  \
+    assign d0 = s & q1 | ~s & ~(q0 ^ a);\n  \
+    assign d1 = s & a | ~s & ~(q0 ^ a);\n  \
+    DFFR r0 (.D(d0), .CK(clk), .RN(rst_n), .Q(q0));\n  DFFR r1 (.D(d1), .CK(clk), .RN(rst_n), .Q(q1));\n\
+    endmodule\n";
+/// [`EXPRESSIONS_GATE`] with one bit of the next state of `r1` changed.
+const EXPRESSIONS_BUG: &str = "module expressions_bug (input clk, input rst_n,\n  \
+    input s, input a, output q0, output q1);\n  wire d0, d1;\n  \
+    assign d0 = s & q1 | ~s & ~(q0 ^ a);\n  \
+    assign d1 = s & a | ~s & (q0 ^ a);\n  \
+    DFFR r0 (.D(d0), .CK(clk), .RN(rst_n), .Q(q0));\n  DFFR r1 (.D(d1), .CK(clk), .RN(rst_n), .Q(q1));\n\
+    endmodule\n";
+
+const PAIRS: [Pair; 7] = [
+    Pair {
+        name: "expressions_gold / expressions_gate",
+        gold: EXPRESSIONS_GOLD,
+        gold_cells: GOLD_CELLS,
+        gate: EXPRESSIONS_GATE,
+        gate_cells: GOLD_CELLS,
+        reset: true,
+    },
+    Pair {
+        name: "expressions_gold / expressions_bug",
+        gold: EXPRESSIONS_GOLD,
+        gold_cells: GOLD_CELLS,
+        gate: EXPRESSIONS_BUG,
+        gate_cells: GOLD_CELLS,
+        reset: true,
+    },
     Pair {
         name: "counter_gold / counter_gate",
         gold: include_str!("../../formal-lec/fixtures/lec/counter_gold.v"),
@@ -231,8 +269,8 @@ fn with_yosys_present_a_pair_that_needs_reset_differs_at_once_without_it() {
 
 #[test]
 fn the_checker_alone_parts_two_pairs_at_known_cycles() {
-    // The oracle suites above have this fixed target: the first, fourth and
-    // fifth pairs hold to the depth, and the others part at cycles 3 and 5.
+    // The oracle suites above have this fixed target: the second, fourth and
+    // fifth pairs part at cycles 2, 3 and 5, and the others hold to the depth.
     let expected: Vec<Option<usize>> = PAIRS
         .iter()
         .map(|pair| match checker(pair, DEPTH, pair.reset) {
@@ -241,5 +279,8 @@ fn the_checker_alone_parts_two_pairs_at_known_cycles() {
             report @ Report::Unknown { .. } => panic!("{}: {report:?}", pair.name),
         })
         .collect();
-    assert_eq!(expected, [None, Some(3), Some(5), None, None]);
+    assert_eq!(
+        expected,
+        [None, Some(2), None, Some(3), Some(5), None, None]
+    );
 }

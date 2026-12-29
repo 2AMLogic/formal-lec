@@ -116,6 +116,13 @@ fn value(function: &BitExpr, ones: &[Bit]) -> bool {
         BitExpr::And(left, right) => value(left, ones) && value(right, ones),
         BitExpr::Or(left, right) => value(left, ones) || value(right, ones),
         BitExpr::Xor(left, right) => value(left, ones) != value(right, ones),
+        BitExpr::Mux(select, then, otherwise) => {
+            if value(select, ones) {
+                value(then, ones)
+            } else {
+                value(otherwise, ones)
+            }
+        }
     }
 }
 
@@ -1530,11 +1537,6 @@ fn diagnostics_are_deterministic() {
             "the `bufif0` primitive is not supported",
         ),
         (
-            vec![header, "  assign y = a ? a : a;", "endmodule"],
-            2,
-            "the operator `?` is not supported in a continuous assignment",
-        ),
-        (
             vec![header, "  assign y = a && a;", "endmodule"],
             2,
             "the operator `&&` is not supported in a continuous assignment",
@@ -1553,31 +1555,6 @@ fn diagnostics_are_deterministic() {
             vec![header, "  assign y = a >> a;", "endmodule"],
             2,
             "the operator `>>` is not supported in a continuous assignment",
-        ),
-        (
-            vec![header, "  assign y = {2{a}};", "endmodule"],
-            2,
-            "a replication is not supported",
-        ),
-        (
-            vec![header, "  assign y = {a, {2 {a}}};", "endmodule"],
-            2,
-            "a replication is not supported",
-        ),
-        (
-            vec![header, "  assign y = {2'd2 {a}};", "endmodule"],
-            2,
-            "a replication is not supported",
-        ),
-        (
-            vec![header, "  assign y = {a & a, a};", "endmodule"],
-            2,
-            "expected `}`",
-        ),
-        (
-            vec![header, "  assign y = {a, ~a};", "endmodule"],
-            2,
-            "expected a net name",
         ),
         (
             vec![header, "  assign y = {a, 1};", "endmodule"],
@@ -2703,4 +2680,254 @@ fn bounds_how_deep_concatenations_nest() {
         "endmodule",
     ]);
     assert!(Design::parse(&text).is_ok());
+}
+
+/// The value the assignments of a module with the body `assign y = <rhs>;`
+/// drive onto its `width` bits of `y`, under every assignment to its inputs
+/// `a`, `b` (two bits), `c`, `d`, `e`, `f` and `v` (three bits).
+fn truth_table(width: usize, rhs: &str) -> Vec<u32> {
+    let text = format!(
+        "module t (input a, input [1:0] b, input c, input d, input e, input f,\n  \
+         input [2:0] v, output [{}:0] y);\n  assign y = {rhs};\nendmodule\n",
+        width - 1
+    );
+    let module = module(&text, "t");
+    let inputs: Vec<Bit> = module.inputs().flat_map(|net| net.bits()).collect();
+    let targets: Vec<Bit> = module.net("y").unwrap().bits().collect();
+    (0..1u32 << inputs.len())
+        .map(|assignment| {
+            let ones: Vec<Bit> = inputs
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| assignment >> k & 1 == 1)
+                .map(|(_, &bit)| bit)
+                .collect();
+            driven(&module, &targets, &ones)
+        })
+        .collect()
+}
+
+#[test]
+fn reads_expressions_as_concatenation_items_at_their_own_widths() {
+    for (width, written, explicit) in [
+        (4, "{~a, b}", "{1'b0, ~a, b}"),
+        (4, "~a", "{~a, ~a, ~a, ~a} ^ 4'b0000"),
+        (4, "{a & c, ~d}", "{2'b00, a & c, ~d}"),
+        (4, "{{a ^ c, ~b}, d}", "{a ^ c, ~b[1], ~b[0], d}"),
+        (2, "{~a, b, d | e}", "{b[0], d | e}"),
+        (
+            4,
+            "{c ? a : b, d}",
+            "{1'b0, c & b[1], c & a | ~c & b[0], d}",
+        ),
+    ] {
+        // The second row is `~a` extended before it is negated.
+        let explicit = if written == "~a" {
+            "{3'b111, ~a}"
+        } else if written.starts_with("{c ?") {
+            "{1'b0, ~c & b[1], c & a | ~c & b[0], d}"
+        } else {
+            explicit
+        };
+        assert_eq!(
+            truth_table(width, written),
+            truth_table(width, explicit),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn reads_replications_of_whole_groups() {
+    for (written, explicit) in [
+        ("{2{a, 1'b0}}", "{a, 1'b0, a, 1'b0}"),
+        ("{4{a}}", "{a, a, a, a}"),
+        ("{2{{2{a}}}}", "{a, a, a, a}"),
+        ("{c, {2{d, {1{~e}}}}}", "{c, d, ~e, d, ~e}"),
+        ("{1_0{a}}", "{a, a, a, a}"),
+        ("{2{b}} & {a, c, d, e}", "{b, b} & {a, c, d, e}"),
+    ] {
+        assert_eq!(
+            truth_table(4, written),
+            truth_table(4, explicit),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn reads_conditionals() {
+    let same = |written: &str, explicit: &str| {
+        assert_eq!(
+            truth_table(4, written),
+            truth_table(4, explicit),
+            "{written}"
+        );
+    };
+    // Below `|`, and to the right.
+    same("a | c ? d : e ? f : b", "(a | c) ? d : (e ? f : b)");
+    same("a ? c ? d : e : f", "a ? (c ? d : e) : f");
+    assert_ne!(
+        truth_table(4, "a | c ? d : e"),
+        truth_table(4, "a | (c ? d : e)")
+    );
+    // Any set bit of the condition, at its own width: the high one alone.
+    same("v ? c : d", "(v[2] | v[1] | v[0]) ? c : d");
+    same("{a, 2'b00} ? c : d", "a ? c : d");
+    same("3'b000 ? c : d", "d");
+    same("~a ? c : d", "a ? d : c");
+    // The branches take the width of the context before the operator.
+    same("c ? ~a : b", "c ? {3'b111, ~a} : {2'b00, b}");
+    same("{c ? ~a : b}", "c ? {2'b00, 1'b1, ~a} : {2'b00, b}");
+    // Branches wider than the target are cut.
+    assert_eq!(
+        truth_table(1, "c ? b : {d, e}"),
+        truth_table(1, "c ? b[0] : e")
+    );
+}
+
+#[test]
+fn replicates_signals_at_instance_pins_in_order() {
+    let text = "module top (input a, input c, output y);
+        sub u (.p({2{a, c}}), .q(y));
+        sub w ({1{{2{c}}, a, a}}, );
+        LIB l (.A({1{a}}), .Y(y));
+        buf (y, {1{a}});
+      endmodule
+      module sub (input [3:0] p, output q); endmodule";
+    let module = module(text, "top");
+    let bit = |name: &str| Signal::Net(module.net(name).unwrap().bits().next().unwrap());
+    let (a, c) = (bit("a"), bit("c"));
+    let [Connection::Instance { pins, .. }, Connection::Positional { ports, .. }, ..] =
+        module.connections()
+    else {
+        panic!("two instances of `sub`");
+    };
+    assert_eq!(pins[0].bits, [a, c, a, c]);
+    assert_eq!(ports[0].as_deref(), Some(&[c, c, a, a][..]));
+}
+
+#[test]
+fn rejects_malformed_replications_conditionals_and_reductions() {
+    const COUNT: &str = "a replication count is a positive decimal number";
+    const WIDE: &str = "wider than 1048576 bits";
+    for (statement, expected) in [
+        ("assign y = {0{a}};", COUNT),
+        ("assign y = {a{a}};", COUNT),
+        ("assign y = {2'd2{a}};", COUNT),
+        ("assign y = {(2){a}};", "has no size"),
+        ("assign y = {a, {a {a}}};", COUNT),
+        ("assign y = {2{a}, a};", "expected `}`"),
+        ("assign y = {a, 2{a}};", "a replication is written"),
+        ("assign y = 2{a};", "a replication is written"),
+        ("assign y = {2{3{a}}};", "a replication is written"),
+        (
+            "assign y = {99999999999999999999{a}};",
+            "count is too large",
+        ),
+        ("assign y = {1000000000{a}};", WIDE),
+        ("assign y = {18446744073709551615{a, a}};", WIDE),
+        ("assign y = {1024{{1025{a}}}};", WIDE),
+        ("assign y = {{1048576{a}}, a};", WIDE),
+        ("sub u (.p({1000000000{a}}));", WIDE),
+        ("sub u (.p({1024{{1025{a}}}}));", WIDE),
+        ("assign y = a ? a;", "expected `:`"),
+        ("assign y = a ? : a;", "expected an operand"),
+        ("assign y = a ? a : ;", "expected an operand"),
+        ("assign y = a : a;", "expected `;`"),
+        ("assign y = {a ? a, a};", "expected `:`"),
+        ("assign {2{y}} = a;", "can be on the left of an assignment"),
+        ("assign {a & y} = a;", "the input `a` cannot be driven"),
+        ("assign {y & a} = a;", "can be on the left of an assignment"),
+        ("assign y ? a : a = a;", "expected `=`"),
+        ("assign y = ~^a;", "the operator `~^` is not supported"),
+        ("assign y = ^~a;", "the operator `^~` is not supported"),
+        ("assign y = {a, ~^a};", "the operator `~^` is not supported"),
+        ("buf ({1{y}}, a);", "a replication cannot be on an output"),
+        ("sub u (.q({1{y}}));", "output port `q` of module `sub`"),
+        ("sub u (a, {1{y}});", "output port `q` of module `sub`"),
+    ] {
+        let text = format!(
+            "module t (input a, output y);\n  {statement}\nendmodule\n\
+             module sub (input p, output q); endmodule\n"
+        );
+        let error = diagnostic(&text);
+        assert_eq!(error.line, 2, "{statement}: {}", error.message);
+        assert!(
+            error.message.contains(expected),
+            "{statement}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn bounds_the_width_and_the_total_of_an_expansion() {
+    let parse = |body: &str| {
+        Design::parse(&format!(
+            "module t (input a, output y);\n{body}\nendmodule\n\
+             module sub (input p); endmodule\n"
+        ))
+    };
+    // The widest replication, and one bit more.
+    assert!(parse("  assign y = {1048576{a}};").is_ok());
+    assert!(parse("  assign y = {1048577{a}};").is_err());
+    // A pin costs its width, and the source expands to 2^22 units at most.
+    let pins = |count: usize| {
+        (0..count)
+            .map(|k| format!("sub u{k} (.p({{1048576{{a}}}}));"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(parse(&pins(4)).is_ok());
+    let error = parse(&format!("{}\nsub z (.p({{1{{a}}}}));", pins(4))).unwrap_err();
+    assert_eq!(error.line, 6);
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    // Conditions that multiply are counted before they are built.
+    let error = parse("  assign y = {1048576{a & a}} ? a : a;").unwrap_err();
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    let nested = (0..6).fold("a".to_owned(), |inner, _| {
+        format!("({{64{{{inner} ? a : a}}}} ? a : a)")
+    });
+    let error = parse(&format!("  assign y = {nested};")).unwrap_err();
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+}
+
+#[test]
+fn bounds_how_deep_an_expression_nests() {
+    let parse = |rhs: String| {
+        Design::parse(&format!(
+            "module t (input a, output y);\n  assign y = {rhs};\nendmodule\n"
+        ))
+    };
+    for (open, close) in [("(", ")"), ("a ? ", " : a"), ("a ? a : ", "")] {
+        let nested = |depth: usize| format!("{}a{}", open.repeat(depth), close.repeat(depth));
+        assert!(parse(nested(256)).is_ok(), "{open}");
+        for depth in [257, 1_000_000] {
+            let error = parse(nested(depth)).unwrap_err();
+            assert_eq!(
+                (error.line, error.message.as_str()),
+                (2, "an expression nests more than 256 deep")
+            );
+        }
+    }
+    // A long chain of one operator is balanced.
+    for operator in ["&", "|", "^", "^~"] {
+        let chain = vec!["a"; 100_000].join(operator);
+        assert!(parse(chain).is_ok(), "{operator}");
+    }
+    // Operators that alternate under parentheses do add depth.
+    let tall = |levels: usize| {
+        parse((0..levels).fold("a".to_owned(), |inner, _| {
+            format!("~({inner} & a ^~ a | a)")
+        }))
+    };
+    assert!(tall(200).is_ok());
+    let Err(error) = tall(250) else {
+        panic!("250 levels of five operators are too deep");
+    };
+    assert_eq!(
+        error.message,
+        "an expression is more than 1024 operators deep"
+    );
 }
