@@ -1192,8 +1192,7 @@ fn refuses_every_clock_gate_but_the_one_pattern() {
         {GATED_REGISTER}"
     ));
     let found = Case::with_cells(&with_clear, &with_clear, false, LATCH_WITH_CLEAR).refusals();
-    // The latch is reported for its `clear`, and the register for a clock
-    // that is then the clock and an enable no latch holds.
+    // Diagnose both the latch control and the unusable flip-flop clock.
     assert_eq!(
         names(&found),
         [
@@ -1289,27 +1288,17 @@ fn refuses_every_clock_gate_but_the_one_pattern() {
         ]
     );
 
-    // A latch on the clock that no flip-flop is clocked through, and one on
-    // an input no flip-flop is clocked by: the first could only be a gate.
+    // An unused ordinary latch is legal on the clock of the flip-flop.
     let dangling = gated(
         "wire nclk, lq;
         INV i (.A(clk), .Y(nclk));
         latq gl (.D(en), .E(nclk), .Q(lq));
         DFFR r (.D(d), .CK(clk), .RN(rst_n), .Q(q)); assign y = 1'b0;",
     );
-    let found = refused(&dangling);
-    assert_eq!(
-        names(&found),
-        [
-            (DiagnosticKind::ClockGate, Some(Side::Gold), "gl".to_owned()),
-            (DiagnosticKind::ClockGate, Some(Side::Gate), "gl".to_owned())
-        ]
-    );
-    assert_eq!(
-        detail(&found),
-        "latch `gl` of cell `latq` is enabled by the clock `clk`, but no flip-flop is clocked \
-         through a clock gate made of it, and no other latch is modelled"
-    );
+    assert!(matches!(
+        Case::clock_gated(&dangling, &dangling, false).after_reset(4),
+        Report::BoundedEquivalent { depth: 4, .. }
+    ));
     let found = refused(&dangling.replace(".E(nclk)", ".E(ck2)"));
     assert_eq!(
         names(&found),
@@ -1320,8 +1309,7 @@ fn refuses_every_clock_gate_but_the_one_pattern() {
     );
     assert_eq!(
         detail(&found),
-        "cell `latq` holds a latch enabled by the input port `ck2`, which no flip-flop is clocked \
-         by, and only the latch of a clock gate is modelled"
+        "the enable of cell `latq` resolves to `ck2`. An ordinary latch needs the one-bit primary clock of a flip-flop in the comparison"
     );
 
     // Cell names play no part: the integrated gate of the fixtures, named
@@ -1783,12 +1771,16 @@ fn the_clock_port_is_neither_held_nor_ignored_and_the_reset_is_not_held() {
     assert_eq!(
         diagnostics
             .iter()
-            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str(), diagnostic.detail.as_str()))
+            .map(|diagnostic| (
+                diagnostic.kind,
+                diagnostic.name.as_str(),
+                diagnostic.detail.as_str()
+            ))
             .collect::<Vec<_>>(),
         [(
             DiagnosticKind::HeldInput,
             "clk",
-            "the port is the clock port, which toggles once in each cycle by definition, and cannot \
+            "the port is the clock port, which must make an active edge in each cycle, and cannot \
              be held"
         )]
     );
@@ -2109,4 +2101,239 @@ fn a_black_box_clock_pin_driven_differently_never_yields_equivalent() {
             Report::BoundedEquivalent { depth: 3, .. }
         ));
     }
+}
+
+#[test]
+fn lockup_and_master_slave_latches_follow_their_clock_phases() {
+    for (reference, implementation, fault, first) in pair::LATCH_PAIRS {
+        for (gold, gate) in [(reference, implementation), (implementation, reference)] {
+            let case = Case::clock_gated(gold, gate, false);
+            assert!(matches!(
+                case.after_reset(4),
+                Report::BoundedEquivalent { depth: 4, .. }
+            ));
+            case.agrees_on_traces(4, 8);
+        }
+        let case = Case::clock_gated(reference, fault, false);
+        assert!(
+            matches!(case.after_reset(first - 1), Report::BoundedEquivalent { depth, .. } if depth == first - 1)
+        );
+        let report = case.differing(1, 4, first);
+        assert!(matches!(report, Report::NonEquivalent { output, .. } if output == "q"));
+    }
+}
+
+#[test]
+fn the_first_sample_can_read_a_free_or_reset_master() {
+    let (reference, implementation, _, _) = pair::LATCH_PAIRS[1];
+    let unreset = implementation
+        .replace("LATCHR", "LATCH")
+        .replace(", .RN(rst_n)", "");
+    let case = Case::clock_gated(reference, &unreset, false);
+    // The slave sees the master's initial value in the first high phase.
+    // The master opening in the low phase cannot change the closed slave.
+    let report = case.differing(1, 4, 0);
+    let Report::NonEquivalent {
+        initial_gate,
+        initial_gold,
+        gate,
+        gold,
+        ..
+    } = report
+    else {
+        unreachable!()
+    };
+    assert!(initial_gold.is_empty());
+    assert_eq!(
+        (
+            initial_gate["master"].as_str(),
+            gold.as_str(),
+            gate.as_str()
+        ),
+        ("1'b1", "1'b0", "1'b1")
+    );
+
+    // A preset under the same reset conditions forces both latches high.
+    // The master is closed initially and its stored bit needs no witness.
+    let preset_cells = GOLD_CELLS.replace("clear : \"!RN\"", "preset : \"!RN\"");
+    let case = Case {
+        falling: Some(false),
+        ..Case::new(reference, GOLD_CELLS, implementation, &preset_cells)
+    };
+    let forced = case.differing(1, 4, 0);
+    assert!(
+        matches!(forced, Report::NonEquivalent { gate, initial_gate, .. }
+                     if gate == "1'b1" && initial_gate.is_empty())
+    );
+}
+
+#[test]
+fn asynchronous_latch_controls_act_in_both_phases() {
+    // At the high level "pulse" still holds the preceding cycle's data.
+    // At the low level it takes this cycle's data. The high-transparent
+    // latch must remember a control released at closing and respond to a
+    // control first asserted while closed. Its reader sees both effects.
+    let reference = r#"module m (input clk, input d, input rst_n, output q);
+        wire previous, now, either;
+        DFFR sample (.D(d), .CK(clk), .RN(rst_n), .Q(previous));
+        and (now, rst_n, d);
+        or (either, previous, now);
+        assign q = either;
+    endmodule"#;
+    let implementation = r#"module m (input clk, input d, input rst_n, output q);
+        wire nclk, pulse, latched;
+        not (nclk, clk);
+        LATCHR delay (.D(d), .G(nclk), .RN(rst_n), .Q(pulse));
+        ASYNC capture (.D(CONSTANT), .G(clk), .A(pulse), .Q(latched));
+        assign q = latched;
+    endmodule"#;
+    for (attribute, data, output) in [("preset", "1'b0", "either"), ("clear", "1'b1", "~either")] {
+        let cell = format!(
+            r#"cell (ASYNC) {{
+            latch (IQ, IQN) {{ data_in : "D"; enable : "G"; {attribute} : "A"; }}
+            pin (D) {{ direction : input; }} pin (G) {{ direction : input; }}
+            pin (A) {{ direction : input; }} pin (Q) {{ direction : output; function : "IQ"; }}
+        }}"#
+        );
+        let case = Case::with_cells(
+            &reference.replace("= either;", &format!("= {output};")),
+            &implementation.replace("CONSTANT", data),
+            false,
+            &cell,
+        );
+        assert!(
+            matches!(
+                case.after_reset(4),
+                Report::BoundedEquivalent { depth: 4, .. }
+            ),
+            "{attribute}"
+        );
+        case.agrees_on_traces(4, 8);
+    }
+}
+
+#[test]
+fn both_modes_diagnose_unsupported_latch_clocks_and_phase_loops() {
+    use formal_lec::seq::induction;
+    let reference = "module m (input clk, input ck2, input d, input rst_n, output q);
+        DFFR r (.D(1'b0), .CK(clk), .RN(rst_n), .Q(q)); endmodule";
+    let latches = "module m (input clk, input ck2, input d, input rst_n, output q);
+        wire nclk, dependent, feedback;
+        not (nclk, clk);
+        and (dependent, d, clk);
+        LATCHR a (.D(feedback), .G(OPEN), .RN(rst_n), .Q(q));
+        LATCHR b (.D(q), .G(OTHER), .RN(rst_n), .Q(feedback)); endmodule";
+    for (a, b, expected) in [
+        ("dependent", "clk", Some((DiagnosticKind::Latch, "a"))),
+        ("ck2", "clk", Some((DiagnosticKind::Latch, "a"))),
+        ("clk", "clk", Some((DiagnosticKind::CombinationalLoop, "b"))),
+        (
+            "nclk",
+            "nclk",
+            Some((DiagnosticKind::CombinationalLoop, "b")),
+        ),
+        ("clk", "nclk", None),
+    ] {
+        let gate = latches.replace("OPEN", a).replace("OTHER", b);
+        let case = Case::clock_gated(reference, &gate, false);
+        let bounded = case.after_reset(4);
+        let (gold, gate) = case.netlists();
+        let proof = induction::check(
+            &gold,
+            &gate,
+            &induction::Options {
+                reset: Some(Reset {
+                    input: "rst_n",
+                    polarity: Polarity::ActiveLow,
+                    cycles: 1,
+                }),
+                max_k: 4,
+                ..Default::default()
+            },
+        );
+        if let Some((kind, name)) = expected {
+            let (
+                Report::Unknown {
+                    diagnostics: bmc, ..
+                },
+                induction::Report::Unknown {
+                    diagnostics: step, ..
+                },
+            ) = (&bounded, &proof)
+            else {
+                panic!("{a}/{b}: {bounded:?}, {proof:?}");
+            };
+            for findings in [bmc, step] {
+                assert!(
+                    findings
+                        .iter()
+                        .any(|d| d.kind == kind && d.name == name && d.side == Some(Side::Gate)),
+                    "{findings:?}"
+                );
+            }
+        } else {
+            assert!(matches!(
+                bounded,
+                Report::BoundedEquivalent { depth: 4, .. }
+            ));
+            assert!(matches!(proof, induction::Report::Equivalent { .. }));
+        }
+    }
+}
+
+#[test]
+fn conflicting_latch_controls_are_checked_even_before_the_sample() {
+    let reference = pair::LATCH_PAIRS[1].0;
+    let implementation = "module m (input clk, input rst_n, input d, output q);
+        wire pulse, nclk;
+        not (nclk, clk);
+        LATCH source (.D(1'b0), .G(nclk), .Q(pulse));
+        BAD controlled (.D(d), .G(clk), .A(pulse), .Q(q)); endmodule";
+    let cell = r#"cell (BAD) {
+        latch (IQ, IQN) { data_in : "D"; enable : "G"; clear : "A"; preset : "A"; }
+        pin (D) { direction : input; } pin (G) { direction : input; }
+        pin (A) { direction : input; } pin (Q) { direction : output; function : "IQ"; }
+    }"#;
+    let case = Case::with_cells(reference, implementation, false, cell);
+    let found = case.refusals();
+    // pulse can start high but is always zero in the sampled (low) phase.
+    assert!(
+        matches!(&found[..], [(DiagnosticKind::ClearAndPreset, Some(Side::Gate), name, _)] if name == "controlled")
+    );
+}
+
+#[test]
+fn latch_only_reference_uses_the_peers_falling_edge() {
+    let (flop, master_slave, _, _) = pair::LATCH_PAIRS[1];
+    let reference = flop
+        .replace("DFFR sample", "wire nclk; not (nclk, clk); DFFR sample")
+        .replace(".CK(clk)", ".CK(nclk)");
+    let mirrored = master_slave
+        .replace(".G(nclk)", ".G(high)")
+        .replace(".G(clk)", ".G(nclk)")
+        .replace(".G(high)", ".G(clk)");
+    let case = Case::clock_gated(&mirrored, &reference, true);
+    assert!(matches!(
+        case.after_reset(4),
+        Report::BoundedEquivalent { depth: 4, .. }
+    ));
+    case.agrees_on_traces(4, 8);
+    // The original latch pair still samples rising. If the peer's edge
+    // were ignored it would also pass.
+    Case::clock_gated(master_slave, &reference, true).differing(1, 4, 1);
+}
+
+#[test]
+fn a_black_box_output_cannot_be_folded_out_of_a_latch_enable() {
+    let gate = MEMORY_GOLD.replace(
+        "assign y = r;",
+        "wire en; or (en, clk, r);
+        LATCH latch_data (.D(d), .G(en), .Q(y));",
+    );
+    let report = memory_check(MEMORY_GOLD, &gate, 4);
+    assert!(
+        matches!(report, Report::Unknown { ref diagnostics, .. } if diagnostics.iter().any(|d|
+        d.kind == DiagnosticKind::Latch && d.name == "latch_data" && d.side == Some(Side::Gate))),
+        "{report:?}"
+    );
 }

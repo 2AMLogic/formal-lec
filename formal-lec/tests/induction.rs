@@ -2043,3 +2043,34 @@ fn never_proves_a_black_box_clocked_differently() {
         "{report:?}"
     );
 }
+
+#[test]
+fn proves_the_latch_pairs_and_replays_the_faults() {
+    for (reference, implementation, fault, first) in pair::LATCH_PAIRS {
+        for (gold, gate) in [(reference, implementation), (implementation, reference)] {
+            let case = Case::clock_gated(gold, gate, false);
+            proved(&case.prove_with(4, true));
+        }
+        let case = Case::clock_gated(reference, fault, false);
+        let report = case.prove_with(4, true);
+        assert!(
+            matches!(&report, Report::NonEquivalent(w) if w.cycle == first && w.output == "q"),
+            "{report:?}"
+        );
+        case.replay(&report, 1);
+    }
+}
+
+#[test]
+fn replays_the_latch_only_sides_free_master_in_cycle_zero() {
+    let (reference, implementation, _, _) = pair::LATCH_PAIRS[1];
+    let unreset = implementation
+        .replace("LATCHR", "LATCH")
+        .replace(", .RN(rst_n)", "");
+    let case = Case::clock_gated(&unreset, reference, false);
+    let report = case.prove_with(4, true);
+    assert!(
+        matches!(&report, Report::NonEquivalent(w) if w.cycle == 0 && w.initial_gold["master"] == "1'b1")
+    );
+    case.replay(&report, 1);
+}

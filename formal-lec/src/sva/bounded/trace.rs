@@ -33,12 +33,10 @@
 //! # Time
 //!
 //! One cycle takes 10 time units ([`CYCLE`]), and cycle `n` starts at time
-//! `10 * n`. The active clock edge is at the start of the cycle: a register
-//! takes there the value it shows in the cycle, and the inputs of the cycle
-//! appear there too. The values the properties read in a cycle are what the
-//! file shows from `10 * n` on, so a failure in cycle `c` is at time
-//! `10 * c`. At `10 * n + 5` the clock returns to its idle level, and the
-//! nets derived from it take their other value there. A netlist without a
+//! `10 * n` with the active clock level, the new inputs and flip-flop state.
+//! At `10 * n + 5` the clock returns to its idle level. The properties
+//! sample the settled values at that time, including the values of ordinary
+//! latches after both phases. A netlist without a
 //! clock port, a combinational one sampled on a clock external to the
 //! module, has one time in a cycle.
 //!
@@ -652,6 +650,7 @@ fn replay(
         Side::Gold,
         unrolling.inputs().iter().copied(),
         unrolling.clock_port(),
+        unrolling.gates(),
         &[],
         &mut diagnostics,
     );
@@ -668,8 +667,7 @@ fn replay(
     // its active level.
     let clock = unrolling.clock().map(|(_, falling)| !falling);
     let mut assignment = Vec::new();
-    // The nets of each cycle at the active clock level, as the properties
-    // read them.
+    // The settled pre-edge nets of each cycle, as the properties read them.
     let mut sampled = Vec::with_capacity(needed);
     // The latches of the clock gates at the edge that starts the cycle:
     // those of the cycle before, whose value no witness gives before the
@@ -678,7 +676,12 @@ fn replay(
     for (at, inputs) in witness.inputs.iter().enumerate() {
         let (aig, frame) = lower(&mut unrolling, at, &free, &witness, &mut assignment);
         let values = aig.evaluate(|lit| assignment[lit.node_id()]);
-        let states = frame.state.iter().map(|lit| lit.eval(&values));
+        let states = frame
+            .active
+            .as_deref()
+            .unwrap_or(&frame.state)
+            .iter()
+            .map(|lit| lit.eval(&values));
         let sample = nets.evaluate(inputs, clock, states, &before, &[]);
         let begin = CYCLE * at as u64;
         dump.time(begin)?;
@@ -686,14 +689,11 @@ fn replay(
             dump.dumpvars()?;
         }
         variables.write(&mut dump, &nets, &sample)?;
-        sampled.push(sample);
         if let Some(active) = clock {
-            // The clock returns to its idle level, and the nets derived
-            // from it change; the register values are those of the cycle.
+            // Return to the idle level and show the pre-edge sample.
             dump.time(begin + CYCLE / 2)?;
             let states = frame.state.iter().map(|lit| lit.eval(&values));
-            // While the clock is idle a latch is transparent, and shows the
-            // enable it holds at the next edge.
+            // Clock-gate latches show the enable for the upcoming edge.
             let held: Vec<Value> = frame
                 .latches
                 .iter()
@@ -701,12 +701,11 @@ fn replay(
                 .collect();
             let idle = nets.evaluate(inputs, Some(!active), states, &held, &[]);
             variables.write(&mut dump, &nets, &idle)?;
+            sampled.push(idle);
+            before = held;
+        } else {
+            sampled.push(sample);
         }
-        before = frame
-            .latches
-            .iter()
-            .map(|lit| Value::from(lit.eval(&values)))
-            .collect();
     }
 
     let scope = item.expansion();

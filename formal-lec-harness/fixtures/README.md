@@ -290,6 +290,35 @@ The ABC comparison of the five combinational pairs agrees with the checker
 on each. Without the tools the live tests print `skipping: ...` and pass;
 the stand-in `yosys` of the test file covers every outcome and class.
 
+## Ordinary latch oracle
+
+[`tests/latch_oracle.rs`](../tests/latch_oracle.rs) reads the same Liberty
+cells and Verilog fixtures as the checker. Its Yosys miter wraps both sides
+in a two-step input driver, flattens the design and runs `clk2fflogic`.
+Step `2n + 1` is the high phase of checker cycle `n`, with fresh data and
+reset inputs. The driver saves both for the low phase at step `2n + 2` and
+compares `q` only at that step. Reset is asserted throughout cycle 0 and
+free in every later cycle, including reassertion. The lock-up latch's free
+initial value is overwritten in the first low phase before either flip-flop
+samples it.
+
+The bounded run uses `sat -seq STEPS -prove mismatch 0 m` at depths 0
+through 4, where `STEPS = 2 * (depth + 1)`. The unbounded run uses
+`sat -tempinduct -seq 1 -maxsteps 20 -prove mismatch 0 m`. The driver
+enforces alternating levels, stable inputs and low-phase comparison in
+the induction step as well as the base.
+
+| Pair | First differing checker cycle | First differing Yosys sample | Induction |
+| --- | --- | --- | --- |
+| Two flip-flops with a lock-up latch | None through 4 | None through step 10 | Proved |
+| Lock-up latch fed from the pipeline input | 2 | Step 6 | Base case refuted |
+| Flip-flop versus master–slave latches | None through 4 | None through step 10 | Proved |
+| Both latches transparent low | 1 | Step 4 | Base case refuted |
+
+Measured with Yosys 0.67+post (git `b8e7da6f`). Reproduce with
+`cargo test -p formal-lec-harness --test latch_oracle -- --nocapture`
+and `yosys` on `PATH` or `YOSYS_BIN` set.
+
 ## SAT solver and DRAT checker oracles
 
 `tests/sat_oracle.rs` turns the same differential check on the checker's own

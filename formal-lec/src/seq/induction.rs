@@ -115,7 +115,7 @@
 //! simulation and among nets as well as registers. The nets are the named
 //! nets of each side but its input ports, in declaration order and a bit of
 //! a bus at a time. Candidate cones are checked with distinct clock-port
-//! bits and latch state before unrolling. Nets that depend on either, or
+//! bits and clock-gate latch state before unrolling. Nets that depend on either, or
 //! have an undriven bit, a loop or a pin with no function, are excluded.
 //! So are constants, nets that stay at one value on every simulated trace,
 //! and nets that carry the value a register of their side shows, directly
