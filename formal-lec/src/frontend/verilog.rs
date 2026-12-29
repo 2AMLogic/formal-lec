@@ -139,6 +139,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range as Span;
 use std::{fmt, mem};
 
 /// One bit of one net of one module.
@@ -1459,7 +1460,10 @@ fn error(line: usize, message: impl Into<String>) -> VerilogError {
 /// The bits a reference to `net` selects, or `None` when it selects none:
 /// a select on a scalar, an index outside the declared range, or a slice
 /// that runs against the declared direction.
-fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
+///
+/// The selected bits are consecutive, so they are returned as the positions
+/// of the first and past the last, which takes no storage a bit.
+fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Span<u32>> {
     let range = net.range()?;
     let base = range.offset(left)?;
     let count = match right {
@@ -1472,11 +1476,8 @@ fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
             u64::from(left.abs_diff(right)) + 1
         }
     };
-    Some(
-        (0..count as u32)
-            .map(|k| Bit(net.first + base + k))
-            .collect(),
-    )
+    let first = net.first + base;
+    Some(first..first + count as u32)
 }
 
 /// Why a reference to `net` selecting `left`, or `[left:right]`, selects
@@ -1872,8 +1873,13 @@ struct Expr {
 }
 
 enum ExprKind {
-    /// A net reference or a constant: its bits from the most significant end.
-    Operand(Vec<Signal>),
+    /// A net reference: the positions of its bits, the most significant
+    /// first. It is held as a span, so an operand takes no storage a bit
+    /// before a bit of it is read.
+    Nets(Span<u32>),
+    /// A constant: its bits from the most significant end, without its
+    /// leading zeros, which every bit above the ones held reads as.
+    Constant(Vec<bool>),
     Not(Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
     /// The condition and the two branches.
@@ -1893,10 +1899,22 @@ enum BinaryOp {
 }
 
 impl Expr {
-    fn operand(bits: Vec<Signal>) -> Self {
+    fn nets(bits: Span<u32>) -> Self {
+        Self::operand(bits.len(), ExprKind::Nets(bits))
+    }
+
+    /// The constant of these bits, the most significant first.
+    fn constant(mut bits: Vec<bool>) -> Self {
+        let width = bits.len();
+        let zeros = bits.iter().position(|&bit| bit).unwrap_or(width);
+        Self::operand(width, ExprKind::Constant(bits.split_off(zeros)))
+    }
+
+    /// An expression that holds no other.
+    fn operand(width: usize, kind: ExprKind) -> Self {
         Self {
-            width: bits.len(),
-            kind: ExprKind::Operand(bits),
+            width,
+            kind,
             terms: 1,
             height: 1,
             expands: false,
@@ -2010,15 +2028,15 @@ impl Expr {
     fn bit(&self, from_right: usize) -> BitExpr {
         let bit = |operand: &Expr| Box::new(operand.bit(from_right));
         match &self.kind {
-            ExprKind::Operand(bits) => match bits
-                .len()
-                .checked_sub(1 + from_right)
-                .map(|position| bits[position])
-            {
-                Some(Signal::Net(bit)) => BitExpr::Net(bit),
-                Some(Signal::Const(value)) => BitExpr::Const(value),
-                None => BitExpr::Const(false),
-            },
+            ExprKind::Nets(bits) if from_right < bits.len() => {
+                BitExpr::Net(Bit(bits.end - 1 - from_right as u32))
+            }
+            ExprKind::Nets(_) => BitExpr::Const(false),
+            ExprKind::Constant(bits) => BitExpr::Const(
+                bits.len()
+                    .checked_sub(1 + from_right)
+                    .is_some_and(|position| bits[position]),
+            ),
             ExprKind::Not(operand) => BitExpr::Not(bit(operand)),
             ExprKind::Binary(op, left, right) => {
                 let (left, right) = (bit(left), bit(right));
@@ -2727,14 +2745,14 @@ impl<'a> Parser<'a> {
 
     /// Reads a reference to a declared net: a name with an optional bit or
     /// slice select, resolved to its bits from the most significant end.
-    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Bit>, VerilogError> {
+    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Span<u32>, VerilogError> {
         let line = self.token.line;
         let name = self.identifier("expected a net name")?;
         let net = builder
             .net(name)
             .ok_or_else(|| error(line, format!("unresolved reference to net `{name}`")))?;
         if !self.eat("[")? {
-            return Ok(net.bits().collect());
+            return Ok(net.first..net.first + net.width() as u32);
         }
         let left = self.bound()?;
         let right = if self.eat(":")? {
@@ -2749,7 +2767,7 @@ impl<'a> Parser<'a> {
     /// Reads the current number as the size of a sized constant, and the
     /// base and the digits after it. The constant is reported at the line of
     /// its size.
-    fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
+    fn constant(&mut self) -> Result<Vec<bool>, VerilogError> {
         let size = self.advance()?;
         if self.at("{") {
             return Err(error(size.line, "a replication is written `{count{...}}`"));
@@ -2764,20 +2782,19 @@ impl<'a> Parser<'a> {
             ));
         }
         let based = self.advance()?;
-        let bits =
-            constant_bits(size.text, based.text).map_err(|message| error(size.line, message))?;
-        Ok(bits.into_iter().map(Signal::Const).collect())
+        constant_bits(size.text, based.text).map_err(|message| error(size.line, message))
     }
 
     /// Reads a connection: a net reference, a sized constant, or a
     /// concatenation or replication of them.
     fn connection(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Signal>, VerilogError> {
         if self.token.kind == TokenKind::Number {
-            return self.constant();
+            let bits = self.constant()?;
+            return Ok(bits.into_iter().map(Signal::Const).collect());
         }
         if !self.at("{") {
             let bits = self.net_reference(builder)?;
-            return Ok(bits.into_iter().map(Signal::Net).collect());
+            return Ok(bits.map(|bit| Signal::Net(Bit(bit))).collect());
         }
         let line = self.token.line;
         self.open_concatenation()?;
@@ -2972,7 +2989,7 @@ impl<'a> Parser<'a> {
         if matches!(self.token.kind, TokenKind::Number | TokenKind::Op) || self.at("(") {
             return Err(self.error(ONLY));
         }
-        let bits = self.net_reference(builder)?;
+        let bits: Vec<Bit> = self.net_reference(builder)?.map(Bit).collect();
         builder.check_drivable(&bits, line)?;
         if self.nesting == 0 {
             *target = bits;
@@ -3196,11 +3213,10 @@ impl<'a> Parser<'a> {
     /// Reads an operand that holds no other: a net reference or a constant.
     fn leaf(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
         if self.token.kind == TokenKind::Number {
-            return Ok(Expr::operand(self.constant()?));
+            return Ok(Expr::constant(self.constant()?));
         }
         if self.token.kind == TokenKind::Ident {
-            let bits = self.net_reference(builder)?;
-            return Ok(Expr::operand(bits.into_iter().map(Signal::Net).collect()));
+            return Ok(Expr::nets(self.net_reference(builder)?));
         }
         if self.token.kind == TokenKind::Op {
             return Err(self.unsupported_operator());
