@@ -28,8 +28,9 @@ two sizes:
 - **reduced** (`PROBE_REDUCED`): four words, no shifts, no multiplier, and the
   CRC register takes the ALU result as it is.
 
-**The comparisons of the full block did not finish** (see [Blockers](#blockers)).
-The completed pair and mutant results below are for the reduced block only.
+`comb` finishes on the full block ([measured](#comb-on-the-full-block-after-152)
+after issue #152). **The other comparisons of the full block did not finish**
+(see [Blockers](#blockers)).
 
 ## Recipes
 
@@ -112,6 +113,48 @@ The Yosys judge reads each side with the library, flattens it, applies
 
 No mutant of the full block is compared.
 
+### `comb` on the full block after #152
+
+The tables above are the first measurement. This one repeats the `comb` rows
+after `certify` began to reuse the equalities of the sweep in its certificate.
+
+- Date: 2026-12-28.
+- `formal-lec`: the sources of commit `3b6f77a`, release build,
+  rustc 1.100.1. "Before" is commit `534da08`, built the same way.
+- Yosys and Liberty: as above.
+- Host: AMD Ryzen AI Max+ 395, 32 logical CPUs, 124 GiB, Ubuntu 24.04.5,
+  Linux 7.0.0 x86_64. **The host was shared with other work** (one-minute load
+  average between about 11 and 30).
+- Command: `scripts/sky130-probe.sh` with `SKY130_PROBE_LIMIT=60`, which gave
+  the netlists; then `formal-lec comb` on them, as under [Blockers](#blockers).
+
+| Pair | Before | After |
+|---|---|---|
+| reduced, A against B (7 alternating runs each) | 6.9 to 8.5 s, median 7.6 s | 0.50 to 0.58 s, median 0.54 s |
+| full, A against B | did not finish in 600 s (1 run) | `equivalent`, 628 endpoints, 1.92 to 1.93 s (3 runs) |
+
+Where the time on the full pair goes, from one run with temporary timers in
+`formal-lec/src/lec.rs` (not committed):
+
+| Stage | Before | After |
+|---|---|---|
+| reading and lowering (`comb` of `full_a.v` against itself) | 0.04 s | 0.04 s |
+| sweeping, which merges the nodes | 0.75 s | 0.80 s |
+| solving the swept miter (the verdict) | under 1 ms | under 0.01 s |
+| solving the unswept miter (the certificate) | **did not finish** | 1.33 s |
+| checking the proof | not reached | 0.12 s |
+
+The slow logic was the next state of the multiply-accumulate register `acc`.
+With the old certificate solve, its bits 5 to 14 took 4 to 85 s each (bits 9
+and 10 the longest). The solve had those bits of two multiplier structures to
+compare with no equality between their inner nodes.
+
+Outside `formal-lec`, ABC's `cec` (the `yosys-abc` of the pinned Yosys) also
+reports the full pair equivalent. It was given both netlists with every
+flip-flop cut by instance name (`Q` an input, every other pin an output), and
+it reports the same netlist B with one `nand2_1` made a `nor2_1` as not
+equivalent. That cut is not part of the probe script.
+
 ## Blockers
 
 Each is written to be filed as its own issue. None is fixed here. The netlists
@@ -119,16 +162,9 @@ are under `target/sky130-probe/run/` after a run. The commands below are run
 there, with `L="--gold-lib lib.lib --gate-lib lib.lib"` and
 `R="--reset rst_n --reset-polarity active-low"`.
 
-### 1. `comb` does not finish on the full block
+### 1. `comb` does not finish on the full block (fixed, #152)
 
-- Command: `formal-lec comb --gold full_a.v --gate full_b.v $L`
-- Observed: no output within 600 s; killed by `timeout` (exit 124). There is
-  no diagnostic.
-- Expected: `equivalent`, or a bounded `unknown` that says where it stopped.
-- The reduced block, with about half the cells, finishes in 13.8 s. The probe
-  does not isolate which part of the full block causes this. Yosys `equiv_*`
-  did not finish on the pair either, so it is not confirmed by a second tool
-  that the pair is equivalent.
+See [the measurement after the fix](#comb-on-the-full-block-after-152).
 
 ### 2. `seq` does not finish on the full block
 
@@ -140,16 +176,14 @@ there, with `L="--gold-lib lib.lib --gate-lib lib.lib"` and
   command has a time or conflict limit of its own, so a caller gets no JSON
   from a run it has to kill.
 
-### 3. Registers are matched by instance name only
+### 3. Registers were matched by instance name only (fixed)
 
-- Command: `formal-lec comb --gold reduced_a.unnamed.v --gate reduced_b.unnamed.v $L`
-- First diagnostic:
-  `{"kind":"unmatched_state","side":"gold","name":"_1654_","detail":"the gate netlist has no such state element"}`
-  (exit 2).
-- Cause: Yosys gives flip-flop instances automatic names that differ between
-  two mappings of the same RTL, although the nets they drive keep their names.
-- Workaround: the `rename -wire` step above. A netlist straight from a plain
-  mapping script needs it.
+The measured `comb` without the renaming was `unknown`: Yosys gives
+flip-flop instances automatic names that differ between two mappings of the
+same RTL. `comb` now also matches registers by the nets they drive, and on the
+reduced pair without renaming it reports the verdict it gives for the renamed
+pair, `equivalent` with 436 endpoints. The `rename -wire` step above remains
+for the recorded measurements.
 
 ## Found in the other tool: the `alumacc` mapping differs from the source
 

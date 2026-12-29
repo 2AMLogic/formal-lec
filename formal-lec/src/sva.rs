@@ -17,20 +17,39 @@
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
 //! body       = sequence [ ("|->" | "|=>") sequence ]
 //! sequence   = [ delay ] term { delay term }
-//! term       = boolean [ repetition ]
+//! term       = ( boolean | instance ) [ repetition ]
 //! delay      = "##" N | "##" "[" N ":" N "]"
 //! repetition = "[*" N "]" | "[*" N ":" N "]"
 //! ```
 //!
+//! The clocking event of an `item` may be left out when the property it names
+//! has one. Between the items may stand declarations of named sequences and
+//! properties (16.8, 16.12):
+//!
+//! ```text
+//! sequence   = "sequence" name [ formals ] ";" sequence [ ";" ]
+//!              "endsequence" [ ":" name ]
+//! property   = "property" name [ formals ] ";"
+//!              [ "@" "(" ("posedge" | "negedge") clock ")" ]
+//!              [ "disable" "iff" "(" boolean ")" ] body [ ";" ]
+//!              "endproperty" [ ":" name ]
+//! formals    = "(" [ [ "untyped" ] formal { "," [ "untyped" ] formal } ] ")"
+//! instance   = name [ "(" [ actual { "," actual } ] ")" ]
+//! actual     = value | "." formal "(" value ")"
+//! value      = net [ select ] | sized-constant
+//! ```
+//!
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
-//! constants (5.7.1), `!`, `~`, `==`, `!=`, `&`, `^`, `|`, `&&`, `||`,
-//! parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
+//! constants (5.7.1), `!`, `~`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&`, `^`,
+//! `|`, `&&`, `||`, parentheses, the sampled value functions `$past(e)`, `$past(e, n)`,
 //! `$rose(e)`, `$fell(e)`, `$stable(e)` and `$changed(e)` (16.9.3), and the
 //! bit vector functions `$onehot(e)`, `$onehot0(e)` and `$countones(e)`
 //! (20.7). The last five take one argument: a further argument of any of
 //! them, a gate or a clocking event, is not accepted. The binary operators
-//! bind in the order written here, `==` and `!=` tightest (11.3.2). `N` and
+//! bind in the order written here, the four relational operators tightest,
+//! then `==` and `!=`, and each level associates to the left (11.3.2, Table
+//! 11-2). So `a == b < c` is `a == (b < c)`. `N` and
 //! `n` are unsigned decimal numbers below 2^32, and `n` is at least 1
 //! (16.9.3). A range `##[m:n]` has `m <= n`, and a repetition
 //! `[*m:n]` has `1 <= m <= n`.
@@ -41,7 +60,7 @@
 //! `[+]`, `[*m:$]`, `[*0:n]`, `[->n]`, `[=n]`), a repetition inside an
 //! expression or on a parenthesized sequence, `disable iff` anywhere but
 //! right after the clock and
-//! `default disable iff`, local variables, named sequences and properties,
+//! `default disable iff`, local variables,
 //! `cover sequence`, `restrict`, liveness operators, the other sequence and
 //! property operators, parenthesized sequences, action blocks and every
 //! other system function. Labels must be distinct.
@@ -60,23 +79,85 @@
 //! nets of the instance under its path. An item of a properties file, or of
 //! the top module, names the nets of the top module.
 //!
+//! # Named sequences and properties
+//!
+//! [`parse`] expands every name, so an [`Item`] holds the property written
+//! out, and everything below applies to that. [`Item::property_name`] keeps
+//! the name of the property a statement uses. Expansion works on the syntax
+//! tree, so nothing regroups as it would in pasted text.
+//!
+//! - A name may be used before or after its declaration. Sequences and
+//!   properties share one set of names, apart from labels and nets. A bare
+//!   identifier that names no declaration is a net.
+//! - Formal arguments are untyped, without defaults, and every one is given
+//!   an actual: by position, then by name (16.8.1). A formal hides a
+//!   declaration of its name. An actual for a clock is a net name without a
+//!   select. A select is applied to a net actual that has none, or to a
+//!   constant actual, inside its range `[size-1:0]`.
+//! - A sequence stands where a term does, never inside a Boolean expression.
+//!   The delay written before it adds to the one it starts with: `a ##2 s`,
+//!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only
+//!   on a sequence that is a single Boolean with no delay or repetition.
+//! - A property stands as the whole body of a statement or declaration, or
+//!   as the consequent of an implication. As a consequent it is a sequence:
+//!   an implication there, or a `disable iff` of its own, is an error, and a
+//!   clocking event of its own has to be the one already written around it.
+//!   `disable iff` is not nested (16.12), and one property has one clock.
+//! - Recursion, direct or mutual, is not supported.
+//! - Every declaration is checked, whether or not it is used.
+//!
+//! Left out, as errors of the kind [`ErrorKind::Unsupported`]: typed and
+//! local variable formals, default arguments, other actuals (a sequence, a
+//! property or an expression), local variables, a clocking event or `disable
+//! iff` in a sequence declaration, and declarations inside a Verilog module.
+//! A use that SystemVerilog or this reader does not allow is an
+//! [`ErrorKind::BadReference`].
+//!
+//! ```
+//! use formal_lec::sva::parse;
+//!
+//! let items = parse(
+//!     "sequence s(x); ##1 x; endsequence
+//!      property p; @(posedge clk) req ##2 s(ack); endproperty
+//!      assert property (p);",
+//! )
+//! .unwrap();
+//! assert_eq!(items[0].to_string(), "assert property (@(posedge clk) req ##3 ack);");
+//! assert_eq!(items[0].property_name.as_deref(), Some("p"));
+//! ```
+//!
 //! # Booleans and widths
 //!
 //! - A net of a trace is two-valued. `~`, `&`, `^` and `|` work bit by bit
-//!   (11.4.8); `!`, `&&`, `||`, `==` and `!=` give one bit (11.4.5, 11.4.7).
+//!   (11.4.8); `!`, `&&`, `||`, `<`, `<=`, `>`, `>=`, `==` and `!=` give one
+//!   bit (11.4.4, 11.4.5, 11.4.7).
 //! - A multi-bit value used as a Boolean, by `!`, `&&`, `||` or as a term of
 //!   a sequence, is true when any of its bits is 1 (11.4.7, 16.6, 12.4).
-//! - The two operands of `==`, `!=`, `&`, `^` and `|` must have one width.
-//!   **This is stricter than the standard**, which extends the shorter operand
-//!   (11.6): a difference in width is an error here, so that no context width
-//!   has to be guessed at. No accepted expression has another value than the
-//!   standard gives it.
+//! - The operands of the relational operators, `==`, `!=`, `&`, `^` and `|`
+//!   may have different widths. The shorter is zero extended, and the width
+//!   is context-determined (11.6.1, Table 11-21; 11.8.2): that of a
+//!   comparison, the wider of its two sides, reaches down through `~`, `&`,
+//!   `^` and `|` to their operands, which are extended *before* the operators
+//!   apply. For a one-bit `a`, `~a == 4'd0` is false for both values of `a`,
+//!   as `~a` is read in four bits there. The width does not reach into a
+//!   self-determined operand: the result of `!`, `&&`, `||`, an equality or a
+//!   relational operator, or a sampled value or bit vector function, and the
+//!   argument of such a function. Those are evaluated at their own width and
+//!   then extended, so `~(!a) == 4'd0` is false (the `~` is applied to four
+//!   bits) and `$past(~a) == 4'd0` is true where `a` was 1 (`~a` is one bit).
+//!   A term, a `disable iff` condition and an operand of `!`, `&&` or `||`
+//!   are self-determined too: `~a` alone is one bit.
+//! - A comparison is signed when both operands are signed, and unsigned
+//!   otherwise (11.8.1). The only signed values are those of `$countones`,
+//!   alone or through `$past`, `~`, `&`, `^` and `|` of signed operands. So
+//!   `~$countones(a) < $countones(b)` is true, its left side being negative.
 //! - A constant with an `x` or `z` digit, one without a size and a signed one
-//!   are errors.
+//!   are errors: `$countones(v) <= 2` is written `$countones(v) <= 32'd2`, or
+//!   with a narrower unsigned constant such as `4'd2`.
 //! - `$rose`, `$fell`, `$stable`, `$changed`, `$onehot` and `$onehot0` give
 //!   one bit, which is never `x`. `$countones` gives the 32 bits of the `int`
-//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and it compares
-//!   with `32'd0`, not with `4'd0`.
+//!   it returns (20.7): `~$countones(v)` is a 32-bit value, and `4'hf` compared
+//!   with it is extended with zeros.
 //!
 //! # Time
 //!
@@ -120,8 +201,10 @@
 //!   `$stable` is true. So `$past($rose(a))` is false at tick 0 and
 //!   `$past($stable(a))` is true.
 //!
-//! An `x` can arise in no other way. `4'b0` compared with a value holding an
-//! `x` is false as soon as one known bit differs (11.4.5).
+//! An `x` can arise in no other way. `4'b0` compared by `==` with a value
+//! holding an `x` is false as soon as one known bit differs (11.4.5), a bit
+//! that the extension of an operand adds included. A relational operator is
+//! `x` when any bit of either extended operand is `x` (11.4.4).
 //!
 //! # Sequences and implication
 //!
@@ -220,6 +303,11 @@
 //! over its antecedent and consequent) are errors of the kind
 //! [`ErrorKind::Limit`].
 //!
+//! Those limits hold for a property as expanded; the constants of the
+//! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of
+//! declarations each using the next is at most [`MAX_DEPTH`] references long,
+//! and what the uses of names copy is bounded by [`MAX_EXPANDED_SIZE`].
+//!
 //! ```
 //! use formal_lec::sva::{parse, Trace, Verdict};
 //!
@@ -271,6 +359,7 @@
 
 pub mod bounded;
 mod eval;
+mod expand;
 pub mod inline;
 mod parse;
 
@@ -282,6 +371,7 @@ use serde::{Deserialize, Serialize};
 use crate::frontend::verilog::Expansion;
 
 pub use eval::{Trace, TraceError, Verdict};
+pub use expand::MAX_EXPANDED_SIZE;
 pub use inline::Error as InlineError;
 pub(crate) use parse::parse_at;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
@@ -324,9 +414,10 @@ pub enum Edge {
 
 /// One `assert property`, `assume property` or `cover property` statement.
 ///
-/// Two items are equal when they say the same thing; where they were read
-/// is not compared. Printing a parsed item and reading it again gives an
-/// equal one.
+/// Two items are equal when they say the same thing; neither where they
+/// were read nor the named properties they were written with are compared. An
+/// item prints with every name expanded, and reading that again gives an equal
+/// one.
 #[derive(Clone, Debug)]
 pub struct Item {
     /// The one-based line the item starts on: of the properties file, or
@@ -334,6 +425,9 @@ pub struct Item {
     pub line: usize,
     pub label: Option<String>,
     pub directive: Directive,
+    /// The named property the statement uses, when it uses one. `property`
+    /// is its expansion.
+    pub property_name: Option<String>,
     pub property: Property,
     /// Where the item was read from the body of a module of the netlist;
     /// `None` for an item of a properties file.
@@ -361,22 +455,6 @@ impl Item {
         match &self.inline {
             Some(inline) if !inline.instance.is_empty() => format!("{}.{}", inline.instance, name),
             _ => name,
-        }
-    }
-
-    /// The item read from a properties file: [`parse`] gives these.
-    pub(crate) fn file(
-        line: usize,
-        label: Option<String>,
-        directive: Directive,
-        property: Property,
-    ) -> Self {
-        Self {
-            line,
-            label,
-            directive,
-            property,
-            inline: None,
         }
     }
 
@@ -583,9 +661,61 @@ pub struct Expr {
     kind: ExprKind,
     line: usize,
     height: usize,
+    /// The value of every bit above the width of the expression when its
+    /// context is wider (11.6, 11.8.2): see [`ExprKind::extension`].
+    extension: bool,
+    /// Whether the expression is signed (11.8.1): see [`ExprKind::signed`].
+    signed: bool,
+}
+
+impl ExprKind {
+    /// The bit that stands above the width of an expression with this root
+    /// in a wider context. The standard extends the operands before it
+    /// applies the operators (11.8.2). `~`, `&`, `^` and `|` work bit by
+    /// bit, so they give one constant at every bit above their operands:
+    /// 0 for an operand that is zero extended, inverted by each `~`. Every
+    /// other expression is self-determined (11.6.1): it is evaluated at its
+    /// own width and zero extended.
+    fn extension(&self) -> bool {
+        match self {
+            Self::BitNot(a) => !a.extension,
+            Self::Binary(BinaryOp::And, a, b) => a.extension & b.extension,
+            Self::Binary(BinaryOp::Xor, a, b) => a.extension ^ b.extension,
+            Self::Binary(BinaryOp::Or, a, b) => a.extension | b.extension,
+            _ => false,
+        }
+    }
+
+    /// Only `$countones` gives a signed value, an `int` (20.7). `$past`
+    /// and `~` keep the sign of their operand, and `&`, `^` and `|` give a
+    /// signed value when both operands are signed (11.8.1). A net, a select,
+    /// an accepted constant and every one-bit result are unsigned.
+    /// Every signed value is `INT_BITS` wide, so a signed comparison needs
+    /// no extension. A wider unsigned context zero-extends `$countones`
+    /// before applying any surrounding bitwise operators.
+    fn signed(&self) -> bool {
+        match self {
+            Self::CountOnes(_) => true,
+            Self::BitNot(a) | Self::Past(a, _) => a.signed,
+            Self::Binary(BinaryOp::And | BinaryOp::Xor | BinaryOp::Or, a, b) => {
+                a.signed && b.signed
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Expr {
+    fn new(kind: ExprKind, line: usize, height: usize) -> Self {
+        Self {
+            extension: kind.extension(),
+            signed: kind.signed(),
+            kind,
+            line,
+            height,
+        }
+    }
+
     pub fn kind(&self) -> &ExprKind {
         &self.kind
     }
@@ -614,6 +744,10 @@ pub enum Select {
 /// A binary operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
     Equal,
     NotEqual,
     And,
@@ -624,7 +758,11 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    const ALL: [BinaryOp; 7] = [
+    const ALL: [BinaryOp; 11] = [
+        BinaryOp::Less,
+        BinaryOp::LessEqual,
+        BinaryOp::Greater,
+        BinaryOp::GreaterEqual,
         BinaryOp::Equal,
         BinaryOp::NotEqual,
         BinaryOp::And,
@@ -637,6 +775,10 @@ impl BinaryOp {
     /// The operator as written.
     pub fn symbol(self) -> &'static str {
         match self {
+            BinaryOp::Less => "<",
+            BinaryOp::LessEqual => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEqual => ">=",
             BinaryOp::Equal => "==",
             BinaryOp::NotEqual => "!=",
             BinaryOp::And => "&",
@@ -647,9 +789,10 @@ impl BinaryOp {
         }
     }
 
-    /// Higher binds tighter (IEEE 1800-2017, 11.3.2).
+    /// Higher binds tighter (IEEE 1800-2017, 11.3.2, Table 11-2).
     fn precedence(self) -> u8 {
         match self {
+            BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => 7,
             BinaryOp::Equal | BinaryOp::NotEqual => 6,
             BinaryOp::And => 5,
             BinaryOp::Xor => 4,
@@ -707,12 +850,14 @@ pub enum ErrorKind {
     BadConstant,
     /// A limit of the reader is exceeded.
     Limit,
+    /// A declaration or a use of a name that SystemVerilog, or this reader,
+    /// does not allow: an unknown or a repeated name, recursion, wrong
+    /// arguments, or a name where it cannot stand.
+    BadReference,
     /// A name that is no net of the trace.
     UnknownNet,
     /// A select on a scalar, outside a range or against its direction.
     BadSelect,
-    /// Operands of different widths.
-    WidthMismatch,
 }
 
 /// A construct that is recognized and not accepted.
@@ -727,7 +872,9 @@ pub enum Construct {
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
     LocalVariable,
-    /// A named sequence or property, declared or instantiated.
+    /// A form of named sequence or property outside the subset: a typed or
+    /// defaulted formal argument, an actual argument that is neither a net
+    /// name nor a sized constant, or a use whose expansion is not accepted.
     NamedSequence,
     Cover,
     Liveness,
@@ -840,7 +987,7 @@ impl Expr {
     /// of at least `precedence` is expected, and no others, so that what is
     /// printed nests no deeper than what was read.
     fn write(&self, f: &mut fmt::Formatter<'_>, precedence: u8) -> fmt::Result {
-        const UNARY: u8 = 7;
+        const UNARY: u8 = 8;
         match &self.kind {
             ExprKind::Net { name, select } => match select {
                 None => write!(f, "{name}"),

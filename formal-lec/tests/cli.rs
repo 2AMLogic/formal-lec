@@ -2081,11 +2081,11 @@ fn a_violated_assertion_exits_with_1_and_prints_its_witness() {
 
 #[test]
 fn an_assertion_that_cannot_be_bound_exits_with_2() {
-    // A property that names a net the module lacks, or compares operands of
-    // different widths, has an unknown result with its diagnostics. The
+    // A property that names a net the module lacks, or selects outside one,
+    // has an unknown result with its diagnostics. The
     // other assertions are still checked.
     let source = "u: assert property (@(posedge clk) no_such_net |-> wrap);\n\
-                  w: assert property (@(posedge clk) count == 1'b1 |-> wrap);\n\
+                  w: assert property (@(posedge clk) count[4] |-> wrap);\n\
                   h: assert property (@(posedge clk) count == 4'b0001 |-> !wrap);\n";
     let run = launch(&counter("unbound", source, "3", "1", &[]), &[]);
     assert_eq!(run.code, 2);
@@ -2100,7 +2100,7 @@ fn an_assertion_that_cannot_be_bound_exits_with_2() {
     assert_eq!(results[0]["diagnostics"][0]["name"], "u");
     assert_eq!(
         results[1]["diagnostics"][0]["detail"],
-        "the operands of == have 4 and 1 bits"
+        "a select of `count` is outside [3:0]"
     );
     assert_eq!(results[2]["verdict"], "bounded_pass");
     // An assumption the netlist cannot bind leaves no result at all.
@@ -3148,6 +3148,7 @@ fn a_constrained_comb_run_prints_its_constraints_and_exits_by_its_verdict() {
         serde_json::json!({
             "verdict": "equivalent",
             "endpoints": certificate.endpoints(),
+            "registers": certificate.registers(),
             "constraints": {"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]},
         })
     );
@@ -3953,4 +3954,23 @@ fn comb_and_seq_give_the_same_verdict_with_and_without_inline_assertions() {
         .as_str()
         .unwrap()
         .contains("Verilog line 31: expected `)` to close the property"));
+}
+
+#[test]
+fn comb_takes_the_way_to_match_registers_and_the_most_pairs_to_list() {
+    let arguments = comparison("comb", "counter_gold.v", "counter_gate.v", "gate_cells.lib");
+    for way in ["net", "name"] {
+        let run = launch(
+            &arguments,
+            &["--match-registers", way, "--max-registers", "1"],
+        );
+        assert_eq!(run.code, 0, "{way}");
+        let registers = &run.json()["registers"];
+        assert_eq!(registers["total"], 4);
+        assert_eq!(registers["truncated"], true);
+        assert_eq!(registers["pairs"].as_array().unwrap().len(), 1);
+    }
+    let run = launch(&arguments, &["--match-registers", "nets"]);
+    assert_eq!(run.code, 3);
+    assert_eq!(run.json()["error"], "usage");
 }

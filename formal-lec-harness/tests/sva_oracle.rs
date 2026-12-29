@@ -448,6 +448,157 @@ endmodule",
             true,
             8,
         ),
+        // rst_n |-> count < 3'd5
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(count < 3'd5);
+endmodule",
+            "rst_n |-> count < 3'd5",
+            true,
+            10,
+        ),
+        // rst_n |-> count <= 4'd5
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(count <= 4'd5);
+endmodule",
+            "rst_n |-> count <= 4'd5",
+            true,
+            10,
+        ),
+        // rst_n && count > 2'd2 |-> count >= 8'd4
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & count > 2'd2 & !(count >= 8'd4);
+endmodule",
+            "rst_n && count > 2'd2 |-> count >= 8'd4",
+            true,
+            8,
+        ),
+        // rst_n |-> ~count[1:0] >= 4'd14
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(~count[1:0] >= 4'd14);
+endmodule",
+            "rst_n |-> ~count[1:0] >= 4'd14",
+            true,
+            8,
+        ),
+        // rst_n |-> ~(en & count[1:0]) != 4'he
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = rst_n & !(~(en & count[1:0]) != 4'he);
+endmodule",
+            "rst_n |-> ~(en & count[1:0]) != 4'he",
+            true,
+            8,
+        ),
+        // ~en == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = !(~en == 4'd0);
+endmodule",
+            "~en == 4'd0",
+            true,
+            8,
+        ),
+        // ~(!en) == 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    assign fail = !(~(!en) == 4'd0);
+endmodule",
+            "~(!en) == 4'd0",
+            true,
+            8,
+        ),
+        // rst_n |-> $countones(count) <= 2'd2
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = rst_n & !(ones <= 2'd2);
+endmodule",
+            "rst_n |-> $countones(count) <= 2'd2",
+            true,
+            10,
+        ),
+        // ~$countones(count) < $countones(count)
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = !(~ones < ones);
+endmodule",
+            "~$countones(count) < $countones(count)",
+            true,
+            8,
+        ),
+        // ~$countones(count) > 4'd0
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = !(~ones > 4'd0);
+endmodule",
+            "~$countones(count) > 4'd0",
+            true,
+            8,
+        ),
+        // rst_n |-> ~$countones(count) >= $countones(count)
+        case(
+            COUNTER.to_owned(),
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    wire signed [31:0] ones = $signed({31'b0, count[0]}) + $signed({31'b0, count[1]})
+        + $signed({31'b0, count[2]}) + $signed({31'b0, count[3]});
+    assign fail = rst_n & !(~ones >= ones);
+endmodule",
+            "rst_n |-> ~$countones(count) >= $countones(count)",
+            true,
+            8,
+        ),
     ]
 }
 
@@ -612,6 +763,25 @@ fn the_cases_reach_every_verdict_at_the_hand_computed_cycle() {
             None,
             Some(1),
             Some(2),
+            // Out of reset the count is 0 in cycle 1 and one more each
+            // enabled cycle: 5 in cycle 6, 6 in cycle 7, 3 in cycle 4.
+            Some(6),
+            Some(7),
+            Some(4),
+            // `~count[1:0]` in four bits is below 14 from a count of 2.
+            Some(3),
+            // `~(en & count[1:0])` is 4'he at a count of 1.
+            Some(2),
+            // In four bits `~en` is never 0, and neither is `~(!en)`.
+            Some(0),
+            Some(0),
+            // Three bits of the count are first set at 7.
+            Some(8),
+            // Signed, `~n < n` always holds, and `~n >= n` never does; as an
+            // unsigned number `~n` is large.
+            None,
+            None,
+            Some(1),
         ]
     );
 }

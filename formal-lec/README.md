@@ -49,6 +49,8 @@ Each option takes its value as the next argument. `comb` and `seq` take `--gold`
 | `--hold <input>=<value>` | `comb`, `seq` | Hold an input at a constant for the whole comparison: `scan_en=1'b0` the port, `d[2]=1'b1` one bit by its declared index. The value is a sized binary constant as wide as the port or the bit. Repeatable. The input may exist on one netlist alone. |
 | `--ignore <port>` | `comb`, `seq` | Leave a port out of the comparison: an output is not compared, and an input is read by each netlist that has it as a free input of its own. For a port one netlist has alone, as `scan_out`. Repeatable. |
 | `--max-witnesses <n>` | `comb` | The most witnesses printed. The default is 8. |
+| `--match-registers net\|name` | `comb` | How registers are matched ([below](#how-comb-matches-registers)). `net`, the default, uses the nets they drive where instance names do not identify them; `name` uses instance names alone. |
+| `--max-registers <n>` | `comb` | The most register pairs printed. The default is 64. |
 | `--max-cycles <n>` | `seq`, `sva` | The most cycles of input values a printed witness lists. The default is 16. |
 | `--max-results <n>` | `sva` | Maximum entries in each of `results`, `covers.results`, `assumptions` and `never_triggered`, in item order. The default is 100. |
 | `--max-diagnostics <n>` | `comb`, `seq`, `sva` | The most diagnostics printed. The default is 32. |
@@ -58,11 +60,25 @@ Each option takes its value as the next argument. `comb` and `seq` take `--gold`
 
 ### Output
 
+### How `comb` matches registers
+
+Registers are matched one to one, in three steps, each over those left by the steps before:
+
+1. By instance name, unless the name is automatic: a last dot-separated part `_<digits>_`, or a part beginning with `$`, as Yosys makes them. A name of your own is trusted over the nets.
+2. By the name of the net on the output pin, when exactly one register on each side shares it. Automatic net names do not count, and `assign` aliases are not followed. The inverted output's net is used only when the true output has no usable one; if one side is matched through its inverted output and the other is not, the pair is **complemented**: the next state is compared inverted, and `clear` of one side with `preset` of the other. Registers that share a net name without a one-to-one match are reported as `ambiguous_match`, with their candidates.
+3. By automatic instance name, for two registers that share no net name with any other, unless both have net names of their own that differ.
+
+`--match-registers name` turns steps 2 and 3 off and matches every instance name. Netlists straight from a synthesis script therefore need no renaming step when their flip-flop outputs keep the names of the source.
+
+A wrong pairing can cause a false mismatch, and never a false `equivalent`. `equivalent` says that if the states of each pair correspond (equal, or complemented), the outputs agree and the next states correspond again, so by induction states that correspond at the start do so for ever. That holds for any one-to-one pairing that leaves no register out, whether or not it is the intended one. The correspondence of the initial states is assumed, not checked, and the value of a register whose clear and preset are both active is not compared.
+
+A report of a netlist with registers lists the pairing under `registers`: `total`, `by_net_name`, `complemented`, `truncated` and `pairs`, each with its `gold`, `gate`, `matched_by` (`instance_name` or `net_name`), `net` for a match by net, and `complemented`. A witness gives `state` by the `gold` names; when a pair has two names or is complemented, `gate_state` gives the values of the `gate` registers by their own names. A witness at a register also carries `gate_endpoint` (`kind`, `name`, `complemented`) when `gate` is not read at `endpoint` itself; it is there however few pairs `--max-registers` lists. With `complemented` true, the `gate` value is the inverse of what that expression computes.
+
 Standard output holds exactly one JSON object. It starts with the report of the library, unchanged, so `verdict` comes first with the bound, the witness or the diagnostics behind it. For `comb` and `seq`, `compared` follows with the files and the top module. Then come `certificate`, for `equivalent` only, with what the proof rests on (`basis`, `structural_hashing` or `solver`, for `comb`) and the sizes of its formulas and refutations, and `files`, with one entry per requested file: its `path`, whether it was `written`, and the `reason` when it was not.
 
 ```text
 $ formal-lec comb --gold adder8_gold.v --gate adder8_gate.v --gold-lib gold_cells.lib --gate-lib gate_cells.lib --drat proof.drat --dimacs miter.cnf
-{"verdict":"equivalent","endpoints":2,"compared":{"gold":"adder8_gold.v","gate":"adder8_gate.v","gold_library":"gold_cells.lib","gate_library":"gate_cells.lib","top":null},"certificate":{"basis":"solver","variables":163,"clauses":439,"steps":116},"files":{"drat":{"path":"proof.drat","written":true},"dimacs":{"path":"miter.cnf","written":true}}}
+{"verdict":"equivalent","endpoints":2,"compared":{"gold":"adder8_gold.v","gate":"adder8_gate.v","gold_library":"gold_cells.lib","gate_library":"gate_cells.lib","top":null},"certificate":{"basis":"solver","variables":163,"clauses":439,"steps":134},"files":{"drat":{"path":"proof.drat","written":true},"dimacs":{"path":"miter.cnf","written":true}}}
 
 $ formal-lec seq --gold counter_gold.v --gate counter_gate.v --gold-lib gold_cells.lib --gate-lib gate_cells.lib --depth 3 --reset rst_n --reset-polarity active-low
 {"verdict":"bounded_equivalent","depth":3,"compared":{"gold":"counter_gold.v","gate":"counter_gate.v","gold_library":"gold_cells.lib","gate_library":"gate_cells.lib","top":null}}
@@ -120,11 +136,11 @@ Each result of an inline item carries `inline`, `{"instance": "u0", "line": 12}`
 
 A statement outside the subset, or not closed with `);`, is a read error at its line of the netlist for `sva`; `comb` and `seq` skip every closed statement whatever it says.
 
-The counter of the examples above with `p_hold` written in its module, at line 32, checked alone; the result is that of the properties file, with `inline` and `properties: null`:
+The counter of the examples above with `p_hold` written in its module before `endmodule`, at line 31, checked alone; the result is that of the properties file, with `inline` and `properties: null`:
 
 ```text
 $ formal-lec sva --netlist counter_rtl.v --lib gate_cells.lib --depth 3 --reset rst_n --reset-polarity active-low --vcd counter.vcd
-{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":2,"property":0,"label":"p_hold","inline":{"instance":"","line":32},"start":2,"initial":{},"initial_truncated":false,"cycles":[{"en":"1'b0","rst_n":"1'b0"},{"en":"1'b1","rst_n":"1'b1"},{"en":"1'b0","rst_n":"1'b1"}],"truncated":false}],"depth":3,"assumptions_total":0,"assumptions_truncated":false,"assumptions":[],"never_triggered_total":0,"never_triggered_truncated":false,"never_triggered":[],"checked":{"netlist":"counter_rtl.v","library":"gate_cells.lib","properties":null,"top":null},"trace":{"property":0,"label":"p_hold","cycle":2,"start":2},"files":{"vcd":{"path":"counter.vcd","written":true}}}
+{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":2,"property":0,"label":"p_hold","inline":{"instance":"","line":31},"start":2,"initial":{},"initial_truncated":false,"cycles":[{"en":"1'b0","rst_n":"1'b0"},{"en":"1'b1","rst_n":"1'b1"},{"en":"1'b0","rst_n":"1'b1"}],"truncated":false}],"depth":3,"assumptions_total":0,"assumptions_truncated":false,"assumptions":[],"never_triggered_total":0,"never_triggered_truncated":false,"never_triggered":[],"checked":{"netlist":"counter_rtl.v","library":"gate_cells.lib","properties":null,"top":null},"trace":{"property":0,"label":"p_hold","cycle":2,"start":2},"files":{"vcd":{"path":"counter.vcd","written":true}}}
 ```
 
 ### Files

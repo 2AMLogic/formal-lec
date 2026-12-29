@@ -67,7 +67,10 @@
 //! A net read before the first cycle is unknown, as it is for the trace
 //! evaluator (16.5.1), and the compiled expressions carry that: each bit is
 //! a literal that says whether it is known and one that gives its value,
-//! combined by the four-state tables (11.4.5, 11.4.7, 11.4.8). For a one-bit
+//! combined by the four-state tables (11.4.4, 11.4.5, 11.4.7, 11.4.8).
+//! Operands of different widths are zero extended, with the width
+//! context-determined (11.6.1, 11.8.2), and a comparison of two signed
+//! operands is signed (11.8.1), as [`super`] states. For a one-bit
 //! net `a`, at cycle 0 `$past(a)` is unknown, `$rose(a)` is `a` and `$fell(a)`
 //! is `!a`. Both `$past(1'b1)` and `!($past(a) && 1'b0)` are true there.
 //! `$stable(a)` is false there and `$changed(a)` true, while
@@ -155,9 +158,8 @@
 //! instance: it must be the net the instance joins to that one-bit input,
 //! or, absent from its module, the name of the external clock.
 //!
-//! A property that names a net the module lacks, selects outside a net or
-//! compares operands of different widths is a [`DiagnosticKind::Property`]
-//! diagnostic. An assertion with a binding diagnostic has an
+//! A property that names a net the module lacks or selects outside a net is
+//! a [`DiagnosticKind::Property`] diagnostic. An assertion with a binding diagnostic has an
 //! [`Assertion::Unknown`] result. The other assertions are still checked.
 //! A binding diagnostic in an assumption or a defect in the shared netlist,
 //! sampling clock or reset gives a [`Report::Unknown`] for the batch.
@@ -351,6 +353,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +373,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +389,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,6 +410,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +460,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +481,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,6 +497,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +515,9 @@ pub enum Cover {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,6 +710,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     *result = Some(Assertion::Unknown {
                         property,
                         label: item.label.clone(),
+                        property_name: item.property_name.clone(),
                         inline,
                         total,
                         truncated: total > diagnostics.len(),
@@ -703,6 +730,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     *result = Some(Cover::Unknown {
                         property,
                         label: item.label.clone(),
+                        property_name: item.property_name.clone(),
                         inline,
                         total,
                         truncated: total > diagnostics.len(),
@@ -838,6 +866,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 *result = Some(Assertion::ContradictoryAssumptions {
                     property,
                     label: items[property].label.clone(),
+                    property_name: items[property].property_name.clone(),
                     inline,
                     cycle,
                 });
@@ -851,6 +880,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 *result = Some(Assertion::BoundedPass {
                     property,
                     label: items[property].label.clone(),
+                    property_name: items[property].property_name.clone(),
                     inline,
                     depth: options.depth,
                     antecedent,
@@ -863,17 +893,20 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         if let Some(result) = cover_results.get_mut(cover.index) {
             let property = cover.property;
             let label = items[property].label.clone();
+            let property_name = items[property].property_name.clone();
             let inline = items[property].inline.clone();
             *result = Some(match contradiction {
                 Some(cycle) => Cover::ContradictoryAssumptions {
                     property,
                     label,
+                    property_name,
                     inline,
                     cycle,
                 },
                 None => Cover::NotReached {
                     property,
                     label,
+                    property_name,
                     inline,
                     depth: options.depth,
                 },
@@ -952,6 +985,7 @@ impl Found {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            property_name: items[self.property].property_name.clone(),
             inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
@@ -972,6 +1006,7 @@ impl Found {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            property_name: items[self.property].property_name.clone(),
             inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
@@ -1332,7 +1367,7 @@ fn expressions(property: &Property) -> Vec<&Expr> {
         .collect()
 }
 
-/// Checks the clock, names, selects and widths of one item and registers
+/// Checks the clock, names and selects of one item and registers
 /// the bits it reads. Each bit has one column shared by all valid items. An
 /// item below the top module binds through `scope`: the net it names is one
 /// of the nets of its module, and reads the signal the flattened module
@@ -1375,9 +1410,6 @@ fn bind(
                 }
             }
         });
-        if let Err(detail) = width(scope, module, expr) {
-            report(detail);
-        }
     }
     if !diagnostics.is_empty() {
         return Err(diagnostics);
@@ -1588,53 +1620,6 @@ fn signals(
         .into_iter()
         .map(|bit| expansion.bits[bit.index() as usize])
         .collect())
-}
-
-/// The width of `expr` as the item binds it, or why the expression is not
-/// well formed, as the trace evaluator judges it: the operands of `==`,
-/// `!=`, `&`, `^` and `|` must have one width.
-fn width(scope: Option<&Expansion>, module: &Module, expr: &Expr) -> Result<usize, String> {
-    Ok(match expr.kind() {
-        ExprKind::Net { name, select } => signals(scope, module, name, *select)?.len(),
-        ExprKind::Const(bits) => bits.len(),
-        ExprKind::LogicalNot(a)
-        | ExprKind::Rose(a)
-        | ExprKind::Fell(a)
-        | ExprKind::Stable(a)
-        | ExprKind::Changed(a)
-        | ExprKind::OneHot(a)
-        | ExprKind::OneHot0(a) => {
-            width(scope, module, a)?;
-            1
-        }
-        ExprKind::BitNot(a) | ExprKind::Past(a, _) => width(scope, module, a)?,
-        ExprKind::CountOnes(a) => {
-            width(scope, module, a)?;
-            INT_BITS
-        }
-        ExprKind::Binary(op, a, b) => {
-            let (a, b) = (width(scope, module, a)?, width(scope, module, b)?);
-            match op {
-                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => 1,
-                BinaryOp::Equal | BinaryOp::NotEqual => {
-                    one_width(*op, a, b)?;
-                    1
-                }
-                BinaryOp::And | BinaryOp::Xor | BinaryOp::Or => one_width(*op, a, b)?,
-            }
-        }
-    })
-}
-
-/// The width two operands of one width share, or why they do not.
-fn one_width(op: BinaryOp, a: usize, b: usize) -> Result<usize, String> {
-    if a != b {
-        return Err(format!(
-            "the operands of {} have {a} and {b} bits",
-            op.symbol()
-        ));
-    }
-    Ok(a)
 }
 
 /// A row of literals that grows one entry per cycle, with a sparse table
@@ -2178,8 +2163,23 @@ impl Compiler<'_> {
                 .copied()
                 .map(Sample::flips)
                 .collect(),
-            ExprKind::Binary(op, a, b) => {
-                let (a, b) = (self.value(a, tick), self.value(b, tick));
+            ExprKind::Binary(op, left, right) => {
+                let (a, b) = (self.value(left, tick), self.value(right, tick));
+                let signed = left.signed && right.signed;
+                // The operands of `&&` and `||` are self-determined, and
+                // those of every other operator are extended to the wider
+                // (11.6.1).
+                let logical = matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr);
+                let width = a.len().max(b.len());
+                let extend = |value: Rc<[Sample]>, fill: bool| -> Rc<[Sample]> {
+                    if logical || value.len() == width {
+                        return value;
+                    }
+                    let mut extended = vec![Sample::constant(fill); width - value.len()];
+                    extended.extend_from_slice(&value);
+                    extended.into()
+                };
+                let (a, b) = (extend(a, left.extension), extend(b, right.extension));
                 let zip =
                     |this: &mut Self, f: fn(&mut Aig, Sample, Sample) -> Sample| -> Vec<Sample> {
                         a.iter()
@@ -2191,6 +2191,10 @@ impl Compiler<'_> {
                     BinaryOp::And => zip(self, both),
                     BinaryOp::Or => zip(self, either),
                     BinaryOp::Xor => zip(self, differs),
+                    BinaryOp::Less => vec![less(self.aig, &a, &b, signed)],
+                    BinaryOp::LessEqual => vec![less(self.aig, &b, &a, signed).flips()],
+                    BinaryOp::Greater => vec![less(self.aig, &b, &a, signed)],
+                    BinaryOp::GreaterEqual => vec![less(self.aig, &a, &b, signed).flips()],
                     BinaryOp::Equal => {
                         let differences = zip(self, differs);
                         vec![self.truth(&differences).flips()]
@@ -2398,6 +2402,25 @@ fn differs(aig: &mut Aig, a: Sample, b: Sample) -> Sample {
         known: aig.and(a.known, b.known),
         value: aig.xor(a.value, b.value),
     }
+}
+
+/// `a < b` of two values of one width, most significant first, as two's
+/// complement numbers when `signed`: known when every bit of both is
+/// (11.4.4).
+fn less(aig: &mut Aig, a: &[Sample], b: &[Sample], signed: bool) -> Sample {
+    let (mut known, mut value) = (Lit::ONE, Lit::ZERO);
+    // From the least significant end: a bit that differs decides over all
+    // those below it. The sign bit counts the other way round.
+    for (index, (&a, &b)) in a.iter().zip(b).enumerate().rev() {
+        let both = aig.and(a.known, b.known);
+        known = aig.and(known, both);
+        let larger = if signed && index == 0 { a } else { b };
+        let differs = aig.xor(a.value, b.value);
+        let here = aig.and(differs, larger.value);
+        let below = aig.and(!differs, value);
+        value = aig.or(here, below);
+    }
+    Sample { known, value }
 }
 
 #[cfg(test)]

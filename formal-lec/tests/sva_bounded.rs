@@ -408,6 +408,7 @@ impl Case {
             property,
             label,
             inline,
+            property_name,
             start,
             initial,
             initial_truncated,
@@ -421,6 +422,7 @@ impl Case {
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
         assert_eq!(inline, &items[*property].inline, "{report:?}");
+        assert_eq!(property_name, &items[*property].property_name, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
         for (n, inputs) in cycles.iter().enumerate() {
             if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
@@ -1224,6 +1226,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         property: 0,
         label: Some("a".to_owned()),
         inline: None,
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1265,6 +1268,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 20,
             antecedent: Antecedent::Matches
         }
@@ -1301,6 +1305,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1337,6 +1342,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::None
         }
@@ -1355,6 +1361,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
         }
@@ -1380,6 +1387,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
         }
@@ -1405,6 +1413,7 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
         property: 0,
         label: None,
         inline: None,
+        property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
     };
@@ -1514,6 +1523,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         property: 0,
         label: None,
         inline: None,
+        property_name: None,
         depth,
         antecedent,
     };
@@ -1862,6 +1872,7 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
         }
@@ -1977,6 +1988,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2046,6 +2058,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2213,6 +2226,7 @@ fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 12,
             antecedent: Antecedent::None,
         }
@@ -2307,6 +2321,7 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
             property: 1,
             label: None,
             inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
         }
@@ -2477,6 +2492,7 @@ fn assertions_have_independent_results_in_item_order() {
             property: 3,
             label: None,
             inline: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None
         }
@@ -2497,6 +2513,7 @@ fn assertions_have_independent_results_in_item_order() {
             property: 1,
             cycle: 0,
             label: None,
+            property_name: None,
             start: 0,
             ..
         }
@@ -2524,6 +2541,7 @@ fn assertions_have_independent_results_in_item_order() {
                     property: index + 1,
                     label: None,
                     inline: None,
+                    property_name: None,
                     depth,
                     antecedent
                 }
@@ -2546,6 +2564,7 @@ fn a_single_combinational_property_supplies_its_clock() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -2560,6 +2579,7 @@ fn a_single_combinational_property_supplies_its_clock() {
             property: 0,
             label: None,
             inline: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
         }
@@ -2904,6 +2924,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
                 property: 1,
                 label: Some("due".into()),
                 inline: None,
+                property_name: None,
                 cycle: 1,
             }
         );
@@ -3032,18 +3053,6 @@ fn invalid_assertion_bindings_have_typed_diagnostics() {
         ),
         (
             "posedge clk",
-            "count == 3'b000",
-            DiagnosticKind::Property,
-            "4 and 3 bits",
-        ),
-        (
-            "posedge clk",
-            "$countones(count) == 4'd2",
-            DiagnosticKind::Property,
-            "32 and 4 bits",
-        ),
-        (
-            "posedge clk",
             "en[0]",
             DiagnosticKind::Property,
             "is a scalar",
@@ -3108,6 +3117,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         property: 0,
         label: Some(label),
         inline: None,
+        property_name: None,
         total: 2,
         truncated: false,
         diagnostics,
@@ -4468,4 +4478,109 @@ fn a_bit_a_constant_joins_is_unknown_before_the_first_cycle_like_a_net() {
     let violated = by_property(results, 9);
     let text = trace::vcd(&hier.netlist(), &items, &options, violated).unwrap();
     assert!(text.contains(" u2.y $end"), "{text}");
+}
+
+/// Every verdict of the compiled comparisons is the evaluator's, on every
+/// value of the inputs at cycle 0, and on every pair of values at cycles 0
+/// and 1.
+#[test]
+fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
+    let case = Case::new(
+        "module m (input a, input [1:0] v, input [0:2] w, output q); assign q = a; endmodule",
+    );
+    let bodies = [
+        "~a == 4'd0",
+        "~a < 4'd2",
+        "~(!a) == 4'd0",
+        "~a",
+        "~a && v",
+        "a < v",
+        "v <= w",
+        "w > v",
+        "v >= w[1:2]",
+        "v[1] != w",
+        "w[0:1] == v",
+        "(~a & w) < v",
+        "(~v ^ w) >= 4'd5",
+        "(v | ~w[2]) > w",
+        "~(v & w) <= 4'd12",
+        "~(a == v) > 2'd2",
+        "$countones(w) <= v",
+        "$countones(v) == $countones(w)",
+        "~$countones(v) < $countones(w)",
+        "~$countones(v) > $countones(w)",
+        "~$countones(v) >= w",
+        "(~$countones(v) | $countones(a)) <= $countones(w)",
+        "$past(~$countones(v)) < $countones(w)",
+        "$past(v) < w",
+        "!($past(v) < w)",
+        "$past(v) <= 3'd7",
+        "~$past(a) == 4'd0",
+        "!(~$past(a) == 4'd0)",
+        "($past(w[0:1]) | 3'd4) != v",
+        "!(($past(w[0:1]) | 3'd4) == v)",
+        "$past(~a) > v",
+        "a < v <= w == a",
+    ];
+    // `bits` holds `a`, then `v` from bit 1, then `w[0:2]` from bit 3.
+    let pin = |bits: u32| {
+        format!(
+            "a == 1'd{} && v == 2'd{} && w == 3'd{}",
+            bits & 1,
+            bits >> 1 & 3,
+            bits >> 3
+        )
+    };
+    let column = |values: &[u32], from: u32, width: u32| -> Vec<Vec<bool>> {
+        values
+            .iter()
+            .map(|bits| {
+                (from..from + width)
+                    .rev()
+                    .map(|i| bits >> i & 1 == 1)
+                    .collect()
+            })
+            .collect()
+    };
+    let one_tick = (0..64).map(|bits| vec![bits]);
+    let two_ticks = (0..64 * 64).map(|pair| vec![pair % 64, pair / 64]);
+    for values in one_tick.chain(two_ticks) {
+        let depth = values.len() - 1;
+        let pins: Vec<String> = values.iter().map(|&bits| pin(bits)).collect();
+        let source: String = bodies
+            .iter()
+            .map(|body| {
+                format!(
+                    "assert property (@(posedge clk) {} |-> {body});\n",
+                    pins.join(" ##1 ")
+                )
+            })
+            .collect();
+        let items = items(&source);
+        let mut trace = Trace::new(values.len());
+        trace
+            .add_bit(
+                "a",
+                &values.iter().map(|bits| bits & 1 == 1).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        trace.add_bus("v", (1, 0), column(&values, 1, 2)).unwrap();
+        trace.add_bus("w", (0, 2), column(&values, 3, 3)).unwrap();
+        let options = Options {
+            depth,
+            ..Options::default()
+        };
+        let Report::Checked { results, .. } = check(&case.netlist(), &items, &options) else {
+            panic!("expected results")
+        };
+        for ((item, result), body) in items.iter().zip(&results).zip(&bodies) {
+            // Only the attempt from cycle 0 reads every pinned cycle.
+            let expected = match item.property.evaluate(&trace).unwrap()[0] {
+                Verdict::Holds => Expected::Passed,
+                Verdict::Fails { tick } => Expected::Violated(tick),
+                other => panic!("{body} on {values:?}: {other:?}"),
+            };
+            assert_eq!(shape(result), expected, "{body} on {values:?}");
+        }
+    }
 }

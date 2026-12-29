@@ -352,6 +352,8 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         "--top",
         "--max-witnesses",
         "--max-diagnostics",
+        "--max-registers",
+        "--match-registers",
         "--hold",
         "--ignore",
         "--drat",
@@ -363,10 +365,21 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
     let defaults = lec::Limits::default();
     let held = options.held()?;
     let ignored = options.ignored();
+    let match_nets = match options.get("--match-registers") {
+        None | Some("net") => true,
+        Some("name") => false,
+        Some(other) => {
+            return Err(Error::usage(format!(
+                "`--match-registers` is `net` or `name`, not `{other}`"
+            )))
+        }
+    };
     let settings = lec::Options {
+        match_nets,
         limits: lec::Limits {
             witnesses: options.count("--max-witnesses", defaults.witnesses)?,
             diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+            registers: options.count("--max-registers", defaults.registers)?,
         },
         held: &held,
         ignored: &ignored,
@@ -378,6 +391,7 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
+                registers: Box::new(proof.registers().clone()),
                 constraints: proof.constraints().clone(),
             },
             Some(proof),
@@ -803,6 +817,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             property,
             line: item.line,
             label: item.label.as_deref(),
+            property_name: item.property_name.as_deref(),
             instance: item.inline.as_ref().map(|inline| inline.instance.as_str()),
             source: item.to_string(),
         })
@@ -814,6 +829,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         .map(|&(property, antecedent)| NeverTriggered {
             property,
             label: items[property].label.as_deref(),
+            property_name: items[property].property_name.as_deref(),
             antecedent,
         })
         .collect();
@@ -830,6 +846,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -839,6 +856,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 directive: None,
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
@@ -848,6 +866,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -857,6 +876,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 directive: Some("cover"),
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
@@ -1249,6 +1269,8 @@ struct Assumption<'a> {
     /// item.
     line: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     /// The path of the instance whose module holds an inline item, empty in
     /// the top module; left out for an item of a properties file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1263,6 +1285,8 @@ struct NeverTriggered<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     antecedent: Antecedent,
 }
 
@@ -1275,6 +1299,8 @@ struct Traced<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     /// The cycle in which the attempt fails, or succeeds for a cover.
     cycle: usize,
     /// The cycle that attempt starts at.
@@ -1463,6 +1489,7 @@ Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
+                  [--max-registers <n>] [--match-registers net|name]
                   [--drat <file>] [--dimacs <file>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   (--depth <n> | --induction <k>)
@@ -1505,7 +1532,8 @@ Options:
                             alone, at its line.
   --lib <file>              (sva) The Liberty library of its cells.
   --properties <file>       (sva) A file of assert, assume and cover properties,
-                            one per statement, checked after those of the
+                            one per statement, with the sequence and property
+                            declarations they use, checked after those of the
                             netlist. Optional when the netlist holds one; with
                             neither source holding a property, the command
                             errors. A label of the file that the top module uses
@@ -1557,7 +1585,8 @@ Options:
 Cover results (sva):
   A file with a cover has a `covers` object: `total`, `reached`, `unknown`,
   `truncated` and `results`, in item order. Each result has `property` (the
-  item index), `label` and `verdict`: `reached`, with the earliest completion
+  item index), `label`, `property_name` when the cover uses a named property,
+  and `verdict`: `reached`, with the earliest completion
   `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
   `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
   `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.

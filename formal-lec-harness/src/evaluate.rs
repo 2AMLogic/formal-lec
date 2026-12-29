@@ -448,23 +448,56 @@ fn cell_expr_value(
     state: &Values,
     expr: &Expr,
 ) -> Option<bool> {
+    let depth = cell.pins().count();
+    pin_expr_value(bits, cell, instance, pins, state, expr, depth)
+}
+
+/// [`cell_expr_value`], entering at most `depth` functions of other pins.
+fn pin_expr_value(
+    bits: &[Option<bool>],
+    cell: &Cell,
+    instance: &str,
+    pins: &[PinConnection],
+    state: &Values,
+    expr: &Expr,
+    depth: usize,
+) -> Option<bool> {
     let read = |name: &str| match cell.resolve(name)? {
         Reference::State(element) => {
-            let held = digits(&state[instance], 1).ok()?;
+            let held = digits(state.get(instance)?, 1).ok()?;
             Some(held[0] == (element.symbols()[0] == name))
         }
-        Reference::Pin(_) => {
-            let connection = pins.iter().find(|connection| connection.pin == name)?;
-            signal_value(bits, *connection.bits.first()?)
-        }
+        // A pin with a function has that value whether or not it is tied to
+        // a net.
+        Reference::Pin(pin) => match pin.function() {
+            Some(function) => pin_expr_value(
+                bits,
+                cell,
+                instance,
+                pins,
+                state,
+                function,
+                depth.checked_sub(1)?,
+            ),
+            None => {
+                let connection = pins.iter().find(|connection| connection.pin == name)?;
+                signal_value(bits, *connection.bits.first()?)
+            }
+        },
     };
     let known = expr.supports().into_iter().all(|name| read(name).is_some());
     known.then(|| expr.evaluate(|name| read(name).expect("every support is known")))
 }
 
+/// The complement of a one-bit value.
+pub fn complement(value: &str) -> Result<String, EvalError> {
+    Ok(sized(&[!digits(value, 1)?[0]]))
+}
+
 /// Replays a witness of the checker: both sides are evaluated under its
-/// assignment, and the endpoint must take the values it reports, which must
-/// differ.
+/// assignment, each with its own state and at its own endpoint
+/// ([`Witness::revised_endpoint`]), and the two must take the values it
+/// reports, which must differ.
 pub fn replay_witness(
     gold: &Evaluator<'_>,
     gate: &Evaluator<'_>,
@@ -473,14 +506,23 @@ pub fn replay_witness(
     let gold_bits = gold
         .settle(&witness.inputs, &witness.state)
         .map_err(|error| ReplayError::Gold(error.to_string()))?;
+    let gate_state = witness.revised_state();
+    let (gate_endpoint, complemented) = witness.revised_endpoint();
     let gate_bits = gate
-        .settle(&witness.inputs, &witness.state)
+        .settle(&witness.inputs, gate_state)
         .map_err(|error| ReplayError::Gate(error.to_string()))?;
     let gold_value = gold
         .endpoint_value(&gold_bits, &witness.state, &witness.endpoint)
         .map_err(|error| ReplayError::Gold(error.to_string()))?;
     let gate_value = gate
-        .endpoint_value(&gate_bits, &witness.state, &witness.endpoint)
+        .endpoint_value(&gate_bits, gate_state, &gate_endpoint)
+        .and_then(|value| {
+            if complemented {
+                complement(&value)
+            } else {
+                Ok(value)
+            }
+        })
         .map_err(|error| ReplayError::Gate(error.to_string()))?;
     if gold_value != witness.gold || gate_value != witness.gate {
         return Err(ReplayError::Values {
