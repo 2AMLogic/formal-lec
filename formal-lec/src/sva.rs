@@ -19,7 +19,7 @@
 //! sequence   = [ delay ] term { delay term }
 //! term       = ( boolean | instance ) [ repetition ]
 //! delay      = "##" N | "##" "[" N ":" N "]"
-//! repetition = "[*" N "]" | "[*" N ":" N "]"
+//! repetition = ( "[*" | "[->" | "[=" ) N [ ":" N ] "]"
 //! ```
 //!
 //! The clocking event of an `item` may be left out when the property it names
@@ -50,15 +50,19 @@
 //! bind in the order written here, the four relational operators tightest,
 //! then `==` and `!=`, and each level associates to the left (11.3.2, Table
 //! 11-2). So `a == b < c` is `a == (b < c)`. `N` and
-//! `n` are unsigned decimal numbers below 2^32, and `n` is at least 1
-//! (16.9.3). A range `##[m:n]` has `m <= n`, and a repetition
-//! `[*m:n]` has `1 <= m <= n`.
+//! `n` are unsigned decimal numbers below 2^32; the ticks of `$past(e, n)`
+//! are at least 1 (16.9.3). A range `##[m:n]` and a repetition of any of
+//! the three kinds have `m <= n`. A consecutive repetition may have
+//! `m = 0` ([`Repetition`], 16.9.2). `[->0]`, `[->0:n]`, `[=0]` and
+//! `[=0:n]` are not accepted: **that is a choice of this subset**, not a
+//! rule of the standard.
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
 //! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`), a
-//! repetition without constant bounds or with a zero lower bound (`[*]`,
-//! `[+]`, `[*m:$]`, `[*0:n]`, `[->n]`, `[=n]`), a repetition inside an
-//! expression or on a parenthesized sequence, `disable iff` anywhere but
+//! repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`, `[->m:$]`,
+//! `[=m:$]`), a goto or non-consecutive repetition with a zero lower bound,
+//! a repetition inside an expression or on a parenthesized sequence, an
+//! empty match where none is allowed (below), `disable iff` anywhere but
 //! right after the clock and
 //! `default disable iff`, local variables,
 //! `cover sequence`, `restrict`, liveness operators, the other sequence and
@@ -84,6 +88,15 @@
 //!   The delay written before it adds to the one it starts with: `a ##2 s`,
 //!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only
 //!   on a sequence that is a single Boolean with no delay or repetition.
+//! - A named sequence is one operand, and it is written out term by term.
+//!   Where the terms it starts with can match no tick (below), the two differ:
+//!   `a ##0 s`, with `s` the sequence `b[*0] ##1 c`, is `a ##0 c`, while
+//!   `a ##0 b[*0] ##1 c` never matches. Such a use is refused: one where the
+//!   delay written before `s`, after a term, or the delay after those empty
+//!   terms, under a `##`, can be 0. So is `r ##0 s` where `r` can match no
+//!   tick and `s` starts with a delay that can be above 0: `a[*0] ##0 s`,
+//!   with `s` the sequence `##1 b`, never matches, while the two delays
+//!   written out as one would.
 //! - A property stands as the whole body of a statement or declaration, or
 //!   as the consequent of an implication. As a consequent it is a sequence:
 //!   an implication there, or a `disable iff` of its own, is an error, and a
@@ -227,6 +240,50 @@
 //!   repetition `b[*2:3]` matches at the second and again at the third of
 //!   three ticks of `b`, and each match is an obligation of its own.
 //!
+//! # Goto and non-consecutive repetition
+//!
+//! - `b[->m:n]` is `(!b[*0:$] ##1 b)[*m:n]` (16.9.2): from the first tick it
+//!   reads, it waits for ticks at which `b` is true, any number of other
+//!   ticks between them, and ends at each of the `m`th to the `n`th. So
+//!   `req |-> ack[->1]` obliges nothing but to see `ack` eventually, and
+//!   `a ##1 b[->2] ##1 c` reads `c` right after the second `b`.
+//! - `b[=m:n]` is `b[->m:n] ##1 !b[*0:$]` (16.9.2): it ends at *every* tick
+//!   by which `b` has been true `m` to `n` times, those after the last
+//!   counted `b` at which `b` is false included.
+//! - The waits have no bound, even with constant counts. A goto repetition
+//!   of a `b` that is never `x` never fails: an attempt that waits for it is
+//!   pending. A non-consecutive one fails at the tick at which `b` is true
+//!   for the `n + 1`th time.
+//! - A wait is a tick at which `!b` is true. At a tick at which `b` is `x`
+//!   (below) neither `b` nor `!b` is, so every alternative that reads it ends
+//!   there, and `$past(a)[->1]` fails at tick 0.
+//! - In an antecedent every end is an obligation, each trailing tick of a
+//!   `[=…]` included, and the antecedent is undecided, so the attempt is
+//!   pending, while another end can still come.
+//!
+//! # Empty matches
+//!
+//! `b[*0]` matches no tick, and `b[*0:n]` is one alternative per count from
+//! 0 to `n`. An empty match fuses with its neighbours as 16.9.2.1 says:
+//! `empty ##0 s` and `s ##0 empty` do not match, and for `d >= 1`,
+//! `empty ##d s` is `##(d-1) s` and `s ##d empty` is `s ##(d-1) 1'b1`. A
+//! leading `##d` is a delay after an empty prefix of one tick more, so
+//! `##0 b[*0]` is empty and `##d b[*0]` reads `d` ticks of `1'b1`.
+//!
+//! Where a whole sequence may match no tick is restricted by its position
+//! (16.12.22, 16.9.2.1), and each breach is an error, judged from the delays
+//! and repetitions alone, whatever the expressions read:
+//!
+//! - a sequence used as a property, the body of an item or a consequent,
+//!   admits no empty match and at least one non-empty one;
+//! - the antecedent of `|->` admits a non-empty match, and an empty match
+//!   of it starts nothing;
+//! - the antecedent of `|=>` admits some match. An empty one starts the
+//!   consequent at the attempt's own tick, since `r |=> s` is
+//!   `r ##1 1'b1 |-> s`.
+//!
+//! So `b[*0:2] ##1 c` is accepted, and `assert property (… b[*0:2]);` is not.
+//!
 //! # Disable condition
 //!
 //! `disable iff (d)` stands right after the clock, on `assert`, `assume` and
@@ -285,8 +342,9 @@
 //! [`MAX_CONSTANT_BITS`] bits together, parentheses, unary operators, calls
 //! or an expression tree nested more than [`MAX_DEPTH`] deep, and delay
 //! ranges and repetitions with more than [`MAX_EXPANSION`] alternatives in
-//! one property (the product of the widths of every `##[m:n]` and `[*m:n]`
-//! over its antecedent and consequent) are errors of the kind
+//! one property (the product of the widths of every `##[m:n]`, `[*m:n]`,
+//! `[->m:n]` and `[=m:n]` over its antecedent and consequent) are errors of
+//! the kind
 //! [`ErrorKind::Limit`].
 //!
 //! Those limits hold for a property as expanded; the constants of the
@@ -432,9 +490,62 @@ impl Body {
         antecedent.into_iter().chain(std::iter::once(consequent))
     }
 
+    /// Checks where a sequence may match no tick (IEEE Std 1800-2017,
+    /// 16.12.22, 16.9.2.1), with the line of its first term. A sequence
+    /// built in Rust with no term is left as [`Sequence`] describes it.
+    fn validate_matches(&self) -> Result<(), SvaError> {
+        let refuse = |sequence: &Sequence, message: &str| {
+            let line = sequence.terms.first().map_or(1, |term| term.expr.line());
+            Err(error(line, ErrorKind::Syntax, message))
+        };
+        let property = match self {
+            Self::Sequence(sequence) => sequence,
+            Self::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            } => {
+                if !antecedent.terms.is_empty() {
+                    let matches = antecedent.matches();
+                    if *overlapping && !matches.nonempty {
+                        return refuse(
+                            antecedent,
+                            "the antecedent of `|->` has no match of one or more ticks",
+                        );
+                    }
+                    if !matches.empty && !matches.nonempty {
+                        return refuse(antecedent, "the antecedent of `|=>` has no match");
+                    }
+                }
+                consequent
+            }
+        };
+        if !property.terms.is_empty() {
+            let matches = property.matches();
+            if matches.empty {
+                return refuse(
+                    property,
+                    "a sequence used as a property must not admit an empty match",
+                );
+            }
+            if !matches.nonempty {
+                return refuse(property, "the sequence has no match");
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the delay ranges and repetitions against the limit shared by
-    /// both sequences, with the line of each term's expression.
+    /// both sequences, with the line of each term's expression, and then the
+    /// empty matches.
     fn validate_terms(&self) -> Result<(), SvaError> {
+        self.validate_expansion()?;
+        self.validate_matches()
+    }
+
+    /// The first part of [`Self::validate_terms`], which alone holds for a
+    /// named sequence: where it may match no tick depends on where it is used.
+    fn validate_expansion(&self) -> Result<(), SvaError> {
         let mut expansion = 1;
         for sequence in self.sequences() {
             for term in &sequence.terms {
@@ -456,6 +567,41 @@ pub struct Sequence {
     pub terms: Vec<Term>,
 }
 
+/// Which lengths of match a sequence admits for some trace.
+#[derive(Clone, Copy)]
+struct Matches {
+    empty: bool,
+    nonempty: bool,
+}
+
+impl Sequence {
+    /// The matches its delays and repetitions allow, taking every expression
+    /// to be free to read either way, by the fusion rules of 16.9.2.1.
+    fn matches(&self) -> Matches {
+        // The empty prefix, one tick before the first: see the delay below.
+        let mut prefix = Matches {
+            empty: true,
+            nonempty: false,
+        };
+        for (position, term) in self.terms.iter().enumerate() {
+            // A leading `##d` is `##(d+1)` after the empty prefix.
+            let lead = u64::from(position == 0);
+            let (min, max) = (
+                u64::from(term.delay.min) + lead,
+                u64::from(term.delay.max) + lead,
+            );
+            let none = term.repetition.min == 0;
+            let some = term.repetition.max > 0;
+            prefix = Matches {
+                empty: prefix.empty && none && min <= 1 && max >= 1,
+                nonempty: prefix.nonempty && (some || none && max >= 1)
+                    || prefix.empty && (some && max >= 1 || none && max >= 2),
+            };
+        }
+        prefix
+    }
+}
+
 /// One term of a sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Term {
@@ -463,7 +609,7 @@ pub struct Term {
     /// the start of the sequence for the first term, where it is 0 when
     /// nothing is written.
     pub delay: Delay,
-    /// How many ticks in a row the expression is read: one without `[*n]`.
+    /// How often the expression is read: once without a repetition.
     pub repetition: Repetition,
     pub expr: Expr,
 }
@@ -479,15 +625,40 @@ pub struct Delay {
     pub max: u32,
 }
 
-/// How many ticks in a row a term is read (IEEE Std 1800-2017, 16.9.2):
-/// `[*N]`, or every count from `min` to `max` for `[*min:max]`, where the
-/// attempt has one alternative per count. A parsed repetition has
-/// `1 <= min <= max`, and `[*N:N]` is `[*N]`.
+/// Which of the three repetitions of 16.9.2 a term carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepetitionKind {
+    /// `[*m:n]`: true at each of `m` to `n` ticks in a row.
+    Consecutive,
+    /// `[->m:n]`: ends at the `m`th to the `n`th tick at which the
+    /// expression is true, any other ticks before each.
+    Goto,
+    /// `[=m:n]`: as [`Self::Goto`], and then at each following tick at which
+    /// the expression stays false.
+    NonConsecutive,
+}
+
+impl RepetitionKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Consecutive => "*",
+            Self::Goto => "->",
+            Self::NonConsecutive => "=",
+        }
+    }
+}
+
+/// How often a term is read (IEEE Std 1800-2017, 16.9.2): `[*N]`, or every
+/// count from `min` to `max` for `[*min:max]`, where the attempt has one
+/// alternative per count, and the same with `->` and `=`. A parsed
+/// repetition has `min <= max`, and `min >= 1` unless it is consecutive.
+/// `[*N:N]` is `[*N]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Repetition {
-    /// The fewest ticks.
+    pub kind: RepetitionKind,
+    /// The smallest count.
     pub min: u32,
-    /// The most ticks.
+    /// The largest count.
     pub max: u32,
 }
 
@@ -524,7 +695,16 @@ impl Delay {
 
 impl Repetition {
     /// One read: the term of a sequence written without a repetition.
-    pub const ONCE: Self = Self { min: 1, max: 1 };
+    pub const ONCE: Self = Self {
+        kind: RepetitionKind::Consecutive,
+        min: 1,
+        max: 1,
+    };
+
+    /// Whether this is a consecutive repetition that reads at least once.
+    fn is_plain(self) -> bool {
+        self.kind == RepetitionKind::Consecutive && self.min > 0
+    }
 
     /// How many counts the range takes from `min` to `max`, or zero for an
     /// empty range.
@@ -534,15 +714,12 @@ impl Repetition {
 
     /// Count this range against the limit shared by both sequences.
     fn include_in(self, expansion: &mut u64, line: usize) -> Result<(), SvaError> {
-        // 16.9.2.1: a repetition with a zero lower bound can match no tick
-        // at all, which the subset does not read.
-        if self.min == 0 {
+        if self.min == 0 && self.kind != RepetitionKind::Consecutive {
             return Err(error(
                 line,
                 ErrorKind::Unsupported(Construct::Repetition),
                 format!(
-                    "a repetition with a zero lower bound, which matches no tick, is not supported: found {}",
-                    self
+                    "a goto or non-consecutive repetition with a zero lower bound is not supported: found {self}"
                 ),
             ));
         }
@@ -551,8 +728,10 @@ impl Repetition {
                 line,
                 ErrorKind::Syntax,
                 format!(
-                    "the repetition [*{}:{}] is empty: the first bound exceeds the second",
-                    self.min, self.max
+                    "the repetition [{}{}:{}] is empty: the first bound exceeds the second",
+                    self.kind.marker(),
+                    self.min,
+                    self.max
                 ),
             ));
         }
@@ -793,9 +972,9 @@ pub enum ErrorKind {
 pub enum Construct {
     /// A delay range without an upper bound: `##[*]`, `##[+]` or `##[m:$]`.
     DelayRange,
-    /// A repetition without constant bounds or with a zero lower bound
-    /// (`[*]`, `[+]`, `[*m:$]`, `[*0:n]`), one that is not consecutive
-    /// (`[->n]`, `[=n]`), or one inside an expression.
+    /// A repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`), a
+    /// goto or non-consecutive one with a zero lower bound (`[->0]`, `[=0]`),
+    /// or one inside an expression.
     Repetition,
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
@@ -902,10 +1081,11 @@ impl fmt::Display for Delay {
 
 impl fmt::Display for Repetition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let marker = self.kind.marker();
         if self.min == self.max {
-            write!(f, "[*{}]", self.min)
+            write!(f, "[{marker}{}]", self.min)
         } else {
-            write!(f, "[*{}:{}]", self.min, self.max)
+            write!(f, "[{marker}{}:{}]", self.min, self.max)
         }
     }
 }

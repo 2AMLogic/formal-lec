@@ -24,6 +24,18 @@
 //! `$past`, `$rose`, `$fell`, `$stable` and `$changed` read cycles before
 //! that one.
 //!
+//! A property with a `[*0…]`, `[->…]` or `[=…]` repetition has no such
+//! window of cycles: a goto or non-consecutive repetition waits without
+//! bound, and an empty match reads nothing. The whole of such a property,
+//! its other terms included, is compiled by state machines instead, one per
+//! sequence and start cycle, stepped once per cycle: a literal for each
+//! delay being waited and each count reached that some trace can be in, so
+//! neither number exceeds the cycles stepped, whatever the bounds written.
+//! An attempt of a sequence fails at the cycle in which its last state is
+//! left without a match ever, and is pending while it has a state. The
+//! meaning, the verdicts and vacuity below are the same for both
+//! compilations. The bullets that follow describe the other one.
+//!
 //! - A path through a sequence is one choice of a delay for each of its
 //!   ranges and of a count for each of its repetitions. A prefix of a path
 //!   holds when each of its terms is true where it is read, a repeated
@@ -194,6 +206,7 @@
 //! }));
 //! ```
 
+mod automaton;
 pub mod trace;
 
 use std::collections::BTreeMap;
@@ -867,15 +880,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             if cycle == options.depth
                 && (detail != Detail::Results || assertion.index < results.len())
             {
-                if let Some((antecedent, _)) = &plan.antecedent {
-                    let matches = compiler.matches_by_start(antecedent, plan.disable, tick);
-                    assertion.matched = matches
-                        .into_iter()
-                        .fold(Lit::ZERO, |any, matched| compiler.aig.or(any, matched));
-                }
-                assertion.not_disabled = plan
-                    .disable
-                    .map(|expr| compiler.some_enabled(plan, expr, tick));
+                (assertion.matched, assertion.not_disabled) = compiler.vacuity(plan, tick);
             }
         }
         for cover in &mut covers {
@@ -1283,7 +1288,7 @@ impl Pending<'_> {
             // Every attempt is disabled in every trace: vacuous,
             // whatever the antecedent does.
             Antecedent::Disabled
-        } else if self.plan.antecedent.is_none() {
+        } else if !self.plan.has_antecedent() {
             Antecedent::None
         } else if unrolling
             .first_true(std::iter::once(self.matched))?
@@ -1320,9 +1325,40 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
     Diagnostic::bound(diagnostics, limits.diagnostics)
 }
 
-/// A property laid out for the compiler: its disable condition, and its
-/// sequences with the cycles their terms can be read at.
-struct Plan<'p> {
+/// A property laid out for the compiler. One whose repetitions are all
+/// consecutive and read at least once is compiled by columns of prefixes;
+/// any other by state machines, as an empty match or an unbounded wait has
+/// no fixed window of cycles.
+enum Plan<'p> {
+    Columns(Columns<'p>),
+    Automata(automaton::Automata<'p>),
+}
+
+impl<'p> Plan<'p> {
+    fn new(property: &'p Property) -> Self {
+        let plain = property
+            .body
+            .sequences()
+            .flat_map(|sequence| &sequence.terms)
+            .all(|term| term.repetition.is_plain());
+        if plain {
+            Self::Columns(Columns::new(property))
+        } else {
+            Self::Automata(automaton::Automata::new(property))
+        }
+    }
+
+    fn has_antecedent(&self) -> bool {
+        match self {
+            Self::Columns(plan) => plan.antecedent.is_some(),
+            Self::Automata(plan) => plan.has_antecedent(),
+        }
+    }
+}
+
+/// Its disable condition, and its sequences with the cycles their terms can
+/// be read at.
+struct Columns<'p> {
     /// The condition of `disable iff`.
     disable: Option<&'p Expr>,
     /// The antecedent and whether its match starts the consequent in the same tick.
@@ -1331,7 +1367,7 @@ struct Plan<'p> {
     consequent: Seq<'p>,
 }
 
-impl<'p> Plan<'p> {
+impl<'p> Columns<'p> {
     fn new(property: &'p Property) -> Self {
         match &property.body {
             Body::Sequence(sequence) => Self {
@@ -1894,6 +1930,13 @@ impl Compiler<'_> {
 
     /// The failing attempts due at this tick, in start order.
     fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+        match plan {
+            Plan::Columns(plan) => self.column_failures(plan, tick),
+            Plan::Automata(plan) => plan.failures(self, tick),
+        }
+    }
+
+    fn column_failures(&mut self, plan: &mut Columns<'_>, tick: i64) -> Vec<(usize, Lit)> {
         if let Some((antecedent, _)) = &mut plan.antecedent {
             self.advance(antecedent, tick, false);
         }
@@ -1944,10 +1987,38 @@ impl Compiler<'_> {
             .collect()
     }
 
+    /// At the bound, whether some enabled attempt has matched the
+    /// antecedent, and for a property with a disable condition whether some
+    /// attempt escapes it.
+    fn vacuity(&mut self, plan: &mut Plan<'_>, depth: i64) -> (Lit, Option<Lit>) {
+        match plan {
+            Plan::Columns(plan) => {
+                let mut matched = Lit::ZERO;
+                if let Some((antecedent, _)) = &plan.antecedent {
+                    for lit in self.matches_by_start(antecedent, plan.disable, depth) {
+                        matched = self.aig.or(matched, lit);
+                    }
+                }
+                let free = plan
+                    .disable
+                    .map(|expr| self.some_enabled(plan, expr, depth));
+                (matched, free)
+            }
+            Plan::Automata(plan) => plan.vacuity(self, depth),
+        }
+    }
+
     /// For a cover, per start whose attempt can first succeed at this tick:
     /// whether it has, enabled through the tick. An attempt that succeeded
     /// earlier may be among them; the search has ruled it out by then.
     fn hits(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+        match plan {
+            Plan::Columns(plan) => self.column_hits(plan, tick),
+            Plan::Automata(plan) => plan.hits(self, tick),
+        }
+    }
+
+    fn column_hits(&mut self, plan: &mut Columns<'_>, tick: i64) -> Vec<(usize, Lit)> {
         if let Some((antecedent, _)) = &mut plan.antecedent {
             self.advance(antecedent, tick, false);
         }
@@ -2170,7 +2241,7 @@ impl Compiler<'_> {
     /// enabled, or is still enabled at the bound. In the latter case the
     /// attempt starting at the bound is itself enabled. Keep this evidence
     /// symbolic until the assumptions for the whole trace have been applied.
-    fn some_enabled(&mut self, plan: &mut Plan<'_>, disable: &Expr, depth: i64) -> Lit {
+    fn some_enabled(&mut self, plan: &mut Columns<'_>, disable: &Expr, depth: i64) -> Lit {
         let at_bound = !self.holds_at(disable, depth);
         if at_bound == Lit::ONE {
             return at_bound;
@@ -2236,9 +2307,18 @@ impl Compiler<'_> {
     /// A literal that is 1 when `expr` is true at `tick`: a value that is
     /// unknown is not true, as in an `if` (16.6).
     fn holds_at(&mut self, expr: &Expr, tick: i64) -> Lit {
+        self.sample_at(expr, tick).0
+    }
+
+    /// Whether `expr` is true at `tick`, and whether it is false there. An
+    /// unknown one is neither.
+    fn sample_at(&mut self, expr: &Expr, tick: i64) -> (Lit, Lit) {
         let value = self.value(expr, tick);
         let truth = self.truth(&value);
-        self.aig.and(truth.known, truth.value)
+        (
+            self.aig.and(truth.known, truth.value),
+            self.aig.and(truth.known, !truth.value),
+        )
     }
 
     /// The truth of a value used as a condition: true when a bit is 1,
@@ -2555,7 +2635,7 @@ mod tests {
                 "assert property (@(posedge clk) {antecedent} {arrow} 1'b0 == $past(1'b0));"
             ))
             .unwrap();
-            let mut plan = Plan::new(&items[0].property);
+            let mut plan = Columns::new(&items[0].property);
             let expr = plan.consequent.terms[0].expr.unwrap() as *const Expr;
             let mut compiler = Compiler {
                 aig: &mut Aig::new(),
@@ -2566,7 +2646,7 @@ mod tests {
                 disables: &mut BTreeMap::new(),
             };
             for tick in 0..=first {
-                compiler.failures(&mut plan, tick);
+                compiler.column_failures(&mut plan, tick);
                 assert_eq!(compiler.cache.contains_key(&(expr, tick)), tick == first);
             }
         }
@@ -2578,7 +2658,7 @@ mod tests {
             "assert property (@(posedge clk) 1'b1 ##[4096:4098] 1'b1 |-> 1'b1 ##4096 1'b1);",
         )
         .unwrap();
-        let plan = Plan::new(&items[0].property);
+        let plan = Columns::new(&items[0].property);
         let antecedent = &plan.antecedent.as_ref().unwrap().0;
         let visits: usize = (0..=2047)
             .flat_map(|tick| {
@@ -2601,7 +2681,7 @@ mod tests {
         // the start, and is read from 1 tick after it on, for 3 ticks.
         let items =
             crate::sva::parse("assert property (@(posedge clk) ##[1:2] a[*2:3] ##1 b);").unwrap();
-        let plan = Plan::new(&items[0].property);
+        let plan = Columns::new(&items[0].property);
         let (first, second) = (&plan.consequent.terms[0], &plan.consequent.terms[1]);
         assert_eq!((first.first, first.last), (2, 4));
         assert_eq!((second.first, second.last), (3, 5));
@@ -2624,7 +2704,7 @@ mod tests {
                 "assert property (@(posedge clk) a[*4] {arrow} b);"
             ))
             .unwrap();
-            let plan = Plan::new(&items[0].property);
+            let plan = Columns::new(&items[0].property);
             assert_eq!(plan.consequent.terms[0].first_start, start, "{arrow}");
             assert_eq!(plan.antecedent.as_ref().unwrap().0.last_term().last, 3);
         }
