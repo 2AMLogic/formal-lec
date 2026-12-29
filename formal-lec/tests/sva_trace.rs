@@ -889,3 +889,26 @@ fn counterexamples_and_covers_of_the_unbounded_repetitions_replay() {
             .unwrap_or_else(|error| panic!("{source}: {error}"));
     }
 }
+
+#[test]
+fn a_counterexample_of_a_comparison_across_widths_replays() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 8,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    for body in [
+        "rst_n |-> count < 3'd2",
+        "rst_n |-> ~count[1:0] >= 4'd14",
+        "rst_n |-> $countones(count) <= 1'b1",
+    ] {
+        let (items, result) = violated(
+            &case,
+            &format!("assert property (@(posedge clk) {body});"),
+            options,
+        );
+        let text = trace::vcd(&case.netlist(), &items, &options, &result).unwrap();
+        fails_as_reported(&Vcd::parse(&text), case.module(), &items, &result);
+    }
+}

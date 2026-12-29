@@ -9,7 +9,8 @@ use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::{
-    parse, Construct, ErrorKind, Item, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANDED_SIZE,
+    parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
+    MAX_EXPANDED_SIZE,
 };
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -498,6 +499,36 @@ const NAMED: &str = "
     ok: assert property (@(posedge clk) quiet(4'b0001));
     bad: assert property (@(posedge clk) count != 4'b0010);
 ";
+
+#[test]
+fn expanded_comparisons_keep_extension_and_signedness() {
+    let source = "
+        sequence widened(x); ~x[0] == 40'hff_ffff_ffff; endsequence
+        sequence ordered(x, y); ~$countones(x) < $countones(y); endsequence
+        assert property (@(posedge clk) widened(4'd2));
+        assert property (@(posedge clk) ordered(4'd2, 4'd0));
+    ";
+    let trace = Trace::new(1);
+    for item in items(source) {
+        assert_eq!(
+            item.property.evaluate(&trace).unwrap(),
+            [Verdict::Holds],
+            "{item}"
+        );
+    }
+
+    let report = checked(source);
+    let Report::Checked { results, .. } = report else {
+        panic!("{report:?}");
+    };
+    assert!(
+        matches!(
+            results.as_slice(),
+            [Assertion::BoundedPass { .. }, Assertion::BoundedPass { .. }]
+        ),
+        "{results:?}"
+    );
+}
 
 #[test]
 fn a_named_property_gives_the_verdict_and_witness_of_the_expanded_one() {

@@ -243,9 +243,12 @@
 //!
 //! * **The formula** is the miter of the two netlists as they were lowered,
 //!   before any sweeping. Its clauses define every gate under the compared
-//!   bits, and its last clause says that at least one compared bit differs:
+//!   bits and any other that the sweeping queries read, and its last clause says that at least one compared bit differs:
 //!   one literal per bit whose two sides are not one literal.
-//! * **The refutation** is in DRAT. Each of those literals is queried under
+//! * **The refutation** is in DRAT. It opens with the queries of the sweeping
+//!   pass, asked again in the variables of the formula:
+//!   the clauses the solver learns, and the two implications of every pair of
+//!   nodes it proves equal. Each of the miter's literals is then queried under
 //!   an assumption, the clauses the solver learns are kept, and the query
 //!   failing gives the lemma that the literal is false, which follows from
 //!   them by unit propagation. The empty clause then follows from the lemmas
@@ -262,12 +265,15 @@
 //! [`Report::Unknown`] with a [`DiagnosticKind::CertificateRejected`]
 //! diagnostic instead.
 //!
-//! The certificate is built without sweeping, so it rests on no merge, proved
-//! or not. The sweep proves its merges with a second solver over a second
-//! encoding, and the graph it builds folds further nodes by structural
-//! hashing; carrying either into one refutation would need a proof of the
-//! sweep in the variables of the miter. The miter before the sweep needs no
-//! such proof, and costs one more solve.
+//! The formula is that of the graph before the sweep, so the certificate
+//! rests on no merge. The graph the sweep builds is not used, and neither is
+//! the verdict of a query: an implication enters the refutation as a lemma,
+//! which the checker derives from the clauses before it or rejects. The
+//! lemmas matter for the time it takes. A miter of two structures of one
+//! arithmetic circuit, a multiplier for one, can be far out of reach of the
+//! solver on its own, and easy once the equal nodes below are related. The
+//! certificate asks them whatever [`Options::sweep`] says, under a fixed
+//! seed, so that it does not depend on that option.
 //!
 //! [`certify`] still takes the report of a pair that differs, and of a pair
 //! it cannot compare, from the checker as it is, sweeping included, so a
@@ -363,7 +369,7 @@
 //! assert_eq!(certificate.dimacs().lines().last(), Some("-11 0"));
 //! assert_eq!(
 //!     certificate.to_json(),
-//!     r#"{"verdict":"equivalent","basis":"solver","endpoints":1,"variables":11,"clauses":25,"steps":6,"inputs":[{"name":"a","variables":[1]},{"name":"b","variables":[2]},{"name":"c","variables":[3]}],"states":[],"compared":[{"kind":"output","name":"y","bits":1,"differs":[{"bit":0,"literal":-11}]}]}"#
+//!     r#"{"verdict":"equivalent","basis":"solver","endpoints":1,"variables":11,"clauses":25,"steps":9,"inputs":[{"name":"a","variables":[1]},{"name":"b","variables":[2]},{"name":"c","variables":[3]}],"states":[],"compared":[{"kind":"output","name":"y","bits":1,"differs":[{"bit":0,"literal":-11}]}]}"#
 //! );
 //! // A netlist against itself is settled by structural hashing alone.
 //! let same = certify(&side(&gold), &side(&gold), &Options::default()).unwrap();
@@ -431,7 +437,7 @@ pub struct Options<'a> {
     /// The seed of the simulation that proposes merges to the sweeping pass
     /// ([`sweep::sweep`]). `None` leaves the pass out, and the endpoints are
     /// queried on the graph as it was lowered. [`certify`] takes its verdict
-    /// under this seed as well, but builds its certificate without the pass.
+    /// under this seed as well. Its certificate does not depend on it.
     pub sweep: Option<u64>,
     /// The inputs held at a constant for the whole comparison, as
     /// [`Held`] gives them. A held input is compared under its value alone.
@@ -922,7 +928,7 @@ pub enum DiagnosticKind {
     Condition,
     /// A property that cannot be read against the netlist: a name that is
     /// no net of the module, a select on a scalar, outside a net or against
-    /// its direction, or operands of different widths. `name` is the label
+    /// its direction. `name` is the label
     /// of the property, or `line N` at its line. Only
     /// [`crate::sva::bounded`] reports it.
     Property,
@@ -1162,13 +1168,18 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
     }
 }
 
+/// The simulation seed of the sweeping queries of a certificate. It is fixed,
+/// so that a certificate does not depend on [`Options::sweep`].
+const CERTIFICATE_SEED: u64 = 0;
+
 /// Compares `gold` with `gate` as [`check_with`] does under `options`, and
 /// returns the [`Certificate`] of an `Equivalent` verdict.
 ///
 /// A pair that differs, or that cannot be compared, gives `Err` with the
 /// report [`check_with`] gives, unchanged. Otherwise the miter of the graph
 /// as it was lowered, before sweeping, is solved once more with every lemma
-/// kept, and the certificate is assembled from that solve. It is checked
+/// kept, the sweeping pass's queries first, and the certificate is assembled
+/// from that solve. It is checked
 /// with [`rup::check`] before it is returned, and one that fails is `Err`
 /// with a [`Report::Unknown`] report whose one diagnostic is a
 /// [`DiagnosticKind::CertificateRejected`]: an error, not a verdict.
@@ -1776,7 +1787,9 @@ impl<'a> Product<'a> {
     /// query adds the lemma that its disjunct is false, and a miter with no
     /// model ends with the empty clause. The miter is returned with the
     /// report, as the formula it was decided on and with the search counts
-    /// of the solver that decided it.
+    /// of the solver that decided it. With `proof`, the solver first proves
+    /// the merges of the sweeping pass in the variables of the miter
+    /// ([`sweep::prove`]), so that the queries of the disjuncts can use them.
     fn decide(self, limits: &Limits, mut proof: Option<&mut Proof>) -> (Report, Formula<'a>) {
         let Self {
             mut aig,
@@ -1787,6 +1800,10 @@ impl<'a> Product<'a> {
             probes,
             constraints,
         } = self;
+
+        // A certificate proves the merges of the graph as it was lowered,
+        // without the XORs of the miter.
+        let lowered = proof.is_some().then(|| aig.clone());
 
         // The miter: one XOR per pair of corresponding bits, taken from the
         // least significant end of each endpoint. A pair that structural
@@ -1813,6 +1830,17 @@ impl<'a> Product<'a> {
             }
         };
         let mut solver = Solver::from(&cnf);
+        let open = differs.iter().any(|disjuncts| !disjuncts.is_empty());
+        if let Some(lowered) = lowered.filter(|_| open) {
+            sweep::prove(
+                &lowered,
+                CERTIFICATE_SEED,
+                &mut encoder,
+                &mut cnf,
+                &mut solver,
+                &mut record,
+            );
+        }
         let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
         for (index, disjuncts) in differs.iter().enumerate() {
             for &(_, disjunct) in disjuncts {
@@ -3657,6 +3685,30 @@ mod tests {
     }
 
     #[test]
+    fn a_multiplier_certificate_uses_the_equalities_of_the_nodes_below_its_outputs() {
+        // One 7x7 multiplier from two sets of gates. Its miter alone takes the
+        // solver over 13,000 conflicts and as many proof steps, which the
+        // checker needs seconds for in a release build and far longer here.
+        let cells = Library::parse(GOLD_CELLS).unwrap();
+        let gold = Design::parse(include_str!("../fixtures/lec/multiplier7_gold.v")).unwrap();
+        let gate = Design::parse(include_str!("../fixtures/lec/multiplier7_gate.v")).unwrap();
+        let side = |design| Netlist {
+            design,
+            library: &cells,
+            top: None,
+        };
+        let certificate = certify(&side(&gold), &side(&gate), &Options::default()).unwrap();
+        assert_eq!(certificate.basis(), Basis::Solver);
+        assert_eq!(rup::check(&certificate.cnf, &certificate.proof), Ok(()));
+        let (conflicts, steps) = (
+            certificate.stats().conflicts,
+            certificate.proof.steps().len(),
+        );
+        assert!(conflicts < 2_000, "{conflicts} conflicts");
+        assert!(steps < 2_000, "{steps} proof steps");
+    }
+
+    #[test]
     fn a_certificate_carries_the_search_counts_of_the_solver_that_refuted_it() {
         let cells = Library::parse(GOLD_CELLS).unwrap();
         let gold = Design::parse(
@@ -3680,9 +3732,9 @@ mod tests {
         assert_eq!(
             certificate.stats(),
             sat::Stats {
-                conflicts: 4,
+                conflicts: 5,
                 decisions: 3,
-                propagations: 33,
+                propagations: 46,
             }
         );
 

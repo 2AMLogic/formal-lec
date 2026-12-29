@@ -184,7 +184,29 @@ fn equal(a: &[Option<bool>], b: &[Option<bool>]) -> Option<bool> {
     truth(&differences).map(|differ| !differ)
 }
 
-fn binary(op: BinaryOp, a: &Value, b: &Value) -> Value {
+/// `value` in `width` bits, each bit above its own being `fill`.
+fn extend(value: &Value, width: usize, fill: bool) -> Value {
+    let mut extended = vec![Some(fill); width.saturating_sub(value.len())];
+    extended.extend_from_slice(value);
+    extended
+}
+
+/// `a < b` of two values of one width, as two's complement numbers when
+/// `signed`: `x` when any bit of either is `x` (11.4.4).
+fn less(a: &[Option<bool>], b: &[Option<bool>], signed: bool) -> Option<bool> {
+    let number = |value: &[Option<bool>]| -> Option<Vec<bool>> {
+        let mut bits = value.iter().copied().collect::<Option<Vec<bool>>>()?;
+        // Inverting the sign bit orders two's complement as unsigned.
+        if let Some(sign) = bits.first_mut() {
+            *sign ^= signed;
+        }
+        Some(bits)
+    };
+    // Bits of one width, most significant first, order as their numbers do.
+    Some(number(a)? < number(b)?)
+}
+
+fn binary(op: BinaryOp, a: &Value, b: &Value, signed: bool) -> Value {
     let bitwise = |f: fn(Option<bool>, Option<bool>) -> Option<bool>| {
         a.iter().zip(b).map(|(&a, &b)| f(a, b)).collect()
     };
@@ -192,6 +214,10 @@ fn binary(op: BinaryOp, a: &Value, b: &Value) -> Value {
         BinaryOp::And => bitwise(and),
         BinaryOp::Or => bitwise(or),
         BinaryOp::Xor => bitwise(xor),
+        BinaryOp::Less => vec![less(a, b, signed)],
+        BinaryOp::LessEqual => vec![less(b, a, signed).map(|greater| !greater)],
+        BinaryOp::Greater => vec![less(b, a, signed)],
+        BinaryOp::GreaterEqual => vec![less(a, b, signed).map(|less| !less)],
         BinaryOp::Equal => vec![equal(a, b)],
         BinaryOp::NotEqual => vec![equal(a, b).map(|same| !same)],
         BinaryOp::LogicalAnd => vec![and(truth(a), truth(b))],
@@ -277,28 +303,29 @@ fn column(expr: &Expr, trace: &Trace) -> Result<Column, SvaError> {
         ExprKind::BitNot(a) => {
             column(a, trace)?.map(|v| v.iter().map(|bit| bit.map(|b| !b)).collect())
         }
-        ExprKind::Binary(op, a, b) => {
-            let (a, b) = (column(a, trace)?, column(b, trace)?);
+        ExprKind::Binary(op, left, right) => {
+            let (a, b) = (column(left, trace)?, column(right, trace)?);
+            // The operands of `&&` and `||` are self-determined, and those
+            // of every other operator are extended to the wider (11.6.1).
             let logical = matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr);
-            if !logical && a.before.len() != b.before.len() {
-                return Err(error(
-                    expr.line,
-                    ErrorKind::WidthMismatch,
-                    format!(
-                        "the operands of {} have {} and {} bits",
-                        op.symbol(),
-                        a.before.len(),
-                        b.before.len()
-                    ),
-                ));
-            }
+            let width = a.before.len().max(b.before.len());
+            let signed = left.signed && right.signed;
+            let apply = |a: &Value, b: &Value| {
+                if logical {
+                    binary(*op, a, b, signed)
+                } else {
+                    let a = extend(a, width, left.extension);
+                    let b = extend(b, width, right.extension);
+                    binary(*op, &a, &b, signed)
+                }
+            };
             Column {
-                before: binary(*op, &a.before, &b.before),
+                before: apply(&a.before, &b.before),
                 ticks: a
                     .ticks
                     .iter()
                     .zip(&b.ticks)
-                    .map(|(a, b)| binary(*op, a, b))
+                    .map(|(a, b)| apply(a, b))
                     .collect(),
             }
         }
@@ -612,8 +639,8 @@ impl Property {
     ///
     /// Delay ranges, repetitions and their combined expansion are checked
     /// first, even for properties built or edited in Rust. Such an error
-    /// uses the line of its term's expression. Every name, select and width
-    /// is checked against the nets of the trace, however short it is. The
+    /// uses the line of its term's expression. Every name and select is
+    /// checked against the nets of the trace, however short it is. The
     /// clock need not be one of them.
     pub fn evaluate(&self, trace: &Trace) -> Result<Vec<Verdict>, SvaError> {
         self.body.validate_terms()?;

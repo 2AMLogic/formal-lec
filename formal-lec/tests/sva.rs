@@ -5,8 +5,8 @@
 //! `Fn` fails at tick `n`.
 
 use formal_lec::sva::{
-    parse, Construct, ErrorKind, Item, SvaError, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
-    MAX_EXPANSION, MAX_TOKENS,
+    parse, Body, Construct, ErrorKind, Item, SvaError, Trace, Verdict, MAX_CONSTANT_BITS,
+    MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS,
 };
 
 fn source(body: &str) -> String {
@@ -500,7 +500,6 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a |-> b |-> c", Other),
         ("a #-# b", Other),
         ("a === b", Other),
-        ("a < b", Other),
         ("a.b", Other),
         ("$isunknown(a)", Other),
         ("$past(a, 1, en)", Other),
@@ -1121,11 +1120,11 @@ fn the_disable_condition_is_read_like_any_other_expression() {
         .unwrap_err();
     assert_eq!((error.kind, error.line), (ErrorKind::UnknownNet, 1));
     // The condition is bound before the trace length matters, like the body.
-    let error = item("disable iff (v == 3'b0)\na |-> b")
+    let error = item("disable iff (v[4] == 3'b0)\na |-> b")
         .property
         .evaluate(&trace)
         .unwrap_err();
-    assert_eq!((error.kind, error.line), (ErrorKind::WidthMismatch, 1));
+    assert_eq!((error.kind, error.line), (ErrorKind::BadSelect, 1));
 }
 
 /// Two bodies give the same verdicts on every trace of up to six ticks
@@ -1159,6 +1158,9 @@ fn bad_constants_and_syntax() {
         "a == 1'bx",
         "a == 4'hz",
         "a == 4'sd1",
+        "a < 1",
+        "a >= 4'sd1",
+        "$countones(a) <= 2",
         "a == 2'd4",
         "a == 0'b0",
     ] {
@@ -1187,12 +1189,6 @@ fn binding_errors_name_their_line() {
     let trace = buses();
     let cases = [
         ("nothing", ErrorKind::UnknownNet),
-        ("v == 3'b0", ErrorKind::WidthMismatch),
-        ("v != w[0]", ErrorKind::WidthMismatch),
-        ("v & 1'b1", ErrorKind::WidthMismatch),
-        ("$countones(v) == 4'd2", ErrorKind::WidthMismatch),
-        ("$countones(v[0]) != 1'b1", ErrorKind::WidthMismatch),
-        ("~$countones(v) == 4'hf", ErrorKind::WidthMismatch),
         ("v[4]", ErrorKind::BadSelect),
         ("v[0:1]", ErrorKind::BadSelect),
         ("w[1:0]", ErrorKind::BadSelect),
@@ -1270,6 +1266,12 @@ fn printing_and_reading_again_gives_the_same_tree() {
         "##3 a ##0 b |-> ##1 c",
         "a |=> b ##2 !c",
         "a || b && c | d ^ e & f == g",
+        "a || b && c | d ^ e & f == g < h",
+        "a < b <= c > d >= e",
+        "a < (b <= c) && (a == b) < c && a == (b == c) > d",
+        "(a & b) < ~c && ~(a < b) != !(c >= d)",
+        "a <= b |-> c >= d",
+        "a > b |=> c < d",
         "(a || b) && (c | d) ^ e & (f != g)",
         "a & (b & c) & d",
         "(a == b) == (c == d)",
@@ -1337,4 +1339,148 @@ fn printing_and_reading_again_gives_the_same_tree() {
     assert_ne!(item("a ##1 b[*2]"), item("a[*2] ##1 b"));
     assert_ne!(item("disable iff (r) a"), item("a"));
     assert_ne!(item("disable iff (r) a"), item("disable iff (!r) a"));
+}
+
+#[test]
+fn relational_operators_bind_tighter_than_equality_and_associate_left() {
+    let same = |a: &str, b: &str| assert_eq!(item(a), item(b), "{a} and {b}");
+    for op in ["<", "<=", ">", ">="] {
+        same(&format!("a == b {op} c"), &format!("a == (b {op} c)"));
+        same(&format!("a {op} b != c"), &format!("(a {op} b) != c"));
+        same(&format!("a & b {op} c"), &format!("a & (b {op} c)"));
+        same(&format!("!a {op} ~b"), &format!("(!a) {op} (~b)"));
+        same(&format!("a {op} b {op} c"), &format!("(a {op} b) {op} c"));
+        assert_ne!(
+            item(&format!("a {op} b {op} c")),
+            item(&format!("a {op} (b {op} c)"))
+        );
+    }
+    same("a < b <= c > d >= e", "(((a < b) <= c) > d) >= e");
+    // The arrows are still read as arrows.
+    for (body, overlapping) in [("a<=b|->c>=d", true), ("a<=b|=>c>=d", false)] {
+        let Body::Implication {
+            overlapping: found, ..
+        } = item(body).property.body
+        else {
+            panic!("{body}")
+        };
+        assert_eq!(found, overlapping);
+    }
+}
+
+/// Whether `body` holds at tick 0 of a one-tick trace of the one-bit `a`,
+/// the descending `v[3:0]` and the ascending `w[0:2]`.
+fn holds(body: &str, a: bool, v: &str, w: &str) -> bool {
+    let mut trace = Trace::new(1);
+    trace.add_bit("a", &[a]).unwrap();
+    trace.add_bus("v", (3, 0), vec![bits(v)]).unwrap();
+    trace.add_bus("w", (0, 2), vec![bits(w)]).unwrap();
+    item(body).property.evaluate(&trace).unwrap()[0] == Verdict::Holds
+}
+
+#[test]
+fn the_width_of_a_comparison_reaches_its_operands() {
+    for a in [false, true] {
+        let is = |body: &str, expected: bool| {
+            assert_eq!(holds(body, a, "0101", "011"), expected, "{body}, a = {a}");
+        };
+        // `~a` is read in four bits: 1111 or 1110.
+        is("~a == 4'd0", false);
+        is("~a < 4'd2", false);
+        is("4'd2 > ~a", false);
+        is("~a >= 4'he", true);
+        is("~~a == 4'd1", a);
+        is("(~a & 4'b1100) == 4'b1100", true);
+        is("(~a ^ v) == 4'b1010", !a);
+        is("(a | ~w[2]) == 4'b1110", !a);
+        // The fill of an inner operator carries through the outer one.
+        is("(~a | w[0:1]) == 4'hf", a || !a);
+        is("(~a & w[0:1]) == 4'h0", a);
+        // A self-determined result is extended before an outer `~`.
+        is("~(!a) == 4'd0", false);
+        is("~(a == 1'b1) > 4'hd", true);
+        is("~(a < 1'b1) > 4'hd", true);
+        is("~(a && a) > 4'hd", true);
+        is("~$rose(a) > 4'hd", true);
+        is("~$onehot(a) > 4'hd", true);
+        is("$past(~a, 1) == 4'd0", false);
+        // At the top level, and under `!`, `&&` and `||`, `~a` is one bit.
+        is("~a", !a);
+        is("~a && 1'b1", !a);
+        is("!~a", a);
+        is("~a || 4'd0", !a);
+    }
+}
+
+#[test]
+fn relational_operators_compare_unequal_widths_unsigned() {
+    let is = |body: &str, expected: bool| {
+        assert_eq!(holds(body, true, "0101", "011"), expected, "{body}");
+    };
+    // v is 5 and w is 3; v[1:0] is 1 and w[0:1] is 1.
+    is("w < v", true);
+    is("w > v", false);
+    is("v <= w", false);
+    is("v >= w", true);
+    is("v[1:0] <= w[0:1]", true);
+    is("v[1:0] >= w[0:1]", true);
+    is("v[1:0] < w[0:1]", false);
+    is("v[1:0] > w[0:1]", false);
+    is("v[3:2] < w[1:2]", true);
+    is("a < v", true);
+    is("v < 3'd5", false);
+    is("v <= 3'd5", true);
+    is("v > 8'd4", true);
+    is("v < 40'h80_0000_0000", true);
+    is("v == 8'd5", true);
+    is("w != 1'b1", true);
+}
+
+#[test]
+fn comparisons_of_counts_are_signed_only_between_two_counts() {
+    let is = |body: &str, expected: bool| {
+        assert_eq!(holds(body, true, "0101", "011"), expected, "{body}");
+    };
+    // $countones(v) is 2 and $countones(w) is 2.
+    is("$countones(v) <= 4'd2", true);
+    is("$countones(v) < 4'd2", false);
+    is("$countones(v) == 4'd2", true);
+    is("$countones(v) <= $countones(w)", true);
+    // Both signed: ~2 is -3.
+    is("~$countones(v) < $countones(w)", true);
+    is("$countones(w) > ~$countones(v)", true);
+    is("~$countones(v) >= $countones(w)", false);
+    is("$past(~$countones(a), 1) < $countones(w)", true);
+    is("(~$countones(v) & ~$countones(w)) < $countones(w)", true);
+    is("(~$countones(v) | $countones(w)) < $countones(w)", true);
+    is("(~$countones(v) ^ $countones(a)) < $countones(w)", true);
+    // One unsigned operand makes the comparison unsigned.
+    is("~$countones(v) < 4'd2", false);
+    is("~$countones(v) > v", true);
+    is("(~$countones(v) | 1'b0) < $countones(w)", false);
+    is("~$countones(v) < $onehot(w)", false);
+    // The count is extended, with zeros, before `~` applies.
+    is("~$countones(v) == 40'hff_ffff_fffd", true);
+}
+
+#[test]
+fn before_the_first_tick_an_unknown_bit_makes_a_relation_unknown() {
+    let trace = buses();
+    let first = |body: &str| item(body).property.evaluate(&trace).unwrap()[0];
+    let fails = Verdict::Fails { tick: 0 };
+    for body in [
+        "$past(v) < 4'd1",
+        "$past(v) >= 4'd0",
+        "($past(v) | 4'b1000) > 4'd0",
+        "$past(v[0]) <= 4'hf",
+    ] {
+        assert_eq!(first(body), fails, "{body}");
+        assert_eq!(first(&format!("!({body})")), fails, "!({body})");
+    }
+    // A known bit decides an equality, one added by extension too.
+    assert_eq!(first("$past(v[0]) != 4'b0010"), Verdict::Holds);
+    assert_eq!(first("!(~$past(v[0]) == 4'd0)"), Verdict::Holds);
+    // Every bit of `$past(v) & 1'b0` is 0, those extended included.
+    assert_eq!(first("($past(v) & 4'd0) <= 1'b0"), Verdict::Holds);
+    assert_eq!(first("$countones($past(v)) < 1'b1"), Verdict::Holds);
 }
