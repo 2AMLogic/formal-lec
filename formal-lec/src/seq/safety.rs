@@ -300,9 +300,6 @@ pub(crate) struct Frame {
     /// The value each register shows in the cycle, after its controls act,
     /// in register order.
     pub(crate) state: Vec<Lit>,
-    /// The value each register holds at the start of the cycle, before its
-    /// controls act, in register order: the state of the cycle.
-    pub(crate) raw: Vec<Lit>,
     /// Shown registers at the active level on a side with ordinary latches.
     pub(crate) active: Option<Vec<Lit>>,
     /// The enable each clock gate's latch holds at the edge that ends the
@@ -322,6 +319,9 @@ pub(crate) struct Unrolling<'a> {
     watched: Vec<Bit>,
     /// The free literal of each register, in cycle 0.
     initial: Vec<Option<Lit>>,
+    /// The literals of `initial` from any state, where every register has
+    /// one; empty from reset.
+    arbitrary: Vec<Lit>,
     frames: Vec<Frame>,
     formula: Formula,
     /// Where the first cycle starts: from the initial state, or from any
@@ -498,6 +498,10 @@ impl<'a> Unrolling<'a> {
                 .map(|_| Some(aig.new_input()))
                 .collect(),
         };
+        let arbitrary = match start {
+            Start::FromReset => Vec::new(),
+            Start::AnyState => initial.iter().copied().flatten().collect(),
+        };
         let mut unrolling = Self {
             aig,
             system,
@@ -505,6 +509,7 @@ impl<'a> Unrolling<'a> {
             reset,
             watched: Vec::new(),
             initial,
+            arbitrary,
             frames: Vec::new(),
             formula: Formula::on(budget),
             start,
@@ -650,7 +655,6 @@ impl<'a> Unrolling<'a> {
             inputs,
             watched,
             state: self.system.shown(),
-            raw: cycle.state,
             active: cycle.active,
             latches: cycle.latches,
             next: cycle.next,
@@ -694,7 +698,13 @@ impl<'a> Unrolling<'a> {
             .query(
                 &mut self.formula,
                 &mut self.aig,
-                |cycle| &self.frames[cycle].raw,
+                // What each register holds at the start of the cycle, before
+                // its controls act: free in cycle 0, and then what the cycle
+                // before gave it.
+                |cycle| match cycle.checked_sub(1) {
+                    Some(previous) => &self.frames[previous].next,
+                    None => &self.arbitrary,
+                },
                 k,
                 assumptions,
                 target,

@@ -5577,3 +5577,28 @@ fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
     let finite = check("open-finite", "en |-> ##[0:2] (en || !en)");
     assert!(finite.get("pending").is_none());
 }
+
+#[test]
+fn a_trace_path_that_names_a_missing_directory_creates_no_file() {
+    for (mode, limit) in [("--depth", "0"), ("--induction", "1")] {
+        let dir = fresh(&format!("trace-directory{mode}"));
+        let properties = dir.join("p.sva");
+        fs::write(&properties, "assert property (@(posedge clk) 1'b0);\n").unwrap();
+        for suffix in ["traces/", "traces/."] {
+            let path = format!("{}/{suffix}", dir.display());
+            let run = launch(
+                &["sva", mode, limit, "--vcd", &path].map(str::to_owned),
+                &[
+                    "--netlist",
+                    &fixture("request_gate.v"),
+                    "--lib",
+                    &fixture("gate_cells.lib"),
+                    "--properties",
+                    properties.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(run.code, 3, "{mode} {suffix}: {}", run.stderr);
+            assert!(!dir.join("traces").exists(), "{mode} {suffix}");
+        }
+    }
+}

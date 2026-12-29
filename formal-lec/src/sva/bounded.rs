@@ -1075,7 +1075,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             let found = over_limit(items, by, cycle, options.open_range_steps, options.limits);
             // With no assertion or cover, no result can carry it.
             if total + cover_total == 0 {
-                return self::unknown(found.2, options.limits);
+                return unknown_bounded(found);
             }
             limited += assertions.len();
             limited_covers += covers.len();
@@ -1628,10 +1628,16 @@ impl Pending<'_> {
 /// The report of a check that could not be run.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     let total = bound_diagnostics(&mut diagnostics, limits);
+    let truncated = total > diagnostics.len();
+    unknown_bounded((total, truncated, diagnostics))
+}
+
+/// [`unknown`] for diagnostics the limit has already been applied to.
+fn unknown_bounded((total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>)) -> Summary {
     Summary {
         report: Report::Unknown {
             total,
-            truncated: total > diagnostics.len(),
+            truncated,
             diagnostics,
             limit: None,
         },

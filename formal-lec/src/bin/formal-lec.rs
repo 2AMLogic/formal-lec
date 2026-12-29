@@ -1604,6 +1604,7 @@ fn proved_assertions<'a>(
             cycle,
             property,
             label,
+            property_name,
             inline,
             start,
             initial,
@@ -1618,7 +1619,7 @@ fn proved_assertions<'a>(
             directive: None,
             property: *property,
             label: label.as_deref(),
-            property_name: items[*property].property_name.as_deref(),
+            property_name: property_name.as_deref(),
             cycle: *cycle,
             start: *start,
         });
@@ -1630,7 +1631,7 @@ fn proved_assertions<'a>(
             cycle: *cycle,
             property: *property,
             label: label.clone(),
-            property_name: items[*property].property_name.clone(),
+            property_name: property_name.clone(),
             inline: inline.clone(),
             start: *start,
             initial: initial.clone(),
@@ -2358,6 +2359,15 @@ fn resolved_name(path: &Path) -> PathBuf {
             break;
         };
         path = path.parent().unwrap_or(Path::new("")).join(link);
+    }
+    // A path such as `name/` or `name/.` asks for a directory. Rebuilding it
+    // from its name would ask for a file instead, so it stays as written.
+    let names_entry = path.file_name().is_some_and(|name| {
+        let written = path.as_os_str().as_encoded_bytes();
+        written.ends_with(name.as_encoded_bytes())
+    });
+    if !names_entry {
+        return path;
     }
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,

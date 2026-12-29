@@ -165,7 +165,7 @@
 //! // case covers that cycle and the one the reset is held in.
 //! assert_eq!(
 //!     results[0],
-//!     Assertion::Proved { property: 0, label: None, inline: None, k: 1, base_cycles: 2 }
+//!     Assertion::Proved { property: 0, label: None, property_name: None, inline: None, k: 1, base_cycles: 2 }
 //! );
 //! let certificate = &summary.proofs[0].certificate;
 //! assert_eq!(rup::check(certificate.base().cnf(), certificate.base().proof()), Ok(()));
@@ -293,6 +293,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +320,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +338,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +358,9 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// The named property it uses, when it uses one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property_name: Option<String>,
         /// Where the item was read from the netlist, and `None` for an
         /// item of a properties file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +395,7 @@ impl Assertion {
         Self::Unknown {
             property,
             label: item.label.clone(),
+            property_name: item.property_name.clone(),
             inline: item.inline.clone(),
             k,
             base_cycles,
@@ -611,6 +624,7 @@ impl Run {
             *result = Some(Assertion::Unknown {
                 property,
                 label: items[property].label.clone(),
+                property_name: items[property].property_name.clone(),
                 inline: items[property].inline.clone(),
                 k: 0,
                 base_cycles: cycle,
@@ -780,7 +794,7 @@ fn run(
             let found = over_limit(items, by, cycle, options.open_range_steps, options.limits);
             if total == 0 {
                 // No assertion can carry it.
-                return unknown(found.2, options.limits);
+                return unknown_bounded(found);
             }
             for (index, &property) in asserted.iter().enumerate() {
                 if run.outcomes[index] == Outcome::Pending {
@@ -868,6 +882,7 @@ fn run(
                 Some(cycle) => Assertion::ContradictoryAssumptions {
                     property,
                     label: items[property].label.clone(),
+                    property_name: items[property].property_name.clone(),
                     inline: items[property].inline.clone(),
                     cycle,
                 },
@@ -981,6 +996,7 @@ fn run(
                     *result = Some(Assertion::Proved {
                         property,
                         label: item.label.clone(),
+                        property_name: item.property_name.clone(),
                         inline: item.inline.clone(),
                         k,
                         base_cycles,
@@ -1207,6 +1223,7 @@ impl Failure {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            property_name: items[self.property].property_name.clone(),
             inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
@@ -1222,10 +1239,16 @@ const ENDS: &str = "a query without a limit ends";
 /// The report of a check that could not be run.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     let total = bound_diagnostics(&mut diagnostics, limits);
+    let truncated = total > diagnostics.len();
+    unknown_bounded((total, truncated, diagnostics))
+}
+
+/// [`unknown`] for diagnostics the limit has already been applied to.
+fn unknown_bounded((total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>)) -> Summary {
     Summary {
         report: Report::Unknown {
             total,
-            truncated: total > diagnostics.len(),
+            truncated,
             diagnostics,
         },
         proofs: Vec::new(),
@@ -1451,6 +1474,7 @@ mod tests {
             Assertion::Proved {
                 property: 0,
                 label: None,
+                property_name: None,
                 inline: None,
                 k: 2,
                 base_cycles: 3

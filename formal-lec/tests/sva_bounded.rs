@@ -5225,6 +5225,7 @@ fn bounded(result: &induction::Assertion) -> Assertion {
         cycle,
         property,
         label,
+        property_name,
         inline,
         start,
         initial,
@@ -5239,7 +5240,7 @@ fn bounded(result: &induction::Assertion) -> Assertion {
         cycle: *cycle,
         property: *property,
         label: label.clone(),
-        property_name: None,
+        property_name: property_name.clone(),
         inline: inline.clone(),
         start: *start,
         initial: initial.clone(),
@@ -5338,6 +5339,7 @@ fn unproved(
     induction::Assertion::Unknown {
         property,
         label: label.map(str::to_owned),
+        property_name: None,
         inline: None,
         k: max_k,
         base_cycles,
@@ -5373,6 +5375,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
                 results: vec![induction::Assertion::Proved {
                     property: 0,
                     label: None,
+                    property_name: None,
                     inline: None,
                     k: 2,
                     base_cycles: 3
@@ -5392,6 +5395,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
         induction::Assertion::Proved {
             property: 0,
             label: None,
+            property_name: None,
             inline: None,
             k: 2,
             base_cycles: 2
@@ -5421,6 +5425,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
         induction::Assertion::Violated {
             property: 0,
             label: None,
+            property_name: None,
             cycle: 0,
             start: 0,
             ..
@@ -5480,6 +5485,7 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
             induction::Assertion::Violated {
                 property: 0,
                 label: None,
+                property_name: None,
                 cycle: 3,
                 start: 0,
                 truncated: false,
@@ -5646,6 +5652,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
         induction::Assertion::Proved {
             property: 1,
             label: Some("held".into()),
+            property_name: None,
             inline: None,
             k: 1,
             base_cycles: 4
@@ -5656,6 +5663,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
         induction::Assertion::Violated {
             property: 2,
             label: Some(_),
+            property_name: None,
             cycle: 1,
             start: 0,
             ..
@@ -5666,6 +5674,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
         induction::Assertion::Proved {
             property: 3,
             label: Some("chained".into()),
+            property_name: None,
             inline: None,
             k: 1,
             base_cycles: 4
@@ -5784,6 +5793,7 @@ fn distinct_states_prove_what_plain_induction_cannot() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                property_name: None,
                 inline: None,
                 k: 3,
                 base_cycles: 4
@@ -5868,6 +5878,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                property_name: None,
                 inline: None,
                 k: 1,
                 base_cycles: 2
@@ -5891,6 +5902,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
         induction::Assertion::Violated {
             property: 0,
             label: None,
+            property_name: None,
             cycle: 3,
             start: 3,
             ..
@@ -5918,6 +5930,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                property_name: None,
                 inline: None,
                 k: 1,
                 base_cycles: 2
@@ -5940,6 +5953,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
         induction::Assertion::Proved {
             property: 0,
             label: None,
+            property_name: None,
             inline: None,
             k: 1,
             base_cycles: 2
@@ -6058,6 +6072,7 @@ fn a_contradiction_in_the_base_case_keeps_the_earlier_violations() {
         induction::Assertion::ContradictoryAssumptions {
             property: 1,
             label: Some("due".into()),
+            property_name: None,
             inline: None,
             cycle: 1
         }
@@ -6067,6 +6082,7 @@ fn a_contradiction_in_the_base_case_keeps_the_earlier_violations() {
         induction::Assertion::Violated {
             property: 2,
             label: Some(_),
+            property_name: None,
             cycle: 0,
             start: 0,
             ..
@@ -6088,6 +6104,7 @@ fn an_assertion_a_proof_cannot_bind_is_unknown_with_its_diagnostics() {
         induction::Assertion::Unknown {
             property: 0,
             label: Some(_),
+            property_name: None,
             inline: None,
             k: 0,
             base_cycles: 0,
@@ -6101,6 +6118,7 @@ fn an_assertion_a_proof_cannot_bind_is_unknown_with_its_diagnostics() {
         induction::Assertion::Proved {
             property: 1,
             label: Some("h".into()),
+            property_name: None,
             inline: None,
             k: 1,
             base_cycles: 2
@@ -6354,4 +6372,72 @@ endmodule";
         [("u0", None), ("u0", None), ("u1", Some(0)), ("u1", None)]
     );
     assert_eq!(checked(&summary), [0, 1, 3]);
+}
+
+#[test]
+fn induction_results_name_the_property_each_assertion_uses() {
+    let case = Case::new(REQUEST);
+    let items = items(
+        "property never_req; @(posedge clk) !req; endproperty
+         property itself; @(posedge clk) req == req; endproperty
+         request_stays_low: assert property (never_req);
+         assert property (itself);",
+    );
+    let report = induction::check(&case.netlist(), &items, &proving(1, true, None));
+    let induction::Report::Checked { results, .. } = &report else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(
+        &results[0],
+        induction::Assertion::Violated {
+            label: Some(label),
+            property_name: Some(name),
+            ..
+        } if label == "request_stays_low" && name == "never_req"
+    ));
+    assert!(matches!(
+        &results[1],
+        induction::Assertion::Proved {
+            label: None,
+            property_name: Some(name),
+            ..
+        } if name == "itself"
+    ));
+}
+
+#[test]
+fn a_zero_diagnostic_limit_keeps_the_count_of_shared_diagnostics() {
+    let case = Case::new(REQUEST);
+    let items = items("assume property (@(posedge clk) 1'b1 |-> ##[1:$] req);");
+    let limits = Limits {
+        diagnostics: 0,
+        ..limits()
+    };
+    let proof = induction::Options {
+        open_range_steps: 0,
+        limits,
+        ..proving(1, true, None)
+    };
+    assert_eq!(
+        induction::check(&case.netlist(), &items, &proof),
+        induction::Report::Unknown {
+            total: 1,
+            truncated: true,
+            diagnostics: Vec::new(),
+        }
+    );
+    let bounded = Options {
+        open_range_steps: 0,
+        limits,
+        reset: None,
+        ..Options::default()
+    };
+    assert!(matches!(
+        check(&case.netlist(), &items, &bounded),
+        Report::Unknown {
+            total: 1,
+            truncated: true,
+            ..
+        }
+    ));
 }
