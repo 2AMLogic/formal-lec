@@ -1,8 +1,12 @@
 //! The trace evaluator. The rules it follows are in the
 //! [module documentation](super).
 
+mod composed;
+
 use std::collections::BTreeMap;
 use std::fmt;
+
+pub(super) use composed::lengths;
 
 use super::{
     error, BinaryOp, Body, Delay, ErrorKind, Expr, ExprKind, Property, Repetition, RepetitionKind,
@@ -655,6 +659,19 @@ impl Property {
             None => Vec::new(),
         };
         let (antecedent, consequent) = match &self.body {
+            Body::Composed(property) => {
+                let judge = composed::judge(property, trace)?;
+                return Ok(attempts(
+                    ticks,
+                    &disable,
+                    |start, end, unfinished| match judge(start, end) {
+                        Some((true, _, true)) => Verdict::Holds,
+                        Some((true, _, false)) => Verdict::Vacuous,
+                        Some((false, tick, _)) => Verdict::Fails { tick },
+                        None => unfinished,
+                    },
+                ));
+            }
             Body::Sequence(sequence) => (None, terms(sequence, trace)?),
             Body::Implication {
                 antecedent,
@@ -665,21 +682,8 @@ impl Property {
                 terms(consequent, trace)?,
             ),
         };
-        // At each start, judge exactly the prefix before its next disable.
-        // Decisions on that prefix stand. Only unfinished work is aborted.
-        let mut end = ticks;
-        let mut verdicts = vec![Verdict::Vacuous; ticks];
-        for start in (0..ticks).rev() {
-            if disable.get(start) == Some(&true) {
-                end = start;
-                continue;
-            }
-            let unfinished = if end == ticks {
-                Verdict::Pending
-            } else {
-                Verdict::Vacuous
-            };
-            verdicts[start] = match &antecedent {
+        Ok(attempts(ticks, &disable, |start, end, unfinished| {
+            match &antecedent {
                 None => match attempt(&consequent, start, end) {
                     Outcome::Matched { .. } => Verdict::Holds,
                     Outcome::Failed(tick) => Verdict::Fails { tick },
@@ -716,8 +720,33 @@ impl Property {
                         }
                     }
                 },
-            };
-        }
-        Ok(verdicts)
+            }
+        }))
     }
+}
+
+/// The verdict on the attempt that starts at each of `ticks` ticks. Each is
+/// judged by `judge` on exactly the ticks before the next one at which
+/// `disable` is true, given the verdict of an attempt those leave undecided.
+/// Decisions on that prefix stand. Only unfinished work is aborted.
+fn attempts(
+    ticks: usize,
+    disable: &[bool],
+    mut judge: impl FnMut(usize, usize, Verdict) -> Verdict,
+) -> Vec<Verdict> {
+    let mut end = ticks;
+    let mut verdicts = vec![Verdict::Vacuous; ticks];
+    for start in (0..ticks).rev() {
+        if disable.get(start) == Some(&true) {
+            end = start;
+            continue;
+        }
+        let unfinished = if end == ticks {
+            Verdict::Pending
+        } else {
+            Verdict::Vacuous
+        };
+        verdicts[start] = judge(start, end, unfinished);
+    }
+    verdicts
 }

@@ -1333,3 +1333,181 @@ endmodule",
         }
     }
 }
+
+/// A composed property of the gate counter (IEEE Std 1800-2017, 16.9.5 to
+/// 16.9.7 and 16.12), the observer logic that raises `fail` where an attempt
+/// of it fails, and the first such cycle.
+struct Composed {
+    property: &'static str,
+    logic: &'static str,
+    expected: Option<usize>,
+}
+
+const COMPOSED: &[Composed] = &[
+    // `not` of a sequence fails where the sequence first matches.
+    Composed {
+        property: "not (en ##1 en ##1 count == 4'd3)",
+        logic: "reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= en; two <= one; end
+    assign fail = two & one & count == 4'd3;",
+        expected: Some(4),
+    },
+    // `and`: the second operand may still match a cycle after the first.
+    // `rst_n` is free after the first cycle, and clears the count in cycle 4.
+    Composed {
+        property: "count == 4'd2 && en |-> (##1 count == 4'd3) and (##[1:2] count == 4'd4)",
+        logic: "wire start = count == 4'd2 & en;
+    reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= start; two <= one & count != 4'd4; end
+    assign fail = one & count != 4'd3 | two & count != 4'd4;",
+        expected: Some(4),
+    },
+    Composed {
+        property:
+            "count == 4'd2 && en |-> (##1 count == 4'd3 || !rst_n) and (##[0:2] count == 4'd2)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & count != 4'd3 & rst_n;",
+        expected: None,
+    },
+    // `intersect`: only the common length can match.
+    Composed {
+        property: "count == 4'd1 && en |-> (##[1:2] en) intersect (##2 count == 4'd3)",
+        logic: "wire start = count == 4'd1 & en;
+    reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= start; two <= one; end
+    assign fail = two & !(en & count == 4'd3);",
+        expected: Some(4),
+    },
+    // With no common length that can still match, it fails at once.
+    Composed {
+        property: "count == 4'd1 |-> (en ##1 en) intersect (##[0:1] count == 4'd2 ##1 1'b1)",
+        logic: "assign fail = count == 4'd1;",
+        expected: Some(2),
+    },
+    Composed {
+        property: "count == 4'd2 && en |-> (##1 count == 4'd3 || !rst_n) intersect (en ##1 1'b1)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & count != 4'd3 & rst_n;",
+        expected: None,
+    },
+    // `or`: either operand.
+    Composed {
+        property: "en |-> (##1 count == 4'd1) or (##2 count == 4'd1)",
+        logic: "reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= en; two <= one & count != 4'd1; end
+    assign fail = two & count != 4'd1;",
+        expected: Some(2),
+    },
+    Composed {
+        property: "count == 4'd2 |-> (##1 count == 4'd2) or (##1 count == 4'd3 || !rst_n)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2;
+    assign fail = one & count != 4'd2 & count != 4'd3 & rst_n;",
+        expected: None,
+    },
+    // `or` in an antecedent: each match is an obligation.
+    Composed {
+        property: "(en ##1 en) or (!en ##1 !en) |=> count != 4'd2",
+        logic: "reg one = 1'b0, seen = 1'b0, due = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        seen <= 1'b1;
+        due <= seen & (one & en | !one & !en);
+    end
+    assign fail = due & count == 4'd2;",
+        expected: Some(3),
+    },
+    // `not` of an implication: a vacuous attempt is true, so it fails.
+    Composed {
+        property: "not (count == 4'd2 |=> count == 4'd2)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2;
+    assign fail = count != 4'd2 | one & count == 4'd2;",
+        expected: Some(0),
+    },
+    Composed {
+        property: "count == 4'd2 && en |-> not (##1 count == 4'd3)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & count == 4'd3;",
+        expected: Some(4),
+    },
+    // Property `and` fails with either implication, `or` with both.
+    Composed {
+        property: "(en |=> count != 4'd0) and (count == 4'd3 |-> !en)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= en;
+    assign fail = one & count == 4'd0 | count == 4'd3 & en;",
+        expected: Some(1),
+    },
+    Composed {
+        property: "(en |=> count == 4'd1) or (count == 4'd0 |-> !en)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd0 & en;
+    assign fail = one & count != 4'd1;",
+        expected: Some(1),
+    },
+];
+
+#[test]
+fn composed_properties_agree_with_yosys() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            None
+        }
+    };
+    let dir = StubDir::new("composed-observers");
+    for composed in COMPOSED {
+        let observer = format!(
+            "module observer (input clk, input rst_n, input en, output fail);
+    wire [3:0] count;
+    wire wrap;
+    counter dut (.clk(clk), .rst_n(rst_n), .en(en), .count(count), .wrap(wrap));
+    {}
+endmodule",
+            composed.logic
+        );
+        let case = Case {
+            netlist: COUNTER.to_owned(),
+            cells: CELLS,
+            observer: observer.leak(),
+            property: composed.property,
+            reset: true,
+            depth: 8,
+        };
+        let report = checker(&case);
+        assert_eq!(
+            first_failure(&case, &report),
+            composed.expected,
+            "{}: {report:?}",
+            composed.property
+        );
+        let Some(program) = &program else {
+            continue;
+        };
+        match composed.expected {
+            Some(cycle) => {
+                assert!(
+                    !violable(program, dir.dir(), &case, cycle),
+                    "{}",
+                    composed.property
+                );
+                assert!(
+                    violable(program, dir.dir(), &case, cycle + 1),
+                    "{}",
+                    composed.property
+                );
+            }
+            None => assert!(
+                !violable(program, dir.dir(), &case, case.depth + 1),
+                "{}",
+                composed.property
+            ),
+        }
+        println!("agreed: {} -> {:?}", composed.property, composed.expected);
+    }
+}
