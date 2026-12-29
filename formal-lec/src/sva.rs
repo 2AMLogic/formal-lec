@@ -421,9 +421,11 @@
 //! over the operands of a sequence `or` and of a property `and` or `or`. A
 //! sequence or a property with no range counts as 1, so `or` alone allows
 //! [`MAX_EXPANSION`] operands. It also holds at most [`MAX_COMPOSED_TERMS`]
-//! terms, and its syntax tree is at most [`MAX_COMPOSITION_DEPTH`] high. A
-//! property built in Rust is held to the same limits when it is evaluated or
-//! checked.
+//! terms, and its syntax tree is at most [`MAX_COMPOSITION_DEPTH`] high.
+//! The bounded checker computes sequence derivatives with a heap worklist,
+//! keeping call-stack depth independent of the number of terms in a chain.
+//! A property built in Rust is held to the same limits when it is evaluated
+//! or checked.
 //!
 //! Those limits hold for a property as expanded; the constants of the
 //! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of

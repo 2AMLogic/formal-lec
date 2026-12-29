@@ -14,7 +14,7 @@ use formal_lec::sva::bounded::{
 };
 use formal_lec::sva::{
     parse, Body, Construct, Delay, Directive, ErrorKind, Item, PropertyExpr, SequenceExpr, Trace,
-    Verdict,
+    Verdict, MAX_COMPOSED_TERMS,
 };
 
 use Verdict::{Holds, Pending, Vacuous};
@@ -531,18 +531,20 @@ fn against_every_trace(assumed: &str, body: &str, max: usize) {
     for depth in 0..=max {
         let ticks = depth + 1;
         let traces: Vec<u32> = (0..1u32 << (3 * ticks))
-            .filter(|&bits| legal(assumptions, &numbered(bits, ticks)))
-            .collect();
-        let verdicts: Vec<Vec<Verdict>> = traces
-            .iter()
-            .map(|&bits| assertion.property.evaluate(&numbered(bits, ticks)).unwrap())
+            .filter(|&bits| assumptions.is_empty() || legal(assumptions, &numbered(bits, ticks)))
             .collect();
         let first = |wanted: Verdict| {
-            verdicts
-                .iter()
-                .filter_map(|of| of.iter().position(|&v| v == wanted))
-                .min()
-                .map(|start| (depth, start))
+            let mut earliest = None;
+            for &bits in &traces {
+                let verdicts = assertion.property.evaluate(&numbered(bits, ticks)).unwrap();
+                if let Some(start) = verdicts.iter().position(|&v| v == wanted) {
+                    earliest = Some(earliest.unwrap_or(start).min(start));
+                    if start == 0 {
+                        break;
+                    }
+                }
+            }
+            earliest.map(|start| (depth, start))
         };
         violated = violated.or_else(|| first(fails(depth)));
         reached = reached.or_else(|| first(Holds));
@@ -814,43 +816,64 @@ fn rust_built_properties_are_held_to_the_limits() {
     }
 }
 
-/// Operands nested in concatenations are judged once per start, and a long
-/// chain inside a composed property does not overflow.
+/// Operands nested in concatenations are judged once per start.
 #[test]
-fn nested_concatenations_and_long_chains_stay_cheap() {
-    let mut nested = "(b or c)".to_string();
+fn nested_concatenations_share_match_ends() {
+    let mut nested = "(b or r)".to_string();
     for _ in 0..20 {
         nested = format!("(a[->1] ##1 {nested})");
     }
-    let long = vec!["a"; 1000].join(" ##1 ");
-    let mut trace = Trace::new(40);
-    for name in ["a", "b", "c"] {
-        trace.add_bit(name, &[true; 40]).unwrap();
+    let item = item(&nested);
+    let mut trace = Trace::new(21);
+    for name in ["a", "b", "r"] {
+        trace.add_bit(name, &[true; 21]).unwrap();
     }
-    for (body, first) in [(nested, Holds), (format!("({long}) or b ##50 c"), Pending)] {
-        let item = item(&body);
-        assert_eq!(item.property.evaluate(&trace).unwrap()[0], first);
-        let (design, library) = wires_abc();
-        let netlist = Netlist {
-            design: &design,
-            library: &library,
-            top: None,
-        };
-        let options = Options {
-            depth: 39,
-            ..Options::default()
-        };
-        let report = check(&netlist, &[item], &options);
-        assert!(matches!(report, Report::Checked { .. }), "{report:?}");
-    }
+    assert_eq!(item.property.evaluate(&trace).unwrap()[0], Holds);
+    let report = run(&[item], 20);
+    let Report::Checked { results, .. } = report else {
+        panic!("{report:?}");
+    };
+    assert!(
+        matches!(
+            results[0],
+            Assertion::Violated {
+                cycle: 20,
+                start: 0,
+                ..
+            }
+        ),
+        "{results:?}"
+    );
 }
 
-fn wires_abc() -> (Design, Library) {
-    let design = Design::parse(
-        "module m(input wire a, input wire b, input wire c, output wire q); \
-         assign q = a; endmodule",
-    )
-    .unwrap();
-    let library = Library::parse("library (empty) { }").unwrap();
-    (design, library)
+#[test]
+fn maximum_composed_chain_fits_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let chain = vec!["a"; MAX_COMPOSED_TERMS].join(" ##1 ");
+            let item = item(&format!("not not (##1 {chain})"));
+            assert_eq!(
+                item.property.evaluate(&traced(&[("a", "11")])).unwrap()[0],
+                Pending
+            );
+            let report = run(&[item], 1);
+            let Report::Checked { results, .. } = report else {
+                panic!("{report:?}");
+            };
+            assert!(
+                matches!(
+                    results[0],
+                    Assertion::Violated {
+                        cycle: 1,
+                        start: 0,
+                        ..
+                    }
+                ),
+                "{results:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

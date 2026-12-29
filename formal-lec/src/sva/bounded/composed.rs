@@ -236,8 +236,29 @@ impl<'p> Pool<'p> {
         if let Some(moves) = self.moves.get(&id) {
             return Rc::clone(moves);
         }
+        // An operand always has a smaller id. Follow only the operands needed
+        // this tick, saving their parents on the heap even for long chains.
+        let mut pending = vec![id];
+        while let Some(current) = pending.pop() {
+            match self.derive(self.nodes[current]) {
+                Ok(moves) => {
+                    self.moves.insert(current, moves);
+                }
+                Err(operand) => pending.extend([current, operand]),
+            }
+        }
+        Rc::clone(&self.moves[&id])
+    }
+
+    fn operand_moves(&self, id: Id) -> Result<Moves, Id> {
+        self.moves.get(&id).cloned().ok_or(id)
+    }
+
+    /// Derive one tick using cached operand moves. On a miss, visit that
+    /// operand first and retry. Any residuals already interned are reused.
+    fn derive(&mut self, node: Node) -> Result<Moves, Id> {
         let mut found: Vec<(Vec<Read>, Id)> = Vec::new();
-        match self.nodes[id] {
+        match node {
             Node::Never | Node::Empty => {}
             Node::Tick(read) => {
                 let reads = if read == Read::Any {
@@ -249,30 +270,30 @@ impl<'p> Pool<'p> {
                 found.push((reads, empty));
             }
             Node::Then(a, b) => {
-                for (reads, rest) in self.moves(a).iter() {
+                for (reads, rest) in self.operand_moves(a)?.iter() {
                     found.push((reads.clone(), self.then(*rest, b)));
                 }
                 if self.lengths[a].contains(0) {
-                    found.extend(self.moves(b).iter().cloned());
+                    found.extend(self.operand_moves(b)?.iter().cloned());
                 }
             }
             Node::Fuse(a, b) => {
-                for (reads, rest) in self.moves(a).iter() {
+                for (reads, rest) in self.operand_moves(a)?.iter() {
                     found.push((reads.clone(), self.simplest(Node::Fuse(*rest, b))));
                     // `a` can end with this tick, which `b` reads too.
                     if self.lengths[*rest].contains(0) {
-                        for (more, next) in self.moves(b).iter() {
+                        for (more, next) in self.operand_moves(b)?.iter() {
                             found.push((union(reads, more), *next));
                         }
                     }
                 }
             }
             Node::Either(a, b) => {
-                found.extend(self.moves(a).iter().cloned());
-                found.extend(self.moves(b).iter().cloned());
+                found.extend(self.operand_moves(a)?.iter().cloned());
+                found.extend(self.operand_moves(b)?.iter().cloned());
             }
             Node::Both(a, b) => {
-                let (left, right) = (self.moves(a), self.moves(b));
+                let (left, right) = (self.operand_moves(a)?, self.operand_moves(b)?);
                 for (reads, x) in left.iter() {
                     for (more, y) in right.iter() {
                         found.push((union(reads, more), self.both(*x, *y)));
@@ -289,7 +310,7 @@ impl<'p> Pool<'p> {
                         }
                     };
                     let after = self.simplest(Node::Repeat(a, fewer(min), fewer(max)));
-                    for (reads, rest) in self.moves(a).iter() {
+                    for (reads, rest) in self.operand_moves(a)?.iter() {
                         found.push((reads.clone(), self.then(*rest, after)));
                     }
                 }
@@ -298,9 +319,7 @@ impl<'p> Pool<'p> {
         found.retain(|&(_, rest)| self.nodes[rest] != Node::Never);
         found.sort();
         found.dedup();
-        let found: Moves = found.into();
-        self.moves.insert(id, Rc::clone(&found));
-        found
+        Ok(found.into())
     }
 }
 
