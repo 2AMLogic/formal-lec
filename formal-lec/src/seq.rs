@@ -1632,8 +1632,8 @@ impl<'a> System<'a> {
                 let lits = lowering.lower_net(aig, &mut repeated, net);
                 roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
             }
-            for state in 0..states {
-                if latches[state].is_some() {
+            for (state, latch) in latches.iter().enumerate() {
+                if latch.is_some() {
                     let lit = lowering
                         .controls(aig, &mut repeated, state)
                         .into_iter()

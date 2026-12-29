@@ -33,7 +33,7 @@
 //! A report passes when every pair agrees and no mutant disagrees or fails
 //! a tool, and it fails when the oracle is inconclusive on every mutant.
 
-use formal_lec::frontend::liberty::{Direction, Reference};
+use formal_lec::frontend::liberty::{Cell, Direction, Expr, Reference};
 use formal_lec::frontend::verilog::Signal;
 use formal_lec::lec::{Endpoint, EndpointKind, Limits, Report, Witness};
 use serde::{Deserialize, Serialize};
@@ -500,18 +500,25 @@ fn compare(
                 ..
             }),
             Some(witness),
-        ) => Some(
+        ) => Some({
+            let (gate_endpoint, complemented) = witness.revised_endpoint();
             match (
                 endpoint_from_eval(&parsed, Side2::Gold, &witness.endpoint, values),
-                endpoint_from_eval(&parsed, Side2::Gate, &witness.endpoint, shown),
+                endpoint_from_eval(&parsed, Side2::Gate, &gate_endpoint, shown).and_then(|value| {
+                    if complemented {
+                        evaluate::complement(&value).map_err(|error| error.to_string())
+                    } else {
+                        Ok(value)
+                    }
+                }),
             ) {
                 (Ok(gold), Ok(gate)) if gold == witness.gold && gate == witness.gate => {
                     WitnessReplay::Confirmed
                 }
                 (Ok(gold), Ok(gate)) => WitnessReplay::Refuted { gold, gate },
                 (Err(reason), _) | (_, Err(reason)) => WitnessReplay::Failed { reason },
-            },
-        ),
+            }
+        }),
         (Some(EvalReplay::Failed { reason, .. }), Some(_)) => Some(WitnessReplay::Failed {
             reason: reason.clone(),
         }),
@@ -659,11 +666,15 @@ fn abc_class(report: &Report, outcome: &AbcOutcome) -> Option<(Class, String)> {
 }
 
 /// The `eval` query that replays `witness` on one side: every input and
-/// every state pin is set, and the wires of its endpoint are shown.
+/// every state pin is set, and the wires of that side's endpoint are shown.
 fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQuery, String> {
     let (module, library) = parsed.side(side);
     let evaluator = Evaluator::new(module, library);
     let mut sets = Vec::new();
+    let (state, endpoint) = match side {
+        Side2::Gold => (&witness.state, witness.endpoint.clone()),
+        Side2::Gate => (witness.revised_state(), witness.revised_endpoint().0),
+    };
     for (name, width) in evaluator.inputs() {
         let value = witness
             .inputs
@@ -676,7 +687,7 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
         .state_elements()
         .map_err(|error| error.to_string())?
     {
-        let held = witness.state.get(element.instance).ok_or_else(|| {
+        let held = state.get(element.instance).ok_or_else(|| {
             format!(
                 "the witness names no value for state element `{}`",
                 element.instance
@@ -686,11 +697,7 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
             let Some(function) = function.function() else {
                 continue;
             };
-            let supports = function.supports().into_iter().collect::<Vec<_>>();
-            let [name] = &supports[..] else {
-                continue;
-            };
-            let Some(Reference::State(sequential)) = element.cell.resolve(name) else {
+            let Some(complement) = state_pin(element.cell, function) else {
                 continue;
             };
             let Some(connection) = element.pins.iter().find(|connection| connection.pin == pin)
@@ -714,7 +721,6 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
                 Some(index) => format!("{}[{index}]", net.name()),
                 None => net.name().to_owned(),
             };
-            let complement = sequential.symbols()[0] != *name;
             let value = match (held.as_str(), complement) {
                 ("1'b0", false) | ("1'b1", true) => "1'b0",
                 ("1'b1", false) | ("1'b0", true) => "1'b1",
@@ -723,18 +729,19 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
             sets.push((signal, value.to_owned()));
         }
     }
-    let shows = match witness.endpoint.kind {
-        EndpointKind::Output => vec![witness.endpoint.name.clone()],
+    let shows = match endpoint.kind {
+        EndpointKind::Output => vec![endpoint.name.clone()],
         kind => {
             let element = evaluator
                 .state_elements()
                 .map_err(|error| error.to_string())?
                 .into_iter()
-                .find(|element| element.instance == witness.endpoint.name)
-                .ok_or_else(|| format!("no state element `{}`", witness.endpoint.name))?;
-            let expr =
-                control(element.sequential, kind).ok_or("the cell gives no such expression")?;
-            expr.supports()
+                .find(|element| element.instance == endpoint.name)
+                .ok_or_else(|| format!("no state element `{}`", endpoint.name))?;
+            // A control the cell lacks reads no wire: it is the constant 0.
+            control(element.sequential, kind)
+                .map(Expr::supports)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|name| match element.cell.resolve(name) {
                     Some(Reference::Pin(_)) => Ok(format!("{}.{name}", element.instance)),
@@ -744,6 +751,32 @@ fn eval_query(parsed: &Parsed, side: Side2, witness: &Witness) -> Result<EvalQue
         }
     };
     Ok(EvalQuery { sets, shows })
+}
+
+/// Whether a pin of `function` shows the state of its cell, and if so,
+/// whether complemented: the function is the state symbol, possibly through
+/// complements and references to other pins.
+fn state_pin<'a>(cell: &'a Cell, mut function: &'a Expr) -> Option<bool> {
+    let mut inverted = false;
+    let mut depth = cell.pins().count();
+    loop {
+        match function {
+            Expr::Not(operand) => {
+                inverted = !inverted;
+                function = operand;
+            }
+            Expr::Ref(name) => match cell.resolve(name)? {
+                Reference::State(element) => {
+                    return Some(inverted ^ (element.symbols()[0] != name.as_str()))
+                }
+                Reference::Pin(pin) => {
+                    depth = depth.checked_sub(1)?;
+                    function = pin.function()?;
+                }
+            },
+            _ => return None,
+        }
+    }
 }
 
 /// The value of `endpoint` that an `eval` reading shows on one side.
@@ -767,8 +800,9 @@ fn endpoint_from_eval(
         .into_iter()
         .find(|element| element.instance == endpoint.name)
         .ok_or_else(|| format!("no state element `{}`", endpoint.name))?;
-    let expr =
-        control(element.sequential, endpoint.kind).ok_or("the cell gives no such expression")?;
+    let Some(expr) = control(element.sequential, endpoint.kind) else {
+        return Ok("1'b0".to_owned());
+    };
     let value = expr.evaluate(|name| {
         values
             .get(&format!("{}.{name}", element.instance))
@@ -806,6 +840,7 @@ mod tests {
     fn a_scope_difference_needs_a_confirmed_witness() {
         let equivalent = Report::Equivalent {
             endpoints: 3,
+            registers: Default::default(),
             constraints: Constraints::default(),
         };
         let different = Report::NonEquivalent {
@@ -813,6 +848,7 @@ mod tests {
             differing: 1,
             truncated: false,
             witnesses: Vec::new(),
+            registers: Default::default(),
             constraints: Constraints::default(),
         };
         let proven = OracleVerdict::Equivalent {
@@ -904,6 +940,7 @@ mod tests {
         assert_eq!(
             abc_class(
                 &Report::Equivalent {
+                    registers: Default::default(),
                     endpoints: 1,
                     constraints: Constraints::default()
                 },
@@ -922,6 +959,7 @@ mod tests {
         .is_some());
         assert!(abc_class(
             &Report::Equivalent {
+                registers: Default::default(),
                 endpoints: 1,
                 constraints: Constraints::default()
             },
@@ -938,6 +976,7 @@ mod tests {
         let mut counts = MutantCounts::default();
         let mut agreed = entry(Class::Agree);
         agreed.checker = Some(Report::Equivalent {
+            registers: Default::default(),
             endpoints: 1,
             constraints: Constraints::default(),
         });

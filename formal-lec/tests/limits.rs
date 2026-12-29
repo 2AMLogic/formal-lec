@@ -488,6 +488,66 @@ fn the_program_stops_at_a_limit_with_complete_json_and_no_certificate() {
 }
 
 #[test]
+fn the_conflict_limit_applies_after_register_matching() {
+    let files = Files::new("registers");
+    files.write("comb_gold.v", &accumulator(Carry::Ripple, 4));
+    let gate = accumulator(Carry::Majority, 4).replace("reg_", "gate_reg_");
+    files.write("comb_gate.v", &gate);
+
+    let (code, json) = files.run(
+        "comb",
+        &["--match-registers", "name", "--max-conflicts", "0"],
+    );
+    assert_eq!(code, 2, "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(value["total"].as_u64().unwrap() > 0, "{json}");
+    assert!(value.get("limit").is_none(), "{json}");
+
+    let (code, json) = files.run(
+        "comb",
+        &["--match-registers", "net", "--max-conflicts", "0"],
+    );
+    assert_eq!(code, 2, "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["limit"]["hit"], "conflicts", "{json}");
+    assert_eq!(files.certificates(), 0);
+
+    let (code, json) = files.run(
+        "comb",
+        &["--max-conflicts", "1000000", "--max-registers", "1"],
+    );
+    assert_eq!(code, 0, "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["registers"]["by_net_name"], 4, "{json}");
+    assert_eq!(value["registers"]["pairs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_conflict_stop_names_the_unfinished_properties() {
+    let files = Files::new("named");
+    files.write(
+        "twice.sva",
+        "property agree; @(posedge clk) same; endproperty\n\
+         property differ; @(posedge clk) !same; endproperty\n\
+         assert property (agree);\n\
+         cover property (differ);\n",
+    );
+    let (code, json) = files.run("sva", &["--max-conflicts", "0"]);
+    assert_eq!(code, 2, "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["results"][0]["verdict"], "unknown", "{json}");
+    assert_eq!(value["results"][0]["property_name"], "agree", "{json}");
+    assert_eq!(
+        value["covers"]["results"][0]["verdict"], "unknown",
+        "{json}"
+    );
+    assert_eq!(
+        value["covers"]["results"][0]["property_name"], "differ",
+        "{json}"
+    );
+}
+
+#[test]
 fn limits_that_are_not_reached_change_nothing() {
     let files = Files::new("unchanged");
     for command in COMMANDS {
@@ -725,15 +785,19 @@ fn a_timeout_bounds_a_blocked_output() {
     assert_eq!(value["files"]["drat"]["written"], false, "{json}");
 }
 
-/// A vacuous pass judged before the time ran out keeps its label.
+/// A vacuous pass judged before the time ran out keeps its label and name.
 #[test]
-fn a_timeout_keeps_the_label_of_a_vacuous_pass() {
+fn a_timeout_keeps_the_names_of_a_vacuous_pass() {
     let files = Files::new("vacuous");
     files.write("twice.v", &commuted_products(16));
     files.write(
         "twice.sva",
-        "idle: assert property (@(posedge clk) (a[0] && !a[0]) |-> same);\n\
-         hard: assert property (@(posedge clk) !same |-> !no);\n",
+        "property allowed; @(posedge clk) a[0] || !a[0]; endproperty\n\
+         property quiet; @(posedge clk) (a[0] && !a[0]) |-> same; endproperty\n\
+         property pending; @(posedge clk) !same |-> !no; endproperty\n\
+         assume property (allowed);\n\
+         idle: assert property (quiet);\n\
+         hard: assert property (pending);\n",
     );
     let output = Command::new(env!("CARGO_BIN_EXE_formal-lec"))
         .current_dir(&files.0)
@@ -744,7 +808,17 @@ fn a_timeout_keeps_the_label_of_a_vacuous_pass() {
     let json = String::from_utf8(output.stdout).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["verdict"], "unknown", "{json}");
+    assert_eq!(
+        value["assumptions"][0]["property_name"], "allowed",
+        "{json}"
+    );
+    assert_eq!(value["results"][0]["property_name"], "quiet", "{json}");
+    assert_eq!(value["results"][1]["property_name"], "pending", "{json}");
     assert_eq!(value["never_triggered"][0]["label"], "idle", "{json}");
+    assert_eq!(
+        value["never_triggered"][0]["property_name"], "quiet",
+        "{json}"
+    );
     let read: bounded::Report = serde_json::from_str(&json).unwrap();
     assert!(matches!(
         read,

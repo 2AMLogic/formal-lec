@@ -226,8 +226,8 @@ struct Watch {
     ending: Mutex<Ending>,
     /// Once committed, what to print if writing the files never ends.
     pending: Mutex<Option<Run>>,
-    /// (sva) The label of each item, once the properties are read.
-    labels: OnceLock<Vec<Option<String>>>,
+    /// (sva) The items, once the properties are read.
+    items: OnceLock<Vec<sva::Item>>,
     /// (sva) The assumptions, once the properties are read.
     assumptions: OnceLock<Vec<Assumption>>,
 }
@@ -307,7 +307,7 @@ fn limits(options: &Options<'_>) -> Result<(Arc<Watch>, Option<Duration>), Error
         budget: Budget::new(conflicts),
         ending: Mutex::new(Ending::Open),
         pending: Mutex::new(None),
-        labels: OnceLock::new(),
+        items: OnceLock::new(),
         assumptions: OnceLock::new(),
     };
     Ok((Arc::new(watch), timeout))
@@ -535,6 +535,8 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
         "--top",
         "--max-witnesses",
         "--max-diagnostics",
+        "--max-registers",
+        "--match-registers",
         "--hold",
         "--ignore",
         "--drat",
@@ -548,9 +550,19 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
     let defaults = lec::Limits::default();
     let held = options.held()?;
     let ignored = options.ignored();
+    let match_nets = match options.get("--match-registers") {
+        None | Some("net") => true,
+        Some("name") => false,
+        Some(other) => {
+            return Err(Error::usage(format!(
+                "`--match-registers` is `net` or `name`, not `{other}`"
+            )))
+        }
+    };
     let limits_of_report = lec::Limits {
         witnesses: options.count("--max-witnesses", defaults.witnesses)?,
         diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+        registers: options.count("--max-registers", defaults.registers)?,
     };
     let (watch, timeout) = limits(&options)?;
     let drat = options.get("--drat");
@@ -593,6 +605,7 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
     let work = move |watch: &Watch| {
         let settings = lec::Options {
             limits: limits_of_report,
+            match_nets,
             held: &held,
             ignored: &ignored,
             budget: Some(&watch.budget),
@@ -622,6 +635,7 @@ fn compare_netlists(
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
+                registers: Box::new(proof.registers().clone()),
                 constraints: proof.constraints().clone(),
             },
             Some(proof),
@@ -1143,10 +1157,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
             dimacs: None,
             vcd: path.map(|path| File::missing(path, TIMED_OUT)),
         };
-        let never_triggered = |property: usize| {
-            let labels = watch.labels.get()?;
-            labels.get(property)?.as_deref()
-        };
+        let items = watch.items.get().map_or(&[][..], Vec::as_slice);
         Run::new(
             &Sva::new(
                 &report,
@@ -1154,7 +1165,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
                 assumptions,
                 max_results,
                 &vacuity,
-                never_triggered,
+                items,
                 checked,
                 None,
                 files,
@@ -1238,9 +1249,7 @@ fn check_properties(
         library: &library,
         top: checked.top,
     };
-    watch
-        .labels
-        .get_or_init(|| items.iter().map(|item| item.label.clone()).collect());
+    let items = watch.items.get_or_init(|| items);
     let assumptions = watch.assumptions.get_or_init(|| {
         items
             .iter()
@@ -1250,11 +1259,12 @@ fn check_properties(
                 property,
                 line: item.line,
                 label: item.label.clone(),
+                property_name: item.property_name.clone(),
                 source: item.to_string(),
             })
             .collect()
     });
-    let summary = bounded::check_with_summary(&netlist, &items, settings, path.is_some());
+    let summary = bounded::check_with_summary(&netlist, items, settings, path.is_some());
     let code = match summary.outcome() {
         bounded::Outcome::Violated => DIFFERENT,
         bounded::Outcome::Undecided => UNKNOWN,
@@ -1274,7 +1284,7 @@ fn check_properties(
                 assumptions,
                 settings.max_results,
                 &summary.vacuity,
-                |property| items[property].label.as_deref(),
+                items,
                 checked,
                 trace,
                 files,
@@ -1297,6 +1307,7 @@ fn check_properties(
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -1306,15 +1317,17 @@ fn check_properties(
                 directive: None,
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
-            bounded::trace::vcd(&netlist, &items, settings, witness)
+            bounded::trace::vcd(&netlist, items, settings, witness)
         } else if let Some(
             witness @ Cover::Reached {
                 cycle,
                 property,
                 label,
+                property_name,
                 start,
                 ..
             },
@@ -1324,10 +1337,11 @@ fn check_properties(
                 directive: Some("cover"),
                 property: *property,
                 label: label.as_deref(),
+                property_name: property_name.as_deref(),
                 cycle: *cycle,
                 start: *start,
             });
-            bounded::trace::cover_vcd(&netlist, &items, settings, witness)
+            bounded::trace::cover_vcd(&netlist, items, settings, witness)
         } else {
             return (File::missing(path, no_trace), false);
         };
@@ -1676,6 +1690,8 @@ struct Assumption {
     /// The one-based line the item starts on.
     line: usize,
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<String>,
     source: String,
 }
 
@@ -1686,6 +1702,8 @@ struct NeverTriggered<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     antecedent: Antecedent,
 }
 
@@ -1698,6 +1716,8 @@ struct Traced<'a> {
     /// The index of the item in the property file.
     property: usize,
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property_name: Option<&'a str>,
     /// The cycle in which the attempt fails, or succeeds for a cover.
     cycle: usize,
     /// The cycle that attempt starts at.
@@ -1729,8 +1749,7 @@ struct Sva<'a> {
 }
 
 impl<'a> Sva<'a> {
-    /// The JSON of a check, its lists cut at `max_results`. `label` gives
-    /// the label of an item by its index.
+    /// The JSON of a check, its lists cut at `max_results`.
     #[allow(clippy::too_many_arguments)]
     fn new(
         report: &'a bounded::Report,
@@ -1738,7 +1757,7 @@ impl<'a> Sva<'a> {
         assumptions: &'a [Assumption],
         max_results: usize,
         vacuity: &bounded::Vacuity,
-        label: impl Fn(usize) -> Option<&'a str>,
+        items: &'a [sva::Item],
         checked: Checked<'a>,
         trace: Option<Traced<'a>>,
         files: Files<'a>,
@@ -1749,7 +1768,8 @@ impl<'a> Sva<'a> {
             .iter()
             .map(|&(property, antecedent)| NeverTriggered {
                 property,
-                label: label(property),
+                label: items[property].label.as_deref(),
+                property_name: items[property].property_name.as_deref(),
                 antecedent,
             })
             .collect();
@@ -1927,6 +1947,7 @@ Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
+                  [--max-registers <n>] [--match-registers net|name]
                   [--drat <file>] [--dimacs <file>]
                   [--max-conflicts <n>] [--timeout <seconds>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
@@ -1964,7 +1985,8 @@ Options:
   --netlist <file>          (sva) The netlist to check, structural Verilog.
   --lib <file>              (sva) The Liberty library of its cells.
   --properties <file>       (sva) The assert, assume and cover properties, one
-                            per statement.
+                            per statement, with the sequence and property
+                            declarations they use.
   --top <module>            The module to check or compare. Without it, the one
                             module that no other module of its design
                             instantiates.
@@ -2021,7 +2043,8 @@ Options:
 Cover results (sva):
   A file with a cover has a `covers` object: `total`, `reached`, `unknown`,
   `truncated` and `results`, in item order. Each result has `property` (the
-  item index), `label` and `verdict`: `reached`, with the earliest completion
+  item index), `label`, `property_name` when the cover uses a named property,
+  and `verdict`: `reached`, with the earliest completion
   `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
   `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
   `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.
