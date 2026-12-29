@@ -1,6 +1,8 @@
 //! `formal-lec`, the command-line program of the library. It compares two
 //! structural Verilog netlists, or checks SystemVerilog assertions on one,
-//! and prints one JSON object with the verdict.
+//! and prints one JSON object with the verdict. The concurrent assertions a
+//! netlist holds in its modules take no part in a comparison, and are what
+//! `sva` checks when no properties file is given.
 //!
 //! ```text
 //! formal-lec comb --gold adder8_gold.v --gate adder8_gate.v
@@ -12,6 +14,7 @@
 //! formal-lec sva --netlist counter_gate.v --lib gate_cells.lib
 //!                --properties counter.sva --depth 20
 //!                --reset rst_n --reset-polarity active-low --vcd counter.vcd
+//! formal-lec sva --netlist counter_rtl.v --lib gate_cells.lib --depth 20
 //! ```
 //!
 //! `comb` is the combinational checker, `formal_lec::lec::certify`: an
@@ -27,8 +30,12 @@
 //!
 //! `sva` checks each assertion up to the requested depth. A pass is
 //! `bounded_pass`. With `--vcd`, the checker writes the trace of the
-//! first violated assertion in file order, or with no violation that of the
+//! first violated assertion in item order, or with no violation that of the
 //! first reached cover. A cover that is reached or not changes no exit code.
+//! The items are the concurrent assertions written in the modules of the
+//! netlist under its top module, once per instance, followed by those of
+//! `--properties` when it is given. A comparison reads a netlist with such
+//! assertions as it reads one without.
 //! Each command prints the library
 //! report as JSON, followed by the inputs and requested files. Bounded
 //! lists indicate when they were cut.
@@ -56,7 +63,7 @@ use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport,
 use formal_lec::sva::{
     self,
     bounded::{self, Antecedent, Assertion, Cover, Limits as PropertyLimits},
-    Directive,
+    inline, Directive, InlineError,
 };
 use serde::Serialize;
 
@@ -727,22 +734,61 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
     };
     let design = parsed(checked.netlist, Design::parse)?;
     let library = parsed(checked.library, Library::parse)?;
-    let items = text(checked.properties).and_then(|text| {
-        sva::parse(&text).map_err(|error| {
-            Error::read(format!("cannot read `{}`: {error}", checked.properties))
-                .at_line(error.line)
-        })
-    })?;
-    if items.is_empty() {
-        return Err(Error::read(format!(
-            "`{}` holds no property",
-            checked.properties
-        )));
+    // The items of the properties file, when one is given, come after those
+    // of the modules of the netlist.
+    let file = match checked.properties {
+        Some(path) => {
+            let items = text(path).and_then(|text| {
+                sva::parse(&text).map_err(|error| {
+                    Error::read(format!("cannot read `{path}`: {error}")).at_line(error.line)
+                })
+            })?;
+            if items.is_empty() {
+                return Err(Error::read(no_property(&checked)));
+            }
+            items
+        }
+        None => Vec::new(),
+    };
+    if file.is_empty()
+        && !design
+            .modules()
+            .iter()
+            .any(|module| !module.assertions().is_empty())
+    {
+        return Err(Error::read(no_property(&checked)));
     }
     let netlist = Netlist {
         design: &design,
         library: &library,
         top: checked.top,
+    };
+    let items = match inline::read(&netlist, &file) {
+        Ok(items) if items.is_empty() => {
+            return Err(Error::read(format!(
+                "no module under the top module of `{}` holds a property",
+                checked.netlist
+            )))
+        }
+        Ok(items) => items,
+        // The check reports why the hierarchy cannot be expanded, with its
+        // diagnostics, as it does for a design without inline properties.
+        Err(InlineError::Hierarchy(_)) => file,
+        Err(failure @ InlineError::Assertion { .. }) => {
+            let InlineError::Assertion { error, .. } = &failure else {
+                unreachable!("matched above")
+            };
+            return Err(
+                Error::read(format!("cannot read `{}`: {failure}", checked.netlist))
+                    .at_line(error.line),
+            );
+        }
+        Err(error) => {
+            return Err(Error::read(format!(
+                "cannot read `{}`: {error}",
+                checked.netlist
+            )))
+        }
     };
     let path = options.get("--vcd");
     let summary = bounded::check_with_summary(&netlist, &items, &settings, path.is_some());
@@ -757,6 +803,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             property,
             line: item.line,
             label: item.label.as_deref(),
+            instance: item.inline.as_ref().map(|inline| inline.instance.as_str()),
             source: item.to_string(),
         })
         .collect();
@@ -1152,36 +1199,60 @@ struct Induction<'a> {
     files: Files<'a>,
 }
 
-/// What was checked: the netlist, its library, the properties, and the top
-/// module when it is named.
+/// Why neither source holds a property: the properties file, when one is
+/// given, and the modules of the netlist.
+fn no_property(checked: &Checked<'_>) -> String {
+    match checked.properties {
+        Some(path) => format!(
+            "`{path}` holds no property, and no module of `{}` holds one",
+            checked.netlist
+        ),
+        None => format!(
+            "`sva` needs a property: no module of `{}` holds one, and no `--properties <file>` \
+             was given",
+            checked.netlist
+        ),
+    }
+}
+
+/// What was checked: the netlist, its library, the properties file when one
+/// is given, and the top module when it is named.
 #[derive(Serialize)]
 struct Checked<'a> {
     netlist: &'a str,
     library: &'a str,
-    properties: &'a str,
+    /// `None`, and `null` in the JSON, when the properties are those of the
+    /// netlist alone.
+    properties: Option<&'a str>,
     top: Option<&'a str>,
 }
 
 impl<'a> Checked<'a> {
-    /// The three files of `sva`, and the top module when it is named.
+    /// The two files of `sva`, the properties file when it is given, and
+    /// the top module when it is named.
     fn read(options: &Options<'a>) -> Result<Self, Error> {
         Ok(Self {
             netlist: options.required("--netlist", "file", "sva")?,
             library: options.required("--lib", "file", "sva")?,
-            properties: options.required("--properties", "file", "sva")?,
+            properties: options.get("--properties"),
             top: options.get("--top"),
         })
     }
 }
 
-/// An `assume` item of the property file, as it was read.
+/// An `assume` item, as it was read.
 #[derive(Serialize)]
 struct Assumption<'a> {
-    /// The index of the item in the property file.
+    /// The index of the item among the items of the check.
     property: usize,
-    /// The one-based line the item starts on.
+    /// The one-based line the item starts on, in the netlist for an inline
+    /// item.
     line: usize,
     label: Option<&'a str>,
+    /// The path of the instance whose module holds an inline item, empty in
+    /// the top module; left out for an item of a properties file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance: Option<&'a str>,
     source: String,
 }
 
@@ -1399,7 +1470,7 @@ Usage:
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
-  formal-lec sva --netlist <file> --lib <file> --properties <file> --depth <n>
+  formal-lec sva --netlist <file> --lib <file> [--properties <file>] --depth <n>
                   [--reset <port> [--reset-polarity <level>]
                   [--reset-cycles <n>]] [--top <module>] [--max-results <n>]
                   [--max-cycles <n>] [--max-diagnostics <n>] [--vcd <file>]
@@ -1411,10 +1482,12 @@ Commands:
   seq   The sequential checker: the outputs of every trace from reset. With
         --depth, up to and including cycle <n>: a pass is no proof. With
         --induction, for all time: a pass is a proof with a certificate.
-  sva   The bounded property checker: every assert property of the file, and a
-        search for every cover property, under the assume properties, on every
-        trace from reset up to and including cycle <n>. A pass is no proof, and
-        a cover that is not reached may be reached later.
+  sva   The bounded property checker: every assert property written in the
+        modules of the netlist under the top module, once per instance, then
+        every one of the properties file, and a search for every cover
+        property, under the assume properties, on every trace from reset up to
+        and including cycle <n>. A pass is no proof, and a cover that is not
+        reached may be reached later.
 
 Options:
   --gold <file>             The reference netlist, structural Verilog.
@@ -1423,10 +1496,20 @@ Options:
                             instantiates.
   --gate-lib <file>         The Liberty library of the cells the gate netlist
                             instantiates.
-  --netlist <file>          (sva) The netlist to check, structural Verilog.
+  --netlist <file>          (sva) The netlist to check, structural Verilog. Its
+                            modules may hold `assert property`, `assume property`
+                            and `cover property` statements: `sva` checks them,
+                            once per instance of their module under the top
+                            module, and `comb` and `seq` skip them. A statement
+                            outside the accepted subset is a read error of `sva`
+                            alone, at its line.
   --lib <file>              (sva) The Liberty library of its cells.
-  --properties <file>       (sva) The assert, assume and cover properties, one
-                            per statement.
+  --properties <file>       (sva) A file of assert, assume and cover properties,
+                            one per statement, checked after those of the
+                            netlist. Optional when the netlist holds one; with
+                            neither source holding a property, the command
+                            errors. A label of the file that the top module uses
+                            too is an error.
   --top <module>            The module to check or compare. Without it, the one
                             module that no other module of its design
                             instantiates.
@@ -1478,6 +1561,15 @@ Cover results (sva):
   `cycle`, its `start` and a witness (`initial`, `initial_truncated`, `cycles`,
   `truncated`); `not_reached`, with `depth`; `contradictory_assumptions`, with
   `cycle`; or `unknown`, with `diagnostics`. Cycles count from 0.
+
+Item order (sva):
+  The `property` index of a result counts every item: first the statements of
+  the top module in source order, then, for each instance in source order,
+  those of its module and of the modules below it; then the statements of the
+  properties file. An item of the netlist carries `inline`, the path of its
+  instance (empty in the top module) and its line of the netlist; a diagnostic
+  names it under that path, as `u0.p`. The first item of all fixes the
+  sampling clock of a combinational netlist.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,

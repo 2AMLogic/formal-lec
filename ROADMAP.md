@@ -124,7 +124,9 @@ over the witness of the sequential checker (#84), and the `sva` command
 checks properties from the command line and traces a violated assertion
 (#114). Sequences accept delay ranges with `disable iff` (#105) and
 consecutive repetition with constant bounds (#134), and `cover property` is
-searched for to the same depth (#146).
+searched for to the same depth (#146). The properties may be written in the
+modules of the netlist, and are checked once per instance of their module,
+bound through what the instance joins the ports to (#161).
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -412,6 +414,13 @@ below.
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
   `cover` (#146) and `negedge`, with an optional `disable iff (boolean)` after the clock.
+- The same statements written in the body of a module of the netlist
+  (#161), read over the subset above and checked for the top module and
+  once per instance under it, each bound through the instance: a port reads
+  what the instance joins it to, a net of another name, a part select, a
+  concatenation or a constant included. A name the module lacks is a
+  diagnostic, never a net of a module above. `comb` and `seq` skip the
+  statements, a closed one outside the subset too.
 - A body that is a sequence, `sequence |-> sequence` or
   `sequence |=> sequence`.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
@@ -438,7 +447,9 @@ named sequences and properties, `cover sequence`,
 action blocks and other system functions. The product of the widths of
 every `##[m:n]` and `[*m:n]` of a property is at most 1024. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
-landed separately (#114).
+landed separately (#114) and inline properties with #161. Inline `sequence`
+and `property` declarations, immediate assertions, `bind`, default clocking,
+`default disable iff` and action blocks are left out there too.
 
 ## Now
 
@@ -463,12 +474,13 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   gate's have neither an issue nor a scope.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
   is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
-  a command-line tool, the `sva` command (#114), delay ranges (#105) and
-  consecutive repetition with constant bounds (#134). Not started, and with
-  neither an issue nor a scope: the counterexample traces being read by
-  [wavequery](https://github.com/2AMLogic/wavequery), reading properties from
-  inside a Verilog module, repetition without constant bounds or with a zero
-  lower bound, and a proof of a property by induction.
+  a command-line tool, the `sva` command (#114), delay ranges (#105),
+  consecutive repetition with constant bounds (#134) and properties written
+  in the modules of the netlist (#161). Not started, and with neither an
+  issue nor a scope: the counterexample traces being read by
+  [wavequery](https://github.com/2AMLogic/wavequery), repetition without
+  constant bounds or with a zero lower bound, and a proof of a property by
+  induction.
 
 ## Blocked and waiting
 

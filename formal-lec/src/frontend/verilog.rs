@@ -1,5 +1,6 @@
 //! Structural Verilog reader: modules, nets, gate primitives, cell instances
-//! and continuous Boolean assignments, resolved to single bits.
+//! and continuous Boolean assignments, resolved to single bits, and the
+//! concurrent assertions of the module bodies, kept as text.
 //!
 //! Written from the published Verilog hardware description language (IEEE
 //! Std 1364: the module declaration with an ANSI or a plain port list, the
@@ -30,13 +31,33 @@
 //! an unconnected pin means. A connection by position is kept in the order
 //! of the instance, as the reader meets it before the module it names.
 //!
+//! A concurrent assertion in the body of a module, `[label :]
+//! (assert | assume | cover) property (...);` (IEEE Std 1800-2017, 16.14),
+//! names no net and joins no bit: the reader cuts the statement out of the
+//! source, from its label or its keyword to the `;` that ends it, and keeps
+//! it as text with its line ([`Module::assertions`]). Its parentheses must
+//! balance and the `;` must follow the closing one, apart from comments;
+//! an error says so at the line of the statement, or at what stands where
+//! the `;` should. Nothing else in the parentheses is read here, so a
+//! property may hold any character, and a statement outside the subset a
+//! property checker reads is kept like any other: a comparison reads the
+//! netlist, and [`formal_lec::sva`](crate::sva) alone reads the property.
+//! A label is a name; an escaped one is kept with its backslash, for that
+//! reader to refuse. A word that only SystemVerilog gives a meaning, such
+//! as `assert`, still names a cell where an instance name follows it.
+//!
 //! A design with more than one module has a hierarchy, and
 //! [`Design::flattened`] expands it: every instance of a module of the
 //! design is replaced by the contents of that module, with its nets and its
 //! instances named by the path to them, joined with a dot, as Yosys names
 //! them. The ports of the expanded module are joined to the bits the
 //! instance connects, so a port connected to a part select or to a constant
-//! reads that, and a port left unconnected keeps a net of its own.
+//! reads that, and a port left unconnected keeps a net of its own. The
+//! assertions take no part in the expansion, so a netlist reads the same
+//! with and without them; `Design::flattened_with_assertions` keeps them
+//! too, each with the path of its instance and an [`Expansion`] that gives
+//! the signal of the flattened module for every bit of that module, as the
+//! logic of the instance binds them.
 //!
 //! Every bit of a module is one [`Bit`]. Bits are numbered per module: each
 //! net takes the next bits in declaration order, from its left range bound
@@ -81,7 +102,8 @@
 //! direction, a select on a scalar, a duplicate net or pin, a net and an
 //! instance that share a name, a reserved word used as a name, a driven
 //! input and every construct outside the grammar above are reported at
-//! their line, and nothing is returned.
+//! their line, and nothing is returned. A concurrent assertion is the one
+//! construct whose inside is not read.
 //!
 //! ```
 //! use formal_lec::frontend::verilog::{Connection, Design, Gate, Signal};
@@ -358,6 +380,49 @@ pub enum Connection {
     Assign { assignments: Vec<Assignment> },
 }
 
+/// An `assert property`, `assume property` or `cover property` statement
+/// of the body of a module, kept as it was written (IEEE Std 1800-2017,
+/// 16.14). The reader names no net of it: the statement is cut out of the
+/// source between its label or keyword and its `;`, and
+/// [`formal_lec::sva`](crate::sva) reads the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assertion {
+    /// The one-based line of the netlist the statement starts on.
+    pub line: usize,
+    /// The statement from its label or its keyword to its `;`, both included.
+    pub text: String,
+    /// The path of the instance whose module holds the statement, once the
+    /// hierarchy is expanded and the statement is below the compared
+    /// module: `None` in the module it was read in, and in the compared
+    /// module itself.
+    pub instance: Option<String>,
+    /// The [`Expansion`] that binds the names of the statement to the
+    /// flattened module, for a statement below the compared module, as an
+    /// index into [`Module::expansions`]; `None` otherwise.
+    pub expansion: Option<usize>,
+}
+
+/// A module expanded under an instance of a flattened hierarchy, as its
+/// assertions read it: the nets it declares, and for every bit of it the
+/// signal the flattened module holds there, indexed by [`Bit::index`]. A
+/// port joined to the instance's connection reads the bits or the constant
+/// it is joined to, so `a[3]` of the module may be `w[7]` of the flattened
+/// module, and an internal net its net under the path of the instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expansion {
+    /// The nets of the module as it declares them, in declaration order.
+    pub nets: Vec<Net>,
+    /// The signal of each bit of the module in the flattened module.
+    pub bits: Vec<Signal>,
+}
+
+impl Expansion {
+    /// The net the module declares with `name`.
+    pub fn net(&self, name: &str) -> Option<&Net> {
+        self.nets.iter().find(|net| net.name == name)
+    }
+}
+
 /// One parsed module: its nets, its ports and its connections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
@@ -366,6 +431,11 @@ pub struct Module {
     ports: Vec<u32>,
     connections: Vec<Connection>,
     bits: u32,
+    /// The concurrent assertions of the body, in source order; of a
+    /// flattened module, those of every instance below it too.
+    assertions: Vec<Assertion>,
+    /// The expansions its assertions below the compared module bind through.
+    expansions: Vec<Expansion>,
 }
 
 impl Module {
@@ -411,6 +481,20 @@ impl Module {
     /// The number of bits the module declares.
     pub fn bit_count(&self) -> u32 {
         self.bits
+    }
+
+    /// The concurrent assertions of the module body, in source order; of
+    /// a module expanded with them kept, those of every instance below it
+    /// too, each under the path of its instance. A module expanded for a
+    /// comparison, which reads no assertion, holds none.
+    pub fn assertions(&self) -> &[Assertion] {
+        &self.assertions
+    }
+
+    /// The expansions the assertions below the compared module bind
+    /// through, in the order of the expansion.
+    pub fn expansions(&self) -> &[Expansion] {
+        &self.expansions
     }
 
     /// The net a bit belongs to and, for a bus, its declared index.
@@ -477,21 +561,42 @@ impl Design {
     /// past a [`FlattenLimits`] bound are errors, and nothing is returned:
     /// all of them, or those found up to the bound. The names of gate primitives are not part of the rule:
     /// nothing reads them.
+    ///
+    /// The concurrent assertions of the modules take no part in the
+    /// expansion: the module returned holds none, so a netlist reads the
+    /// same with and without them. [`Design::flattened_with_assertions`]
+    /// keeps them.
     pub(crate) fn flattened<'d>(&'d self, top: &'d Module) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default())
+        self.flattened_within(top, FlattenLimits::default(), false)
     }
 
-    /// [`Design::flattened`] under the bounds `limits`.
+    /// [`Design::flattened`] with the concurrent assertions kept: the
+    /// assertions of `top` first, then those of every instance below it,
+    /// once per instance, in the order of the expansion, each with the path
+    /// of its instance and the [`Expansion`] its names bind through. They
+    /// count against the `objects` bound, so a hierarchy whose assertions
+    /// take the expansion past it is a [`FlattenErrorKind::Bound`] error
+    /// here, and may well expand without them.
+    pub(crate) fn flattened_with_assertions<'d>(
+        &'d self,
+        top: &'d Module,
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), true)
+    }
+
+    /// [`Design::flattened`] under the bounds `limits`, keeping the
+    /// assertions of the modules when `assertions` is set.
     fn flattened_within<'d>(
         &'d self,
         top: &'d Module,
         limits: FlattenLimits,
+        assertions: bool,
     ) -> Result<Module, Vec<FlattenError>> {
         let identity: Vec<Signal> = (0..top.bit_count())
             .map(|index| Signal::Net(Bit(index)))
             .collect();
-        let mut flattener = Flattener::new(self, top, limits);
-        flattener.expand(top, "", &identity);
+        let mut flattener = Flattener::new(self, top, limits, assertions);
+        flattener.expand(top, "", &identity, None);
         match flattener.errors.is_empty() {
             true => Ok(Module {
                 name: top.name().to_owned(),
@@ -499,6 +604,8 @@ impl Design {
                 ports: top.ports.clone(),
                 connections: flattener.connections,
                 bits: flattener.bits,
+                assertions: flattener.assertions,
+                expansions: flattener.expansions,
             }),
             false => Err(flattener.errors),
         }
@@ -612,6 +719,12 @@ struct Flattener<'d> {
     /// Whether a bound was reported, after which the expansion stops: one
     /// error says it.
     exhausted: bool,
+    /// Whether the assertions of the modules are kept.
+    keeps_assertions: bool,
+    /// The assertions kept so far.
+    assertions: Vec<Assertion>,
+    /// An expansion per instance kept so far, in the order of the expansion.
+    expansions: Vec<Expansion>,
 }
 
 /// The path of `name` below `path`: the two joined with a dot, or `name`
@@ -625,7 +738,12 @@ fn under(path: &str, name: &str) -> String {
 }
 
 impl<'d> Flattener<'d> {
-    fn new(design: &'d Design, top: &'d Module, limits: FlattenLimits) -> Self {
+    fn new(
+        design: &'d Design,
+        top: &'d Module,
+        limits: FlattenLimits,
+        keeps_assertions: bool,
+    ) -> Self {
         // The reader already gives the nets and instances of a module one
         // name space, so the names of the compared module are taken.
         let mut names = BTreeMap::new();
@@ -651,6 +769,9 @@ impl<'d> Flattener<'d> {
             objects: 0,
             mapped: 0,
             exhausted: false,
+            keeps_assertions,
+            assertions: Vec::new(),
+            expansions: Vec::new(),
         }
     }
 
@@ -706,8 +827,23 @@ impl<'d> Flattener<'d> {
     /// `path`, each bit of the module read through `map`: a [`Signal::Net`]
     /// of the flattened module for a net the module keeps, or the bit or
     /// constant an instance joins to a port of the module. An instance of a
-    /// module of the design is expanded in place.
-    fn expand(&mut self, module: &Module, path: &str, map: &[Signal]) {
+    /// module of the design is expanded in place. The assertions of the
+    /// module are kept under `path` when they are kept at all, each bound
+    /// through `expansion` when it stands below the compared module.
+    fn expand(&mut self, module: &Module, path: &str, map: &[Signal], expansion: Option<usize>) {
+        if self.keeps_assertions {
+            if !self.charge(path, module.assertions().len()) {
+                return;
+            }
+            for assertion in module.assertions() {
+                self.assertions.push(Assertion {
+                    line: assertion.line,
+                    text: assertion.text.clone(),
+                    instance: (!path.is_empty()).then(|| path.to_owned()),
+                    expansion,
+                });
+            }
+        }
         for connection in module.connections() {
             let cost = match connection {
                 Connection::Gate {
@@ -950,9 +1086,22 @@ impl<'d> Flattener<'d> {
         }
         // Only the map is needed below.
         drop(ports);
+        // The module's assertions, when kept, read its bits through the map.
+        let expansion = if self.keeps_assertions && !module.assertions().is_empty() {
+            if !self.charge(&full, module.nets().len() + inner.len()) {
+                return;
+            }
+            self.expansions.push(Expansion {
+                nets: module.nets().to_vec(),
+                bits: inner.clone(),
+            });
+            Some(self.expansions.len() - 1)
+        } else {
+            None
+        };
         self.stack.push(module.name());
         self.mapped += size;
-        self.expand(module, &full, &inner);
+        self.expand(module, &full, &inner, expansion);
         self.mapped -= size;
         self.stack.pop();
     }
@@ -1479,6 +1628,9 @@ struct Token<'a> {
     /// backslash, its name and a white space. A reserved word so written
     /// is a name, and not the word.
     escaped: bool,
+    /// The offset of the token in the source: of an escaped identifier, of
+    /// its backslash.
+    start: usize,
 }
 
 fn is_identifier_start(byte: u8) -> bool {
@@ -1539,33 +1691,17 @@ impl<'a> Lexer<'a> {
                         text: "",
                         line: self.line,
                         escaped: false,
+                        start: self.pos,
                     })
                 }
                 Some(byte) if byte.is_ascii_whitespace() => {
                     self.line += usize::from(self.at_line_end());
                     self.pos += 1;
                 }
-                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
-                    while !matches!(self.bytes.get(self.pos), None | Some(b'\n' | b'\r')) {
-                        self.pos += 1;
-                    }
-                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
                 Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
                     let line = self.line;
-                    self.pos += 2;
-                    loop {
-                        match self.bytes.get(self.pos) {
-                            None => return Err(error(line, "unterminated comment")),
-                            Some(b'*') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
-                                self.pos += 2;
-                                break;
-                            }
-                            Some(_) => {
-                                self.line += usize::from(self.at_line_end());
-                                self.pos += 1;
-                            }
-                        }
-                    }
+                    self.block_comment(line)?;
                 }
                 Some(&byte) if is_identifier_start(byte) => {
                     let start = self.pos;
@@ -1609,6 +1745,33 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Skips a `//` comment up to its line end, which is read as white
+    /// space after it.
+    fn line_comment(&mut self) {
+        while !matches!(self.bytes.get(self.pos), None | Some(b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips a `/* */` comment from its slash, counting its line ends. One
+    /// that the source ends inside is an error at the line it starts on.
+    fn block_comment(&mut self, line: usize) -> Result<(), VerilogError> {
+        self.pos += 2;
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Err(error(line, "unterminated comment")),
+                Some(b'*') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
+                    self.pos += 2;
+                    return Ok(());
+                }
+                Some(_) => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
     /// Whether the byte at `pos` is the last of a line end: a line feed, or a
     /// carriage return that no line feed follows. LF, CR and CRLF so each end
     /// one line.
@@ -1627,6 +1790,7 @@ impl<'a> Lexer<'a> {
             text: &self.text[start..self.pos],
             line: self.line,
             escaped: false,
+            start,
         }
     }
 
@@ -1650,6 +1814,7 @@ impl<'a> Lexer<'a> {
             text: &self.text[start..self.pos],
             line: self.line,
             escaped: true,
+            start: start - 1,
         };
         match self.bytes.get(self.pos) {
             None => {
@@ -1700,7 +1865,65 @@ impl<'a> Lexer<'a> {
             text: &self.text[start..self.pos],
             line,
             escaped: false,
+            start,
         }
+    }
+
+    /// Reads to the `;` that ends a concurrent assertion whose `(` was the
+    /// last token read, and tells where that `;` ends: the bytes from the
+    /// `(` to it are the property. Its parentheses must balance, a comment
+    /// stands in it as elsewhere, and nothing else in it is read here, so
+    /// the characters a property holds that no structural token does are
+    /// no error. `line` is the line the statement starts on.
+    fn assertion_end(&mut self, line: usize) -> Result<usize, VerilogError> {
+        let mut depth = 1usize;
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Err(error(line, "expected `)` to close the property")),
+                Some(b'(') => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    depth -= 1;
+                    self.pos += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        loop {
+            match self.bytes.get(self.pos) {
+                Some(b';') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(_) | None => return Err(error(self.line, "expected `;` after the property")),
+            }
+        }
+        // The statement is no number a base could follow.
+        self.sized = false;
+        Ok(self.pos)
     }
 }
 
@@ -1771,6 +1994,8 @@ struct ModuleBuilder<'a> {
     ports: Vec<u32>,
     connections: Vec<Connection>,
     instances: BTreeSet<String>,
+    /// The concurrent assertions of the body, in source order.
+    assertions: Vec<Assertion>,
     bits: u32,
 }
 
@@ -1787,6 +2012,7 @@ impl<'a> ModuleBuilder<'a> {
             ports: Vec::new(),
             connections: Vec::new(),
             instances: BTreeSet::new(),
+            assertions: Vec::new(),
             bits: 0,
         }
     }
@@ -1986,6 +2212,8 @@ impl<'a> ModuleBuilder<'a> {
             ports: self.ports,
             connections: self.connections,
             bits: self.bits,
+            assertions: self.assertions,
+            expansions: Vec::new(),
         })
     }
 }
@@ -2289,6 +2517,11 @@ impl<'a> Parser<'a> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error("expected a declaration, an instance or `assign`"));
         }
+        // A concurrent assertion, labelled or not, before anything reads
+        // its property.
+        if self.at_assertion() || self.at_labelled_assertion() {
+            return self.assertion(builder);
+        }
         // An escaped identifier is a name, and at the start of an item it
         // names a cell.
         // `cell_instance` consumes the type, as for a plain one.
@@ -2313,6 +2546,84 @@ impl<'a> Parser<'a> {
             }
             cell => self.cell_instance(builder, cell),
         }
+    }
+
+    /// Whether the current token is `assert`, `assume` or `cover` before
+    /// `property`, each an unescaped word: a concurrent assertion with no
+    /// label. A cell of one of these names has an instance name next.
+    fn at_assertion(&self) -> bool {
+        self.token.kind == TokenKind::Ident
+            && !self.token.escaped
+            && matches!(self.token.text, "assert" | "assume" | "cover")
+            && matches!(
+                self.lexer.clone().next(),
+                Ok(Token {
+                    kind: TokenKind::Ident,
+                    text: "property",
+                    escaped: false,
+                    ..
+                })
+            )
+    }
+
+    /// Whether the current token is the label of a concurrent assertion: a
+    /// name, `:`, then `assert`, `assume` or `cover` before `property`.
+    fn at_labelled_assertion(&self) -> bool {
+        if self.token.kind != TokenKind::Ident {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        matches!(
+            ahead.next(),
+            Ok(Token {
+                text: ":",
+                escaped: false,
+                ..
+            })
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "assert" | "assume" | "cover",
+                escaped: false,
+                ..
+            })
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "property",
+                escaped: false,
+                ..
+            })
+        )
+    }
+
+    /// Reads a concurrent assertion, `[label :] (assert | assume | cover)
+    /// property (...);`, as the text it was written in. Nothing in the
+    /// parentheses is read as Verilog: the property may hold characters no
+    /// structural token does, and the statement names no net here.
+    fn assertion(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
+        let (start, line) = (self.token.start, self.token.line);
+        if self.at_labelled_assertion() {
+            self.identifier("expected a label")?;
+            self.expect(":")?;
+        }
+        self.advance()?;
+        self.advance()?;
+        if !self.at("(") {
+            return Err(self.error("expected `(` after `property`"));
+        }
+        // The current token is the `(`, so the lexer stands right after it.
+        let end = self.lexer.assertion_end(line)?;
+        builder.assertions.push(Assertion {
+            line,
+            text: self.lexer.text[start..end].to_owned(),
+            instance: None,
+            expansion: None,
+        });
+        self.token = self.lexer.next()?;
+        Ok(())
     }
 
     fn port_declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
@@ -2866,7 +3177,7 @@ mod tests {
     fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
         let design = Design::parse(source).unwrap();
         let top = design.module("top").unwrap();
-        match design.flattened_within(top, limits) {
+        match design.flattened_within(top, limits, false) {
             Ok(_) => Vec::new(),
             Err(errors) => errors
                 .into_iter()

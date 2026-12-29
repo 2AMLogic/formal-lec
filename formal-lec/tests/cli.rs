@@ -3438,3 +3438,519 @@ fn a_hold_that_cannot_be_applied_exits_with_2_and_names_the_input() {
     assert_eq!(json["diagnostics"][0]["kind"], "held_input");
     assert_eq!(json["diagnostics"][0]["name"], "clk");
 }
+
+/// A netlist of the test's own under the scratch directory `name`, written
+/// from `source`, and its path.
+fn netlist(name: &str, source: &str) -> String {
+    let path = scratch(&format!("sva-netlist-{name}")).join("netlist.v");
+    fs::write(&path, source).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// The gate counter with `statements` written in its module body.
+fn counter_inline(statements: &str) -> String {
+    fs::read_to_string(fixture("counter_gate.v"))
+        .unwrap()
+        .replacen("endmodule", &format!("{statements}\nendmodule"), 1)
+}
+
+/// A JSON value without the `inline` object of each result, which is the
+/// one thing a check of inline items says more than a check of the same
+/// items of a properties file.
+#[allow(dead_code)]
+fn without_inline(json: &Value) -> Value {
+    match json {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "inline")
+                .map(|(key, value)| (key.clone(), without_inline(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_inline).collect()),
+        value => value.clone(),
+    }
+}
+
+/// The arguments of a check of the netlist at `path`, in the gate cells,
+/// with the reset options and depth of `counter`, and no properties file.
+fn inline_check(path: &str, depth: &str, held: &str, more: &[&str]) -> Vec<String> {
+    [
+        "sva",
+        "--netlist",
+        path,
+        "--lib",
+        &fixture("gate_cells.lib"),
+        "--depth",
+        depth,
+        "--reset",
+        "rst_n",
+        "--reset-polarity",
+        "active-low",
+        "--reset-cycles",
+        held,
+    ]
+    .iter()
+    .map(|word| (*word).to_owned())
+    .chain(more.iter().map(|word| (*word).to_owned()))
+    .collect()
+}
+
+const INLINE_COUNTER: &str =
+    "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count));
+    assume property (@(posedge clk) ##1 !rst_n |-> count == 4'b0000);
+    cover property (@(posedge clk) count == 4'd1);
+    h: assert property (@(posedge clk) count == 4'd1 |-> !wrap);";
+
+#[test]
+fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
+    let inline = netlist("counter", &counter_inline(INLINE_COUNTER));
+    let run = launch(&inline_check(&inline, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    // The same bytes as the check of the properties file of the README,
+    // apart from where each item was read.
+    let file = counter("inline", INLINE_COUNTER, "3", "1", &[]);
+    // The items of the file stand at other lines, and name no instance.
+    let on_file = launch(&file, &[]).json();
+    let normalize = |json: &Value| {
+        let mut json = without_inline(json);
+        json["checked"] = Value::Null;
+        for assumption in json["assumptions"].as_array_mut().unwrap() {
+            assumption.as_object_mut().unwrap().remove("instance");
+            assumption["line"] = Value::from(0);
+        }
+        json
+    };
+    assert_eq!(normalize(&json), normalize(&on_file), "{json}\n{on_file}");
+    assert_eq!(json["checked"]["properties"], serde_json::json!(null));
+    assert_eq!(
+        json["results"][0]["inline"],
+        serde_json::json!({"instance": "", "line": 31})
+    );
+    assert_eq!(
+        json["results"][1]["inline"],
+        serde_json::json!({"instance": "", "line": 34})
+    );
+    assert_eq!(
+        json["assumptions"],
+        serde_json::json!([
+            {
+                "property": 1,
+                "line": 32,
+                "label": null,
+                "instance": "",
+                "source": "assume property (@(posedge clk) ##1 !rst_n |-> count == 4'h0);"
+            }
+        ])
+    );
+    // With `--vcd` the trace follows the first violated assertion, is
+    // written, and replays in the evaluator.
+    let dir = scratch("sva-inline-trace");
+    let path = dir.join("inline.vcd");
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let traced = run.json();
+    assert_eq!(traced["files"]["vcd"]["written"], true);
+    assert_eq!(
+        traced["trace"],
+        serde_json::json!({"property": 0, "label": "p_hold", "cycle": 2, "start": 2})
+    );
+    replays(
+        &fs::read_to_string(&path).unwrap(),
+        &read_side("counter_gate.v", "gate_cells.lib").0,
+        INLINE_COUNTER,
+        &traced["trace"],
+    );
+    // With neither source holding a property the command still errors.
+    let plain = netlist(
+        "plain",
+        &fs::read_to_string(fixture("counter_gate.v")).unwrap(),
+    );
+    let run = launch(&inline_check(&plain, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["error"], "read");
+    assert!(json["message"].as_str().unwrap().contains("no module of `"));
+    assert!(json["message"].as_str().unwrap().contains("holds one"));
+    let run = launch(
+        &inline_check(&plain, "3", "1", &[]),
+        &[
+            "--properties",
+            &properties("nothing-inline", "// nothing\n"),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("holds no property"));
+    // A statement outside the subset is a read error at its line of the
+    // netlist, and a label the file shares with the top module is a clear
+    // error.
+    let odd = netlist(
+        "odd",
+        &counter_inline("    assert property (@(posedge clk) en[->3] |-> wrap);"),
+    );
+    let run = launch(&inline_check(&odd, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(
+        (json["error"].as_str(), json["line"].as_u64()),
+        (Some("read"), Some(31))
+    );
+    assert!(json["message"].as_str().unwrap().contains(&format!(
+        "cannot read `{odd}`: property line 31: a repetition that is not consecutive"
+    )));
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &[
+            "--properties",
+            &properties(
+                "dup-inline",
+                "p_hold: assert property (@(posedge clk) en |-> wrap);\n",
+            ),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("the label `p_hold` names two items, at line 31 of the netlist and at line 1 of the properties file"));
+}
+
+#[test]
+fn with_both_sources_the_inline_items_come_first() {
+    let inline = netlist("both", &counter_inline(INLINE_COUNTER));
+    let extra = "extra: assert property (@(posedge clk) en |-> count != 4'd7);\nextra_too: assume property (@(posedge clk) en |-> count != 4'd7);";
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--properties", &properties("both", extra)],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    // Three assertions, and two assumptions that `total` leaves out.
+    assert_eq!(json["total"], 3);
+    assert_eq!(json["assumptions_total"], 2);
+    assert_eq!(
+        json["checked"]["properties"],
+        serde_json::json!(properties("both", extra))
+    );
+    let results = json["results"].as_array().unwrap();
+    let inline_of = |index: usize| results[index]["inline"].clone();
+    assert_eq!(
+        inline_of(0),
+        serde_json::json!({"instance": "", "line": 31})
+    );
+    assert_eq!(
+        inline_of(1),
+        serde_json::json!({"instance": "", "line": 34})
+    );
+    assert_eq!(results[2].get("inline"), None, "{results:?}");
+    // The file's assertion is property 4, after the four inline items.
+    assert_eq!(results[2]["property"], 4);
+    assert_eq!(results[2]["label"], "extra");
+    let assumptions = json["assumptions"].as_array().unwrap();
+    assert_eq!(assumptions.len(), 2);
+    assert_eq!(assumptions[0]["instance"], "");
+    assert_eq!(assumptions[0]["property"], 1);
+    assert_eq!(assumptions[1].get("instance"), None);
+    assert_eq!(assumptions[1]["property"], 5);
+    // The first violated assertion in item order is the inline one, whose
+    // trace a file would hold.
+    assert_eq!(results[0]["verdict"], "violated");
+    assert_eq!(results[2]["verdict"], "bounded_pass");
+}
+
+#[test]
+fn a_child_modules_assertion_is_identified_by_its_instance_in_the_json() {
+    let source = fs::read_to_string(fixture("inline_leaf.v")).unwrap();
+    let run = launch(&inline_check(&fixture("inline_leaf.v"), "4", "1", &[]), &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    assert_eq!(
+        (json["total"].as_u64(), json["violated"].as_u64()),
+        (Some(14), Some(9))
+    );
+    let results = json["results"].as_array().unwrap();
+    let identified: Vec<(u64, Value, Value)> = results
+        .iter()
+        .map(|result| {
+            (
+                result["property"].as_u64().unwrap(),
+                result["label"].clone(),
+                result["inline"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        identified,
+        [
+            (
+                0,
+                serde_json::json!("top_hold"),
+                serde_json::json!({"instance": "", "line": 36})
+            ),
+            (
+                1,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u0", "line": 68})
+            ),
+            (
+                2,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u0", "line": 69})
+            ),
+            (
+                3,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u0", "line": 70})
+            ),
+            (
+                5,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u1", "line": 68})
+            ),
+            (
+                6,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u1", "line": 69})
+            ),
+            (
+                7,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u1", "line": 70})
+            ),
+            (
+                9,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u2", "line": 68})
+            ),
+            (
+                10,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u2", "line": 69})
+            ),
+            (
+                11,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u2", "line": 70})
+            ),
+            (
+                13,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "m0", "line": 49})
+            ),
+            (
+                14,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "m0.inner", "line": 68})
+            ),
+            (
+                15,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "m0.inner", "line": 69})
+            ),
+            (
+                16,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "m0.inner", "line": 70})
+            ),
+        ]
+    );
+    assert_eq!(
+        json["covers"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cover| cover["inline"].clone())
+            .collect::<Vec<_>>(),
+        [
+            serde_json::json!({"instance": "u0", "line": 71}),
+            serde_json::json!({"instance": "u1", "line": 71}),
+            serde_json::json!({"instance": "u2", "line": 71}),
+            serde_json::json!({"instance": "m0.inner", "line": 71}),
+        ]
+    );
+    // Without the assertion of the top module the trace follows the leaf's
+    // in `u0`, and the file shows the nets of the flattened netlist by
+    // their path.
+    let source = source.replace(
+        "    top_hold: assert property (@(posedge clk) rst_n |-> y0 == $past(y0));\n",
+        "",
+    );
+    assert_ne!(
+        source,
+        fs::read_to_string(fixture("inline_leaf.v")).unwrap()
+    );
+    let path = netlist("leaf", &source);
+    let vcd = scratch("sva-inline-leaf").join("leaf.vcd");
+    let run = launch(
+        &inline_check(&path, "4", "1", &[]),
+        &["--vcd", vcd.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 1, "label": null, "cycle": 1, "start": 0})
+    );
+    assert_eq!(json["files"]["vcd"]["written"], true);
+    let trace = vcd::Vcd::parse(&fs::read_to_string(&vcd).unwrap());
+    // The request at cycle 0 and the clear register at cycle 1 that fails it.
+    assert_eq!(trace.value(trace.find("top.x"), 0), "11");
+    assert_eq!(trace.value(trace.find("top.b0"), 0), "1");
+    // The output of the instance is the net `y0` of the top module.
+    assert_eq!(trace.value(trace.find("top.y0"), 10), "0");
+    assert_eq!(trace.value(trace.find("top.u0.n"), 0), "0");
+    // A name the leaf lacks is unknown under the path of each instance, and
+    // the diagnostic names it so: never the net of the parent.
+    let bad = source.replace(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) x |-> n == (a[1] ^ a[0]));",
+    );
+    let path = netlist("bad", &bad);
+    let run = launch(&inline_check(&path, "4", "1", &[]), &[]);
+    // A violated assertion comes first in the exit code.
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["unknown"], 4);
+    assert_eq!(
+        json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|result| result["verdict"] == "unknown")
+            .map(|result| result["diagnostics"][0]["name"].clone())
+            .collect::<Vec<_>>(),
+        ["u0.p_xor", "u1.p_xor", "u2.p_xor", "m0.inner.p_xor"]
+    );
+    // A statement outside the subset in a child module names the instance.
+    let odd = source.replace(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) n ##[*] a[0]);",
+    );
+    let path = netlist("odd-leaf", &odd);
+    let run = launch(&inline_check(&path, "4", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    // One line above the assertion of the top module is gone.
+    assert_eq!(json["line"], 67);
+    assert!(json["message"].as_str().unwrap().contains(
+        "property line 67 of instance `u0`: a delay range without a constant upper bound"
+    ));
+}
+
+#[test]
+fn comb_and_seq_give_the_same_verdict_with_and_without_inline_assertions() {
+    // A delimited statement outside the subset is skipped like the others:
+    // a comparison reads the netlist, and the property checker alone reads
+    // the property.
+    let odd =
+        "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count) /* ) ; */);
+    odd: assert property (@(posedge clk) (count until en) || always (##[*] en) else count = 4'd0);
+    assert property (@(posedge clk) ##1 count == 4'd3);";
+    let plain = netlist(
+        "plain",
+        &fs::read_to_string(fixture("counter_gate.v")).unwrap(),
+    );
+    let inline = netlist("inline", &counter_inline(INLINE_COUNTER));
+    let odd = netlist("odd", &counter_inline(odd));
+    let cells = fixture("gate_cells.lib");
+    let compare = |command: &str, gold: &str, gate: &str, more: &[&str]| {
+        let arguments: Vec<String> = [
+            command,
+            "--gold",
+            gold,
+            "--gate",
+            gate,
+            "--gold-lib",
+            &cells,
+            "--gate-lib",
+            &cells,
+        ]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+        launch(&arguments, more)
+    };
+    let report = |command: &str, path: &str| {
+        let more: Vec<&str> = if command == "seq" {
+            vec![
+                "--depth",
+                "6",
+                "--reset",
+                "rst_n",
+                "--reset-polarity",
+                "active-low",
+            ]
+        } else {
+            Vec::new()
+        };
+        let run = compare(command, path, path, &more);
+        assert_eq!(run.code, 0, "{command} {path}: {}", run.stdout);
+        report_of(&run.json())
+    };
+    for command in ["comb", "seq"] {
+        let expected = report(command, &plain);
+        assert_eq!(
+            expected["verdict"],
+            if command == "seq" {
+                "bounded_equivalent"
+            } else {
+                "equivalent"
+            }
+        );
+        for path in [&inline, &odd] {
+            assert_eq!(report(command, path), expected, "{command} {path}");
+        }
+    }
+    // A netlist with the assertions compares equivalent to one without.
+    let run = compare("comb", &plain, &inline, &[]);
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    // The same with the assertions in a child module, instantiated four
+    // times: the comparisons read the hierarchy as they do without them.
+    let leaf = fs::read_to_string(fixture("inline_leaf.v")).unwrap();
+    let bare_leaf = leaf
+        .lines()
+        .filter(|line| !line.contains("property"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let leaf = netlist("leaf-inline", &leaf);
+    let bare_leaf = netlist("leaf-plain", &bare_leaf);
+    let run = compare("comb", &bare_leaf, &leaf, &[]);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    let seq = [
+        "--depth",
+        "6",
+        "--reset",
+        "rst_n",
+        "--reset-polarity",
+        "active-low",
+    ];
+    let on_bare = compare("seq", &bare_leaf, &bare_leaf, &seq);
+    let on_inline = compare("seq", &leaf, &leaf, &seq);
+    assert_eq!((on_bare.code, on_inline.code), (0, 0));
+    assert_eq!(
+        report_of(&on_bare.json()),
+        report_of(&on_inline.json()),
+        "{}\n{}",
+        on_bare.stdout,
+        on_inline.stdout
+    );
+    // A statement that is not delimited is a read error for every command.
+    let open = netlist(
+        "open",
+        &counter_inline("    assert property (@(posedge clk) rst_n"),
+    );
+    let run = compare("comb", &plain, &open, &[]);
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("Verilog line 31: expected `)` to close the property"));
+}

@@ -122,10 +122,10 @@ fn reserved(word: &str) -> Option<Construct> {
         .map(|&(construct, _)| construct)
 }
 
-fn lex(text: &str) -> Result<Vec<Token<'_>>, SvaError> {
+fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
     let bytes = text.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
-    let (mut pos, mut line) = (0, 1);
+    let (mut pos, mut line) = (0, first_line);
     // A carriage return, a line feed or the two together end a line.
     let line_end = |pos: usize| {
         bytes[pos] == b'\n' || bytes[pos] == b'\r' && bytes.get(pos + 1) != Some(&b'\n')
@@ -218,8 +218,15 @@ fn lex(text: &str) -> Result<Vec<Token<'_>>, SvaError> {
 /// Reads every item of `source`. The first construct outside the accepted
 /// subset stops the read at its line.
 pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
+    parse_at(source, 1)
+}
+
+/// [`parse`] with the first line of `source` numbered `line`: the lines of
+/// the items and of an error are those of the larger text `source` was cut
+/// from.
+pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Item>, SvaError> {
     let mut parser = Parser {
-        tokens: lex(source.strip_prefix('\u{feff}').unwrap_or(source))?,
+        tokens: lex(source.strip_prefix('\u{feff}').unwrap_or(source), line)?,
         pos: 0,
         constant_bits: 0,
         expansion: 1,
@@ -413,17 +420,17 @@ impl<'a> Parser<'a> {
         };
         self.expect(")")?;
         self.expect(";")?;
-        Ok(Item {
+        Ok(Item::file(
             line,
             label,
             directive,
-            property: Property {
+            Property {
                 edge,
                 clock,
                 disable,
                 body,
             },
-        })
+        ))
     }
 
     fn sequence(&mut self) -> Result<Sequence, SvaError> {
