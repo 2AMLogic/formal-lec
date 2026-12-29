@@ -189,11 +189,6 @@ fn operators_outside_the_subset_and_misplaced_ones_keep_typed_errors() {
     let other = ErrorKind::Unsupported(Construct::Other);
     let repetition = ErrorKind::Unsupported(Construct::Repetition);
     for (body, kind) in [
-        ("first_match(a or b)", other),
-        ("a throughout (b ##1 c)", other),
-        ("(a ##1 b) within c", other),
-        ("(a |-> b) implies c", other),
-        ("(a) iff (b)", other),
         (
             "strong(a ##1 b)",
             ErrorKind::Unsupported(Construct::Liveness),
@@ -434,6 +429,7 @@ fn antecedents(item: &Item) -> Vec<SequenceExpr> {
             PropertyExpr::And(of) | PropertyExpr::Or(of) => {
                 of.iter().for_each(|part| walk(part, found))
             }
+            other => panic!("not one of the composed bodies here: {other}"),
         }
     }
     let mut found = Vec::new();
@@ -452,6 +448,7 @@ fn only_implications(property: &PropertyExpr) -> bool {
         PropertyExpr::Implication { .. } => true,
         PropertyExpr::Not(inner) => only_implications(inner),
         PropertyExpr::And(of) | PropertyExpr::Or(of) => of.iter().all(only_implications),
+        other => panic!("not one of the composed bodies here: {other}"),
     }
 }
 

@@ -48,6 +48,8 @@ pub(super) enum Unit {
     Instance(Instance),
     /// A parenthesized sequence or property, with the line of its `(`.
     Group(Box<Node>, usize),
+    /// `first_match(...)`, with the line of its keyword.
+    FirstMatch(Box<Node>, usize),
 }
 
 /// A sequence or property as written.
@@ -63,10 +65,30 @@ pub(super) enum Node {
         operands: Vec<Node>,
         line: usize,
     },
+    /// An implication, or a followed-by when `followed_by`.
     Implication {
         antecedent: Box<Node>,
         overlapping: bool,
+        followed_by: bool,
         consequent: Box<Node>,
+        line: usize,
+    },
+    Throughout {
+        condition: Box<Node>,
+        body: Box<Node>,
+        line: usize,
+    },
+    If {
+        condition: Expr,
+        then: Box<Node>,
+        otherwise: Option<Box<Node>>,
+        line: usize,
+    },
+    /// `implies`, or `iff` when `equivalence`.
+    Property {
+        equivalence: bool,
+        left: Box<Node>,
+        right: Box<Node>,
         line: usize,
     },
 }
@@ -76,6 +98,7 @@ pub(super) enum Operator {
     Or,
     And,
     Intersect,
+    Within,
 }
 
 impl Operator {
@@ -84,6 +107,7 @@ impl Operator {
             Self::Or => "or",
             Self::And => "and",
             Self::Intersect => "intersect",
+            Self::Within => "within",
         }
     }
 }
@@ -96,7 +120,7 @@ fn instances<'n>(node: &'n Node, found: &mut Vec<&'n Instance>) {
                 match &step.unit {
                     Unit::Expr(_) => {}
                     Unit::Instance(instance) => found.push(instance),
-                    Unit::Group(inner, _) => instances(inner, found),
+                    Unit::Group(inner, _) | Unit::FirstMatch(inner, _) => instances(inner, found),
                 }
             }
         }
@@ -113,6 +137,24 @@ fn instances<'n>(node: &'n Node, found: &mut Vec<&'n Instance>) {
         } => {
             instances(antecedent, found);
             instances(consequent, found);
+        }
+        Node::Throughout {
+            condition, body, ..
+        } => {
+            instances(condition, found);
+            instances(body, found);
+        }
+        Node::If {
+            then, otherwise, ..
+        } => {
+            instances(then, found);
+            if let Some(otherwise) = otherwise {
+                instances(otherwise, found);
+            }
+        }
+        Node::Property { left, right, .. } => {
+            instances(left, found);
+            instances(right, found);
         }
     }
 }
@@ -318,6 +360,11 @@ fn combined(operator: Operator, operands: Vec<SequenceExpr>) -> SequenceExpr {
         Operator::Or => SequenceExpr::Or(operands),
         Operator::And => SequenceExpr::And(operands),
         Operator::Intersect => SequenceExpr::Intersect(operands),
+        // It groups to the left.
+        Operator::Within => operands
+            .into_iter()
+            .reduce(|inner, outer| SequenceExpr::Within(Box::new(inner), Box::new(outer)))
+            .expect("the reader gives two or more operands"),
     }
 }
 
@@ -326,11 +373,14 @@ fn line_of(node: &Node) -> usize {
         Node::Chain(chain) => chain.first().map_or(1, |step| match &step.unit {
             Unit::Expr(expr) => expr.line(),
             Unit::Instance(instance) => instance.line,
-            Unit::Group(_, line) => *line,
+            Unit::Group(_, line) | Unit::FirstMatch(_, line) => *line,
         }),
-        Node::Not { line, .. } | Node::Operands { line, .. } | Node::Implication { line, .. } => {
-            *line
-        }
+        Node::Not { line, .. }
+        | Node::Operands { line, .. }
+        | Node::Implication { line, .. }
+        | Node::Throughout { line, .. }
+        | Node::If { line, .. }
+        | Node::Property { line, .. } => *line,
     }
 }
 
@@ -473,10 +523,17 @@ impl Expander<'_, '_> {
                     Node::Implication {
                         antecedent,
                         overlapping,
+                        followed_by,
                         consequent,
                         line,
                     } => self
-                        .implication(antecedent, *overlapping, consequent, *line, &mut around)?
+                        .implication(
+                            antecedent,
+                            (*overlapping, *followed_by),
+                            consequent,
+                            *line,
+                            &mut around,
+                        )?
                         .into_body(),
                     node => {
                         let found = self.node(node, &mut around)?;
@@ -513,7 +570,7 @@ impl Expander<'_, '_> {
     fn implication(
         &mut self,
         antecedent: &Node,
-        overlapping: bool,
+        (overlapping, followed_by): (bool, bool),
         consequent: &Node,
         line: usize,
         around: &mut Around<'_>,
@@ -540,10 +597,19 @@ impl Expander<'_, '_> {
             ));
         }
         *around.property_name = name;
-        Ok(PropertyExpr::Implication {
-            antecedent,
-            overlapping,
-            consequent: Box::new(found),
+        let consequent = Box::new(found);
+        Ok(if followed_by {
+            PropertyExpr::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            }
+        } else {
+            PropertyExpr::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+            }
         })
     }
 
@@ -574,9 +640,10 @@ impl Expander<'_, '_> {
             },
             Node::Not { operand, .. } => PropertyExpr::Not(Box::new(self.node(operand, around)?)),
             Node::Operands {
-                operator: Operator::Intersect,
+                operator: Operator::Intersect | Operator::Within,
                 ..
-            } => PropertyExpr::Sequence(self.sequence(node)?),
+            }
+            | Node::Throughout { .. } => PropertyExpr::Sequence(self.sequence(node)?),
             Node::Operands {
                 operator,
                 operands,
@@ -610,6 +677,7 @@ impl Expander<'_, '_> {
             Node::Implication {
                 antecedent,
                 overlapping,
+                followed_by,
                 consequent,
                 line,
             } => {
@@ -620,7 +688,41 @@ impl Expander<'_, '_> {
                     other_clocks: around.other_clocks,
                     property_name: &mut property_name,
                 };
-                self.implication(antecedent, *overlapping, consequent, *line, &mut inner)?
+                let kind = (*overlapping, *followed_by);
+                self.implication(antecedent, kind, consequent, *line, &mut inner)?
+            }
+            Node::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => PropertyExpr::If {
+                condition: SequenceExpr::Chain(Sequence {
+                    terms: vec![Term {
+                        delay: Delay::fixed(0),
+                        repetition: Repetition::ONCE,
+                        expr: condition.clone(),
+                    }],
+                }),
+                then: Box::new(self.node(then, around)?),
+                otherwise: match otherwise {
+                    Some(otherwise) => Some(Box::new(self.node(otherwise, around)?)),
+                    None => None,
+                },
+            },
+            Node::Property {
+                equivalence,
+                left,
+                right,
+                ..
+            } => {
+                let left = Box::new(self.node(left, around)?);
+                let right = Box::new(self.node(right, around)?);
+                if *equivalence {
+                    PropertyExpr::Iff(left, right)
+                } else {
+                    PropertyExpr::Implies(left, right)
+                }
             }
         };
         self.bounded_height(found, node)
@@ -662,11 +764,46 @@ impl Expander<'_, '_> {
                     }
                     combined(*operator, found)
                 }
-                Node::Not { line, .. } | Node::Implication { line, .. } => return Err(error(
-                    *line,
-                    ErrorKind::Unsupported(Construct::Other),
-                    "`not` and implications give a property, which cannot be used as a sequence",
-                )),
+                Node::Throughout {
+                    condition,
+                    body,
+                    line,
+                } => {
+                    // An expression, not a sequence or a name for one.
+                    let boolean = matches!(
+                        condition.as_ref(),
+                        Node::Chain(chain) if matches!(
+                            chain.as_slice(),
+                            [Step {
+                                delayed: false,
+                                repeated: false,
+                                unit: Unit::Expr(_),
+                                ..
+                            }]
+                        )
+                    );
+                    if !boolean {
+                        return Err(error(
+                            *line,
+                            ErrorKind::Syntax,
+                            "the left operand of `throughout` must be a Boolean expression",
+                        ));
+                    }
+                    SequenceExpr::Throughout(
+                        Box::new(self.sequence(condition)?),
+                        Box::new(self.sequence(body)?),
+                    )
+                }
+                Node::Not { line, .. }
+                | Node::Implication { line, .. }
+                | Node::If { line, .. }
+                | Node::Property { line, .. } => {
+                    return Err(error(
+                        *line,
+                        ErrorKind::Unsupported(Construct::Other),
+                        "`not`, `if`, `implies`, `iff`, implications and followed-by give a property, which cannot be used as a sequence",
+                    ))
+                }
             };
         let property = self.bounded_height(PropertyExpr::Sequence(found), node)?;
         let PropertyExpr::Sequence(found) = property else {
@@ -737,6 +874,9 @@ impl Expander<'_, '_> {
                 Unit::Expr(_) => None,
                 Unit::Instance(instance) => Some(self.used_sequence(instance, repeat)?),
                 Unit::Group(node, _) => Some(self.sequence(node)?),
+                Unit::FirstMatch(node, _) => {
+                    Some(SequenceExpr::FirstMatch(Box::new(self.sequence(node)?)))
+                }
             });
         }
         let composite =
@@ -792,7 +932,7 @@ impl Expander<'_, '_> {
             };
             let line = match &step.unit {
                 Unit::Instance(instance) => instance.line,
-                Unit::Group(_, line) => *line,
+                Unit::Group(_, line) | Unit::FirstMatch(_, line) => *line,
                 Unit::Expr(expr) => expr.line(),
             };
             if let Unit::Instance(instance) = &step.unit {
