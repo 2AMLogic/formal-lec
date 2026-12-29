@@ -4037,6 +4037,223 @@ fn an_inverted_output_defined_through_another_pin_still_pairs() {
     );
 }
 
+// Registers named through `assign` aliases of their outputs.
+
+/// Two registers of the reference, under the names `first` and `second`,
+/// each driving a bit of the output `y` directly.
+fn aliased_gold(first: &str, second: &str) -> String {
+    format!(
+        "module m (input clk, input [1:0] a, output [1:0] y);
+            DFF {first} (.CK(clk), .D(a[0]), .Q(y[0]));
+            DFF {second} (.CK(clk), .D(a[1]), .Q(y[1]));
+        endmodule"
+    )
+}
+
+/// The two registers under automatic names, each driving an automatic net
+/// that `assign` carries onto `y` through the wire `mid`.
+fn aliased_gate(through: &str) -> String {
+    format!(
+        "module m (input clk, input [1:0] a, output [1:0] y);
+            wire _7_, _8_; wire [1:0] mid;
+            DFF _1_ (.CK(clk), .D(a[0]), .Q(_7_)); DFF _2_ (.CK(clk), .D(a[1]), .Q(_8_));
+            assign mid = {{_8_, _7_}};
+            {through}
+        endmodule"
+    )
+}
+
+#[test]
+fn an_assign_alias_of_an_output_net_names_the_register() {
+    // A concatenation onto a wire, then a part select and a bit select of it.
+    let case = Case::registers_of(&aliased_gold("r0", "r1"), &aliased_gate(
+        "assign y[1] = mid[1]; assign y[0] = mid[0];",
+    ));
+    assert_eq!(
+        pairing(&case.check()),
+        [
+            ("r0", "_1_", MatchedBy::NetName, false),
+            ("r1", "_2_", MatchedBy::NetName, false),
+        ]
+    );
+    let certificate = case.certify().unwrap();
+    assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+    assert_eq!(
+        certificate_map(&certificate)["states"][1],
+        serde_json::json!({
+            "name": "r1", "variable": null, "gate": "_2_",
+            "matched_by": "net_name", "net": "y[1]", "complemented": false
+        })
+    );
+    // The whole wire at once, and a chain through a second wire.
+    for through in [
+        "assign y = mid;",
+        "wire [1:0] out; assign out = mid; assign y = out;",
+    ] {
+        let case = Case::registers_of(&aliased_gold("r0", "r1"), &aliased_gate(through));
+        assert_eq!(
+            pairing(&case.check()),
+            [
+                ("r0", "_1_", MatchedBy::NetName, false),
+                ("r1", "_2_", MatchedBy::NetName, false),
+            ]
+        );
+        assert_eq!(case.check_sweeping(None), case.check());
+    }
+    // A fault in one data cone is found under the alias pairing.
+    let faulty = aliased_gate("assign y = mid;").replace(".D(a[1]), .Q(_8_)", ".D(a[0]), .Q(_8_)");
+    let case = Case::registers_of(&aliased_gold("r0", "r1"), &faulty);
+    assert_eq!(
+        case.differing_paired(),
+        [(EndpointKind::NextState, "r1".to_owned())]
+    );
+    // Paired by instance name alone, the registers do not match at all.
+    assert!(matches!(case.by_name(), Report::Unknown { .. }));
+}
+
+#[test]
+fn an_inverted_alias_chain_pairs_complemented() {
+    // The netlists under test hold the complement of each register, and
+    // invert it back onto the output: the alias is reached with the other
+    // parity than the reference reaches `y`.
+    let gold = aliased_gold("r0", "r1");
+    let complemented = aliased_gate(
+        "wire n0, n1; assign n0 = ~mid[0]; assign n1 = ~mid[1]; assign y = {n1, n0};",
+    )
+    .replace(
+        "DFF _1_ (.CK(clk), .D(a[0]), .Q(_7_)); DFF _2_ (.CK(clk), .D(a[1]), .Q(_8_));",
+        "wire _9_, _10_; INV i0 (.A(a[0]), .Y(_9_)); INV i1 (.A(a[1]), .Y(_10_));\n\
+             DFF _1_ (.CK(clk), .D(_9_), .Q(_7_)); DFF _2_ (.CK(clk), .D(_10_), .Q(_8_));",
+    );
+    let case = Case::registers_of(&gold, &complemented);
+    assert_eq!(
+        pairing(&case.check()),
+        [
+            ("r0", "_1_", MatchedBy::NetName, true),
+            ("r1", "_2_", MatchedBy::NetName, true),
+        ]
+    );
+    let certificate = case.certify().unwrap();
+    assert_eq!(certificate.registers().complemented, 2);
+    assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+    // The same netlists with the reference on the other side.
+    let back = Case::registers_of(&complemented, &gold);
+    assert_eq!(
+        pairing(&back.check()),
+        [
+            ("_1_", "r0", MatchedBy::NetName, true),
+            ("_2_", "r1", MatchedBy::NetName, true),
+        ]
+    );
+    // One data cone that is not inverted.
+    let faulty = complemented.replace(".D(_10_), .Q(_8_)", ".D(a[1]), .Q(_8_)");
+    let case = Case::registers_of(&gold, &faulty);
+    assert_eq!(
+        case.differing_paired(),
+        [(EndpointKind::NextState, "r1".to_owned())]
+    );
+    // One alias inverted twice along its chain reaches `y` as the state
+    // itself, so that pair is taken as plain, and the inverted data refutes
+    // the pairing at the next state.
+    let twice = complemented.replace(
+        "assign n1 = ~mid[1];",
+        "wire m1; assign m1 = ~mid[1]; assign n1 = ~m1;",
+    );
+    let case = Case::registers_of(&gold, &twice);
+    let Report::NonEquivalent { registers, .. } = case.check() else {
+        panic!("the inverted data differs");
+    };
+    assert_eq!(
+        registers
+            .pairs
+            .iter()
+            .map(|pair| (pair.gold.as_str(), pair.gate.as_str(), pair.matched_by, pair.complemented))
+            .collect::<Vec<_>>(),
+        [
+            ("r0", "_1_", MatchedBy::NetName, true),
+            ("r1", "_2_", MatchedBy::NetName, false),
+        ]
+    );
+    assert_eq!(
+        case.differing_paired(),
+        [(EndpointKind::NextState, "r1".to_owned())]
+    );
+}
+
+#[test]
+fn an_alias_that_is_not_an_identity_does_not_name_the_register() {
+    let gold = aliased_gold("r0", "r1");
+    // A function of the register and an input is no alias.
+    let case = Case::registers_of(&gold, &aliased_gate("assign y = mid & a;"));
+    let found = diagnostics(case.check());
+    assert_eq!(found.len(), 4);
+    assert!(found
+        .iter()
+        .all(|diagnostic| diagnostic.kind == DiagnosticKind::UnmatchedState));
+    // An alias onto an automatic net leads nowhere.
+    let case = Case::registers_of(&gold, &aliased_gate("wire _9_; assign _9_ = mid[0];"));
+    assert_eq!(diagnostics(case.check()).len(), 4);
+}
+
+#[test]
+fn aliases_with_several_candidates_are_ambiguous() {
+    // One register of the reference reaches two nets, each the net of one
+    // register of the netlist under test.
+    let gold = "module m (input d, input clk, output y);
+        wire s, t;
+        DFF _1_ (.D(d), .CK(clk), .Q(s));
+        assign t = s;
+        assign y = t;
+    endmodule";
+    let gate = "module m (input d, input clk, output y);
+        wire s, t;
+        DFF _7_ (.D(d), .CK(clk), .Q(s)); DFF _8_ (.D(d), .CK(clk), .Q(t));
+        assign y = s & t;
+    endmodule";
+    let found = diagnostics(Case::registers_of(gold, gate).check());
+    assert_eq!(found.len(), 3);
+    assert!(found
+        .iter()
+        .all(|diagnostic| diagnostic.kind == DiagnosticKind::AmbiguousMatch));
+    assert_eq!(
+        (found[0].side, found[0].name.as_str()),
+        (Some(Side::Gold), "_1_")
+    );
+    assert!(found[0].detail.ends_with("`_7_` (net `s`), `_8_` (net `t`)"));
+    assert!(found[1].detail.ends_with("`_1_` (net `s`)"));
+    assert!(found[2].detail.ends_with("`_1_` (net `t`)"));
+}
+
+#[test]
+fn a_cycle_of_assignments_ends_in_a_diagnostic() {
+    // The alias of the register inverts back onto its own output net, which
+    // then has two drivers.
+    let gold = "module m (input d, input clk, output y);
+        wire q;
+        DFF r (.D(d), .CK(clk), .Q(q));
+        assign y = q;
+    endmodule";
+    let gate = "module m (input d, input clk, output y);
+        wire a, b;
+        DFF _1_ (.D(d), .CK(clk), .Q(a));
+        assign b = ~a;
+        assign a = b;
+        assign y = a;
+    endmodule";
+    let case = Case::registers_of(gold, gate);
+    // The walk of the aliases of `_1_` ends at the net it started from,
+    // and the report is the cycle's own diagnostic.
+    assert_eq!(
+        diagnostics(case.check()),
+        [diagnostic(
+            DiagnosticKind::MultipleDrivers,
+            Some(Side::Gate),
+            "a",
+            "more than one gate, assignment, cell output or input port drives this bit"
+        )]
+    );
+}
+
 /// A module over expressions in concatenations, replications and
 /// conditionals, and the same function one bitwise operator at a time.
 const STRUCTURAL: &str = "module m (input s, input [1:0] b, input [2:0] v, input a,\n  \

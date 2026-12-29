@@ -53,16 +53,20 @@
 //!
 //! 1. **By instance name**, for names that are not automatic.
 //! 2. **By output net.** The nets on the output pins whose function is the
-//!    state symbol, or its complement, name the state element. The nets on
-//!    the true outputs count, and those on the inverted outputs only when no
-//!    true output has a net with a name that is not automatic. Automatic net
-//!    names never count. A net is read as the pin is connected to it: an
-//!    `assign` alias of that net is not followed. Two state elements are
-//!    paired when they share a net name and neither shares one with any
-//!    other. When exactly one side of the pair is named by an inverted
-//!    output, the pairing is **complemented**. Every state element that
-//!    shares a net name and is not paired is an
-//!    [`DiagnosticKind::AmbiguousMatch`] that lists its candidates.
+//!    state symbol, or its complement, name the state element, and so does
+//!    every net that a chain of continuous assignments leads to from them
+//!    where each assignment is an identity or an inversion of one bit: a
+//!    bit select, a bit of a part select or of a concatenation, under `~`
+//!    or not. Automatic net names never count. Each name carries the
+//!    parity it was reached with: the pin's function, and an odd number of
+//!    inversions on the way, make it the complement of the state. Two state
+//!    elements are paired when they share a net name and neither shares one
+//!    with any other. When the two reach the name they share with
+//!    different parities, the pairing is **complemented**. Every state
+//!    element that shares a net name and is not paired is an
+//!    [`DiagnosticKind::AmbiguousMatch`] that lists its candidates. A
+//!    cycle of assignments is walked once and ends there; the cycle is
+//!    itself reported, as a net with two drivers or a combinational loop.
 //! 3. **By automatic instance name**, for two state elements that share no
 //!    net name with any other, unless both have net names of their own that
 //!    differ.
@@ -2340,9 +2344,19 @@ pub(crate) fn match_ports<'a>(
     pairs
 }
 
+/// A state element that shares a net name with one of the other side: its
+/// index on that side, the first net the two share, in name order, and
+/// whether the pair is complemented there.
+#[derive(Clone)]
+struct Candidate {
+    state: usize,
+    net: String,
+    complemented: bool,
+}
+
 /// For each state element of one side that shares a net name with the other,
-/// by name: its candidates, each with the index and a shared net.
-type Candidates<'a> = BTreeMap<&'a str, BTreeMap<&'a str, (usize, &'a str)>>;
+/// by name: its candidates.
+type Candidates<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Candidate>>;
 
 /// The most candidates an [`DiagnosticKind::AmbiguousMatch`] lists.
 const CANDIDATES_LISTED: usize = 8;
@@ -2370,12 +2384,11 @@ fn is_automatic(name: &str) -> bool {
         || name.rsplit('.').next().is_some_and(numbered)
 }
 
-/// The net names that identify a state element, and whether they are on an
-/// inverted output of it.
+/// The net names that identify a state element, each with whether the net
+/// holds the complement of the state element's first state symbol.
 #[derive(Default)]
 struct OutputNets {
-    names: BTreeSet<String>,
-    inverted: bool,
+    names: BTreeMap<String, bool>,
 }
 
 /// What `gate` is read at for `endpoint`, when it is not `endpoint` itself.
@@ -2441,37 +2454,56 @@ fn match_states(
     if match_nets {
         let gold_nets = gold.output_nets();
         let gate_nets = gate.output_nets();
-        let mut gate_by_net: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+        let mut gate_by_net: BTreeMap<&str, Vec<(&str, usize, bool)>> = BTreeMap::new();
         for (&name, &state) in &gate_left {
-            for net in &gate_nets[state].names {
-                gate_by_net.entry(net).or_default().push((name, state));
+            for (net, &inverted) in &gate_nets[state].names {
+                gate_by_net
+                    .entry(net.as_str())
+                    .or_default()
+                    .push((name, state, inverted));
             }
         }
-        // The candidates of each side.
+        // The candidates of each side. A net the two share pairs its state
+        // elements as complements when one side reads the state symbol on
+        // it and the other its complement.
         let mut candidates: [Candidates; 2] = Default::default();
         for (&gold_name, &gold_state) in &gold_left {
-            for net in &gold_nets[gold_state].names {
-                for &(gate_name, gate_state) in gate_by_net.get(net.as_str()).into_iter().flatten()
+            for (net, &gold_inverted) in &gold_nets[gold_state].names {
+                for &(gate_name, gate_state, gate_inverted) in
+                    gate_by_net.get(net.as_str()).into_iter().flatten()
                 {
+                    let complemented = gold_inverted != gate_inverted;
                     candidates[0]
                         .entry(gold_name)
                         .or_default()
                         .entry(gate_name)
-                        .or_insert((gate_state, net));
+                        .or_insert(Candidate {
+                            state: gate_state,
+                            net: net.to_owned(),
+                            complemented,
+                        });
                     candidates[1]
                         .entry(gate_name)
                         .or_default()
                         .entry(gold_name)
-                        .or_insert((gold_state, net));
+                        .or_insert(Candidate {
+                            state: gold_state,
+                            net: net.to_owned(),
+                            complemented,
+                        });
                 }
             }
         }
         for (&gold_name, found) in &candidates[0] {
-            let (Some((&gate_name, &(gate_state, net))), 1) =
-                (found.first_key_value(), found.len())
-            else {
+            let (Some((_, candidate)), 1) = (found.first_key_value(), found.len()) else {
                 continue;
             };
+            let Candidate {
+                state: gate_state,
+                net,
+                complemented,
+            } = candidate.clone();
+            let gate_name = found.first_key_value().unwrap().0;
             if candidates[1][gate_name].len() != 1 {
                 continue;
             }
@@ -2482,9 +2514,9 @@ fn match_states(
             pairs.push(Matched {
                 gold: gold_state,
                 gate: gate_state,
-                complemented: gold_nets[gold_state].inverted != gate_nets[gate_state].inverted,
+                complemented,
                 by: MatchedBy::NetName,
-                net: Some(net.to_owned()),
+                net: Some(net),
             });
         }
         // Whatever has a candidate and no pair is ambiguous.
@@ -2500,7 +2532,9 @@ fn match_states(
                 let mut listed: Vec<String> = found
                     .iter()
                     .take(CANDIDATES_LISTED)
-                    .map(|(candidate, (_, net))| format!("`{candidate}` (net `{net}`)"))
+                    .map(|(candidate, Candidate { net, .. })| {
+                        format!("`{candidate}` (net `{net}`)")
+                    })
                     .collect();
                 if found.len() > CANDIDATES_LISTED {
                     listed.push(format!("{} more", found.len() - CANDIDATES_LISTED));
@@ -2979,12 +3013,37 @@ impl<'a> Lowering<'a> {
             .collect()
     }
 
-    /// For each state element, the nets that identify it: those on its true
-    /// outputs, or with none, those on its inverted outputs. A net with an
-    /// automatic name identifies nothing.
+    /// For each state element, the nets that identify it: the nets on its
+    /// outputs, and every net a chain of continuous assignments that are an
+    /// identity or an inversion leads to from them, each with whether it
+    /// holds the complement of the state element's first state symbol. A net
+    /// with an automatic name identifies nothing.
     fn output_nets(&self) -> Vec<OutputNets> {
-        let mut nets: Vec<[BTreeSet<String>; 2]> =
-            self.states.iter().map(|_| Default::default()).collect();
+        // What each bit is aliased to: the bits an identity or an inversion
+        // assignment drives it onto, with whether that assignment inverts.
+        // A bit is visited once, so a cycle of assignments ends the walk.
+        let mut aliases: Vec<Vec<(Bit, bool)>> = vec![Vec::new(); self.drivers.len()];
+        for connection in self.flat.connections() {
+            let Connection::Assign { assignments } = connection else {
+                continue;
+            };
+            for assignment in assignments {
+                let source = match &assignment.source {
+                    BitExpr::Net(source) => Some((*source, false)),
+                    BitExpr::Not(operand) => match &**operand {
+                        BitExpr::Net(source) => Some((*source, true)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((source, inverted)) = source else {
+                    continue;
+                };
+                aliases[source.index() as usize].push((assignment.target, inverted));
+            }
+        }
+        let mut seen = vec![false; self.drivers.len()];
+        let mut nets: Vec<OutputNets> = self.states.iter().map(|_| Default::default()).collect();
         for (index, instance) in self.instances.iter().enumerate() {
             for (&pin_name, &signal) in &instance.pins {
                 let Signal::Net(bit) = signal else { continue };
@@ -3039,31 +3098,34 @@ impl<'a> Lowering<'a> {
                     continue;
                 };
                 inverted ^= model.symbols()[0] != symbol.as_str();
-                if self
-                    .flat
-                    .location(bit)
-                    .is_some_and(|(net, _)| !is_automatic(net.name()))
-                {
-                    nets[instance.first_state + group][usize::from(inverted)]
-                        .insert(Self::bit_name(&self.flat, bit));
+                let names = &mut nets[instance.first_state + group].names;
+                seen.fill(false);
+                let mut walk = vec![(bit, inverted)];
+                while let Some((bit, inverted)) = walk.pop() {
+                    if std::mem::replace(&mut seen[bit.index() as usize], true) {
+                        continue;
+                    }
+                    if let Some(name) = self.named(bit) {
+                        names.entry(name).or_insert(inverted);
+                    }
+                    walk.extend(
+                        aliases[bit.index() as usize]
+                            .iter()
+                            .map(|&(target, flip)| (target, inverted ^ flip)),
+                    );
                 }
             }
         }
-        nets.into_iter()
-            .map(|[plain, inverted]| {
-                if plain.is_empty() {
-                    OutputNets {
-                        names: inverted,
-                        inverted: true,
-                    }
-                } else {
-                    OutputNets {
-                        names: plain,
-                        inverted: false,
-                    }
-                }
-            })
-            .collect()
+        nets
+    }
+
+    /// The name of `bit` when it identifies something: its net is not
+    /// automatic. `None` otherwise.
+    fn named(&self, bit: Bit) -> Option<String> {
+        self.flat
+            .location(bit)
+            .filter(|(net, _)| !is_automatic(net.name()))
+            .map(|_| Self::bit_name(&self.flat, bit))
     }
 
     /// The name of a bit of the flattened module: its net, and its index
