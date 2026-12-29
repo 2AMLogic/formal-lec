@@ -224,6 +224,12 @@ pub(super) fn prove(
     Some(())
 }
 
+// The calls of [`Incremental::sweep`] this thread has made.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INCREMENTAL_SWEEPS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The sweep of a graph that grows, into one solver: [`prove`] for the cones
 /// a caller is about to ask about, one call after another. A node is compared
 /// once, with an earlier node of the cones swept so far.
@@ -252,6 +258,8 @@ impl Incremental {
         sink: &mut impl FnMut(&[sat::Lit]),
         budget: &Budget,
     ) -> Option<()> {
+        #[cfg(test)]
+        INCREMENTAL_SWEEPS.with(|calls| calls.set(calls.get() + 1));
         let nodes = aig.nodes();
         self.seen.resize(nodes.len(), false);
         // Fanins precede their fanouts, so one pass down marks the cones.

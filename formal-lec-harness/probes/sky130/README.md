@@ -161,6 +161,9 @@ equivalent. That cut is not part of the probe script.
 
 `seq` now sweeps the formulas it unrolls (see the documentation of
 `formal_lec::seq::induction`), and proposes the registers of one name first.
+The figures below are of commit `42f41dd`. Since then the bounded search
+(`--depth`) sweeps only at a depth whose query of the outputs is not answered
+within 1,000 conflicts, so its times and conflict counts differ.
 
 - Date: 2026-12-29.
 - `formal-lec`: the sources of commit `42f41dd`, release build,

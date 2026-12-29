@@ -745,6 +745,10 @@ struct Product<'a> {
     frames: Vec<Frame>,
 }
 
+/// The conflicts the bounded search gives a depth's query before it sweeps.
+/// A sweep reads the whole graph, which an easy query need not pay for.
+const UNSWEPT_CONFLICTS: u64 = 1_000;
+
 /// One formula under construction, its solver kept from call to call.
 struct Formula {
     cnf: Cnf,
@@ -823,6 +827,12 @@ impl Formula {
     /// `None` when the budget ran out, which answers nothing.
     fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
         self.solver.solve_limited(assumptions, &self.budget, |_| {})
+    }
+
+    /// [`Formula::solve`] that also gives up, with `None`, after `cap`
+    /// conflicts.
+    fn solve_capped(&mut self, assumptions: &[sat::Lit], cap: u64) -> Option<SolveResult> {
+        self.solver.solve_capped(assumptions, &self.budget, cap)
     }
 
     /// Whether any assignment sets every literal of `lits`, or `None` when
@@ -1265,18 +1275,24 @@ impl<'a> Product<'a> {
             );
             let found = {
                 let (differs, any) = self.difference();
-                let swept = formula.sweep(
-                    &mut sweeper,
-                    &self.aig,
-                    &[any],
-                    &BTreeMap::new(),
-                    &mut |_| {},
-                );
-                if swept.is_none() {
-                    return stopped;
+                let query = formula.push(&self.aig, any);
+                let mut answer = formula.solve_capped(&[query], UNSWEPT_CONFLICTS);
+                // A hard query, or a budget that ran out: then the sweep or
+                // the query after it says so.
+                if answer.is_none() {
+                    let swept = formula.sweep(
+                        &mut sweeper,
+                        &self.aig,
+                        &[any],
+                        &BTreeMap::new(),
+                        &mut |_| {},
+                    );
+                    if swept.is_none() {
+                        return stopped;
+                    }
+                    answer = formula.solve(&[query]);
                 }
-                let any = formula.push(&self.aig, any);
-                match formula.solve(&[any]) {
+                match answer {
                     Some(SolveResult::Sat(model)) => {
                         let Some(found) = self.first_differing(&mut formula, &differs, model)
                         else {
@@ -1287,7 +1303,7 @@ impl<'a> Product<'a> {
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
                     Some(SolveResult::Unsat) => {
-                        formula.solver.add_clause(&[!any]);
+                        formula.solver.add_clause(&[!query]);
                         None
                     }
                     None => return stopped,
@@ -2772,4 +2788,47 @@ fn enabled(aig: &mut Aig, enable: Lit, load: Lit, hold: Lit) -> Lit {
 fn mux(aig: &mut Aig, clear: Option<Lit>, preset: Option<Lit>, value: Lit) -> Lit {
     let value = clear.map_or(value, |clear| aig.and(value, !clear));
     preset.map_or(value, |preset| aig.or(value, preset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::liberty::Library;
+    use crate::frontend::verilog::Design;
+    use crate::lec::sweep::INCREMENTAL_SWEEPS;
+
+    #[test]
+    fn a_bounded_search_of_easy_queries_does_not_sweep() {
+        let library = |source| Library::parse(source).unwrap();
+        let gold_library = library(include_str!("../fixtures/lec/gold_cells.lib"));
+        let gate_library = library(include_str!("../fixtures/lec/gate_cells.lib"));
+        let design = |source| Design::parse(source).unwrap();
+        let gold = design(include_str!("../fixtures/lec/counter_gold.v"));
+        let gate = design(include_str!("../fixtures/lec/counter_gate.v"));
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let options = Options {
+            depth: 64,
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            ..Options::default()
+        };
+        let before = INCREMENTAL_SWEEPS.get();
+        let report = check(
+            &side(&gold, &gold_library),
+            &side(&gate, &gate_library),
+            &options,
+        );
+        assert!(matches!(
+            report,
+            Report::BoundedEquivalent { depth: 64, .. }
+        ));
+        assert_eq!(INCREMENTAL_SWEEPS.get(), before);
+    }
 }

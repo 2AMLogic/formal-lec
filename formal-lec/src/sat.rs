@@ -650,7 +650,7 @@ impl Solver {
         assumptions: &[Lit],
         sink: impl FnMut(&[Lit]),
     ) -> SolveResult {
-        self.search(assumptions, None, sink)
+        self.search(assumptions, None, None, sink)
             .expect("a search without a budget ends")
     }
 
@@ -667,9 +667,30 @@ impl Solver {
         let result = if budget.exhausted() {
             None
         } else {
-            self.search(assumptions, Some(budget), sink)
+            self.search(assumptions, Some(budget), None, sink)
         };
         if result.is_none() {
+            budget.stop_query();
+        }
+        result
+    }
+
+    /// [`Solver::solve_limited`] that also gives up after `cap` conflicts of
+    /// its own, for a caller that has more to try on a hard query. `None`
+    /// then, and when the budget ran out, which alone counts as a stopped
+    /// query.
+    pub(crate) fn solve_capped(
+        &mut self,
+        assumptions: &[Lit],
+        budget: &Budget,
+        cap: u64,
+    ) -> Option<SolveResult> {
+        let result = if budget.exhausted() {
+            None
+        } else {
+            self.search(assumptions, Some(budget), Some(cap), |_| {})
+        };
+        if result.is_none() && budget.exhausted() {
             budget.stop_query();
         }
         result
@@ -679,6 +700,7 @@ impl Solver {
         &mut self,
         assumptions: &[Lit],
         budget: Option<&Budget>,
+        mut cap: Option<u64>,
         mut sink: impl FnMut(&[Lit]),
     ) -> Option<SolveResult> {
         for lit in assumptions {
@@ -694,6 +716,12 @@ impl Solver {
                 if self.limits.is_empty() {
                     self.inconsistent = true;
                     continue;
+                }
+                if let Some(left) = &mut cap {
+                    if *left == 0 {
+                        break None;
+                    }
+                    *left -= 1;
                 }
                 if budget.is_some_and(|budget| !budget.spend()) {
                     break None;
@@ -1040,6 +1068,25 @@ mod tests {
             verdict(&dropped),
             Err(Rejection::NotImplied { step }) if step > 0
         ));
+    }
+
+    #[test]
+    fn a_capped_query_gives_up_without_stopping_the_budget() {
+        let cnf = pigeonhole(6, 5);
+        let budget = Budget::new(None);
+        let mut solver = Solver::from(&cnf);
+        assert_eq!(solver.solve_capped(&[], &budget, 3), None);
+        assert_eq!(budget.conflicts(), 3);
+        assert!(!budget.exhausted());
+        assert_eq!(budget.stopped_queries(), 0);
+        let result = solver.solve_limited(&[], &budget, |_| {});
+        assert_eq!(result, Some(SolveResult::Unsat));
+
+        // The budget, when it is the lower of the two, stops the query.
+        let budget = Budget::new(Some(2));
+        assert_eq!(Solver::from(&cnf).solve_capped(&[], &budget, 3), None);
+        assert!(budget.exhausted());
+        assert_eq!(budget.stopped_queries(), 1);
     }
 
     #[test]
