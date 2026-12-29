@@ -1822,3 +1822,258 @@ fn the_clock_port_is_neither_held_nor_ignored_and_the_reset_is_not_held() {
         [(DiagnosticKind::IgnoredPort, "clk")]
     );
 }
+
+// Black boxes: cells whose instances are compared by their pins.
+
+/// A read port of a memory as a black box: a clock and an address in, a
+/// data bit out, beside the gold cells.
+fn memory_cells() -> Library {
+    let body = |text: &str| {
+        text.split_once('{')
+            .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+            .expect("a library group")
+            .to_owned()
+    };
+    let library = format!(
+        "library ( with_memory ) {{{}\n{}}}",
+        body(GOLD_CELLS),
+        r#"  cell ( RAM ) {
+    pin ( CLK ) { direction : input; }
+    pin ( A ) { direction : input; }
+    pin ( Q ) { direction : output; }
+  }"#
+    );
+    Library::parse(&library).expect("the library parses")
+}
+
+/// A register the reset clears, feeding the address of the memory.
+const MEMORY_GOLD: &str = "module m (input clk, input rst_n, input d, output y);
+    wire q, r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    RAM u (.CLK(clk), .A(q), .Q(r));
+    assign y = r;
+endmodule";
+
+/// The address is the register XOR the input.
+const MEMORY_FAULT: &str = "module m (input clk, input rst_n, input d, output y);
+    wire q, r, n;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    XOR2 x (.A(q), .B(d), .Y(n));
+    RAM u (.CLK(clk), .A(n), .Q(r));
+    assign y = r;
+endmodule";
+
+/// The address is the register delayed by a cycle: it agrees with the
+/// reference in the cycles of reset and parts afterwards.
+const MEMORY_LATE: &str = "module m (input clk, input rst_n, input d, output y);
+    wire q, q1, r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    DFFR r1 (.D(q), .CK(clk), .RN(rst_n), .Q(q1));
+    RAM u (.CLK(clk), .A(q1), .Q(r));
+    assign y = r;
+endmodule";
+
+/// Both ports of a second clock, the memory clocked by `clk`.
+const MEMORY_TWO_CLOCKS: &str = "module m (input clk, input clk2, input rst_n, input d, output y);
+    wire q, r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    RAM u (.CLK(clk), .A(q), .Q(r));
+    assign y = r;
+endmodule";
+
+/// The memory clocked by the other clock, or by the complement of the
+/// clock the registers take.
+fn memory_clocked(clock: &str) -> String {
+    let (wires, cells, pin) = match clock {
+        "clk" => ("wire q, r;", String::new(), "clk"),
+        "clk2" => ("wire q, r;", String::new(), "clk2"),
+        _ => (
+            "wire q, r, nclk;",
+            "INV i (.A(clk), .Y(nclk));".to_owned(),
+            "nclk",
+        ),
+    };
+    format!(
+        "module m (input clk, input clk2, input rst_n, input d, output y);
+            {wires}
+            DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+            {cells}
+            RAM u (.CLK({pin}), .A(q), .Q(r));
+            assign y = r;
+        endmodule"
+    )
+}
+
+/// The sequential report of two netlists in the memory library, from the
+/// reset `rst_n` low for one cycle, with `RAM` a black box.
+fn memory_check(gold: &str, gate: &str, depth: usize) -> Report {
+    let (gold, gate) = (Design::parse(gold).unwrap(), Design::parse(gate).unwrap());
+    let cells = memory_cells();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    check(
+        &side(&gold),
+        &side(&gate),
+        &Options {
+            depth,
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            black_boxes: &["RAM"],
+            ..Options::default()
+        },
+    )
+}
+
+fn memory_constraints() -> Constraints {
+    Constraints {
+        black_boxes: vec!["RAM".to_owned()],
+        ..Constraints::default()
+    }
+}
+
+#[test]
+fn a_black_box_is_compared_in_every_cycle() {
+    let report = memory_check(MEMORY_GOLD, MEMORY_GOLD, 3);
+    assert_eq!(
+        report,
+        Report::BoundedEquivalent {
+            depth: 3,
+            constraints: memory_constraints()
+        }
+    );
+    assert_eq!(
+        report.to_json(),
+        r#"{"verdict":"bounded_equivalent","depth":3,"constraints":{"black_boxes":["RAM"]}}"#
+    );
+    // Without the declaration, the memory has no function.
+    let cells = memory_cells();
+    let gold = Design::parse(MEMORY_GOLD).unwrap();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    let Report::Unknown { diagnostics, .. } = check(
+        &side(&gold),
+        &side(&gold),
+        &Options {
+            depth: 1,
+            ..Options::default()
+        },
+    ) else {
+        panic!("the memory has no function");
+    };
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.kind == DiagnosticKind::UnsupportedCell));
+}
+
+#[test]
+fn a_fault_in_the_input_cone_of_a_black_box_is_found_with_its_outputs() {
+    let report = memory_check(MEMORY_GOLD, MEMORY_FAULT, 3);
+    let Report::NonEquivalent {
+        cycle,
+        output,
+        gold,
+        gate,
+        cycles,
+        black_boxes,
+        truncated,
+        constraints,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(*cycle, 0);
+    assert_eq!(output, "u.A");
+    assert_ne!(gold, gate);
+    assert_eq!(cycles.len(), 1);
+    assert_eq!(black_boxes.len(), 1);
+    // The witness gives the memory's output, which replaying it needs.
+    assert_eq!(black_boxes[0].keys().collect::<Vec<_>>(), ["u.Q"]);
+    assert!(!truncated);
+    assert_eq!(constraints.black_boxes, ["RAM"]);
+    // The trace replays the witness on both netlists: the black box shows
+    // the output the witness gives it.
+    let (gold, gate) = (Design::parse(MEMORY_GOLD).unwrap(), Design::parse(MEMORY_FAULT).unwrap());
+    let cells = memory_cells();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    let options = Options {
+        depth: 1,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        black_boxes: &["RAM"],
+        ..Options::default()
+    };
+    let vcd = formal_lec::seq::trace::vcd(&side(&gold), &side(&gate), &options, &report).unwrap();
+    assert!(vcd.contains("$scope module gold $end"));
+    // The net the black box drives is sampled on both sides, and shows the
+    // output the witness gives.
+    assert!(vcd.contains(" r $end"), "{vcd}");
+    let gold = vcd.split("$scope module gold $end").nth(1).unwrap();
+    let r = gold
+        .lines()
+        .find(|line| line.ends_with(" r $end"))
+        .expect("the net `r` of the gold side");
+    let code = r.split_whitespace().nth(3).expect("the identifier code");
+    let value = black_boxes[0]["u.Q"]
+        .strip_prefix("1'b")
+        .expect("a one-bit value");
+    assert!(vcd.lines().any(|line| line == format!("{value}{code}")), "{vcd}");
+}
+
+#[test]
+fn a_late_difference_in_a_black_box_input_is_found_and_never_proved() {
+    // The address agrees while the reset clears both registers, and parts
+    // in the cycle after the first data enters the reference.
+    assert!(matches!(
+        memory_check(MEMORY_GOLD, MEMORY_LATE, 1),
+        Report::BoundedEquivalent { depth: 1, .. }
+    ));
+    let report = memory_check(MEMORY_GOLD, MEMORY_LATE, 2);
+    let Report::NonEquivalent {
+        cycle, output, black_boxes, ..
+    } = &report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!((*cycle, output.as_str()), (2, "u.A"));
+    assert_eq!(black_boxes.len(), 3);
+}
+
+#[test]
+fn a_black_box_clock_pin_driven_differently_never_yields_equivalent() {
+    for clock in ["clk2", "~clk"] {
+        let gate = memory_clocked(clock);
+        let report = memory_check(MEMORY_TWO_CLOCKS, &gate, 3);
+        let Report::NonEquivalent {
+            cycle, output, constraints, ..
+        } = &report
+        else {
+            panic!("{clock}: {report:?}");
+        };
+        assert_eq!((*cycle, output.as_str()), (0, "u.CLK"));
+        assert_eq!(constraints.black_boxes, ["RAM"]);
+        // Clocked alike, the pair is bounded equivalent whatever the
+        // second clock port does.
+        let same = memory_clocked("clk");
+        assert!(matches!(
+            memory_check(MEMORY_TWO_CLOCKS, &same, 3),
+            Report::BoundedEquivalent { depth: 3, .. }
+        ));
+    }
+}

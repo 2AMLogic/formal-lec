@@ -3457,3 +3457,156 @@ fn comb_takes_the_way_to_match_registers_and_the_most_pairs_to_list() {
     assert_eq!(run.code, 3);
     assert_eq!(run.json()["error"], "usage");
 }
+
+/// The files of a pair with a memory read port as a black box, in a
+/// directory of their own: the library, the reference and the netlist under
+/// test with the address inverted.
+#[derive(Clone)]
+struct BlackBoxFiles {
+    library: String,
+    gold: String,
+    gate: String,
+}
+
+fn black_box_files(name: &str, gate_address: &str) -> BlackBoxFiles {
+    let dir = fresh(name);
+    let write = |name: &str, text: String| {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let library = write(
+        "cells.lib",
+        format!(
+            "{}\n{}\n}}",
+            fs::read_to_string(fixture("gold_cells.lib"))
+                .unwrap()
+                .trim_end()
+                .trim_end_matches('}'),
+            r#"  cell ( RAM ) {
+    pin ( CLK ) { direction : input; }
+    pin ( A ) { direction : input; }
+    pin ( Q ) { direction : output; }
+  }"#
+        ),
+    );
+    let netlist = |cells: &str, address: &str| {
+        format!(
+            "module m (input clk, input rst_n, input d, output y);
+                wire q, r{extra};
+                DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+                {cells}
+                RAM u (.CLK(clk), .A({address}), .Q(r));
+                assign y = r;
+            endmodule",
+            extra = if cells.is_empty() { "" } else { ", n" }
+        )
+    };
+    BlackBoxFiles {
+        gold: write("gold.v", netlist("", "q")),
+        gate: write("gate.v", netlist("XOR2 x (.A(q), .B(d), .Y(n));", gate_address)),
+        library,
+    }
+}
+
+fn black_box_comparison(command: &str, files: &BlackBoxFiles) -> Vec<String> {
+    [
+        command,
+        "--gold",
+        &files.gold,
+        "--gate",
+        &files.gate,
+        "--gold-lib",
+        &files.library,
+        "--gate-lib",
+        &files.library,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[test]
+fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
+    let files = black_box_files("black_box", "n");
+    // Without the declaration the memory has no function.
+    let run = launch(&black_box_comparison("comb", &files), &[]);
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["diagnostics"][0]["kind"], "unsupported_cell");
+    // Declared, the pair is compared by the memory's pins, and the fault in
+    // its address cone is found.
+    let run = launch(&black_box_comparison("comb", &files), &["--blackbox", "RAM"]);
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(json["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+    assert_eq!(json["witnesses"][0]["endpoint"]["kind"], "black_box_input");
+    assert_eq!(json["witnesses"][0]["endpoint"]["name"], "u.A");
+    assert_eq!(json["witnesses"][0]["black_boxes"]["u.Q"], "1'b0");
+    // The same pair with the address left alone is equivalent, with a
+    // certificate that names the black box's variable.
+    let same = BlackBoxFiles {
+        gate: files.gold.clone(),
+        ..files.clone()
+    };
+    let drat = fresh("black_box_drat").join("proof.drat");
+    let run = launch(
+        &black_box_comparison("comb", &same),
+        &["--blackbox", "RAM", "--drat", drat.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    assert_eq!(run.json()["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+    assert_eq!(run.json()["files"]["drat"]["written"], true);
+
+    // The bounded check and the proof, each under the declaration.
+    for more in [
+        vec!["--depth", "1", "--reset", "rst_n", "--reset-polarity", "active-low"],
+        vec!["--induction", "4", "--reset", "rst_n", "--reset-polarity", "active-low"],
+    ] {
+        let mut options = vec!["--blackbox", "RAM"];
+        options.extend(more.iter().copied());
+        let run = launch(&black_box_comparison("seq", &files), &options);
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert_eq!(run.json()["verdict"], "non_equivalent");
+        assert_eq!(run.json()["output"], "u.A");
+        assert_eq!(run.json()["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+        assert_eq!(run.json()["black_boxes"][0]["u.Q"], "1'b0");
+        let run = launch(&black_box_comparison("seq", &same), &options);
+        assert_eq!(run.code, 0, "{}", run.stdout);
+        assert_eq!(
+            run.json()["constraints"]["black_boxes"],
+            serde_json::json!(["RAM"])
+        );
+        assert!(matches!(
+            run.json()["verdict"].as_str(),
+            Some("bounded_equivalent") | Some("equivalent")
+        ));
+    }
+    // `sva` takes no black box, and the flag may be repeated.
+    let run = launch(
+        &[
+            "sva".to_owned(),
+            "--blackbox".to_owned(),
+            "RAM".to_owned(),
+            "--depth".to_owned(),
+            "1".to_owned(),
+        ],
+        &[],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown option `--blackbox` for `sva`"));
+    let run = launch(
+        &black_box_comparison("comb", &same),
+        &["--blackbox", "RAM", "--blackbox", "NOPE"],
+    );
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["diagnostics"][0]["kind"], "black_box");
+    // The usage documents the flag for `comb` and `seq` alone.
+    let help = launch(&["--help".to_owned()], &[]);
+    assert!(help.stdout.contains("[--blackbox <cell_or_module>]..."));
+    assert_eq!(help.stdout.matches("--blackbox <cell_or_module>").count(), 2);
+    assert!(help.stdout.contains("--blackbox <name>         (comb, seq)"));
+}

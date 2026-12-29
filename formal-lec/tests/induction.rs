@@ -1890,3 +1890,139 @@ fn a_witness_says_that_the_candidate_limit_cut_the_search() {
         assert_eq!(read, report);
     }
 }
+
+// Black boxes: cells whose instances are compared by their pins.
+
+/// The gold cells beside a memory read port with no function.
+fn memory_library() -> Library {
+    let body = |text: &str| {
+        text.split_once('{')
+            .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
+            .expect("a library group")
+            .to_owned()
+    };
+    let library = format!(
+        "library ( with_memory ) {{{}\n{}}}",
+        body(GOLD_CELLS),
+        r#"  cell ( RAM ) {
+    pin ( CLK ) { direction : input; }
+    pin ( A ) { direction : input; }
+    pin ( Q ) { direction : output; }
+  }"#
+    );
+    Library::parse(&library).expect("the library parses")
+}
+
+/// A register the reset clears, feeding the address of the memory.
+const MEMORY_GOLD: &str = "module m (input clk, input rst_n, input d, output y);
+    wire q, r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    RAM u (.CLK(clk), .A(q), .Q(r));
+    assign y = r;
+endmodule";
+
+/// The address is the register delayed by a cycle.
+const MEMORY_LATE: &str = "module m (input clk, input rst_n, input d, output y);
+    wire q, q1, r;
+    DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+    DFFR r1 (.D(q), .CK(clk), .RN(rst_n), .Q(q1));
+    RAM u (.CLK(clk), .A(q1), .Q(r));
+    assign y = r;
+endmodule";
+
+/// The memory clocked by the other clock, or by the complement of the
+/// clock the register takes.
+fn memory_clocked(clock: &str) -> String {
+    let (wires, cells, pin) = match clock {
+        "clk" => ("wire q, r;", String::new(), "clk"),
+        "clk2" => ("wire q, r;", String::new(), "clk2"),
+        _ => (
+            "wire q, r, nclk;",
+            "INV i (.A(clk), .Y(nclk));".to_owned(),
+            "nclk",
+        ),
+    };
+    format!(
+        "module m (input clk, input clk2, input rst_n, input d, output y);
+            {wires}
+            DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+            {cells}
+            RAM u (.CLK({pin}), .A(q), .Q(r));
+            assign y = r;
+        endmodule"
+    )
+}
+
+/// The proof of two netlists in the memory library, from the reset `rst_n`
+/// low for one cycle, with `RAM` a black box.
+fn memory_prove(gold: &str, gate: &str, max_k: usize) -> Report {
+    let (gold, gate) = (Design::parse(gold).unwrap(), Design::parse(gate).unwrap());
+    let cells = memory_library();
+    let side = |design| formal_lec::lec::Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    check(
+        &side(&gold),
+        &side(&gate),
+        &Options {
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            max_k,
+            black_boxes: &["RAM"],
+            ..Options::default()
+        },
+    )
+}
+
+#[test]
+fn proves_a_pair_with_a_black_box_and_names_it_in_the_certificate() {
+    let report = memory_prove(MEMORY_GOLD, MEMORY_GOLD, 4);
+    let Report::Equivalent {
+        k,
+        certificate,
+        constraints,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(*k, 1);
+    assert_eq!(constraints.black_boxes, ["RAM"]);
+    assert_eq!(rup::check(certificate.base().cnf(), certificate.base().proof()), Ok(()));
+    assert_eq!(rup::check(certificate.step().cnf(), certificate.step().proof()), Ok(()));
+    assert!(certificate.to_json().ends_with(r#","constraints":{"black_boxes":["RAM"]}}"#));
+    assert!(report.to_json().contains(r#""constraints":{"black_boxes":["RAM"]}"#));
+}
+
+#[test]
+fn never_proves_a_pair_whose_black_box_inputs_part_after_some_cycles() {
+    // The address agrees in the cycles of reset; the base case must find
+    // the cycle in which it parts, and no step may assume it agrees.
+    let report = memory_prove(MEMORY_GOLD, MEMORY_LATE, 8);
+    let Report::NonEquivalent(witness) = &report else {
+        panic!("proved: {report:?}");
+    };
+    assert_eq!((witness.cycle, witness.output.as_str()), (2, "u.A"));
+    assert_eq!(witness.black_boxes.len(), 3);
+    assert_eq!(witness.constraints.black_boxes, ["RAM"]);
+    assert_eq!(witness.black_boxes[0].keys().collect::<Vec<_>>(), ["u.Q"]);
+}
+
+#[test]
+fn never_proves_a_black_box_clocked_differently() {
+    for clock in ["clk2", "~clk"] {
+        let report = memory_prove(&memory_clocked("clk"), &memory_clocked(clock), 8);
+        let Report::NonEquivalent(witness) = &report else {
+            panic!("{clock}: {report:?}");
+        };
+        assert_eq!((witness.cycle, witness.output.as_str()), (0, "u.CLK"), "{clock}");
+    }
+    // Clocked alike, the pair is proved.
+    let report = memory_prove(&memory_clocked("clk"), &memory_clocked("clk"), 4);
+    assert!(matches!(report, Report::Equivalent { k: 1, .. }), "{report:?}");
+}

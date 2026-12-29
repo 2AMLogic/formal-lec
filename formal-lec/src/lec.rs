@@ -147,7 +147,8 @@
 //!   slave clock (`clocked_on_also`) gives a [`DiagnosticKind::UnsupportedCell`]
 //!   diagnostic. A pin that can have high impedance (`three_state`) or an
 //!   unknown value (`x_function`) gives the same diagnostic when a compared
-//!   cone reads it, as does a cell output without a `function`.
+//!   cone reads it, as does a cell output without a `function` unless its
+//!   cell is a [black box](#black-boxes).
 //!
 //! # Held inputs and ignored ports
 //!
@@ -203,6 +204,74 @@
 //!     certificate.to_json(),
 //!     r#"{"verdict":"equivalent","basis":"structural_hashing","endpoints":1,"variables":1,"clauses":2,"steps":2,"inputs":[{"name":"a","variables":[null]},{"name":"gate.mode","variables":[null]}],"states":[],"compared":[{"kind":"output","name":"y","bits":1,"differs":[]}],"constraints":{"held":[{"input":"mode","value":"1'b0"}],"ignored":["bypass"]}}"#
 //! );
+//! ```
+//!
+//! # Black boxes
+//!
+//! A macro whose function the library does not give, a memory or a hard
+//! block, is compared by its pins alone when [`Options::black_boxes`] names
+//! its cell, or a module of the design that stands in for it. Every
+//! instance so named is a black box: what it computes is not read. Each
+//! of its output pins is a free variable, one per bit, that the two sides
+//! share, like a state element, and each of its input pins is an endpoint
+//! of kind [`EndpointKind::BlackBoxInput`], named `instance.pin`: what
+//! the two sides put on it is compared like an output, over all inputs,
+//! states and black box outputs. A module of the design so named is not
+//! expanded, so an empty Verilog stub is taken as the macro and not as a
+//! netlist that drives constants, and an instance of a library cell of the
+//! same name is taken the same way. The instances of the two sides are
+//! paired one to one by hierarchical instance name, and a pair must
+//! instantiate the same cell with the same pins, each of the same
+//! direction and width; every input pin must be connected on both sides.
+//!
+//! An `equivalent` verdict under a black box rests on an assumption: that
+//! the real macro gives both sides the same output for the same inputs,
+//! which a black box cannot check. It says that whatever the macro does,
+//! applied alike to both sides, the outputs agree and the inputs of every
+//! instance agree in every state, so the macro cannot tell the two
+//! netlists apart. A `non_equivalent` verdict is the converse: a
+//! difference was found with the black box outputs free, and the
+//! [`Witness`] gives the values it took. The real macro may never produce
+//! those values from those inputs, so a difference found this way may not
+//! be reachable with the real macro; it is a difference of the logic
+//! around the macro, under the worst case of what the macro does.
+//!
+//! A declared name that neither netlist instantiates or that is declared
+//! twice, an instance the other netlist lacks, a different cell under the
+//! same instance name and pins that differ are
+//! [`DiagnosticKind::BlackBox`] diagnostics; an input pin left
+//! unconnected and an output tied to a constant are
+//! [`DiagnosticKind::UnsupportedCell`] ones. A functionless cell that is
+//! not declared a black box is still unsupported. The declared names are
+//! in [`Constraints::black_boxes`] of every report, and the certificate's
+//! map lists each instance with the variables of its outputs.
+//! [`crate::seq`] and [`crate::seq::induction`] take the same
+//! [`Options::black_boxes`][crate::seq::Options::black_boxes].
+//!
+//! ```
+//! use formal_lec::lec::{certify, Constraints, EndpointKind, Options, Report};
+//! # use formal_lec::frontend::liberty::Library;
+//! # use formal_lec::frontend::verilog::Design;
+//! # use formal_lec::lec::Netlist;
+//! # let library = Library::parse(r#"library ( macros ) {
+//! #     cell ( INV ) { pin ( A ) { direction : input; } pin ( Y ) { direction : output; function : "!A"; } }
+//! #     cell ( RAM ) { pin ( A ) { direction : input; } pin ( Q ) { direction : output; } }
+//! # }"#).unwrap();
+//! // A memory read port whose address is inverted on the way in.
+//! let gold = Design::parse("module m (input a, output y); wire r; RAM u (.A(a), .Q(r)); assign y = r; endmodule").unwrap();
+//! let gate = Design::parse("module m (input a, output y); wire r, n; INV i (.A(a), .Y(n)); RAM u (.A(n), .Q(r)); assign y = r; endmodule").unwrap();
+//! # let side = |design| Netlist { design, library: &library, top: None };
+//! let options = Options { black_boxes: &["RAM"], ..Options::default() };
+//! let Report::NonEquivalent { witnesses, constraints, .. } =
+//!     formal_lec::lec::check_with(&side(&gold), &side(&gate), &options)
+//! else {
+//!     panic!("the addresses differ");
+//! };
+//! // The memory's address is compared, and the witness gives its output.
+//! assert_eq!(witnesses[0].endpoint.kind, EndpointKind::BlackBoxInput);
+//! assert_eq!(witnesses[0].endpoint.name, "u.A");
+//! assert_eq!(witnesses[0].black_boxes["u.Q"], "1'b0");
+//! assert_eq!(constraints, Constraints { black_boxes: vec!["RAM".to_owned()], ..Constraints::default() });
 //! ```
 //!
 //! # Sweeping
@@ -1291,6 +1360,9 @@ const CERTIFICATE_SEED: u64 = 0;
 /// with [`rup::check`] before it is returned, and one that fails is `Err`
 /// with a [`Report::Unknown`] report whose one diagnostic is a
 /// [`DiagnosticKind::CertificateRejected`]: an error, not a verdict.
+// The report is the caller's, by value, and its `Unknown` variant carries
+// the constraints of the run; moving it is the point of the return.
+#[allow(clippy::result_large_err)]
 pub fn certify(
     gold: &Netlist<'_>,
     gate: &Netlist<'_>,
@@ -1346,6 +1418,7 @@ pub fn certify(
 
 /// `certificate` once [`rup::check`] accepts it, and otherwise the report
 /// that says the checker rejected it.
+#[allow(clippy::result_large_err)]
 fn checked(certificate: Certificate, limits: &Limits) -> Result<Certificate, Report> {
     match rup::check(&certificate.cnf, &certificate.proof) {
         Ok(()) => Ok(certificate),
@@ -3070,19 +3143,17 @@ impl<'a, 'm> Bound<'a, 'm> {
                 .find(|connection| connection.pin == pin.name)
                 .map(|connection| connection.bits.as_slice())
                 .filter(|bits| !bits.is_empty());
-            if let Some(bits) = connected {
-                if bits.len() != pin.width {
-                    unsupported(format!(
-                        "pin `{}` of black box `{cell_name}` is {} bits wide and is connected to {}",
-                        pin.name,
-                        pin.width,
-                        bits.len()
-                    ));
-                    if pin.direction == Direction::Output {
-                        outputs += pin.width;
-                    }
-                    continue;
+            if let Some(bits) = connected.filter(|bits| bits.len() != pin.width) {
+                unsupported(format!(
+                    "pin `{}` of black box `{cell_name}` is {} bits wide and is connected to {}",
+                    pin.name,
+                    pin.width,
+                    bits.len()
+                ));
+                if pin.direction == Direction::Output {
+                    outputs += pin.width;
                 }
+                continue;
             }
             match pin.direction {
                 Direction::Input => match connected {

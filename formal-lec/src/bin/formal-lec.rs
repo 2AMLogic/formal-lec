@@ -2084,8 +2084,8 @@ Stopped runs:
                     with `limit`: `checked_through` is the last cycle searched
                     for it. Results found before the limit are kept, and a
                     violation among them still exits 1.
-  With --hold or --ignore, a `comb` or `seq` report of a stopped run lists
-  them under `constraints`: its progress was made under them.
+  With --hold, --ignore or --blackbox, a `comb` or `seq` report of a stopped
+  run lists them under `constraints`: its progress was made under them.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,

@@ -29,8 +29,9 @@
 //!
 //! # What is compared
 //!
-//! Every primary output, in every cycle from the first. The clock port is not
-//! an input of the trace: it is the time reference, and it toggles once in
+//! Every primary output, in every cycle from the first, and every input pin
+//! of every [black box](#black-boxes) instance. The clock port is not an
+//! input of the trace: it is the time reference, and it toggles once in
 //! each cycle by definition.
 //!
 //! # Reset and the initial state
@@ -179,6 +180,34 @@
 //!     Report::BoundedEquivalent { depth: 8, constraints: Constraints::default() }
 //! );
 //! ```
+//!
+//! # Black boxes
+//!
+//! [`Options::black_boxes`] names cells or modules whose instances are
+//! compared by their pins alone, with the matching, the pins and the
+//! diagnostics of [`crate::lec`] ([Black
+//! boxes](crate::lec#black-boxes)). Each output bit of an instance is a
+//! free variable the two sides share, fresh in every cycle, since nothing
+//! says a macro holds its value; each input pin is compared in every
+//! cycle like an output, and a difference at one is reported with
+//! `output` as `instance.pin`. The witness of such a difference carries,
+//! per cycle, the value of every output pin of every instance under
+//! `black_boxes`, by `instance.pin`, which replaying it on the netlists
+//! needs; the VCD trace of [`trace::vcd`] shows the nets they drive.
+//!
+//! A black box input may read the clock port, which no output or
+//! register control may: a macro has a clock pin. The two sides read the
+//! clock port alike there, so a clock pin driven alike compares equal,
+//! and one driven by another port or through an inverter differs in the
+//! first cycle and never lets the pair be `equivalent`.
+//!
+//! The proof by [`induction`] takes the input pins of the black boxes
+//! into the property with the outputs: it proves that the outputs and
+//! those inputs agree in every cycle from reset, assuming in its step
+//! only that they agreed in the cycles before, which the base case
+//! checks from reset. A pair whose inputs agree in the cycles of reset
+//! and part later is found at that cycle by the base case and is never
+//! proved.
 //!
 //! # Supported designs
 //!
@@ -1290,8 +1319,8 @@ impl<'a> Product<'a> {
         Report::NonEquivalent {
             cycle,
             output: self.compared(output).0,
-            gold: self.compared_value(cycle, 0, output, &values),
-            gate: self.compared_value(cycle, 1, output, &values),
+            gold: self.compared_value(cycle, 0, output, values),
+            gate: self.compared_value(cycle, 1, output, values),
             initial_gold: initial(0),
             initial_gate: initial(1),
             cycles,
