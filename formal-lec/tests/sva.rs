@@ -508,7 +508,7 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("endproperty", NamedSequence),
         ("int x;", LocalVariable),
         ("restrict property (@(posedge clk) a);", Other),
-        ("default disable iff (r);", Other),
+        ("default clocking cb;", Other),
         (
             "a: assert property (@(posedge clk) disable iff (r) a) else $error;",
             Other,

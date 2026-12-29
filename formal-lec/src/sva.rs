@@ -54,8 +54,9 @@
 //!   Boolean operator.
 //!
 //! The clocking event of an `item` may be left out when the property it names
-//! has one. Between the items may stand declarations of named sequences and
-//! properties (16.8, 16.12):
+//! has one, or under a default clock. Between the items may stand one
+//! `default clocking` and one `default disable iff` (14.12, 16.15), and
+//! declarations of named sequences and properties (16.8, 16.12):
 //!
 //! ```text
 //! sequence   = "sequence" name [ formals ] ";" sequence [ ";" ]
@@ -68,7 +69,21 @@
 //! instance   = name [ "(" [ actual { "," actual } ] ")" ]
 //! actual     = value | "." formal "(" value ")"
 //! value      = net [ select ] | sized-constant
+//! default    = "default" "clocking" [ name ]
+//!              "@" "(" ("posedge" | "negedge") clock ")" ";"
+//!              "endclocking" [ ":" name ]
+//!            | "default" "disable" "iff" boolean ";"
 //! ```
+//!
+//! # Defaults
+//!
+//! A default holds for every statement of its scope, wherever it stands in
+//! it. A statement with no clocking event, written or that of the property it
+//! names, takes the default clock; without one it is an error. A statement
+//! with no `disable iff` takes the default condition, which needs no
+//! parentheses. What is written wins over either. A declaration is read
+//! without the defaults, which apply to the statement that uses it. A clocking
+//! block with signal items and `default clocking name;` are not accepted.
 //!
 //! A `boolean` is built from net names, constant bit and part selects
 //! (`a[3]`, `a[7:4]`; 11.5.1), sized binary, octal, decimal and hexadecimal
@@ -94,8 +109,8 @@
 //! a goto or non-consecutive repetition with a zero lower bound,
 //! a repetition inside an expression or on a parenthesized sequence, an
 //! empty match where none is allowed (below), `disable iff` anywhere but
-//! right after the clock and
-//! `default disable iff`, local variables,
+//! right after the clock of
+//! a statement or property, local variables,
 //! `cover sequence`, `restrict`, strong and liveness operators, `case`,
 //! match items, action blocks and every other system function. Labels must be distinct.
 //!
@@ -106,7 +121,8 @@
 //! as text ([`crate::frontend::verilog::Module::assertions`]), and
 //! [`inline::read`] reads them over this same subset, with the lines of the
 //! netlist: a statement outside it is an error at its line, as it would be
-//! in a properties file. Such an item carries an [`Inline`], the path of the
+//! in a properties file. The declarations and defaults above may stand in a
+//! module body too, where they are scoped to that module ([`inline`]). Such an item carries an [`Inline`], the path of the
 //! instance whose module holds it and its line. The names it reads are nets
 //! of that module, and [`bounded`] binds them as the logic of the instance
 //! binds its bits: through what the instance joins the ports to, and to the
@@ -155,7 +171,7 @@
 //! Left out, as errors of the kind [`ErrorKind::Unsupported`]: typed and
 //! local variable formals, default arguments, other actuals (a sequence, a
 //! property or an expression), local variables, a clocking event or `disable
-//! iff` in a sequence declaration, and declarations inside a Verilog module.
+//! iff` in a sequence declaration.
 //! A use that SystemVerilog or this reader does not allow is an
 //! [`ErrorKind::BadReference`].
 //!
@@ -579,8 +595,9 @@ pub use composed::{PropertyExpr, SequenceExpr, MAX_COMPOSED_TERMS, MAX_COMPOSITI
 pub use eval::{Trace, TraceError, Verdict};
 pub use expand::MAX_EXPANDED_SIZE;
 pub use inline::Error as InlineError;
-pub(crate) use parse::parse_at;
-pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
+pub use parse::{
+    parse, parse_file, PropertiesFile, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS,
+};
 
 /// An item read from the body of a module of the netlist rather than from a
 /// properties file: where the statement stands, and how its names find the

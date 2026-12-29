@@ -47,6 +47,26 @@
 //! reader to refuse. A word that only SystemVerilog gives a meaning, such
 //! as `assert`, still names a cell where an instance name follows it.
 //!
+//! The items `sequence name ... endsequence`, `property name ...
+//! endproperty`, `default clocking [name] @(...); endclocking` and `default
+//! disable iff ...;` of a module body (IEEE Std 1800-2017, 14.12, 16.8,
+//! 16.12 and 16.15) are kept the same way, each as text with its line
+//! ([`Module::declarations`]), from its first keyword to its end keyword (and
+//! the `: name` after it) or, for `default disable iff`, to the first `;`
+//! outside parentheses. `default clocking name;` is refused. `sequence`,
+//! `property` and `clocking` are not reserved words of Verilog, so each may
+//! still name a cell. Where `sequence a (b, c);` reads both as the header of a
+//! declaration and as an instance of a cell `sequence` connected by
+//! position, it is a declaration only when `endsequence` follows it before
+//! any word that no declaration body holds, such as `wire`, `assert` or
+//! `endmodule`, and likewise for `property`.
+//!
+//! An unlabelled `assert property (a);`, `assume` or `cover`, also reads as
+//! an instance `property` of a cell, connected by position. It is an
+//! assertion when the parentheses hold one term and its module holds one of
+//! the declaration or default items below, anywhere in it; otherwise it is the
+//! instance, as `a` then has to be a net.
+//!
 //! A design with more than one module has a hierarchy, and
 //! [`Design::flattened`] expands it: every instance of a module of the
 //! design is replaced by the contents of that module, with its nets and its
@@ -54,7 +74,7 @@
 //! them. The ports of the expanded module are joined to the bits the
 //! instance connects, so a port connected to a part select or to a constant
 //! reads that, and a port left unconnected keeps a net of its own. The
-//! assertions take no part in the expansion, so a netlist reads the same
+//! assertions and declarations take no part in the expansion, so a netlist reads the same
 //! with and without them; `Design::flattened_with_assertions` keeps them
 //! too, each with the path of its instance and an [`Expansion`] that gives
 //! the signal of the flattened module for every bit of that module, as the
@@ -137,8 +157,8 @@
 //! direction, a select on a scalar, a duplicate net or pin, a net and an
 //! instance that share a name, a reserved word used as a name, a driven
 //! input and every construct outside the grammar above are reported at
-//! their line, and nothing is returned. A concurrent assertion is the one
-//! construct whose inside is not read.
+//! their line, and nothing is returned. Concurrent assertions, declarations
+//! and default items are the constructs whose inside is not read.
 //!
 //! ```
 //! use formal_lec::frontend::verilog::{Connection, Design, Gate, Signal};
@@ -441,6 +461,19 @@ pub struct Assertion {
     pub expansion: Option<usize>,
 }
 
+/// A `sequence ... endsequence`, `property ... endproperty`, `default
+/// clocking ... endclocking` or `default disable iff ...;` item of the body
+/// of a module, kept as it was written (IEEE Std 1800-2017, 14.12, 16.8,
+/// 16.12 and 16.15). As for an [`Assertion`], the reader names no net of it,
+/// and [`formal_lec::sva`](crate::sva) reads the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    /// The one-based line of the netlist the item starts on.
+    pub line: usize,
+    /// The item from its first keyword to its end, both included.
+    pub text: String,
+}
+
 /// A module expanded under an instance of a flattened hierarchy, as its
 /// assertions read it: the nets it declares, and for every bit of it the
 /// signal the flattened module holds there, indexed by [`Bit::index`]. A
@@ -475,6 +508,13 @@ pub struct Module {
     assertions: Vec<Assertion>,
     /// The expansions its assertions below the compared module bind through.
     expansions: Vec<Expansion>,
+    /// The declarations and defaults of the body, in source order; none in
+    /// a flattened module.
+    declarations: Vec<Declaration>,
+    /// Of a module flattened with its assertions, the path and the module
+    /// name of every instance, the compared module included, that holds an
+    /// assertion or a declaration, in the order of the expansion.
+    scopes: Vec<(String, String)>,
     replicated: Replicated,
 }
 
@@ -544,6 +584,20 @@ impl Module {
     /// through, in the order of the expansion.
     pub fn expansions(&self) -> &[Expansion] {
         &self.expansions
+    }
+
+    /// The `sequence`, `property`, `default clocking` and `default disable
+    /// iff` items of the module body, in source order. They are scoped to
+    /// this module, and a flattened module holds none.
+    pub fn declarations(&self) -> &[Declaration] {
+        &self.declarations
+    }
+
+    /// The instances of a module flattened with its assertions that hold an
+    /// assertion or a declaration: the path, empty for the compared module,
+    /// and the module name of each.
+    pub(crate) fn scopes(&self) -> &[(String, String)] {
+        &self.scopes
     }
 
     /// The net a bit belongs to and, for a bus, its declared index.
@@ -713,6 +767,8 @@ impl Design {
                 bits: flattener.bits,
                 assertions: flattener.assertions,
                 expansions: flattener.expansions,
+                declarations: Vec::new(),
+                scopes: flattener.scopes,
                 replicated: flattener.replicated,
             }),
             false => Err(flattener.errors),
@@ -838,6 +894,8 @@ struct Flattener<'d> {
     assertions: Vec<Assertion>,
     /// An expansion per instance kept so far, in the order of the expansion.
     expansions: Vec<Expansion>,
+    /// The scopes met so far, as [`Module::scopes`] gives them.
+    scopes: Vec<(String, String)>,
 }
 
 /// The path of `name` below `path`: the two joined with a dot, or `name`
@@ -888,6 +946,7 @@ impl<'d> Flattener<'d> {
             keeps_assertions,
             assertions: Vec::new(),
             expansions: Vec::new(),
+            scopes: Vec::new(),
         }
     }
 
@@ -948,8 +1007,13 @@ impl<'d> Flattener<'d> {
     /// through `expansion` when it stands below the compared module.
     fn expand(&mut self, module: &Module, path: &str, map: &[Signal], expansion: Option<usize>) {
         if self.keeps_assertions {
-            if !self.charge(path, module.assertions().len()) {
+            let items = module.assertions().len() + module.declarations().len();
+            if !self.charge(path, items) {
                 return;
+            }
+            if items > 0 {
+                self.scopes
+                    .push((path.to_owned(), module.name().to_owned()));
             }
             for assertion in module.assertions() {
                 self.assertions.push(Assertion {
@@ -2091,6 +2155,80 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The next unescaped word, or the next other character, of a text that
+    /// is not read as Verilog: comments, string literals and escaped
+    /// identifiers are passed over, and a compiler directive is an error.
+    /// `None` at the end of the source.
+    fn piece(&mut self) -> Result<Option<&'a str>, VerilogError> {
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Ok(None),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(b'"') => self.string_literal()?,
+                Some(b'\\') => {
+                    self.escaped()?;
+                }
+                Some(b'`') => {
+                    return Err(error(self.line, "a compiler directive is not supported"))
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(&byte) => {
+                    let start = self.pos;
+                    if is_identifier_byte(byte) {
+                        while matches!(self.bytes.get(self.pos), Some(&byte) if is_identifier_byte(byte))
+                        {
+                            self.pos += 1;
+                        }
+                    } else {
+                        self.pos += self.text[start..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    return Ok(Some(&self.text[start..self.pos]));
+                }
+            }
+        }
+    }
+
+    /// Whether the word `end` follows before any of [`OUTSIDE_DECLARATIONS`].
+    fn end_follows(mut self, end: &str) -> bool {
+        while let Ok(Some(piece)) = self.piece() {
+            if piece == end {
+                return true;
+            }
+            if OUTSIDE_DECLARATIONS.contains(&piece) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Reads to the end of a declaration or default item that starts on
+    /// `line`: the word `end`, or for `;` the first one outside parentheses.
+    /// The item cannot run past the end of its module.
+    fn item_end(&mut self, end: &str, line: usize) -> Result<(), VerilogError> {
+        let mut depth = 0usize;
+        loop {
+            match self.piece()? {
+                None | Some("endmodule") => {
+                    return Err(error(line, format!("the item is not closed with `{end}`")))
+                }
+                Some("(") => depth += 1,
+                Some(")") => depth = depth.saturating_sub(1),
+                Some(found) if found == end && (end != ";" || depth == 0) => break,
+                Some(_) => {}
+            }
+        }
+        // The item is no number a base could follow.
+        self.sized = false;
+        Ok(())
+    }
+
     /// Reads to the `;` that ends a concurrent assertion whose `(` was the
     /// last token read, and tells where that `;` ends: the bytes from the
     /// `(` to it are the property. Its parentheses must balance, where those
@@ -2157,6 +2295,25 @@ impl<'a> Lexer<'a> {
         Ok(self.pos)
     }
 }
+
+/// Words that no body of a `sequence` or `property` declaration holds.
+const OUTSIDE_DECLARATIONS: &[&str] = &[
+    "assert",
+    "assign",
+    "assume",
+    "cover",
+    "default",
+    "endmodule",
+    "endproperty",
+    "endsequence",
+    "inout",
+    "input",
+    "module",
+    "output",
+    "property",
+    "sequence",
+    "wire",
+];
 
 /// Whether what follows the `(` last read by `lexer` is the pin list of an
 /// instance: empty, by name, or by position, where each term is empty, a net
@@ -2491,6 +2648,11 @@ struct ModuleBuilder<'a> {
     instances: BTreeSet<String>,
     /// The concurrent assertions of the body, in source order.
     assertions: Vec<Assertion>,
+    /// The declarations and defaults of the body, in source order.
+    declarations: Vec<Declaration>,
+    /// Whether the module holds a declaration or a default item, once a
+    /// statement that also reads as an instance has asked.
+    has_declarations: Option<bool>,
     bits: u32,
 }
 
@@ -2509,6 +2671,8 @@ impl<'a> ModuleBuilder<'a> {
             connections: Vec::new(),
             instances: BTreeSet::new(),
             assertions: Vec::new(),
+            declarations: Vec::new(),
+            has_declarations: None,
             bits: 0,
         }
     }
@@ -2710,6 +2874,8 @@ impl<'a> ModuleBuilder<'a> {
             bits: self.bits,
             assertions: self.assertions,
             expansions: Vec::new(),
+            declarations: self.declarations,
+            scopes: Vec::new(),
             replicated: self.replicated,
         })
     }
@@ -3028,8 +3194,11 @@ impl<'a> Parser<'a> {
         }
         // A concurrent assertion, labelled or not, before anything reads
         // its property.
-        if self.at_assertion() || self.at_labelled_assertion() {
+        if self.at_assertion(builder) || self.at_labelled_assertion() {
             return self.assertion(builder);
+        }
+        if self.at_declaration() {
+            return self.declaration(builder);
         }
         // An escaped identifier is a name, and at the start of an item it
         // names a cell.
@@ -3062,8 +3231,9 @@ impl<'a> Parser<'a> {
     /// label. A cell of one of these names has an instance name next, which
     /// may be `property`: what follows is then its parameters or its pin
     /// list, and is read as an instance. So `(a)`, which reads either way,
-    /// is a pin list.
-    fn at_assertion(&self) -> bool {
+    /// is a pin list, unless the module makes it a property: see
+    /// [`Parser::is_local_property`].
+    fn at_assertion(&self, builder: &mut ModuleBuilder<'a>) -> bool {
         if self.token.kind != TokenKind::Ident
             || self.token.escaped
             || !matches!(self.token.text, "assert" | "assume" | "cover")
@@ -3084,9 +3254,56 @@ impl<'a> Parser<'a> {
         }
         match ahead.next() {
             Ok(Token { text: "#", .. }) => false,
-            Ok(Token { text: "(", .. }) => !pin_list_follows(ahead),
+            Ok(Token { text: "(", .. }) => {
+                !pin_list_follows(ahead.clone()) || self.is_local_property(builder, ahead)
+            }
             _ => true,
         }
+    }
+
+    /// Whether the parentheses `lexer` has just opened, which read as a pin
+    /// list by position too, hold a property of this module: they hold one
+    /// term, and the module has a declaration or a default item anywhere in
+    /// it, which only assertions have a use for.
+    fn is_local_property(&self, builder: &mut ModuleBuilder<'a>, mut lexer: Lexer<'a>) -> bool {
+        let Ok(first) = lexer.next() else {
+            return false;
+        };
+        if matches!(first.text, "." | ")") {
+            return false;
+        }
+        // A pin list has a comma between two terms.
+        let mut rest = lexer.clone();
+        let (mut open, mut text) = (0usize, first.text);
+        loop {
+            match text {
+                "(" | "{" | "[" => open += 1,
+                ")" if open == 0 => break,
+                ")" | "}" | "]" => open = open.saturating_sub(1),
+                "," if open == 0 => return false,
+                "" => return false,
+                _ => {}
+            }
+            let Ok(token) = rest.next() else {
+                return false;
+            };
+            text = if token.escaped { "name" } else { token.text };
+        }
+        *builder.has_declarations.get_or_insert_with(|| {
+            // Those read so far, and then the rest of the module.
+            let mut ahead = self.lexer.clone();
+            let mut before = "";
+            while let Ok(Some(piece)) = ahead.piece() {
+                match (before, piece) {
+                    (_, "endmodule") => break,
+                    (_, "endsequence" | "endproperty") | ("default", "clocking" | "disable") => {
+                        return true
+                    }
+                    _ => before = piece,
+                }
+            }
+            !builder.declarations.is_empty()
+        })
     }
 
     /// Whether the current token is the label of a concurrent assertion: a
@@ -3146,6 +3363,93 @@ impl<'a> Parser<'a> {
             expansion: None,
         });
         self.token = self.lexer.next()?;
+        Ok(())
+    }
+
+    /// Whether the current token starts a `sequence` or `property`
+    /// declaration or a `default clocking` or `default disable iff` item.
+    ///
+    /// `sequence` and `property` are not Verilog words, so each may name a
+    /// cell. A declaration is the word, a name and `;`, or the word, a name,
+    /// a parenthesized list and `;`. Where that list also reads as the pin
+    /// list of an instance, by position, it is a declaration only when the
+    /// matching `endsequence` or `endproperty` follows before anything that
+    /// cannot stand in its body.
+    fn at_declaration(&self) -> bool {
+        if self.token.kind != TokenKind::Ident || self.token.escaped {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        let Ok(second) = ahead.next() else {
+            return false;
+        };
+        let word = second.kind == TokenKind::Ident && !second.escaped;
+        let end = match self.token.text {
+            "default" => return word && matches!(second.text, "clocking" | "disable"),
+            "sequence" => "endsequence",
+            "property" => "endproperty",
+            _ => return false,
+        };
+        if second.kind != TokenKind::Ident || (word && is_reserved(second.text)) {
+            return false;
+        }
+        match ahead.next() {
+            Ok(Token { text: ";", .. }) => true,
+            Ok(Token { text: "(", .. }) => {
+                if !pin_list_follows(ahead.clone()) {
+                    return true;
+                }
+                // A formal argument never starts with a dot.
+                if matches!(ahead.clone().next(), Ok(Token { text: ".", .. })) {
+                    return false;
+                }
+                ahead.end_follows(end)
+            }
+            _ => false,
+        }
+    }
+
+    /// Reads a declaration or default item as the text it was written in.
+    fn declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
+        let (start, line) = (self.token.start, self.token.line);
+        let end = match self.token.text {
+            "sequence" => "endsequence",
+            "property" => "endproperty",
+            _ => {
+                self.advance()?;
+                if self.token.text == "clocking" {
+                    let mut ahead = self.lexer.clone();
+                    let named = matches!(
+                        ahead.next(),
+                        Ok(Token {
+                            kind: TokenKind::Ident,
+                            ..
+                        })
+                    );
+                    if named && matches!(ahead.next(), Ok(Token { text: ";", .. })) {
+                        return Err(error(line, "`default clocking <name>;` is not supported"));
+                    }
+                    "endclocking"
+                } else {
+                    ";"
+                }
+            }
+        };
+        self.lexer.item_end(end, line)?;
+        let mut stop = self.lexer.pos;
+        self.token = self.lexer.next()?;
+        // The name after the end keyword.
+        if end != ";" && self.at(":") {
+            self.advance()?;
+            if self.token.kind == TokenKind::Ident {
+                stop = self.lexer.pos;
+                self.advance()?;
+            }
+        }
+        builder.declarations.push(Declaration {
+            line,
+            text: self.lexer.text[start..stop].to_owned(),
+        });
         Ok(())
     }
 
@@ -3973,6 +4277,44 @@ mod tests {
             expansion.bits[local_clock.index() as usize],
             Signal::Net(top_clock)
         );
+    }
+
+    #[test]
+    fn declarations_and_defaults_leave_the_flattened_netlist_as_it_is() {
+        let with = "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+                default clocking @(posedge clk); endclocking
+            endmodule
+            module leaf (input ck, input a, output y);
+                sequence s; a; endsequence : s
+                property p; @(posedge ck) s; endproperty
+                default clocking cb @(posedge ck); endclocking : cb
+                default disable iff !a;
+                assign y = a;
+                assert property (p);
+            endmodule";
+        let without = "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+
+
+            endmodule
+            module leaf (input ck, input a, output y);
+
+
+
+
+                assign y = a;
+
+            endmodule";
+        let flat = |source: &str| {
+            let design = Design::parse(source).unwrap();
+            design
+                .flattened(design.module("top").unwrap(), &[])
+                .unwrap()
+        };
+        assert_eq!(flat(with), flat(without));
+        let design = Design::parse(with).unwrap();
+        assert_eq!(design.module("leaf").unwrap().declarations().len(), 4);
     }
 
     fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {

@@ -12,12 +12,27 @@
 //! port reads what the instance joins it to, and an internal net its own
 //! net under the path of the instance.
 //!
+//! # Scope
+//!
+//! The `sequence` and `property` declarations, the `default clocking` and the
+//! `default disable iff` of a module body
+//! ([`crate::frontend::verilog::Module::declarations`]) hold in that module
+//! alone, for every instance of it: not in a parent, a child or a sibling,
+//! nor in the properties file, whose own declarations and defaults hold in
+//! the file alone. A statement with no `@(...)`, its own or that of the
+//! property it names, takes the default clock, and is an error without one;
+//! a statement with no `disable iff` takes the default condition. A second
+//! default of one kind in a module is an error, as is a declaration that has
+//! the name of a net. Where a statement or a declaration reads as a net a
+//! name that is no net of its module and that another module (or, with
+//! [`read_file`], the properties file) declares, that is an error too.
+//!
 //! # Binding
 //!
 //! A check, and a replay, binds the items below the top module to the
 //! netlist and the top module it is given, not to those they were read
-//! from. When an instance there does not state an item on the same line, no
-//! item is judged.
+//! from. When an instance there does not state an item on the same line, read
+//! with the declarations and defaults of its module there, no item is judged.
 //!
 //! # Order
 //!
@@ -41,13 +56,19 @@
 //! under two paths.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use super::{parse_at, Inline, Item, SvaError};
-use crate::frontend::verilog::{Expansion, FlattenErrorKind};
+use super::parse::{module_declarations, parse_module, ModuleItems, Piece};
+use super::{ErrorKind, Inline, Item, PropertiesFile, SvaError};
+use crate::frontend::verilog::{Declaration, Expansion, FlattenErrorKind, Module};
 use crate::lec::{self, Diagnostic, Netlist, Side};
+
+/// The most that declarations and defaults may copy into the statements of
+/// all instances together: one for every term and every expression node, as
+/// [`super::MAX_EXPANDED_SIZE`] counts for one statement.
+pub const MAX_INLINE_COPIED_SIZE: usize = 1 << 22;
 
 /// Why the assertions written in the modules of a netlist cannot be read
 /// as items.
@@ -62,7 +83,8 @@ pub enum Error {
     /// [`crate::frontend::verilog`]. `name` is the instance at which it
     /// did and `detail` the bound.
     Bound { name: String, detail: String },
-    /// A statement is outside the accepted subset, at the line of its error.
+    /// A statement, a declaration or a default is outside the accepted
+    /// subset, at the line of its error.
     /// `instance` is the path of the instance whose module holds it, empty
     /// in the top module.
     Assertion { instance: String, error: SvaError },
@@ -123,6 +145,21 @@ impl std::error::Error for Error {}
 /// expansion, followed by `file`, the items of its properties file. See
 /// the module documentation for the order and the rule on labels.
 pub fn read(netlist: &Netlist<'_>, file: &[Item]) -> Result<Vec<Item>, Error> {
+    read_beside(netlist, file, &BTreeSet::new())
+}
+
+/// [`read`] with the properties file as [`super::parse_file`] gives it, so
+/// that a module that uses a sequence or property declared in the file alone
+/// is an error at its line.
+pub fn read_file(netlist: &Netlist<'_>, file: &PropertiesFile) -> Result<Vec<Item>, Error> {
+    read_beside(netlist, &file.items, &file.declared)
+}
+
+fn read_beside(
+    netlist: &Netlist<'_>,
+    file: &[Item],
+    file_declared: &BTreeSet<String>,
+) -> Result<Vec<Item>, Error> {
     let mut diagnostics = Vec::new();
     let Some(top) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
         return Err(Error::Hierarchy(one_netlist(diagnostics)));
@@ -136,21 +173,55 @@ pub fn read(netlist: &Netlist<'_>, file: &[Item]) -> Result<Vec<Item>, Error> {
         .iter()
         .map(|expansion| Arc::new(expansion.clone()))
         .collect();
-    let mut items = Vec::with_capacity(flat.assertions().len());
-    for assertion in flat.assertions() {
-        let instance = assertion.instance.clone().unwrap_or_default();
-        let mut read =
-            parse_at(&assertion.text, assertion.line).map_err(|error| Error::Assertion {
-                instance: instance.clone(),
-                error,
-            })?;
-        debug_assert_eq!(read.len(), 1, "one statement reads as one item");
-        let Some(mut item) = read.pop() else {
-            continue;
+
+    // What the modules of the netlist and the properties file declare.
+    let mut elsewhere: BTreeSet<&str> = file_declared.iter().map(String::as_str).collect();
+    for module in netlist.design.modules() {
+        let declared = module_declarations(&pieces(module.declarations()));
+        elsewhere.extend(declared.into_iter().map(|(name, _)| name));
+    }
+
+    // Every instance, so that the declarations of one without a statement
+    // are checked too. A module is read once for all its instances.
+    let mut modules: BTreeMap<&str, ModuleItems> = BTreeMap::new();
+    let mut instances: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut copied = 0usize;
+    for (instance, name) in flat.scopes() {
+        let fail = |error| Error::Assertion {
+            instance: instance.clone(),
+            error,
         };
+        let module = netlist
+            .design
+            .module(name)
+            .expect("a scope names a module of the design");
+        instances.insert(instance, name);
+        if !modules.contains_key(name.as_str()) {
+            let read = module_items(module, &elsewhere).map_err(fail)?;
+            modules.insert(name, read);
+        }
+        copied = copied.saturating_add(modules[name.as_str()].copied);
+        if copied > MAX_INLINE_COPIED_SIZE {
+            return Err(Error::Bound {
+                name: instance.clone(),
+                detail: format!(
+                    "the declarations and defaults copy more than {MAX_INLINE_COPIED_SIZE} nodes into the statements"
+                ),
+            });
+        }
+    }
+
+    let mut items = Vec::with_capacity(flat.assertions().len());
+    // How many statements of each instance have been met.
+    let mut met: BTreeMap<&str, usize> = BTreeMap::new();
+    for assertion in flat.assertions() {
+        let instance = assertion.instance.as_deref().unwrap_or_default();
+        let position = met.entry(instance).or_default();
+        let mut item = modules[instances[instance]].items[*position].clone();
+        *position += 1;
         item.inline = Some(Inline {
             line: assertion.line,
-            instance,
+            instance: instance.to_owned(),
         });
         item.expansion = assertion
             .expansion
@@ -172,6 +243,47 @@ pub fn read(netlist: &Netlist<'_>, file: &[Item]) -> Result<Vec<Item>, Error> {
     }
     items.extend(file.iter().cloned());
     Ok(items)
+}
+
+fn pieces(declarations: &[Declaration]) -> Vec<Piece<'_>> {
+    declarations
+        .iter()
+        .map(|declaration| (declaration.text.as_str(), declaration.line))
+        .collect()
+}
+
+/// The items of the statements of `module`, read in its own scope.
+/// `elsewhere` holds names declared anywhere; those `module` neither declares
+/// nor has a net of are refused in it.
+fn module_items(module: &Module, elsewhere: &BTreeSet<&str>) -> Result<ModuleItems, SvaError> {
+    let declarations = pieces(module.declarations());
+    let nets: BTreeSet<&str> = module.nets().iter().map(|net| net.name()).collect();
+    let mut foreign = elsewhere.clone();
+    for (name, line) in module_declarations(&declarations) {
+        if nets.contains(name) {
+            return Err(super::error(
+                line,
+                ErrorKind::BadReference,
+                format!("the name {name} is declared here and as a net"),
+            ));
+        }
+        foreign.remove(name);
+    }
+    foreign.retain(|name| !nets.contains(name));
+    let statements: Vec<Piece<'_>> = module
+        .assertions()
+        .iter()
+        .map(|assertion| (assertion.text.as_str(), assertion.line))
+        .collect();
+    parse_module(&declarations, &statements, &foreign)
+}
+
+/// A statement of an instance of the netlist items are bound to: its place
+/// among those of its module, the module, and its binding.
+struct Statement<'a> {
+    position: usize,
+    module: &'a str,
+    expansion: Option<usize>,
 }
 
 /// Why an item, by its index, cannot be bound to a netlist, or under no
@@ -212,14 +324,35 @@ pub(super) fn rebind<'i>(
             }
         }
     };
-    let mut statements: BTreeMap<(&str, usize), Vec<_>> = BTreeMap::new();
+    // The statements of each instance and line, read as their modules in
+    // this netlist read them now, with its declarations and defaults.
+    let instances: BTreeMap<&str, &str> = flat
+        .scopes()
+        .iter()
+        .map(|(instance, module)| (instance.as_str(), module.as_str()))
+        .collect();
+    let mut modules: BTreeMap<&str, Option<ModuleItems>> = BTreeMap::new();
+    let mut met: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut statements: BTreeMap<(&str, usize), Vec<Statement<'_>>> = BTreeMap::new();
     for assertion in flat.assertions() {
-        if let Some(instance) = &assertion.instance {
-            statements
-                .entry((instance, assertion.line))
-                .or_default()
-                .push(assertion);
-        }
+        let Some(instance) = assertion.instance.as_deref() else {
+            continue;
+        };
+        let name = instances[instance];
+        modules.entry(name).or_insert_with(|| {
+            let module = netlist.design.module(name)?;
+            module_items(module, &BTreeSet::new()).ok()
+        });
+        let position = met.entry(instance).or_default();
+        statements
+            .entry((instance, assertion.line))
+            .or_default()
+            .push(Statement {
+                position: *position,
+                module: name,
+                expansion: assertion.expansion,
+            });
+        *position += 1;
     }
     let expansions: Vec<Arc<Expansion>> = flat
         .expansions()
@@ -236,9 +369,10 @@ pub(super) fn rebind<'i>(
             statements
                 .get(&(inline.instance.as_str(), inline.line))?
                 .iter()
-                .find(|assertion| {
-                    parse_at(&assertion.text, assertion.line)
-                        .is_ok_and(|read| read.first() == Some(&*item))
+                .find(|statement| {
+                    modules[statement.module]
+                        .as_ref()
+                        .is_some_and(|read| read.items[statement.position] == *item)
                 })?
                 .expansion
         });

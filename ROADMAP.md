@@ -572,6 +572,17 @@ below.
 property file is read, so the checker sees only the written-out property. The
 `formal_lec::sva` module documentation says where a name may stand.
 
+**In module bodies and as defaults** (#190): a module body holds its own
+`sequence` and `property` declarations, and a module body or a properties
+file one `default clocking [name] @(edge net); endclocking` and one `default
+disable iff boolean;` (IEEE Std 1800-2017, 14.12 and 16.15), with or without
+parentheses. Each holds in its module, for every instance, or in its file,
+and nowhere else. A statement takes a default where it says no clock or
+`disable iff` of its own. An unlabelled `assert property (a);` also reads as
+a positional cell instance, and is an assertion where its module holds one of
+these items. Clocking blocks with signal items and `default clocking name;`
+are refused.
+
 **Left out**, each a typed error at its line: a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset), a repetition inside an
 expression or on a parenthesized sequence, a nested implication or
@@ -585,9 +596,9 @@ The product of the widths of every `##[m:n]`, `[*m:n]`, `[->m:n]` and
 composed property the
 alternatives of `or` operands are added. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
-landed separately (#114) and inline properties with #161. Inline `sequence`
-and `property` declarations, immediate assertions, `bind`, default clocking,
-`default disable iff` and action blocks are left out there too.
+landed separately (#114), inline properties with #161, and inline
+declarations and the two defaults with #190. Immediate assertions, `bind` and
+action blocks are left out.
 
 ## Now
 

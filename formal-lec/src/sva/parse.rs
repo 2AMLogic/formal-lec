@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::composed::MAX_COMPOSITION_DEPTH;
 use super::expand::{
-    expand, formal, Actual, Chain, Declaration, Instance, Node, Operator, Spec, Statement, Step,
-    Unit,
+    expand, formal, Actual, Chain, Clock, Declaration, Defaults, Instance, Node, Operator, Spec,
+    Statement, Step, Unit,
 };
 use super::{
     error, BinaryOp, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
@@ -237,51 +237,40 @@ fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
     Ok(tokens)
 }
 
-/// Reads every item of `source`, with the named sequences and properties it
-/// declares expanded into the items that use them. The first construct outside
-/// the accepted subset stops the read at its line: what is wrong with the text
-/// of a declaration or a statement first, in source order, and then what is
-/// wrong with a use of a name.
-pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
-    parse_at(source, 1)
+/// What a properties file holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertiesFile {
+    /// Its items, as [`parse`] returns them.
+    pub items: Vec<Item>,
+    /// The names of the sequences and properties it declares, which are
+    /// visible in the file alone.
+    pub declared: BTreeSet<String>,
 }
 
-/// [`parse`] with the first line of `source` numbered `line`: the lines of
-/// the items and of an error are those of the larger text `source` was cut
-/// from.
-pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Item>, SvaError> {
-    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source), line)?;
+/// Reads every item of `source`, with the named sequences and properties it
+/// declares expanded into the items that use them, and its `default
+/// clocking` and `default disable iff` applied to the statements that say
+/// neither. The first construct outside the accepted subset stops the read at
+/// its line: what is wrong with the text of a declaration or a statement
+/// first, in source order, and then what is wrong with a use of a name.
+pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
+    parse_file(source).map(|file| file.items)
+}
+
+/// [`parse`], keeping the names `source` declares, for
+/// [`super::inline::read_file`].
+pub fn parse_file(source: &str) -> Result<PropertiesFile, SvaError> {
+    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source), 1)?;
     // A name may be used before its declaration, so every declared name is
     // found before anything is read.
-    let declared = tokens
-        .windows(2)
-        .filter(|pair| matches!(pair[0].text, "sequence" | "property"))
-        .filter(|pair| is_name(pair[1]))
-        .map(|pair| pair[1].text)
-        .collect();
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        constant_bits: 0,
-        expansion: 1,
-        declared,
-        formals: BTreeMap::new(),
-    };
-    let mut declarations = Vec::new();
-    let mut names = BTreeSet::new();
+    let declared = declared_names(&tokens).collect();
+    let foreign = BTreeSet::new();
+    let mut parser = Parser::new(tokens, &declared, &foreign);
+    let mut scope = Scope::default();
     let mut statements = Vec::new();
     let mut labels = BTreeSet::new();
     while parser.peek().kind != Kind::Eof {
-        if matches!(parser.peek().text, "sequence" | "property") {
-            let declaration = parser.declaration()?;
-            if !names.insert(declaration.name) {
-                return Err(error(
-                    declaration.line,
-                    ErrorKind::BadReference,
-                    format!("the name {} is declared twice", declaration.name),
-                ));
-            }
-            declarations.push(declaration);
+        if parser.scope_item(&mut scope)? {
             continue;
         }
         let statement = parser.statement()?;
@@ -296,7 +285,88 @@ pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Item>, SvaError>
         }
         statements.push(statement);
     }
-    expand(&declarations, statements)
+    let (items, _) = expand(&scope.declarations, statements, &scope.defaults, false)?;
+    Ok(PropertiesFile {
+        items,
+        declared: declared.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// The text of one item of a module body, and its line.
+pub(super) type Piece<'a> = (&'a str, usize);
+
+/// The items of the statements of one module body.
+pub(super) struct ModuleItems {
+    /// One item for each statement, in order.
+    pub items: Vec<Item>,
+    /// The size of what the declarations and defaults copied into them.
+    pub copied: usize,
+}
+
+/// The names of the sequences and properties that the items `declarations` of
+/// a module body declare, each with its line. A text that cannot be read
+/// gives none; [`parse_module`] reports it.
+pub(super) fn module_declarations<'a>(declarations: &[Piece<'a>]) -> Vec<(&'a str, usize)> {
+    declarations
+        .iter()
+        .filter_map(|&(text, line)| {
+            let tokens = lex(text, line).ok()?;
+            let name = declared_names(&tokens).next()?;
+            Some((name, line))
+        })
+        .collect()
+}
+
+/// Reads the `statements` of one module body in the scope its `declarations`
+/// make: its sequences, properties and defaults, and nothing from elsewhere.
+/// Each text holds one item. A name in `foreign`, declared only outside the
+/// module and no net of it, is refused where a net is read.
+pub(super) fn parse_module(
+    declarations: &[Piece<'_>],
+    statements: &[Piece<'_>],
+    foreign: &BTreeSet<&str>,
+) -> Result<ModuleItems, SvaError> {
+    let declared = module_declarations(declarations)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let mut scope = Scope::default();
+    let mut constant_bits = 0;
+    for &(text, line) in declarations {
+        let mut parser = Parser::new(lex(text, line)?, &declared, foreign);
+        parser.constant_bits = constant_bits;
+        if !parser.scope_item(&mut scope)? || parser.peek().kind != Kind::Eof {
+            return Err(parser.unexpected("the end of the declaration"));
+        }
+        constant_bits = parser.constant_bits;
+    }
+    let mut read = Vec::with_capacity(statements.len());
+    for &(text, line) in statements {
+        let mut parser = Parser::new(lex(text, line)?, &declared, foreign);
+        read.push(parser.statement()?);
+        if parser.peek().kind != Kind::Eof {
+            return Err(parser.unexpected("the end of the statement"));
+        }
+    }
+    let (items, copied) = expand(&scope.declarations, read, &scope.defaults, true)?;
+    Ok(ModuleItems { items, copied })
+}
+
+/// The name after each `sequence` or `property` word.
+fn declared_names<'t, 'a>(tokens: &'t [Token<'a>]) -> impl Iterator<Item = &'a str> + 't {
+    tokens
+        .windows(2)
+        .filter(|pair| matches!(pair[0].text, "sequence" | "property"))
+        .filter(|pair| is_name(pair[1]))
+        .map(|pair| pair[1].text)
+}
+
+/// The declarations and defaults read so far.
+#[derive(Default)]
+struct Scope<'a> {
+    declarations: Vec<Declaration<'a>>,
+    names: BTreeSet<&'a str>,
+    defaults: Defaults,
 }
 
 /// Whether `token` is a word that may name a net, a label or a declaration.
@@ -307,7 +377,7 @@ fn is_name(token: Token<'_>) -> bool {
         && !GRAMMAR_WORDS.contains(&token.text)
 }
 
-struct Parser<'a> {
+struct Parser<'a, 's> {
     /// Ends with one [`Kind::Eof`] token, which is never passed.
     tokens: Vec<Token<'a>>,
     pos: usize,
@@ -315,13 +385,141 @@ struct Parser<'a> {
     /// The ways the delay ranges and repetitions of the item being read can
     /// choose their delays and counts so far.
     expansion: u64,
-    /// The names of every sequence and property the source declares.
-    declared: BTreeSet<&'a str>,
+    /// The names of every sequence and property the scope declares.
+    declared: &'s BTreeSet<&'a str>,
+    /// Names declared outside the scope that no net of it has.
+    foreign: &'s BTreeSet<&'s str>,
     /// The formal arguments of the declaration being read, by position.
     formals: BTreeMap<&'a str, usize>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 's> Parser<'a, 's> {
+    fn new(
+        tokens: Vec<Token<'a>>,
+        declared: &'s BTreeSet<&'a str>,
+        foreign: &'s BTreeSet<&'s str>,
+    ) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            constant_bits: 0,
+            expansion: 1,
+            declared,
+            foreign,
+            formals: BTreeMap::new(),
+        }
+    }
+
+    /// Reads a declaration or a default into `scope` when one is next, and
+    /// tells whether one was.
+    fn scope_item(&mut self, scope: &mut Scope<'a>) -> Result<bool, SvaError> {
+        match self.peek().text {
+            "sequence" | "property" => {
+                let declaration = self.declaration()?;
+                if !scope.names.insert(declaration.name) {
+                    return Err(error(
+                        declaration.line,
+                        ErrorKind::BadReference,
+                        format!("the name {} is declared twice", declaration.name),
+                    ));
+                }
+                scope.declarations.push(declaration);
+            }
+            "default" => self.default_item(&mut scope.defaults)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// `default clocking [name] @(edge clock); endclocking [: name]` (14.12)
+    /// or `default disable iff condition;` (16.15).
+    fn default_item(&mut self, defaults: &mut Defaults) -> Result<(), SvaError> {
+        let line = self.bump().line;
+        self.expansion = 1;
+        self.formals.clear();
+        let second = |what: &str| {
+            Err(error(
+                line,
+                ErrorKind::BadReference,
+                format!("a second `default {what}` in one scope"),
+            ))
+        };
+        if self.eat("disable") {
+            self.expect("iff")?;
+            if defaults.disable.is_some() {
+                return second("disable iff");
+            }
+            defaults.disable = Some(self.expression(0, 0)?);
+            return self.expect(";");
+        }
+        if !self.eat("clocking") {
+            return Err(self.unexpected("`clocking` or `disable iff`"));
+        }
+        let name = if self.peek().text == "@" {
+            None
+        } else {
+            Some(self.name("the name of the clocking block")?)
+        };
+        if name.is_some() && self.peek().text == ";" {
+            return Err(error(
+                line,
+                ErrorKind::Unsupported(Construct::Other),
+                "`default clocking <name>;` is not supported",
+            ));
+        }
+        if defaults.clock.is_some() {
+            return second("clocking");
+        }
+        defaults.clock = Some(self.clocking_event()?);
+        self.expect(";")?;
+        if self.peek().kind != Kind::Eof && self.peek().text != "endclocking" {
+            return Err(error(
+                self.peek().line,
+                ErrorKind::Unsupported(Construct::Other),
+                format!(
+                    "the items of a clocking block are not supported: found `{}`",
+                    self.peek().text
+                ),
+            ));
+        }
+        self.expect("endclocking")?;
+        if self.eat(":") {
+            let line = self.peek().line;
+            if Some(self.name("the name of the clocking block")?) != name {
+                return Err(error(
+                    line,
+                    ErrorKind::Syntax,
+                    "the name after `endclocking` is not that of the clocking block",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `@(posedge clock)` or `@(negedge clock)`.
+    fn clocking_event(&mut self) -> Result<Clock, SvaError> {
+        self.expect("@")?;
+        self.expect("(")?;
+        let edge = if self.eat("posedge") {
+            Edge::Posedge
+        } else if self.eat("negedge") {
+            Edge::Negedge
+        } else {
+            return Err(self.unexpected("`posedge` or `negedge`"));
+        };
+        let token = self.peek();
+        let name = self.name("the clock name")?;
+        let name = match self.formals.get(name) {
+            Some(&position) => formal(position),
+            None if self.declared.contains(name) => {
+                return Err(misplaced(name, token.line, "as a clock"))
+            }
+            None => name.to_string(),
+        };
+        self.expect(")")?;
+        Ok((edge, name))
+    }
+
     fn peek(&self) -> Token<'a> {
         self.tokens[self.pos]
     }
@@ -564,26 +762,8 @@ impl<'a> Parser<'a> {
     /// or of a property declaration. The first two may be left to a property
     /// the body names.
     fn spec(&mut self) -> Result<Spec, SvaError> {
-        let clock = if self.eat("@") {
-            self.expect("(")?;
-            let edge = if self.eat("posedge") {
-                Edge::Posedge
-            } else if self.eat("negedge") {
-                Edge::Negedge
-            } else {
-                return Err(self.unexpected("`posedge` or `negedge`"));
-            };
-            let token = self.peek();
-            let name = self.name("the clock name")?;
-            let name = match self.formals.get(name) {
-                Some(&position) => formal(position),
-                None if self.declared.contains(name) => {
-                    return Err(misplaced(name, token.line, "as a clock"))
-                }
-                None => name.to_string(),
-            };
-            self.expect(")")?;
-            Some((edge, name))
+        let clock = if self.peek().text == "@" {
+            Some(self.clocking_event()?)
         } else {
             None
         };
@@ -981,6 +1161,15 @@ impl<'a> Parser<'a> {
         let position = self.formals.get(name).copied();
         if position.is_none() && self.declared.contains(name) {
             return Err(misplaced(name, token.line, "inside an expression"));
+        }
+        if position.is_none() && self.foreign.contains(name) {
+            return Err(error(
+                token.line,
+                ErrorKind::BadReference,
+                format!(
+                    "{name} is no net of this module, and the sequence or property of that name is declared outside it"
+                ),
+            ));
         }
         if self.peek().text == "(" {
             return Err(match position {
