@@ -134,11 +134,22 @@ fn the_search_agrees_with_the_evaluator_on_every_trace() {
         "a && !a |-> b",
         "a |-> a[*3]",
         "$fell(a) |=> ##[0:1] b[*2]",
+        "a[->2]",
+        "a[=1] ##1 b",
+        "a ##1 b[*0:2] ##1 a",
+        "a |-> b[->1]",
+        "a[->1] |-> b",
+        "a[=1] |-> b",
+        "a[=1:2] |=> b",
+        "a[*0:2] |-> b",
+        "a[*0:2] |=> b",
+        "a[*0] |=> b ##1 a",
     ];
     let assumptions = [
         "",
         "assume property (@(posedge clk) a |=> !b);",
         "assume property (@(posedge clk) !(a && b));",
+        "assume property (@(posedge clk) a |-> b[->1] ##0 !a);",
     ];
     let mut reached = 0;
     let mut missed = 0;

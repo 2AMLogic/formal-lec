@@ -10,8 +10,54 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #162**: feat(sva): relational operators and unsigned width extension
+- **PR #164**: fix(lec): make comb finish on the full SKY130 probe block
+- **Issue #160** (closed): Support IEEE 1800 unsigned width extension and relational comparisons (<, <=, >, >=) in SVA expressions
+- **Issue #152** (closed): Make `comb` finish on the full SKY130 probe block
+
+### 2026-12-28
+
+- **PR #158**: feat(sva): accept named sequences and named properties
+- **PR #157**: feat(lec): match registers by the net they drive when instance names differ
+- **PR #151**: test(harness): add an opt-in SKY130 HD probe judged by Yosys
+- **PR #150**: Add the state-distinctness constraints of k-induction only when needed
+- **PR #149**: test: check the clock-gated pairs proved by induction with Yosys
+- **PR #138**: feat: prove retimed netlists by an equality of a register with a net
+- **PR #147**: feat(verilog): read concatenations on both sides of a continuous assignment
+- **PR #148**: feat(sva): accept cover property in the SVA checker
+- **PR #141**: Hold named inputs at a constant and ignore ports in a comparison
+- **PR #140**: feat(sva): accept consecutive repetition with constant bounds
+- **PR #139**: feat(sva): accept $stable, $changed, $onehot, $onehot0 and $countones
+- **PR #137**: test: check the clock-gated fixture pairs with Yosys over an explicit clock
+- **PR #131**: refactor: build the workbench RUP certificate with lec::certify
+- **PR #126**: feat: flatten modules of the design in the combinational and sequential checkers
+- **PR #128**: refactor: share the netlist pair fixture in sequential and induction tests
+- **PR #129**: refactor: share VCD scope and sample writing across traces
+- **PR #123**: Accept flip-flops clocked through a gated clock in the sequential checker
+- **Issue #155** (closed): Accept named sequences and named properties in the SVA checker
+- **Issue #154** (closed): Match registers by the net they drive when instance names differ
+- **Issue #142** (closed): Check a real SKY130 HD block with an opt-in probe and compare the verdict with Yosys
+- **Issue #145** (closed): Add the state-distinctness constraints of k-induction only when they are needed
+- **Issue #144** (closed): Check clock-gated pairs proved by induction against an external oracle
+- **Issue #132** (closed): Prove retimed designs by k-induction: use equalities between internal nets, not only registers
+- **Issue #143** (closed): Read concatenations on both sides of a continuous assignment
+- **Issue #146** (closed): Accept cover property in the SVA checker
+- **Issue #136** (closed): Hold named inputs at a constant during a comparison (for scan and test pins)
+- **Issue #134** (closed): Accept consecutive repetition ([*n] and [*m:n]) in SVA sequences
+- **Issue #135** (closed): Accept $stable, $changed, $onehot, $onehot0 and $countones in SVA expressions
+- **Issue #133** (closed): Check the clock-gated fixture pairs against Yosys with an explicit clock model
+- **Issue #130** (closed): Build the workbench RUP certificate with lec::certify instead of a second miter proof
+- **Issue #119** (closed): Flatten modules of the design in the combinational and sequential checkers
+- **Issue #124** (closed): Share the two-netlist test fixture between the sequential and induction suites
+- **Issue #125** (closed): Share VCD variable declarations and sample writing between sequential and SVA traces
+- **Issue #121** (closed): Accept flip-flops clocked through a gated clock in the sequential checker
+
 ### 2026-12-27
 
+- **PR #117**: feat: add the sva command and a VCD trace of a violated assertion
+- **Issue #114** (closed): Add an `sva` command that checks properties from the command line
 - **PR #116**: feat: offer k-induction from the command line
 - **PR #112**: refactor: share diagnostic ordering and truncation across checker reports
 - **PR #111**: test: share the Yosys stand-in log formatters between the two equivalence suites

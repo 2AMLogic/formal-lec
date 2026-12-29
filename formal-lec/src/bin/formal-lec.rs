@@ -36,6 +36,11 @@
 //! netlist under its top module, once per instance, followed by those of
 //! `--properties` when it is given. A comparison reads a netlist with such
 //! assertions as it reads one without.
+//!
+//! `--max-conflicts` and `--timeout` limit any command: a run that reaches
+//! one prints an `unknown` report that says how far it got, and writes no
+//! certificate (see `--help`).
+//!
 //! Each command prints the library
 //! report as JSON, followed by the inputs and requested files. Bounded
 //! lists indicate when they were cut.
@@ -54,10 +59,15 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{self, Basis, Held, Netlist};
+use formal_lec::lec::{self, Basis, Constraints as LecConstraints, Held, Netlist};
+use formal_lec::limit::{Budget, Limit, Phase, Snapshot};
 use formal_lec::seq::induction::{self, Equality, Refutation};
 use formal_lec::seq::{self, trace, Limits, Polarity, Report as SequentialReport, Reset};
 use formal_lec::sva::{
@@ -88,8 +98,30 @@ const NO_ASSERTION_TRACE: &str = "only a `violated` result has a trace";
 /// The same, for a file that holds covers.
 const NO_PROPERTY_TRACE: &str = "only a `violated` assertion or a `reached` cover has a trace";
 
+/// Why a requested file was not written by a run `--timeout` stopped.
+const TIMED_OUT: &str = "the time limit stopped the run before the file was written";
+
+/// Why a requested file is reported unwritten when the run has its verdict
+/// and [`GRACE`] passes before the file is done.
+const UNFINISHED: &str =
+    "the time limit passed before the file was finished: it may be missing or incomplete";
+
+/// Why a requested trace was not written by a run `--max-conflicts` stopped
+/// while it replayed the witness.
+const OUT_OF_CONFLICTS: &str = "the conflict limit stopped the replay of the witness";
+
+/// How long past `--timeout` a run that has its verdict may take to write
+/// its files.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// The stack of the thread a run with a time limit checks on, no smaller
+/// than that of a main thread.
+const STACK: usize = 16 << 20;
+
 fn main() -> ExitCode {
-    let arguments: Vec<String> = env::args().skip(1).collect();
+    // Read once and kept for the whole run, so that a check on a thread of
+    // its own can borrow from them.
+    let arguments: &'static [String] = Vec::leak(env::args().skip(1).collect());
     if arguments
         .iter()
         .any(|argument| argument == "--help" || argument == "-h")
@@ -112,7 +144,7 @@ fn main() -> ExitCode {
             "unknown command `{other}`: `comb`, `seq` or `sva`"
         ))),
     };
-    match run {
+    match run.and_then(Job::run) {
         Ok(run) => emit(&run.json, run.code),
         Err(error) => {
             let failure = serde_json::to_string(&Failure {
@@ -128,6 +160,165 @@ fn main() -> ExitCode {
             code
         }
     }
+}
+
+/// The work of a [`Job`].
+type Work = dyn FnOnce(&Watch) -> Result<Run, Error> + Send;
+
+/// A check whose options are settled and whose files are not yet read.
+struct Job {
+    watch: Arc<Watch>,
+    timeout: Option<Duration>,
+    /// Reads the files, checks and writes the requested outputs.
+    work: Box<Work>,
+    /// What to print when the time runs out first.
+    timed_out: Box<dyn FnOnce(&Watch) -> Run>,
+}
+
+impl Job {
+    /// Runs the check, on this thread without a time limit. With one, it
+    /// runs on a thread of its own: reading, lowering, simulation and proof
+    /// checking cannot be interrupted, so the program leaves them behind.
+    fn run(self) -> Result<Run, Error> {
+        let Self {
+            watch,
+            timeout,
+            work,
+            timed_out,
+        } = self;
+        let Some(timeout) = timeout else {
+            return work(&watch);
+        };
+        let (send, receive) = mpsc::channel();
+        let worker = {
+            let watch = Arc::clone(&watch);
+            thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || send.send(work(&watch)))
+                .map_err(|error| Error::read(format!("cannot start the check: {error}")))?
+        };
+        let result = match receive.recv_timeout(timeout) {
+            Err(RecvTimeoutError::Timeout) => {
+                if watch.stop() {
+                    let run = timed_out(&watch);
+                    // Exits with the check still running.
+                    let _ = writeln!(io::stdout().lock(), "{}", run.json);
+                    std::process::exit(run.code.into());
+                }
+                // The verdict is in: its files are being written, and
+                // one that blocks must not hold the report back.
+                match receive.recv_timeout(GRACE) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        let run = watch.pending().take().expect("a committed run");
+                        let _ = writeln!(io::stdout().lock(), "{}", run.json);
+                        std::process::exit(run.code.into());
+                    }
+                    result => result.ok(),
+                }
+            }
+            result => result.ok(),
+        };
+        match result {
+            Some(result) => result,
+            None => match worker.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(_) => unreachable!("a check that returns sends its result"),
+            },
+        }
+    }
+}
+
+/// What a check shares with the thread that keeps its time.
+struct Watch {
+    budget: Budget,
+    ending: Mutex<Ending>,
+    /// Once committed, what to print if writing the files never ends.
+    pending: Mutex<Option<Run>>,
+    /// (sva) The items, once the properties are read.
+    items: OnceLock<Vec<sva::Item>>,
+    /// (sva) The assumptions, once the properties are read.
+    assumptions: OnceLock<Vec<Assumption>>,
+}
+
+/// Which of the two threads ends the run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Open,
+    /// The check has its verdict, and ends the run.
+    Committed,
+    /// The time ran out first.
+    TimedOut,
+}
+
+impl Watch {
+    fn ending(&self) -> MutexGuard<'_, Ending> {
+        self.ending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Option<Run>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces what [`Watch::commit`] left, as the files get written.
+    fn leave(&self, run: Run) {
+        *self.pending() = Some(run);
+    }
+
+    /// Called by the check once it has its verdict and before it writes
+    /// anything, with the report of a run that has written nothing. Never
+    /// returns when the time ran out first.
+    fn commit(&self, run: Run) {
+        let mut ending = self.ending();
+        if *ending == Ending::TimedOut {
+            drop(ending);
+            loop {
+                thread::park();
+            }
+        }
+        self.leave(run);
+        *ending = Ending::Committed;
+    }
+
+    /// Called when the time runs out. Whether the run is still open, and now
+    /// stopped.
+    fn stop(&self) -> bool {
+        let mut ending = self.ending();
+        if *ending == Ending::Open {
+            *ending = Ending::TimedOut;
+        }
+        *ending == Ending::TimedOut
+    }
+}
+
+/// The options every command takes to limit its work.
+fn limits(options: &Options<'_>) -> Result<(Arc<Watch>, Option<Duration>), Error> {
+    let conflicts = options
+        .get("--max-conflicts")
+        .map(|value| Options::whole("--max-conflicts", value))
+        .transpose()?
+        .map(|conflicts| u64::try_from(conflicts).unwrap_or(u64::MAX));
+    let timeout = options
+        .get("--timeout")
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .ok_or_else(|| {
+                    Error::usage(format!(
+                        "`--timeout` needs a number of seconds, not `{value}`"
+                    ))
+                })
+        })
+        .transpose()?;
+    let watch = Watch {
+        budget: Budget::new(conflicts),
+        ending: Mutex::new(Ending::Open),
+        pending: Mutex::new(None),
+        items: OnceLock::new(),
+        assumptions: OnceLock::new(),
+    };
+    Ok((Arc::new(watch), timeout))
 }
 
 /// Why the program stopped before it could compare.
@@ -343,7 +534,7 @@ impl<'a> Options<'a> {
 }
 
 /// The combinational comparison, `formal_lec::lec::certify`.
-fn comb(arguments: &[String]) -> Result<Run, Error> {
+fn comb(arguments: &'static [String]) -> Result<Job, Error> {
     const TAKEN: &[&str] = &[
         "--gold",
         "--gate",
@@ -358,6 +549,8 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         "--ignore",
         "--drat",
         "--dimacs",
+        "--max-conflicts",
+        "--timeout",
     ];
     // The options settle the check before any file is read.
     let options = Options::parse(arguments, "comb", TAKEN, REPEATED)?;
@@ -374,20 +567,79 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
             )))
         }
     };
-    let settings = lec::Options {
-        match_nets,
-        limits: lec::Limits {
-            witnesses: options.count("--max-witnesses", defaults.witnesses)?,
-            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
-            registers: options.count("--max-registers", defaults.registers)?,
-        },
-        held: &held,
-        ignored: &ignored,
-        ..lec::Options::default()
+    let limits_of_report = lec::Limits {
+        witnesses: options.count("--max-witnesses", defaults.witnesses)?,
+        diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
+        registers: options.count("--max-registers", defaults.registers)?,
     };
+    let (watch, timeout) = limits(&options)?;
+    let drat = options.get("--drat");
+    let dimacs = options.get("--dimacs");
+    let timed_out = move |watch: &Watch| {
+        let mut report = match watch.budget.latest() {
+            Some(Snapshot::Comb(report)) => report,
+            _ => lec::Report::stopped(
+                lec::Stopped {
+                    hit: Limit::Timeout,
+                    phase: Phase::Read,
+                    endpoints: 0,
+                    decided: 0,
+                    differing: 0,
+                },
+                LecConstraints::default(),
+            ),
+        };
+        if let lec::Report::Unknown {
+            limit: Some(limit), ..
+        } = &mut report
+        {
+            limit.hit = Limit::Timeout;
+        }
+        Run::new(
+            &Comb {
+                report: &report,
+                compared,
+                certificate: None,
+                files: Files {
+                    drat: drat.map(|path| File::missing(path, TIMED_OUT)),
+                    dimacs: dimacs.map(|path| File::missing(path, TIMED_OUT)),
+                    vcd: None,
+                },
+            },
+            UNKNOWN,
+            false,
+        )
+    };
+    let work = move |watch: &Watch| {
+        let settings = lec::Options {
+            limits: limits_of_report,
+            match_nets,
+            held: &held,
+            ignored: &ignored,
+            budget: Some(&watch.budget),
+            ..lec::Options::default()
+        };
+        compare_netlists(watch, compared, &settings, drat, dimacs)
+    };
+    Ok(Job {
+        watch,
+        timeout,
+        work: Box::new(work),
+        timed_out: Box::new(timed_out),
+    })
+}
+
+/// The work of `comb`.
+fn compare_netlists(
+    watch: &Watch,
+    compared: Compared<'_>,
+    settings: &lec::Options<'_>,
+    drat: Option<&str>,
+    dimacs: Option<&str>,
+) -> Result<Run, Error> {
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
-    let (report, proof) = match lec::certify(&gold, &gate, &settings) {
+    let (report, proof) = match lec::certify(&gold, &gate, settings) {
         Ok(proof) => (
             lec::Report::Equivalent {
                 endpoints: proof.endpoints(),
@@ -398,52 +650,58 @@ fn comb(arguments: &[String]) -> Result<Run, Error> {
         ),
         Err(report) => (report, None),
     };
-    let drat = options.get("--drat").map(|path| {
+    let verdict = match &report {
+        lec::Report::NonEquivalent { .. } => DIFFERENT,
+        lec::Report::Unknown { .. } => UNKNOWN,
+        lec::Report::Equivalent { .. } => NO_DIFFERENCE,
+    };
+    let render = |drat: &Option<(File<'_>, bool)>, dimacs: &Option<(File<'_>, bool)>| {
+        Run::new(
+            &Comb {
+                report: &report,
+                compared,
+                certificate: proof.as_ref().map(|proof| Certificate {
+                    basis: proof.basis(),
+                    count: Count {
+                        variables: proof.cnf().num_vars(),
+                        clauses: proof.cnf().clauses().len(),
+                        steps: proof.proof().steps().len(),
+                    },
+                }),
+                files: Files {
+                    drat: drat.as_ref().map(|(file, _)| file.clone()),
+                    dimacs: dimacs.as_ref().map(|(file, _)| file.clone()),
+                    vcd: None,
+                },
+            },
+            verdict,
+            failed(&[drat, dimacs]),
+        )
+    };
+    let mut drat_file = drat.map(unfinished);
+    let mut dimacs_file = dimacs.map(unfinished);
+    watch.commit(render(&drat_file, &dimacs_file));
+    drat_file = drat.map(|path| {
         save(
             path,
             proof.as_ref().map(lec::Certificate::drat),
             NO_CERTIFICATE,
         )
     });
-    let dimacs = options.get("--dimacs").map(|path| {
+    watch.leave(render(&drat_file, &dimacs_file));
+    dimacs_file = dimacs.map(|path| {
         save(
             path,
             proof.as_ref().map(lec::Certificate::dimacs),
             NO_CERTIFICATE,
         )
     });
-    let verdict = match &report {
-        lec::Report::NonEquivalent { .. } => DIFFERENT,
-        lec::Report::Unknown { .. } => UNKNOWN,
-        lec::Report::Equivalent { .. } => NO_DIFFERENCE,
-    };
-    let failed = failed(&[&drat, &dimacs]);
-    Ok(Run::new(
-        &Comb {
-            report: &report,
-            compared,
-            certificate: proof.as_ref().map(|proof| Certificate {
-                basis: proof.basis(),
-                count: Count {
-                    variables: proof.cnf().num_vars(),
-                    clauses: proof.cnf().clauses().len(),
-                    steps: proof.proof().steps().len(),
-                },
-            }),
-            files: Files {
-                drat: drat.map(|(file, _)| file),
-                dimacs: dimacs.map(|(file, _)| file),
-                vcd: None,
-            },
-        },
-        verdict,
-        failed,
-    ))
+    Ok(render(&drat_file, &dimacs_file))
 }
 
 /// The sequential comparison: the bounded check without `--induction`, and
 /// the proof by induction with it.
-fn sequence(arguments: &[String]) -> Result<Run, Error> {
+fn sequence(arguments: &'static [String]) -> Result<Job, Error> {
     const TAKEN: &[&str] = &[
         "--gold",
         "--gate",
@@ -462,6 +720,8 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         "--vcd",
         "--drat",
         "--dimacs",
+        "--max-conflicts",
+        "--timeout",
     ];
     // The options settle the check before any file is read.
     let options = Options::parse(arguments, "seq", TAKEN, REPEATED)?;
@@ -473,8 +733,8 @@ fn sequence(arguments: &[String]) -> Result<Run, Error> {
         ignored: options.ignored(),
     };
     match mode {
-        None => bounded(&options, compared, &constraints),
-        Some(max_k) => induction(&options, compared, &constraints, max_k),
+        None => bounded(options, compared, constraints),
+        Some(max_k) => induction(options, compared, constraints, max_k),
     }
 }
 
@@ -511,121 +771,288 @@ fn mode(options: &Options<'_>) -> Result<Option<usize>, Error> {
 }
 
 /// The bounded sequential comparison, `formal_lec::seq::check`.
-fn bounded<'a>(
-    options: &Options<'a>,
-    compared: Compared<'a>,
-    constraints: &Constraints<'a>,
-) -> Result<Run, Error> {
+fn bounded(
+    options: Options<'static>,
+    compared: Compared<'static>,
+    constraints: Constraints<'static>,
+) -> Result<Job, Error> {
     let defaults = Limits::default();
-    let settings = seq::Options {
-        depth: options.number("--depth", "n", "seq")?,
-        limits: Limits {
-            cycles: options.count("--max-cycles", defaults.cycles)?,
-            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
-        },
-        reset: reset(options)?,
-        held: &constraints.held,
-        ignored: &constraints.ignored,
+    let depth = options.number("--depth", "n", "seq")?;
+    let bounds = Limits {
+        cycles: options.count("--max-cycles", defaults.cycles)?,
+        diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
     };
+    let reset = reset(&options)?;
+    let (watch, timeout) = limits(&options)?;
+    let path = options.get("--vcd");
+    let timed_out = move |watch: &Watch| {
+        let mut report = match watch.budget.latest() {
+            Some(Snapshot::Seq(report)) => report,
+            _ => SequentialReport::stopped(
+                seq::Stopped {
+                    hit: Limit::Timeout,
+                    phase: Phase::Read,
+                    depth,
+                    equivalent_through: None,
+                },
+                LecConstraints::default(),
+            ),
+        };
+        if let SequentialReport::Unknown {
+            limit: Some(limit), ..
+        } = &mut report
+        {
+            limit.hit = Limit::Timeout;
+        }
+        Run::new(
+            &Seq {
+                report: &report,
+                compared,
+                files: Files {
+                    drat: None,
+                    dimacs: None,
+                    vcd: path.map(|path| File::missing(path, TIMED_OUT)),
+                },
+            },
+            UNKNOWN,
+            false,
+        )
+    };
+    let work = move |watch: &Watch| {
+        let settings = seq::Options {
+            depth,
+            limits: bounds,
+            reset,
+            held: &constraints.held,
+            ignored: &constraints.ignored,
+            budget: Some(&watch.budget),
+        };
+        check_bounded(watch, compared, settings, path)
+    };
+    Ok(Job {
+        watch,
+        timeout,
+        work: Box::new(work),
+        timed_out: Box::new(timed_out),
+    })
+}
+
+/// The work of `seq --depth`.
+fn check_bounded(
+    watch: &Watch,
+    compared: Compared<'_>,
+    settings: seq::Options<'_>,
+    path: Option<&str>,
+) -> Result<Run, Error> {
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
-    let report = seq::check(&gold, &gate, &settings);
-    let vcd = options.get("--vcd").map(|path| {
-        let (settings, report) = match &report {
-            SequentialReport::NonEquivalent {
-                truncated: false, ..
-            } => (settings, report.clone()),
-            // The printed witness is cut before the cycle that differs, and
-            // a trace needs every cycle up to it. The search is the same at
-            // any limit, so the check runs again with enough cycles to
-            // reach the cycle.
-            SequentialReport::NonEquivalent {
-                cycle,
-                truncated: true,
-                ..
-            } => {
-                let full = seq::Options {
-                    limits: Limits {
-                        cycles: cycle + 1,
-                        ..settings.limits
-                    },
-                    ..settings
-                };
-                (full, seq::check(&gold, &gate, &full))
-            }
-            _ => return (File::missing(path, NO_TRACE), false),
-        };
-        match trace::vcd(&gold, &gate, &settings, &report) {
+    // A trace needs every cycle up to the one that differs, so with `--vcd`
+    // the search keeps them all, and the printed witness is cut afterwards.
+    // A second search would have to be paid for.
+    let listed = settings.limits.cycles;
+    let mut searched = settings;
+    if path.is_some() {
+        searched.limits.cycles = usize::MAX;
+    }
+    let report = seq::check(&gold, &gate, &searched);
+    let mut printed = report.clone();
+    if let SequentialReport::NonEquivalent {
+        cycles, truncated, ..
+    } = &mut printed
+    {
+        *truncated |= cycles.len() > listed;
+        cycles.truncate(listed);
+    }
+    let verdict = match &report {
+        SequentialReport::BoundedEquivalent { .. } => NO_DIFFERENCE,
+        SequentialReport::NonEquivalent { .. } => DIFFERENT,
+        SequentialReport::Unknown { .. } => UNKNOWN,
+    };
+    let render = |vcd: &Option<(File<'_>, bool)>| {
+        Run::new(
+            &Seq {
+                report: &printed,
+                compared,
+                files: Files {
+                    drat: None,
+                    dimacs: None,
+                    vcd: vcd.as_ref().map(|(file, _)| file.clone()),
+                },
+            },
+            verdict,
+            failed(&[vcd]),
+        )
+    };
+    watch.commit(render(&path.map(unfinished)));
+    let vcd = path.map(|path| {
+        if !matches!(report, SequentialReport::NonEquivalent { .. }) {
+            return (File::missing(path, NO_TRACE), false);
+        }
+        match trace::vcd(&gold, &gate, &searched, &report) {
             Ok(text) => save(path, Some(text), NO_TRACE),
+            Err(trace::Error::Stopped) => (File::missing(path, OUT_OF_CONFLICTS), false),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
                 true,
             ),
         }
     });
-    let verdict = match &report {
-        SequentialReport::BoundedEquivalent { .. } => NO_DIFFERENCE,
-        SequentialReport::NonEquivalent { .. } => DIFFERENT,
-        SequentialReport::Unknown { .. } => UNKNOWN,
-    };
-    let failed = failed(&[&vcd]);
-    Ok(Run::new(
-        &Seq {
-            report: &report,
-            compared,
-            files: Files {
-                drat: None,
-                dimacs: None,
-                vcd: vcd.map(|(file, _)| file),
-            },
-        },
-        verdict,
-        failed,
-    ))
+    Ok(render(&vcd))
 }
 
 /// The proof by `k`-induction, `formal_lec::seq::induction::check`, with
 /// `k` up to the value of `--induction`.
-fn induction<'a>(
-    options: &Options<'a>,
-    compared: Compared<'a>,
-    constraints: &Constraints<'a>,
+fn induction(
+    options: Options<'static>,
+    compared: Compared<'static>,
+    constraints: Constraints<'static>,
     max_k: usize,
-) -> Result<Run, Error> {
+) -> Result<Job, Error> {
     let defaults = induction::Limits::default();
-    let settings = induction::Options {
-        reset: reset(options)?,
-        max_k,
-        limits: induction::Limits {
-            cycles: options.count("--max-cycles", defaults.cycles)?,
-            equalities: defaults.equalities,
-            unproved: defaults.unproved,
-            candidates: defaults.candidates,
-            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
-        },
-        held: &constraints.held,
-        ignored: &constraints.ignored,
-        ..induction::Options::default()
+    let reset = reset(&options)?;
+    let bounds = induction::Limits {
+        cycles: options.count("--max-cycles", defaults.cycles)?,
+        equalities: defaults.equalities,
+        unproved: defaults.unproved,
+        candidates: defaults.candidates,
+        diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
     };
+    let (watch, timeout) = limits(&options)?;
+    let paths = Outputs {
+        drat: options.get("--drat"),
+        dimacs: options.get("--dimacs"),
+        vcd: options.get("--vcd"),
+    };
+    // A report of no work done, for the time that runs out while reading.
+    let unread = induction::Report::Unknown {
+        k: 0,
+        base_cycles: 0,
+        unproved: Vec::new(),
+        unproved_truncated: true,
+        candidates_cut: false,
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+        constraints: LecConstraints::default(),
+        limit: Some(induction::Stopped {
+            hit: Limit::Timeout,
+            phase: Phase::Read,
+        }),
+    };
+    let timed_out = move |watch: &Watch| {
+        let mut report = match watch.budget.latest() {
+            Some(Snapshot::Induction(report)) => report,
+            _ => unread,
+        };
+        if let induction::Report::Unknown {
+            limit: Some(limit), ..
+        } = &mut report
+        {
+            limit.hit = Limit::Timeout;
+        }
+        Run::new(
+            &Induction {
+                report: &report,
+                compared,
+                certificate: None,
+                files: Files {
+                    drat: paths.drat.map(|path| File::missing(path, TIMED_OUT)),
+                    dimacs: paths.dimacs.map(|path| File::missing(path, TIMED_OUT)),
+                    vcd: paths.vcd.map(|path| File::missing(path, TIMED_OUT)),
+                },
+            },
+            UNKNOWN,
+            false,
+        )
+    };
+    let work = move |watch: &Watch| {
+        let settings = induction::Options {
+            reset,
+            max_k,
+            limits: bounds,
+            held: &constraints.held,
+            ignored: &constraints.ignored,
+            budget: Some(&watch.budget),
+            ..induction::Options::default()
+        };
+        prove(watch, compared, &settings, paths)
+    };
+    Ok(Job {
+        watch,
+        timeout,
+        work: Box::new(work),
+        timed_out: Box::new(timed_out),
+    })
+}
+
+/// The files `seq --induction` can be asked for.
+#[derive(Clone, Copy)]
+struct Outputs<'a> {
+    drat: Option<&'a str>,
+    dimacs: Option<&'a str>,
+    vcd: Option<&'a str>,
+}
+
+/// The work of `seq --induction`.
+fn prove(
+    watch: &Watch,
+    compared: Compared<'_>,
+    settings: &induction::Options<'_>,
+    paths: Outputs<'_>,
+) -> Result<Run, Error> {
     let sides = Sides::read(&compared)?;
     let (gold, gate) = sides.netlists(compared.top);
-    let report = induction::check(&gold, &gate, &settings);
+    // As in the bounded check, a trace needs the whole witness, which the
+    // one search keeps.
+    let listed = settings.limits.cycles;
+    let mut searched = *settings;
+    if paths.vcd.is_some() {
+        searched.limits.cycles = usize::MAX;
+    }
+    let report = induction::check(&gold, &gate, &searched);
+    let mut printed = report.clone();
+    if let induction::Report::NonEquivalent(witness) = &mut printed {
+        witness.truncated |= witness.cycles.len() > listed;
+        witness.cycles.truncate(listed);
+    }
     let proof = match &report {
         induction::Report::Equivalent { certificate, .. } => Some(certificate),
         _ => None,
     };
+    let verdict = match &report {
+        induction::Report::Equivalent { .. } => NO_DIFFERENCE,
+        induction::Report::NonEquivalent(_) => DIFFERENT,
+        induction::Report::Unknown { .. } => UNKNOWN,
+    };
+    let render = |drat: &Option<(File<'_>, bool)>,
+                  dimacs: &Option<(File<'_>, bool)>,
+                  vcd: &Option<(File<'_>, bool)>| {
+        Run::new(
+            &Induction {
+                report: &printed,
+                compared,
+                certificate: proof
+                    .map(|proof| InductionCertificate::new(proof, settings.limits.equalities)),
+                files: Files {
+                    drat: drat.as_ref().map(|(file, _)| file.clone()),
+                    dimacs: dimacs.as_ref().map(|(file, _)| file.clone()),
+                    vcd: vcd.as_ref().map(|(file, _)| file.clone()),
+                },
+            },
+            verdict,
+            failed(&[drat, dimacs, vcd]),
+        )
+    };
+    let mut drat = paths.drat.map(unfinished);
+    let mut dimacs = paths.dimacs.map(unfinished);
+    let vcd = paths.vcd.map(unfinished);
+    watch.commit(render(&drat, &dimacs, &vcd));
     // Both families are named before either is written: a file that two
     // parts name would hold only the second.
-    let clash = proof.and_then(|proof| {
-        clash(
-            proof,
-            [options.get("--drat"), options.get("--dimacs")]
-                .into_iter()
-                .flatten(),
-        )
-    });
-    let save_family = |flag, text| {
-        options.get(flag).map(|path| match &clash {
+    let clash =
+        proof.and_then(|proof| clash(proof, [paths.drat, paths.dimacs].into_iter().flatten()));
+    let save_family = |path: Option<_>, text| {
+        path.map(|path| match &clash {
             Some(why) => (File::missing(path, why.as_str()), true),
             None => save_certificate(
                 proof,
@@ -636,88 +1063,51 @@ fn induction<'a>(
             ),
         })
     };
-    let drat = save_family("--drat", Text::Drat);
-    let dimacs = save_family("--dimacs", Text::Dimacs);
-    let vcd = options.get("--vcd").map(|path| {
-        let witness = match &report {
-            induction::Report::NonEquivalent(witness) => Some(witness),
-            _ => None,
-        };
-        let Some(witness) = witness else {
+    drat = save_family(paths.drat, Text::Drat);
+    watch.leave(render(&drat, &dimacs, &vcd));
+    dimacs = save_family(paths.dimacs, Text::Dimacs);
+    watch.leave(render(&drat, &dimacs, &vcd));
+    let vcd = paths.vcd.map(|path| {
+        let induction::Report::NonEquivalent(witness) = &report else {
             return (File::missing(path, NO_TRACE), false);
         };
-        match witness_trace(&gold, &gate, &settings, witness) {
+        match witness_trace(&gold, &gate, &searched, witness) {
             Ok(text) => save(path, Some(text), NO_TRACE),
+            Err(trace::Error::Stopped) => (File::missing(path, OUT_OF_CONFLICTS), false),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
                 true,
             ),
         }
     });
-    let verdict = match &report {
-        induction::Report::Equivalent { .. } => NO_DIFFERENCE,
-        induction::Report::NonEquivalent(_) => DIFFERENT,
-        induction::Report::Unknown { .. } => UNKNOWN,
-    };
-    let failed = failed(&[&drat, &dimacs, &vcd]);
-    Ok(Run::new(
-        &Induction {
-            report: &report,
-            compared,
-            certificate: proof
-                .map(|proof| InductionCertificate::new(proof, settings.limits.equalities)),
-            files: Files {
-                drat: drat.map(|(file, _)| file),
-                dimacs: dimacs.map(|(file, _)| file),
-                vcd: vcd.map(|(file, _)| file),
-            },
-        },
-        verdict,
-        failed,
-    ))
+    Ok(render(&drat, &dimacs, &vcd))
 }
 
 /// The VCD trace of the witness of a difference that the induction run
-/// found. A witness cut at the cycles limit does not reach its cycle, so
-/// the check runs again with enough cycles to reach it: the search is the
-/// same at any limit. The trace is that of the bounded check on the same
-/// reset, up to the cycle that differs.
+/// found, whole. The trace is that of the bounded check on the same reset,
+/// up to the cycle that differs.
 fn witness_trace(
     gold: &Netlist<'_>,
     gate: &Netlist<'_>,
     settings: &induction::Options<'_>,
     witness: &induction::Witness,
 ) -> Result<String, trace::Error> {
-    let full = induction::Options {
-        limits: induction::Limits {
-            cycles: witness.cycle.saturating_add(1),
-            ..settings.limits
-        },
-        ..*settings
-    };
-    let report = if witness.truncated {
-        let induction::Report::NonEquivalent(full) = induction::check(gold, gate, &full) else {
-            unreachable!("the same search finds the same difference")
-        };
-        full.report()
-    } else {
-        witness.report()
-    };
     let bounded = seq::Options {
         depth: witness.cycle,
         limits: Limits {
-            cycles: full.limits.cycles,
+            cycles: settings.limits.cycles,
             diagnostics: settings.limits.diagnostics,
         },
         reset: settings.reset,
         held: settings.held,
         ignored: settings.ignored,
+        budget: settings.budget,
     };
-    trace::vcd(gold, gate, &bounded, &report)
+    trace::vcd(gold, gate, &bounded, &witness.report())
 }
 
 /// The bounded property check, `formal_lec::sva::bounded::check`.
-fn assertions(arguments: &[String]) -> Result<Run, Error> {
+fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
     const TAKEN: &[&str] = &[
         "--netlist",
         "--lib",
@@ -731,21 +1121,123 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         "--max-cycles",
         "--max-diagnostics",
         "--vcd",
+        "--max-conflicts",
+        "--timeout",
     ];
     let options = Options::parse(arguments, "sva", TAKEN, &[])?;
     let checked = Checked::read(&options)?;
     let depth = options.number("--depth", "n", "sva")?;
     let defaults = PropertyLimits::default();
-    let settings = bounded::Options {
-        depth,
-        max_results: options.count("--max-results", bounded::Options::default().max_results)?,
-        limits: PropertyLimits {
-            cycles: options.count("--max-cycles", defaults.cycles)?,
-            registers: defaults.registers,
-            diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
-        },
-        reset: reset(&options)?,
+    let max_results = options.count("--max-results", bounded::Options::default().max_results)?;
+    let bounds = PropertyLimits {
+        cycles: options.count("--max-cycles", defaults.cycles)?,
+        registers: defaults.registers,
+        diagnostics: options.count("--max-diagnostics", defaults.diagnostics)?,
     };
+    let reset = reset(&options)?;
+    let (watch, timeout) = limits(&options)?;
+    let path = options.get("--vcd");
+    let timed_out = move |watch: &Watch| {
+        let (mut report, vacuity) = match watch.budget.latest() {
+            Some(Snapshot::Sva(report, vacuity)) => (report, vacuity),
+            _ => (
+                bounded::Report::Unknown {
+                    total: 0,
+                    truncated: false,
+                    diagnostics: Vec::new(),
+                    limit: Some(bounded::Stopped {
+                        hit: Limit::Timeout,
+                        checked_through: None,
+                    }),
+                },
+                bounded::Vacuity::default(),
+            ),
+        };
+        stopped_by_timeout(&mut report);
+        // A violation found before the time ran out stands.
+        let code = match report {
+            bounded::Report::Checked { violated: 1.., .. } => DIFFERENT,
+            _ => UNKNOWN,
+        };
+        let assumptions = watch.assumptions.get().map_or(&[][..], Vec::as_slice);
+        let files = Files {
+            drat: None,
+            dimacs: None,
+            vcd: path.map(|path| File::missing(path, TIMED_OUT)),
+        };
+        let items = watch.items.get().map_or(&[][..], Vec::as_slice);
+        Run::new(
+            &Sva::new(
+                &report,
+                depth,
+                assumptions,
+                max_results,
+                &vacuity,
+                items,
+                checked,
+                None,
+                files,
+            ),
+            code,
+            false,
+        )
+    };
+    let work = move |watch: &Watch| {
+        let settings = bounded::Options {
+            depth,
+            max_results,
+            limits: bounds,
+            reset,
+            budget: Some(&watch.budget),
+        };
+        check_properties(watch, checked, &settings, path)
+    };
+    Ok(Job {
+        watch,
+        timeout,
+        work: Box::new(work),
+        timed_out: Box::new(timed_out),
+    })
+}
+
+/// Names the time limit in every part of `report` that a limit stopped.
+fn stopped_by_timeout(report: &mut bounded::Report) {
+    let timeout = |limit: &mut Option<bounded::Stopped>| {
+        if let Some(limit) = limit {
+            limit.hit = Limit::Timeout;
+        }
+    };
+    match report {
+        bounded::Report::Unknown { limit, .. } => timeout(limit),
+        bounded::Report::Checked {
+            results,
+            covers,
+            limit,
+            ..
+        } => {
+            timeout(limit);
+            for result in results {
+                if let Assertion::Unknown { limit, .. } = result {
+                    timeout(limit);
+                }
+            }
+            for result in covers.iter_mut().flat_map(|covers| &mut covers.results) {
+                if let Cover::Unknown { limit, .. } = result {
+                    timeout(limit);
+                }
+            }
+        }
+        bounded::Report::ContradictoryAssumptions { .. } => {}
+    }
+}
+
+/// The work of `sva`.
+fn check_properties(
+    watch: &Watch,
+    checked: Checked<'_>,
+    settings: &bounded::Options<'_>,
+    path: Option<&str>,
+) -> Result<Run, Error> {
     let design = parsed(checked.netlist, Design::parse)?;
     let library = parsed(checked.library, Library::parse)?;
     // The items of the properties file, when one is given, come after those
@@ -804,35 +1296,52 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
             )))
         }
     };
-    let path = options.get("--vcd");
-    let summary = bounded::check_with_summary(&netlist, &items, &settings, path.is_some());
-    let assumptions = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.directive == Directive::Assume);
-    let assumptions_total = assumptions.clone().count();
-    let assumptions: Vec<_> = assumptions
-        .take(settings.max_results)
-        .map(|(property, item)| Assumption {
-            property,
-            line: item.line,
-            label: item.label.as_deref(),
-            property_name: item.property_name.as_deref(),
-            instance: item.inline.as_ref().map(|inline| inline.instance.as_str()),
-            source: item.to_string(),
-        })
-        .collect();
-    let never_triggered: Vec<_> = summary
-        .vacuity
-        .passes
-        .iter()
-        .map(|&(property, antecedent)| NeverTriggered {
-            property,
-            label: items[property].label.as_deref(),
-            property_name: items[property].property_name.as_deref(),
-            antecedent,
-        })
-        .collect();
+    let items = watch.items.get_or_init(|| items);
+    let assumptions = watch.assumptions.get_or_init(|| {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.directive == Directive::Assume)
+            .map(|(property, item)| Assumption {
+                property,
+                line: item.line,
+                label: item.label.clone(),
+                property_name: item.property_name.clone(),
+                instance: item.inline.as_ref().map(|inline| inline.instance.clone()),
+                source: item.to_string(),
+            })
+            .collect()
+    });
+    let summary = bounded::check_with_summary(&netlist, items, settings, path.is_some());
+    let code = match summary.outcome() {
+        bounded::Outcome::Violated => DIFFERENT,
+        bounded::Outcome::Undecided => UNKNOWN,
+        bounded::Outcome::Vacuous => VACUOUS,
+        bounded::Outcome::BoundedPass => NO_DIFFERENCE,
+    };
+    let render = |vcd: &Option<(File<'_>, bool)>, trace: Option<Traced<'_>>| {
+        let files = Files {
+            drat: None,
+            dimacs: None,
+            vcd: vcd.as_ref().map(|(file, _)| file.clone()),
+        };
+        Run::new(
+            &Sva::new(
+                &summary.report,
+                settings.depth,
+                assumptions,
+                settings.max_results,
+                &summary.vacuity,
+                items,
+                checked,
+                trace,
+                files,
+            ),
+            code,
+            failed(&[vcd]),
+        )
+    };
+    watch.commit(render(&path.map(unfinished), None));
 
     let no_trace = if items.iter().any(|item| item.directive == Directive::Cover) {
         NO_PROPERTY_TRACE
@@ -860,7 +1369,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle: *cycle,
                 start: *start,
             });
-            bounded::trace::vcd(&netlist, &items, &settings, witness)
+            bounded::trace::vcd(&netlist, items, settings, witness)
         } else if let Some(
             witness @ Cover::Reached {
                 cycle,
@@ -880,12 +1389,13 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
                 cycle: *cycle,
                 start: *start,
             });
-            bounded::trace::cover_vcd(&netlist, &items, &settings, witness)
+            bounded::trace::cover_vcd(&netlist, items, settings, witness)
         } else {
             return (File::missing(path, no_trace), false);
         };
         match text {
             Ok(text) => save(path, Some(text), no_trace),
+            Err(bounded::trace::Error::Stopped) => (File::missing(path, OUT_OF_CONFLICTS), false),
             Err(error) => (
                 File::missing(path, format!("the witness has no trace: {error}")),
                 true,
@@ -893,34 +1403,7 @@ fn assertions(arguments: &[String]) -> Result<Run, Error> {
         }
     });
 
-    let code = match summary.outcome() {
-        bounded::Outcome::Violated => DIFFERENT,
-        bounded::Outcome::Undecided => UNKNOWN,
-        bounded::Outcome::Vacuous => VACUOUS,
-        bounded::Outcome::BoundedPass => NO_DIFFERENCE,
-    };
-    let failed = failed(&[&vcd]);
-    Ok(Run::new(
-        &Sva {
-            report: &summary.report,
-            depth,
-            assumptions_total,
-            assumptions_truncated: assumptions_total > assumptions.len(),
-            assumptions,
-            never_triggered_total: summary.vacuity.total,
-            never_triggered_truncated: summary.vacuity.total > never_triggered.len(),
-            never_triggered,
-            checked,
-            trace,
-            files: Files {
-                drat: None,
-                dimacs: None,
-                vcd: vcd.map(|(file, _)| file),
-            },
-        },
-        code,
-        failed,
-    ))
+    Ok(render(&vcd, trace))
 }
 
 /// The reset of `seq` and `sva`: `--reset` with the level and the cycles of
@@ -974,7 +1457,7 @@ fn parsed<T, E: std::fmt::Display>(
 }
 
 /// What was compared: the four files, and the top module when it is named.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct Compared<'a> {
     gold: &'a str,
     gate: &'a str,
@@ -1098,11 +1581,17 @@ struct Proved<'a> {
     step: Count,
 }
 
+/// The entry of a requested file that is not yet written, which is an error
+/// of a run that ends before it is.
+fn unfinished(path: &str) -> (File<'_>, bool) {
+    (File::missing(path, UNFINISHED), true)
+}
+
 /// A requested output file: whether it was written, and why not. A file
 /// that stands for several, the certificate of `seq --induction`, lists
 /// them under `parts`, which is cut at a limit when `truncated` is set;
 /// `total` counts every one of them, listed or not.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct File<'a> {
     path: &'a str,
     written: bool,
@@ -1161,7 +1650,7 @@ fn is_false(value: &bool) -> bool {
 
 /// One file of a family: the part of the proof it holds, and whether it
 /// was written.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Part {
     part: String,
     path: String,
@@ -1237,7 +1726,7 @@ fn no_property(checked: &Checked<'_>) -> String {
 
 /// What was checked: the netlist, its library, the properties file when one
 /// is given, and the top module when it is named.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct Checked<'a> {
     netlist: &'a str,
     library: &'a str,
@@ -1262,19 +1751,19 @@ impl<'a> Checked<'a> {
 
 /// An `assume` item, as it was read.
 #[derive(Serialize)]
-struct Assumption<'a> {
+struct Assumption {
     /// The index of the item among the items of the check.
     property: usize,
     /// The one-based line the item starts on, in the netlist for an inline
     /// item.
     line: usize,
-    label: Option<&'a str>,
+    label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    property_name: Option<&'a str>,
+    property_name: Option<String>,
     /// The path of the instance whose module holds an inline item, empty in
     /// the top module; left out for an item of a properties file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    instance: Option<&'a str>,
+    instance: Option<String>,
     source: String,
 }
 
@@ -1317,7 +1806,7 @@ struct Sva<'a> {
     assumptions_total: usize,
     assumptions_truncated: bool,
     /// The first assumptions in item order.
-    assumptions: Vec<Assumption<'a>>,
+    assumptions: &'a [Assumption],
     never_triggered_total: usize,
     never_triggered_truncated: bool,
     /// The first vacuous passes in item order.
@@ -1329,6 +1818,47 @@ struct Sva<'a> {
     trace: Option<Traced<'a>>,
     #[serde(skip_serializing_if = "Files::is_empty")]
     files: Files<'a>,
+}
+
+impl<'a> Sva<'a> {
+    /// The JSON of a check, its lists cut at `max_results`.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        report: &'a bounded::Report,
+        depth: usize,
+        assumptions: &'a [Assumption],
+        max_results: usize,
+        vacuity: &bounded::Vacuity,
+        items: &'a [sva::Item],
+        checked: Checked<'a>,
+        trace: Option<Traced<'a>>,
+        files: Files<'a>,
+    ) -> Self {
+        let listed = &assumptions[..max_results.min(assumptions.len())];
+        let never_triggered: Vec<_> = vacuity
+            .passes
+            .iter()
+            .map(|&(property, antecedent)| NeverTriggered {
+                property,
+                label: items[property].label.as_deref(),
+                property_name: items[property].property_name.as_deref(),
+                antecedent,
+            })
+            .collect();
+        Self {
+            report,
+            depth,
+            assumptions_total: assumptions.len(),
+            assumptions_truncated: assumptions.len() > listed.len(),
+            assumptions: listed,
+            never_triggered_total: vacuity.total,
+            never_triggered_truncated: vacuity.total > never_triggered.len(),
+            never_triggered,
+            checked,
+            trace,
+            files,
+        }
+    }
 }
 
 /// The outcome for a requested file. `text` is its content when the verdict
@@ -1491,16 +2021,19 @@ Usage:
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
                   [--max-registers <n>] [--match-registers net|name]
                   [--drat <file>] [--dimacs <file>]
+                  [--max-conflicts <n>] [--timeout <seconds>]
   formal-lec seq --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   (--depth <n> | --induction <k>)
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
+                  [--max-conflicts <n>] [--timeout <seconds>]
   formal-lec sva --netlist <file> --lib <file> [--properties <file>] --depth <n>
                   [--reset <port> [--reset-polarity <level>]
                   [--reset-cycles <n>]] [--top <module>] [--max-results <n>]
                   [--max-cycles <n>] [--max-diagnostics <n>] [--vcd <file>]
+                  [--max-conflicts <n>] [--timeout <seconds>]
   formal-lec --help
 
 Commands:
@@ -1567,6 +2100,15 @@ Options:
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
   --max-diagnostics <n>     The most diagnostics printed. The default is {}.
+  --max-conflicts <n>       Stop once the solvers of the whole run have resolved
+                            <n> conflicts and meet another. Equal inputs and <n>
+                            give equal output.
+  --timeout <seconds>       Stop after this long, wherever the run is: reading,
+                            simulating, solving or checking a proof. How far it
+                            gets may vary from run to run. A run that has its
+                            verdict in time goes on to write its files, for up
+                            to 5 seconds past the limit; a file not finished
+                            then is reported unwritten, with exit code 3.
   --max-results <n>         (sva) The most entries in each of results,
                             covers.results, assumptions and never_triggered, in
                             item order. Default {}. Totals and trace selection
@@ -1600,12 +2142,29 @@ Item order (sva):
   names it under that path, as `u0.p`. The first item of all fixes the
   sampling clock of a combinational netlist.
 
+Stopped runs:
+  A run that reaches --max-conflicts or --timeout prints a complete report with
+  verdict `unknown`, exit code 2, and writes no certificate. `limit` says which
+  was hit (`hit`: `conflicts` or `timeout`) and how far the run got:
+    comb            `phase`, `endpoints`, `decided`, `differing`.
+    seq --depth     `phase`, `depth`, `equivalent_through`: the outputs agree
+                    in every cycle up to that one, or null.
+    seq --induction `phase`; `k` is the depth reached and `base_cycles` the
+                    cycles in which the outputs agree. `unproved` is empty and
+                    `unproved_truncated` true.
+    sva             every assertion and cover not yet judged is `unknown`,
+                    with `limit`: `checked_through` is the last cycle searched
+                    for it. Results found before the limit are kept, and a
+                    violation among them still exits 1.
+  With --hold or --ignore, a `comb` or `seq` report of a stopped run lists
+  them under `constraints`: its progress was made under them.
+
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
      no assertion violated, undecided or vacuous up to the depth. A cover
      that is reached or not changes no exit code.
   1  non_equivalent, or a violated assertion.
-  2  unknown, including an inconclusive induction check, an assertion that
+  2  unknown, including an inconclusive induction check, a stopped run, an assertion
      or a cover that could not be bound, or contradictory assumptions.
   3  A usage error, a file that could not be read, or an output file that could
      not be written.

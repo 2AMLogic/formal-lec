@@ -1874,7 +1874,9 @@ impl<'a> Lexer<'a> {
     /// `(` to it are the property. Its parentheses must balance, a comment
     /// stands in it as elsewhere, and nothing else in it is read here, so
     /// the characters a property holds that no structural token does are
-    /// no error. `line` is the line the statement starts on.
+    /// no error. String literals are not recognised, so a parenthesis in one
+    /// is counted: nothing in the accepted subset holds a string. `line` is
+    /// the line the statement starts on.
     fn assertion_end(&mut self, line: usize) -> Result<usize, VerilogError> {
         let mut depth = 1usize;
         loop {

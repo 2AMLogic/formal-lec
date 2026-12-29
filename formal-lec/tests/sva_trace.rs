@@ -1055,6 +1055,42 @@ fn an_assertion_of_a_child_module_traces_and_replays_on_the_nets_of_its_instance
 }
 
 #[test]
+fn counterexamples_and_covers_of_the_unbounded_repetitions_replay() {
+    let case = Case::new(COUNTER);
+    let options = Options {
+        depth: 8,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    for source in [
+        "assert property (@(posedge clk) en[->2] |-> 1'b0);",
+        "assert property (@(posedge clk) en[=1] |=> !en);",
+        "assert property (@(posedge clk) en[*0:2] |=> !en);",
+        "assume property (@(posedge clk) en |-> !en[->1] ##1 en);\n\
+         assert property (@(posedge clk) en[->3] |-> count != 4'd2);",
+    ] {
+        let (items, result) = violated(&case, source, options);
+        let file = trace::vcd(&case.netlist(), &items, &options, &result)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let file = Vcd::parse(&file);
+        fails_as_reported(&file, case.module(), &items, &result);
+    }
+    for source in [
+        "cover property (@(posedge clk) en[->3] ##1 !en);",
+        "cover property (@(posedge clk) en[=2] |-> ##1 count == 4'd2);",
+        "cover property (@(posedge clk) en[*0:2] |=> count == 4'd1);",
+    ] {
+        let items = parse(source).unwrap();
+        let summary =
+            formal_lec::sva::bounded::check_with_summary(&case.netlist(), &items, &options, true);
+        let reached = summary.first_reached.expect(source);
+        // The file is given only for a witness the evaluator accepts.
+        trace::cover_vcd(&case.netlist(), &items, &options, &reached)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[test]
 fn a_counterexample_of_a_comparison_across_widths_replays() {
     let case = Case::new(COUNTER);
     let options = Options {

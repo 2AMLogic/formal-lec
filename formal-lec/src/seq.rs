@@ -276,6 +276,7 @@ use crate::lec::{
     self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
     Side, Solo, StateElement,
 };
+use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -330,6 +331,9 @@ pub struct Options<'a> {
     /// The ports left out of the comparison, by name: an output that is not
     /// compared, and an input that each side reads as its own.
     pub ignored: &'a [&'a str],
+    /// The conflicts the whole run may spend. `None` for no limit. A budget
+    /// is one run's: what it has spent stays spent.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Default for Options<'_> {
@@ -342,6 +346,7 @@ impl Default for Options<'_> {
             reset: None,
             held: &[],
             ignored: &[],
+            budget: None,
         }
     }
 }
@@ -402,10 +407,45 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check and how far it got. `None`, and
+        /// left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
+/// How far a bounded check got when a limit stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// What the check was doing.
+    pub phase: Phase,
+    /// The depth that was asked for.
+    pub depth: usize,
+    /// The last cycle up to which the outputs were shown to agree in every
+    /// trace: no difference exists in cycles `0` to this one. `None`, `null`
+    /// in the JSON, when not even cycle 0 was settled.
+    pub equivalent_through: Option<usize>,
+}
+
 impl Report {
+    /// The `Unknown` report of a check a limit stopped.
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
+        Self::Unknown {
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            limit: Some(limit),
+            constraints,
+        }
+    }
+
     /// The report as compact JSON. Fields keep their declared order and maps
     /// are sorted by name, so equal reports give equal text.
     pub fn to_json(&self) -> String {
@@ -415,15 +455,39 @@ impl Report {
 
 /// Compares `gold` with `gate` over every trace up to the depth of `options`.
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> Report {
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = Stopped {
+        hit: Limit::Conflicts,
+        phase: Phase::Build,
+        depth: options.depth,
+        equivalent_through: None,
+    };
+    let given = Constraints::given(options.held, options.ignored);
+    budget.publish(Snapshot::Seq(Report::stopped(stopped, given.clone())));
     let mut diagnostics = Vec::new();
-    match Product::build(gold, gate, options, Start::FromReset, &mut diagnostics) {
-        Some(product) => product.search(options),
+    let product = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    // Lowering asks the solver about controls: what it built on a stopped
+    // query is not to be relied on.
+    if budget.exhausted() {
+        return Report::stopped(stopped, given);
+    }
+    match product {
+        Some(product) => product.search(options, &budget),
         None => {
             let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
             Report::Unknown {
                 total,
                 truncated: total > diagnostics.len(),
                 diagnostics,
+                limit: None,
+                constraints: Constraints::default(),
             }
         }
     }
@@ -580,6 +644,8 @@ struct Formula {
     solver: Solver,
     /// How many of the formula's variables the solver has been given.
     synced: usize,
+    /// What every query of this formula draws on.
+    budget: Budget,
 }
 
 impl Default for Formula {
@@ -589,6 +655,7 @@ impl Default for Formula {
             encoder: Encoder::new(),
             solver: Solver::new(),
             synced: 0,
+            budget: Budget::default(),
         }
     }
 }
@@ -611,14 +678,24 @@ impl Formula {
         lit
     }
 
-    fn solve(&mut self, assumptions: &[sat::Lit]) -> SolveResult {
-        self.solver.solve_with_assumptions(assumptions)
+    fn on(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            ..Self::default()
+        }
     }
 
-    /// Whether any assignment sets every literal of `lits`.
-    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> bool {
+    /// `None` when the budget ran out, which answers nothing.
+    fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
+        self.solver.solve_limited(assumptions, &self.budget, |_| {})
+    }
+
+    /// Whether any assignment sets every literal of `lits`, or `None` when
+    /// the budget ran out.
+    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> Option<bool> {
         let assumptions: Vec<sat::Lit> = lits.iter().map(|&lit| self.push(aig, lit)).collect();
-        matches!(self.solve(&assumptions), SolveResult::Sat(_))
+        let result = self.solve(&assumptions)?;
+        Some(matches!(result, SolveResult::Sat(_)))
     }
 }
 
@@ -631,6 +708,7 @@ impl<'a> Product<'a> {
         gate: &Netlist<'a>,
         options: &Options<'_>,
         start: Start,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
@@ -705,8 +783,8 @@ impl<'a> Product<'a> {
                 (net, polarity)
             })
         };
-        let gold = System::analyse(gold, &mut aig, reset_of(0), diagnostics);
-        let gate = System::analyse(gate, &mut aig, reset_of(1), diagnostics);
+        let gold = System::analyse(gold, &mut aig, reset_of(0), budget, diagnostics);
+        let gate = System::analyse(gate, &mut aig, reset_of(1), budget, diagnostics);
         let systems = [gold?, gate?];
         if let (Some(gold), Some(gate)) = (systems[0].clock, systems[1].clock) {
             if !gold.matches(gate) {
@@ -898,10 +976,20 @@ impl<'a> Product<'a> {
     }
 
     /// Asks at each depth whether an output differs, and reports the first.
-    fn search(mut self, options: &Options<'_>) -> Report {
-        let mut formula = Formula::default();
+    fn search(mut self, options: &Options<'_>, budget: &Budget) -> Report {
+        let mut formula = Formula::on(budget);
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
+            let stopped = Report::stopped(
+                Stopped {
+                    hit: Limit::Conflicts,
+                    phase: Phase::Search,
+                    depth: options.depth,
+                    equivalent_through: depth.checked_sub(1),
+                },
+                self.constraints.given.clone(),
+            );
+            budget.publish(Snapshot::Seq(stopped.clone()));
             self.lower_frame(&mut diagnostics);
             assert!(
                 diagnostics.is_empty(),
@@ -911,15 +999,20 @@ impl<'a> Product<'a> {
                 let (differs, any) = self.difference();
                 let any = formula.push(&self.aig, any);
                 match formula.solve(&[any]) {
-                    SolveResult::Sat(model) => {
-                        Some(self.first_differing(&mut formula, &differs, model))
+                    Some(SolveResult::Sat(model)) => {
+                        let Some(found) = self.first_differing(&mut formula, &differs, model)
+                        else {
+                            return stopped;
+                        };
+                        Some(found)
                     }
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
-                    SolveResult::Unsat => {
+                    Some(SolveResult::Unsat) => {
                         formula.solver.add_clause(&[!any]);
                         None
                     }
+                    None => return stopped,
                 }
             };
             if let Some((output, model)) = found {
@@ -959,26 +1052,24 @@ impl<'a> Product<'a> {
     /// The first output, in the gold netlist's port order, that differs under
     /// some model of `differs`, with that model. `differs` is what
     /// [`Product::difference`] returned for the last cycle lowered, whose
-    /// disjunction has the model `model`.
+    /// disjunction has the model `model`. `None` when the budget ran out.
     fn first_differing(
         &mut self,
         formula: &mut Formula,
         differs: &[Lit],
         model: sat::Model,
-    ) -> (usize, sat::Model) {
+    ) -> Option<(usize, sat::Model)> {
         // A single output is the one that did.
-        (differs.len() == 1)
-            .then_some((0, model))
-            .or_else(|| {
-                differs.iter().enumerate().find_map(|(index, differs)| {
-                    let differs = formula.push(&self.aig, *differs);
-                    match formula.solve(&[differs]) {
-                        SolveResult::Sat(model) => Some((index, model)),
-                        SolveResult::Unsat => None,
-                    }
-                })
-            })
-            .expect("a cycle whose outputs differ has an output that differs")
+        if differs.len() == 1 {
+            return Some((0, model));
+        }
+        for (index, differs) in differs.iter().enumerate() {
+            let differs = formula.push(&self.aig, *differs);
+            if let SolveResult::Sat(model) = formula.solve(&[differs])? {
+                return Some((index, model));
+            }
+        }
+        unreachable!("a cycle whose outputs differ has an output that differs")
     }
 
     /// The value each register of `side` holds at the start of cycle `cycle`,
@@ -1385,6 +1476,7 @@ impl<'a> System<'a> {
         mut lowering: Lowering<'a>,
         aig: &mut Aig,
         reset: Option<(&'a Net, Polarity)>,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let side = lowering.side();
@@ -1540,8 +1632,8 @@ impl<'a> System<'a> {
                 let lits = lowering.lower_net(aig, &mut repeated, net);
                 roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
             }
-            for state in 0..states {
-                if latches[state].is_some() {
+            for (state, latch) in latches.iter().enumerate() {
+                if latch.is_some() {
                     let lit = lowering
                         .controls(aig, &mut repeated, state)
                         .into_iter()
@@ -1692,7 +1784,7 @@ impl<'a> System<'a> {
         system.port_placeholders = placeholders(&mut system.lowering, aig);
         let ports: Vec<&Net> = system.lowering.module.outputs().collect();
         let cycle = system.lower_cycle(aig, diagnostics, &ports);
-        let mut scratch = Formula::default();
+        let mut scratch = Formula::on(budget);
         let asserted = reset.map(|(net, polarity)| {
             let bit = net.bits().next().expect("a reset port is one bit");
             let placeholder = system.port_placeholders[bit.index() as usize]
@@ -1709,7 +1801,7 @@ impl<'a> System<'a> {
                 .cell_name;
             let (clear, preset) = (control.clear, control.preset);
             if let (Some(clear), Some(preset)) = (clear, preset) {
-                if scratch.satisfiable(aig, &[clear, preset]) {
+                if scratch.satisfiable(aig, &[clear, preset]) == Some(true) {
                     diagnostics.push(Diagnostic::new(
                         DiagnosticKind::ClearAndPreset,
                         Some(side),
@@ -1724,11 +1816,13 @@ impl<'a> System<'a> {
             // The reset sets a register whose control it makes active,
             // whatever the inputs and the other registers hold.
             if let Some(asserted) = asserted {
-                if clear.is_some_and(|clear| !scratch.satisfiable(aig, &[asserted, !clear])) {
+                if clear.is_some_and(|clear| {
+                    scratch.satisfiable(aig, &[asserted, !clear]) == Some(false)
+                }) {
                     register.initial = Initial::Reset(Lit::ZERO);
-                } else if preset
-                    .is_some_and(|preset| !scratch.satisfiable(aig, &[asserted, !preset]))
-                {
+                } else if preset.is_some_and(|preset| {
+                    scratch.satisfiable(aig, &[asserted, !preset]) == Some(false)
+                }) {
                     register.initial = Initial::Reset(Lit::ONE);
                 }
             }

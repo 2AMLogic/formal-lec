@@ -35,6 +35,8 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::{fmt, io, ops};
 
+use crate::limit::Budget;
+
 /// A signed, one-based variable number. Use `!lit` to negate a literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Lit(i32);
@@ -646,8 +648,39 @@ impl Solver {
     pub fn solve_with_sink(
         &mut self,
         assumptions: &[Lit],
-        mut sink: impl FnMut(&[Lit]),
+        sink: impl FnMut(&[Lit]),
     ) -> SolveResult {
+        self.search(assumptions, None, sink)
+            .expect("a search without a budget ends")
+    }
+
+    /// Solve as [`Solver::solve_with_sink`] does, drawing on `budget` for
+    /// every conflict that is resolved by learning a clause. `None` when the
+    /// budget ran out first, here or in an earlier query on it: the query
+    /// then has no answer. The solver stays usable.
+    pub fn solve_limited(
+        &mut self,
+        assumptions: &[Lit],
+        budget: &Budget,
+        sink: impl FnMut(&[Lit]),
+    ) -> Option<SolveResult> {
+        let result = if budget.exhausted() {
+            None
+        } else {
+            self.search(assumptions, Some(budget), sink)
+        };
+        if result.is_none() {
+            budget.stop_query();
+        }
+        result
+    }
+
+    fn search(
+        &mut self,
+        assumptions: &[Lit],
+        budget: Option<&Budget>,
+        mut sink: impl FnMut(&[Lit]),
+    ) -> Option<SolveResult> {
         for lit in assumptions {
             self.ensure_vars(lit.var() + 1);
         }
@@ -655,12 +688,15 @@ impl Solver {
         let result = loop {
             if self.inconsistent {
                 sink(&[]);
-                break SolveResult::Unsat;
+                break Some(SolveResult::Unsat);
             }
             if let Some(conflict) = self.propagate() {
                 if self.limits.is_empty() {
                     self.inconsistent = true;
                     continue;
+                }
+                if budget.is_some_and(|budget| !budget.spend()) {
+                    break None;
                 }
                 let (learned, jump) = self.analyze(conflict);
                 sink(&learned);
@@ -680,7 +716,7 @@ impl Solver {
             if let Some(&lit) = assumptions.get(self.limits.len()) {
                 let value = self.value(lit);
                 if value == Some(false) {
-                    break SolveResult::Unsat;
+                    break Some(SolveResult::Unsat);
                 }
                 self.limits.push(self.trail.len());
                 if value.is_none() {
@@ -694,7 +730,7 @@ impl Solver {
                 self.enqueue(decision, None);
             } else {
                 let values = self.vars.iter().map(|v| v.value.unwrap()).collect();
-                break SolveResult::Sat(Model(values));
+                break Some(SolveResult::Sat(Model(values)));
             }
         };
         self.backtrack(0);
@@ -1004,6 +1040,36 @@ mod tests {
             verdict(&dropped),
             Err(Rejection::NotImplied { step }) if step > 0
         ));
+    }
+
+    #[test]
+    fn a_budget_stops_a_query_without_an_answer_and_is_shared() {
+        let cnf = pigeonhole(6, 5);
+        let needed = {
+            let budget = Budget::new(None);
+            let mut solver = Solver::from(&cnf);
+            let result = solver.solve_limited(&[], &budget, |_| {});
+            assert_eq!(result, Some(SolveResult::Unsat));
+            budget.conflicts()
+        };
+        for limit in [0, 1, needed / 2, needed - 1] {
+            let budget = Budget::new(Some(limit));
+            let mut solver = Solver::from(&cnf);
+            assert_eq!(solver.solve_limited(&[], &budget, |_| {}), None);
+            assert!(budget.exhausted());
+            assert_eq!(budget.conflicts(), limit);
+            // Even a query that needs no conflict is stopped from then on.
+            assert_eq!(Solver::new().solve_limited(&[], &budget, |_| {}), None);
+            // The stopped solver still decides the formula.
+            assert_eq!(solver.solve(), SolveResult::Unsat);
+        }
+        let budget = Budget::new(Some(needed));
+        for (solver, expected) in [
+            (&mut Solver::from(&cnf), Some(SolveResult::Unsat)),
+            (&mut Solver::from(&cnf), None),
+        ] {
+            assert_eq!(solver.solve_limited(&[], &budget, |_| {}), expected);
+        }
     }
 
     #[test]

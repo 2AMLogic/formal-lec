@@ -122,7 +122,12 @@ pub(super) fn expand(
         let declaration = &declarations[index];
         let expansion = expander.spec(&declaration.spec, declaration.property)?;
         // Unused declarations are held to the limits too.
-        expansion.body.validate_terms().map_err(|found| SvaError {
+        let checked = if declaration.property {
+            expansion.body.validate_terms()
+        } else {
+            expansion.body.validate_expansion()
+        };
+        checked.map_err(|found| SvaError {
             line: declaration.line,
             ..found
         })?;
@@ -171,6 +176,31 @@ pub(super) fn expand(
         });
     }
     Ok(items)
+}
+
+/// Whether writing the terms of `used` out after the terms before it, or
+/// after the `##` of `step`, matches otherwise than `used` as one operand
+/// does. An empty prefix of `used` fuses with nothing (16.9.2.1): written
+/// out, it instead joins what stands before it.
+fn splice_changes_meaning(used: &Sequence, after_term: bool, step: &Step) -> bool {
+    if !after_term && !step.delayed {
+        return false;
+    }
+    used.terms
+        .windows(2)
+        .enumerate()
+        .take_while(|(index, pair)| {
+            let term = &pair[0];
+            // The first term of an empty prefix starts it; a later one is
+            // one tick after it.
+            let reached = if *index == 0 {
+                term.delay.min == 0
+            } else {
+                term.delay.min <= 1 && term.delay.max >= 1
+            };
+            reached && term.repetition.min == 0
+        })
+        .any(|(_, pair)| after_term && step.delay.min == 0 || pair[1].delay.min == 0)
 }
 
 /// The bits of the constants of `expr`, whose height is at most
@@ -386,7 +416,7 @@ impl Expander<'_, '_> {
     /// The terms of `chain`, with every sequence it names spliced in.
     fn sequence(&mut self, chain: &Chain) -> Result<Sequence, SvaError> {
         let mut terms = Vec::new();
-        for step in chain {
+        for (position, step) in chain.iter().enumerate() {
             let instance = match &step.unit {
                 Unit::Expr(expr) => {
                     terms.push(Term {
@@ -431,6 +461,34 @@ impl Expander<'_, '_> {
                             ),
                         ))
                     }
+                }
+            }
+            if splice_changes_meaning(&used, position > 0, step) {
+                return Err(error(
+                    line,
+                    ErrorKind::Unsupported(Construct::Repetition),
+                    format!(
+                        "{} can begin with an empty match, which is not supported next to a delay of 0",
+                        instance.name
+                    ),
+                ));
+            }
+            // An empty `r` does not fuse under `r ##0 s` (16.9.2.1). Adding
+            // the delay `s` starts with to the 0 would let it match.
+            let leads = used.terms.first().is_some_and(|first| first.delay.max > 0);
+            if position > 0 && step.delay.min == 0 && leads {
+                let before = Sequence {
+                    terms: terms.clone(),
+                };
+                if before.matches().empty {
+                    return Err(error(
+                        line,
+                        ErrorKind::Unsupported(Construct::Repetition),
+                        format!(
+                            "{} starts with a delay, which is not supported after a delay of 0 where the terms before it can match no tick",
+                            instance.name
+                        ),
+                    ));
                 }
             }
             // `r ##N s` reads the first term of `s` N ticks after `r`, on

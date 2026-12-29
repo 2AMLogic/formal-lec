@@ -334,6 +334,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         sweep: req.sweep.then_some(0),
         held: &[],
         ignored: &[],
+        budget: None,
         match_nets: true,
     };
     // `certify` returns `Equivalent` only with a certificate that
@@ -490,6 +491,8 @@ impl SolveResponse {
             total,
             truncated,
             diagnostics: bounded.clone(),
+            limit: None,
+            constraints: Default::default(),
         };
         Self {
             status: "INCOMPARABLE".to_owned(),
@@ -1384,6 +1387,7 @@ endmodule
             sweep: Some(0),
             held: &[],
             ignored: &[],
+            budget: None,
             match_nets: true,
         };
         let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
