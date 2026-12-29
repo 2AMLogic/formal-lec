@@ -17,9 +17,26 @@
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
 //! body       = sequence [ ("|->" | "|=>") sequence ]
 //! sequence   = [ delay ] term { delay term }
-//! term       = boolean [ repetition ]
+//! term       = ( boolean | instance ) [ repetition ]
 //! delay      = "##" N | "##" "[" N ":" N "]"
 //! repetition = "[*" N "]" | "[*" N ":" N "]"
+//! ```
+//!
+//! The clocking event of an `item` may be left out when the property it names
+//! has one. Between the items may stand declarations of named sequences and
+//! properties (16.8, 16.12):
+//!
+//! ```text
+//! sequence   = "sequence" name [ formals ] ";" sequence [ ";" ]
+//!              "endsequence" [ ":" name ]
+//! property   = "property" name [ formals ] ";"
+//!              [ "@" "(" ("posedge" | "negedge") clock ")" ]
+//!              [ "disable" "iff" "(" boolean ")" ] body [ ";" ]
+//!              "endproperty" [ ":" name ]
+//! formals    = "(" [ [ "untyped" ] formal { "," [ "untyped" ] formal } ] ")"
+//! instance   = name [ "(" [ actual { "," actual } ] ")" ]
+//! actual     = value | "." formal "(" value ")"
+//! value      = net [ select ] | sized-constant
 //! ```
 //!
 //! A `boolean` is built from net names, constant bit and part selects
@@ -41,10 +58,57 @@
 //! `[+]`, `[*m:$]`, `[*0:n]`, `[->n]`, `[=n]`), a repetition inside an
 //! expression or on a parenthesized sequence, `disable iff` anywhere but
 //! right after the clock and
-//! `default disable iff`, local variables, named sequences and properties,
+//! `default disable iff`, local variables,
 //! `cover sequence`, `restrict`, liveness operators, the other sequence and
 //! property operators, parenthesized sequences, action blocks and every
 //! other system function. Labels must be distinct.
+//!
+//! # Named sequences and properties
+//!
+//! [`parse`] expands every name, so an [`Item`] holds the property written
+//! out, and everything below applies to that. [`Item::property_name`] keeps
+//! the name of the property a statement uses. Expansion works on the syntax
+//! tree, so nothing regroups as it would in pasted text.
+//!
+//! - A name may be used before or after its declaration. Sequences and
+//!   properties share one set of names, apart from labels and nets. A bare
+//!   identifier that names no declaration is a net.
+//! - Formal arguments are untyped, without defaults, and every one is given
+//!   an actual: by position, then by name (16.8.1). A formal hides a
+//!   declaration of its name. An actual for a clock is a net name without a
+//!   select. A select is applied to a net actual that has none, or to a
+//!   constant actual, inside its range `[size-1:0]`.
+//! - A sequence stands where a term does, never inside a Boolean expression.
+//!   The delay written before it adds to the one it starts with: `a ##2 s`,
+//!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only
+//!   on a sequence that is a single Boolean with no delay or repetition.
+//! - A property stands as the whole body of a statement or declaration, or
+//!   as the consequent of an implication. As a consequent it is a sequence:
+//!   an implication there, or a `disable iff` of its own, is an error, and a
+//!   clocking event of its own has to be the one already written around it.
+//!   `disable iff` is not nested (16.12), and one property has one clock.
+//! - Recursion, direct or mutual, is not supported.
+//! - Every declaration is checked, whether or not it is used.
+//!
+//! Left out, as errors of the kind [`ErrorKind::Unsupported`]: typed and
+//! local variable formals, default arguments, other actuals (a sequence, a
+//! property or an expression), local variables, a clocking event or `disable
+//! iff` in a sequence declaration, and declarations inside a Verilog module.
+//! A use that SystemVerilog or this reader does not allow is an
+//! [`ErrorKind::BadReference`].
+//!
+//! ```
+//! use formal_lec::sva::parse;
+//!
+//! let items = parse(
+//!     "sequence s(x); ##1 x; endsequence
+//!      property p; @(posedge clk) req ##2 s(ack); endproperty
+//!      assert property (p);",
+//! )
+//! .unwrap();
+//! assert_eq!(items[0].to_string(), "assert property (@(posedge clk) req ##3 ack);");
+//! assert_eq!(items[0].property_name.as_deref(), Some("p"));
+//! ```
 //!
 //! # Booleans and widths
 //!
@@ -206,6 +270,11 @@
 //! over its antecedent and consequent) are errors of the kind
 //! [`ErrorKind::Limit`].
 //!
+//! Those limits hold for a property as expanded; the constants of the
+//! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of
+//! declarations each using the next is at most [`MAX_DEPTH`] references long,
+//! and what the uses of names copy is bounded by [`MAX_EXPANDED_SIZE`].
+//!
 //! ```
 //! use formal_lec::sva::{parse, Trace, Verdict};
 //!
@@ -257,11 +326,13 @@
 
 pub mod bounded;
 mod eval;
+mod expand;
 mod parse;
 
 use std::fmt;
 
 pub use eval::{Trace, TraceError, Verdict};
+pub use expand::MAX_EXPANDED_SIZE;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
 
 /// Whether an item states a property to check, one to take as given, or one
@@ -282,14 +353,18 @@ pub enum Edge {
 
 /// One `assert property`, `assume property` or `cover property` statement.
 ///
-/// Two items are equal when they say the same thing; their lines are not
-/// compared. Printing a parsed item and reading it again gives an equal one.
+/// Two items are equal when they say the same thing; neither their lines nor
+/// the named properties they were written with are compared. An item prints
+/// with every name expanded, and reading that again gives an equal one.
 #[derive(Clone, Debug)]
 pub struct Item {
     /// The one-based line the item starts on.
     pub line: usize,
     pub label: Option<String>,
     pub directive: Directive,
+    /// The named property the statement uses, when it uses one. `property`
+    /// is its expansion.
+    pub property_name: Option<String>,
     pub property: Property,
 }
 
@@ -619,6 +694,10 @@ pub enum ErrorKind {
     BadConstant,
     /// A limit of the reader is exceeded.
     Limit,
+    /// A declaration or a use of a name that SystemVerilog, or this reader,
+    /// does not allow: an unknown or a repeated name, recursion, wrong
+    /// arguments, or a name where it cannot stand.
+    BadReference,
     /// A name that is no net of the trace.
     UnknownNet,
     /// A select on a scalar, outside a range or against its direction.
@@ -639,7 +718,9 @@ pub enum Construct {
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
     LocalVariable,
-    /// A named sequence or property, declared or instantiated.
+    /// A form of named sequence or property outside the subset: a typed or
+    /// defaulted formal argument, an actual argument that is neither a net
+    /// name nor a sized constant, or a use whose expansion is not accepted.
     NamedSequence,
     Cover,
     Liveness,

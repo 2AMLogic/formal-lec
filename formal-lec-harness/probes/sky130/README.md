@@ -176,16 +176,14 @@ See [the measurement after the fix](#comb-on-the-full-block-after-152).
   command has a time or conflict limit of its own, so a caller gets no JSON
   from a run it has to kill.
 
-### 3. Registers are matched by instance name only
+### 3. Registers were matched by instance name only (fixed)
 
-- Command: `formal-lec comb --gold reduced_a.unnamed.v --gate reduced_b.unnamed.v $L`
-- First diagnostic:
-  `{"kind":"unmatched_state","side":"gold","name":"_1654_","detail":"the gate netlist has no such state element"}`
-  (exit 2).
-- Cause: Yosys gives flip-flop instances automatic names that differ between
-  two mappings of the same RTL, although the nets they drive keep their names.
-- Workaround: the `rename -wire` step above. A netlist straight from a plain
-  mapping script needs it.
+The measured `comb` without the renaming was `unknown`: Yosys gives
+flip-flop instances automatic names that differ between two mappings of the
+same RTL. `comb` now also matches registers by the nets they drive, and on the
+reduced pair without renaming it reports the verdict it gives for the renamed
+pair, `equivalent` with 436 endpoints. The `rename -wire` step above remains
+for the recorded measurements.
 
 ## Found in the other tool: the `alumacc` mapping differs from the source
 
