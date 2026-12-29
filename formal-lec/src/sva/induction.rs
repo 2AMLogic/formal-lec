@@ -103,6 +103,14 @@
 //! receive a diagnostic and do not constrain the search. A window whose
 //! length cannot be represented gives a shared diagnostic.
 //!
+//! # Ranges without an upper bound
+//!
+//! A property with such a range has no fixed window, so it is only searched
+//! in the base case, under the step limit of
+//! [`Options::open_range_steps`]. An assertion that runs out of its steps is
+//! unknown from that cycle on, and an assumption that does leaves every
+//! pending assertion unknown, with the diagnostic of the bounded check.
+//!
 //! # Certificate
 //!
 //! Every proof carries a [`Certificate`]: a base formula, whose last clause
@@ -170,8 +178,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::bounded::{
-    bind, bound_diagnostics, declared_clock, expressions, identified, lookback, shared_clock,
-    unbound, Compiler, Disjunctions, Plan, Sample,
+    bind, bound_diagnostics, declared_clock, expressions, identified, lookback, over_limit,
+    shared_clock, unbound, Compiler, Disjunctions, Plan, Sample, MAX_OPEN_RANGE_STEPS,
 };
 use super::{Directive, Expr, Inline, Item, Property};
 use crate::aig::{Aig, Lit};
@@ -204,6 +212,10 @@ pub struct Options<'a> {
     pub max_results: usize,
     /// The bounds of the report.
     pub limits: Limits,
+    /// The most matching steps of a property with a range without an upper
+    /// bound, as [`super::bounded::Options::open_range_steps`]. Such a
+    /// property has no step, so these are spent in the base case.
+    pub open_range_steps: usize,
 }
 
 impl Default for Options<'_> {
@@ -217,6 +229,7 @@ impl Default for Options<'_> {
             distinct: true,
             max_results: 100,
             limits: Limits::default(),
+            open_range_steps: MAX_OPEN_RANGE_STEPS,
         }
     }
 }
@@ -582,6 +595,33 @@ struct Run {
     results: Vec<Option<Assertion>>,
 }
 
+impl Run {
+    /// Records that the assertion is not judged from `cycle` on, for the
+    /// reason [`over_limit`] gives.
+    fn leave_unjudged(
+        &mut self,
+        index: usize,
+        property: usize,
+        items: &[Item],
+        cycle: usize,
+        (total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>),
+    ) {
+        self.outcomes[index] = Outcome::Unknown;
+        if let Some(result) = self.results.get_mut(index) {
+            *result = Some(Assertion::Unknown {
+                property,
+                label: items[property].label.clone(),
+                inline: items[property].inline.clone(),
+                k: 0,
+                base_cycles: cycle,
+                total,
+                truncated,
+                diagnostics,
+            });
+        }
+    }
+}
+
 /// The proof, with `refuter` building each refutation of a certificate.
 fn run(
     netlist: &Netlist<'_>,
@@ -629,7 +669,7 @@ fn run(
         first_violation: None,
         results: vec![None; total.min(options.max_results)],
     };
-    let mut base = Lowered::new(unrolling, items);
+    let mut base = Lowered::new(unrolling, items, options.open_range_steps);
     let mut unsupported = Vec::new();
     for (property, item) in items.iter().enumerate() {
         if item.directive == Directive::Cover {
@@ -734,6 +774,22 @@ fn run(
             break;
         }
         let failures = base.lower();
+        // Without all of an assumption, the traces from here on are not
+        // those the items speak of: nothing pending is judged any further.
+        if let Some(&by) = assumptions.iter().find(|&&p| base.exceeded(p)) {
+            let found = over_limit(items, by, cycle, options.open_range_steps, options.limits);
+            if total == 0 {
+                // No assertion can carry it.
+                return unknown(found.2, options.limits);
+            }
+            for (index, &property) in asserted.iter().enumerate() {
+                if run.outcomes[index] == Outcome::Pending {
+                    run.leave_unjudged(index, property, items, cycle, found.clone());
+                    base.plans[property] = None;
+                }
+            }
+            break;
+        }
         let assumed: Vec<_> = assumptions
             .iter()
             .flat_map(|&property| failures[property].iter().map(|(_, fail)| !*fail))
@@ -744,6 +800,19 @@ fn run(
         }
         for (index, &property) in asserted.iter().enumerate() {
             if run.outcomes[index] != Outcome::Pending {
+                continue;
+            }
+            // What it gave at this cycle is incomplete.
+            if base.exceeded(property) {
+                let found = over_limit(
+                    items,
+                    property,
+                    cycle,
+                    options.open_range_steps,
+                    options.limits,
+                );
+                run.leave_unjudged(index, property, items, cycle, found);
+                base.plans[property] = None;
                 continue;
             }
             let fails = &failures[property];
@@ -828,7 +897,7 @@ fn run(
         ) else {
             return unknown(diagnostics, options.limits);
         };
-        let mut any = Lowered::new(unrolling, items);
+        let mut any = Lowered::new(unrolling, items, options.open_range_steps);
         for ((property, item), plan) in items.iter().enumerate().zip(&base.plans) {
             // Bind only assumptions and assertions still awaiting a proof.
             if plan.is_some() {
@@ -1030,10 +1099,12 @@ struct Lowered<'a, 'p> {
     fails: Vec<Vec<Lit>>,
     /// The cycles lowered so far.
     cycles: usize,
+    /// [`Options::open_range_steps`].
+    open_range_steps: usize,
 }
 
 impl<'a, 'p> Lowered<'a, 'p> {
-    fn new(unrolling: Unrolling<'a>, items: &[Item]) -> Self {
+    fn new(unrolling: Unrolling<'a>, items: &[Item], open_range_steps: usize) -> Self {
         let module = unrolling.module();
         Self {
             unrolling,
@@ -1050,6 +1121,7 @@ impl<'a, 'p> Lowered<'a, 'p> {
                 .collect(),
             fails: vec![Vec::new(); items.len()],
             cycles: 0,
+            open_range_steps,
         }
     }
 
@@ -1068,8 +1140,13 @@ impl<'a, 'p> Lowered<'a, 'p> {
             clock,
             port,
         )?;
-        self.plans[property] = Some(Plan::new(item));
+        self.plans[property] = Some(Plan::new(item, self.open_range_steps));
         Ok(())
+    }
+
+    /// Whether the item has run out of its open-range steps.
+    fn exceeded(&self, property: usize) -> bool {
+        self.plans[property].as_ref().is_some_and(Plan::exceeded)
     }
 
     /// The cycles lowered so far.
@@ -1257,6 +1334,76 @@ mod tests {
                 _ => Ok(proof),
             }
         }
+    }
+
+    /// The verdict of each assertion, with the kinds of its diagnostics.
+    fn verdicts(source: &str, open_range_steps: usize) -> Vec<(&'static str, Vec<DiagnosticKind>)> {
+        let design = Design::parse(HOLD).unwrap();
+        let library = Library::parse(CELLS).unwrap();
+        let netlist = Netlist {
+            design: &design,
+            library: &library,
+            top: None,
+        };
+        let settings = Options {
+            open_range_steps,
+            ..options()
+        };
+        let summary = run(
+            &netlist,
+            &parse(source).unwrap(),
+            &settings,
+            false,
+            &mut refuter(None),
+        );
+        let Report::Checked { results, .. } = summary.report else {
+            panic!("{:?}", summary.report);
+        };
+        let kinds = |found: &[Diagnostic]| found.iter().map(|d| d.kind).collect();
+        results
+            .iter()
+            .map(|result| match result {
+                Assertion::Proved { .. } => ("proved", Vec::new()),
+                Assertion::Violated { .. } => ("violated", Vec::new()),
+                Assertion::ContradictoryAssumptions { .. } => ("contradictory", Vec::new()),
+                Assertion::Unknown { diagnostics, .. } => ("unknown", kinds(diagnostics)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_range_without_an_upper_bound_is_searched_but_never_proved() {
+        let source = "assert property (@(posedge clk) 1'b1 |-> ##[1:$] 1'b0);
+            assert property (@(posedge clk) 1'b0[*1:$]);
+            assert property (@(posedge clk) count != 2'b11);";
+        assert_eq!(
+            verdicts(source, MAX_OPEN_RANGE_STEPS),
+            [
+                ("unknown", vec![DiagnosticKind::Property]),
+                ("violated", Vec::new()),
+                ("proved", Vec::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn running_out_of_open_range_steps_is_no_verdict() {
+        let asserted = "assert property (@(posedge clk) 1'b0[*1:$]);
+            assert property (@(posedge clk) count != 2'b11);";
+        assert_eq!(
+            verdicts(asserted, 0),
+            [
+                ("unknown", vec![DiagnosticKind::OpenRangeLimit]),
+                ("proved", Vec::new()),
+            ]
+        );
+        // Without all of an assumption, nothing is judged.
+        let assumed = "assume property (@(posedge clk) 1'b1 |-> ##[1:$] 1'b1);
+            assert property (@(posedge clk) count != 2'b11);";
+        assert_eq!(
+            verdicts(assumed, 0),
+            [("unknown", vec![DiagnosticKind::OpenRangeLimit])]
+        );
     }
 
     #[test]

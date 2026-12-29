@@ -1043,6 +1043,10 @@ pub enum DiagnosticKind {
     PropertyClock,
     /// The base or step window of a property proof exceeds the cycle range.
     InductionWindow,
+    /// Matching a property with a range without an upper bound takes more
+    /// steps than the check allows. `name` is the property. Only
+    /// [`crate::sva::bounded`] reports it.
+    OpenRangeLimit,
 }
 
 /// One reason, with the name it is about.

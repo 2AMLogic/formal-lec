@@ -30,8 +30,9 @@
 //! chain       = [ delay ] term { delay term }
 //! term        = ( boolean | instance ) [ repetition ] | "(" property ")"
 //!             | "first_match" "(" property ")"
-//! delay      = "##" N | "##" "[" N ":" N "]"
-//! repetition = ( "[*" | "[->" | "[=" ) N [ ":" N ] "]"
+//! delay      = "##" N | "##" "[" N ":" upper "]" | "##" "[*]" | "##" "[+]"
+//! repetition = ( "[*" | "[->" | "[=" ) N [ ":" upper ] "]" | "[*]" | "[+]"
+//! upper      = N | "$"
 //! ```
 //!
 //! That is one grammar for sequences and properties, with these limits:
@@ -84,13 +85,13 @@
 //! are at least 1 (16.9.3). A range `##[m:n]` and a repetition of any of
 //! the three kinds have `m <= n`. A consecutive repetition may have
 //! `m = 0` ([`Repetition`], 16.9.2). `[->0]`, `[->0:n]`, `[=0]` and
-//! `[=0:n]` are not accepted: **that is a choice of this subset**, not a
-//! rule of the standard.
+//! `[=0:n]`, `n` or `$`, are not accepted: **that is a choice of this
+//! subset**, not a rule of the standard. `$` is no upper bound, `##[*]` is
+//! `##[0:$]` and `[*]` is `[*0:$]`, and `##[+]` is `##[1:$]` and `[+]` is
+//! `[*1:$]` (16.7, 16.9.2).
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
-//! a delay range without an upper bound (`##[*]`, `##[+]`, `##[m:$]`), a
-//! repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`, `[->m:$]`,
-//! `[=m:$]`), a goto or non-consecutive repetition with a zero lower bound,
+//! a goto or non-consecutive repetition with a zero lower bound,
 //! a repetition inside an expression or on a parenthesized sequence, an
 //! empty match where none is allowed (below), `disable iff` anywhere but
 //! right after the clock and
@@ -286,6 +287,24 @@
 //!   repetition `b[*2:3]` matches at the second and again at the third of
 //!   three ticks of `b`, and each match is an obligation of its own.
 //!
+//! # Ranges without an upper bound
+//!
+//! `##[m:$]` is every delay of at least `m`, and `b[*m:$]`, `b[->m:$]` and
+//! `b[=m:$]` every count of at least `m`, by the rules above. On a finite
+//! trace:
+//!
+//! - an attempt that waits for something that has not arrived is pending:
+//!   `req |-> ##[1:$] ack` with no `ack` yet. It never fails for the wait;
+//! - a consecutive repetition still fails once no match can come: with `b`
+//!   true at tick 0 and false at tick 1, `a |-> b[*2:$]` fails at tick 1;
+//! - an antecedent that can always match again, such as `a[->1:$]`, keeps
+//!   its attempt pending unless a consequent fails, which it does at its own
+//!   first failing tick. So such an implication never holds by a finite
+//!   trace, and a cover of it is never reached.
+//!
+//! Strong sequences and liveness are not part of this subset: nothing
+//! demands that a pending attempt is ever decided.
+//!
 //! # Goto and non-consecutive repetition
 //!
 //! - `b[->m:n]` is `(!b[*0:$] ##1 b)[*m:n]` (16.9.2): from the first tick it
@@ -468,9 +487,11 @@
 //! or an expression tree nested more than [`MAX_DEPTH`] deep, and delay
 //! ranges and repetitions with more than [`MAX_EXPANSION`] alternatives in
 //! one property (the product of the widths of every `##[m:n]`, `[*m:n]`,
-//! `[->m:n]` and `[=m:n]` over its antecedent and consequent) are errors of
-//! the kind
-//! [`ErrorKind::Limit`].
+//! `[->m:n]` and `[=m:n]` over its antecedent and consequent, a range up to
+//! `$` counting 1) are errors of the kind
+//! [`ErrorKind::Limit`]. The evaluator takes time polynomial in the ticks of
+//! its trace for a range up to `$` and sets no further limit; [`bounded`]
+//! does, by [`bounded::MAX_OPEN_RANGE_STEPS`].
 //!
 //! In a composed property the alternatives are counted over its structure:
 //! multiplied along `##`, `and`, `intersect`, `within`, an implication and a
@@ -678,6 +699,19 @@ pub enum Body {
 }
 
 impl Body {
+    /// Whether a delay or a repetition of the body has no upper bound.
+    pub(crate) fn has_open_range(&self) -> bool {
+        match self {
+            Self::Composed(property) => property.has_open_range(),
+            Self::Sequence(sequence) => sequence.has_open_range(),
+            Self::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => antecedent.has_open_range() || consequent.has_open_range(),
+        }
+    }
+
     /// Checks where a sequence may match no tick (IEEE Std 1800-2017,
     /// 16.12.22, 16.9.2.1), with the line of its first term. A sequence
     /// built in Rust with no term is left as [`Sequence`] describes it.
@@ -773,6 +807,12 @@ struct Matches {
 }
 
 impl Sequence {
+    fn has_open_range(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|term| term.delay.max.is_none() || term.repetition.max.is_none())
+    }
+
     /// The matches its delays and repetitions allow, taking every expression
     /// to be free to read either way, by the fusion rules of 16.9.2.1.
     fn matches(&self) -> Matches {
@@ -786,10 +826,10 @@ impl Sequence {
             let lead = u64::from(position == 0);
             let (min, max) = (
                 u64::from(term.delay.min) + lead,
-                u64::from(term.delay.max) + lead,
+                term.delay.most().saturating_add(lead),
             );
             let none = term.repetition.min == 0;
-            let some = term.repetition.max > 0;
+            let some = term.repetition.max != Some(0);
             prefix = Matches {
                 empty: prefix.empty && none && min <= 1 && max >= 1,
                 nonempty: prefix.nonempty && (some || none && max >= 1)
@@ -819,8 +859,8 @@ pub struct Term {
 pub struct Delay {
     /// The fewest ticks.
     pub min: u32,
-    /// The most ticks.
-    pub max: u32,
+    /// The most ticks, and `None` for `$`: a range without an upper bound.
+    pub max: Option<u32>,
 }
 
 /// Which of the three repetitions of 16.9.2 a term carries.
@@ -856,8 +896,8 @@ pub struct Repetition {
     pub kind: RepetitionKind,
     /// The smallest count.
     pub min: u32,
-    /// The largest count.
-    pub max: u32,
+    /// The largest count, and `None` for `$`: no upper bound.
+    pub max: Option<u32>,
 }
 
 impl Delay {
@@ -865,12 +905,22 @@ impl Delay {
     pub fn fixed(ticks: u32) -> Self {
         Self {
             min: ticks,
-            max: ticks,
+            max: Some(ticks),
         }
     }
 
-    /// How many delays the range counts from `min` to `max`, or zero for
-    /// an empty range.
+    /// `##[min:$]`: `min` ticks or any number more.
+    pub fn at_least(min: u32) -> Self {
+        Self { min, max: None }
+    }
+
+    /// The most ticks, `u64::MAX` when there is no upper bound.
+    fn most(self) -> u64 {
+        self.max.map_or(u64::MAX, u64::from)
+    }
+
+    /// How many delays the range counts from `min` to `max`, zero for an
+    /// empty range and `u64::MAX` for one without an upper bound.
     pub fn width(self) -> u64 {
         width(self.min, self.max)
     }
@@ -881,13 +931,21 @@ impl Delay {
             return Err(error(
                 line,
                 ErrorKind::Syntax,
-                format!(
-                    "the delay range [{}:{}] is empty: the first bound exceeds the second",
-                    self.min, self.max
-                ),
+                format!("the delay range {self} is empty: the first bound exceeds the second"),
             ));
         }
-        count_alternatives(self.width(), expansion, line)
+        count_alternatives(self.ways(), expansion, line)
+    }
+
+    /// The alternatives the range adds to [`MAX_EXPANSION`]. A range without
+    /// an upper bound counts one: what it costs grows with the trace, and
+    /// [`bounded::MAX_OPEN_RANGE_STEPS`] bounds that.
+    fn ways(self) -> u64 {
+        if self.max.is_none() {
+            1
+        } else {
+            self.width()
+        }
     }
 }
 
@@ -896,16 +954,30 @@ impl Repetition {
     pub const ONCE: Self = Self {
         kind: RepetitionKind::Consecutive,
         min: 1,
-        max: 1,
+        max: Some(1),
     };
 
     /// Whether this is a consecutive repetition that reads at least once.
     fn is_plain(self) -> bool {
-        self.kind == RepetitionKind::Consecutive && self.min > 0
+        self.kind == RepetitionKind::Consecutive && self.min > 0 && self.max.is_some()
     }
 
-    /// How many counts the range takes from `min` to `max`, or zero for an
-    /// empty range.
+    /// The largest count, `u64::MAX` when there is no upper bound.
+    fn most(self) -> u64 {
+        self.max.map_or(u64::MAX, u64::from)
+    }
+
+    /// As [`Delay::ways`].
+    fn ways(self) -> u64 {
+        if self.max.is_none() {
+            1
+        } else {
+            self.width()
+        }
+    }
+
+    /// How many counts the range takes from `min` to `max`, zero for an
+    /// empty range and `u64::MAX` for one without an upper bound.
     pub fn width(self) -> u64 {
         width(self.min, self.max)
     }
@@ -925,21 +997,19 @@ impl Repetition {
             return Err(error(
                 line,
                 ErrorKind::Syntax,
-                format!(
-                    "the repetition [{}{}:{}] is empty: the first bound exceeds the second",
-                    self.kind.marker(),
-                    self.min,
-                    self.max
-                ),
+                format!("the repetition {self} is empty: the first bound exceeds the second"),
             ));
         }
-        count_alternatives(self.width(), expansion, line)
+        count_alternatives(self.ways(), expansion, line)
     }
 }
 
 /// How many numbers a range counts from `min` to `max`, or zero for an
 /// empty range.
-fn width(min: u32, max: u32) -> u64 {
+fn width(min: u32, max: Option<u32>) -> u64 {
+    let Some(max) = max else {
+        return u64::MAX;
+    };
     max.checked_sub(min).map_or(0, |span| u64::from(span) + 1)
 }
 
@@ -1168,11 +1238,12 @@ pub enum ErrorKind {
 /// A construct that is recognized and not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Construct {
-    /// A delay range without an upper bound: `##[*]`, `##[+]` or `##[m:$]`.
+    /// A delay range outside the subset. No form of delay gives it now that
+    /// a range may be without an upper bound.
     DelayRange,
-    /// A repetition without constant bounds (`[*]`, `[+]`, `[*m:$]`), a
-    /// goto or non-consecutive one with a zero lower bound (`[->0]`, `[=0]`),
-    /// or one inside an expression.
+    /// A goto or non-consecutive repetition with a zero lower bound
+    /// (`[->0]`, `[=0]`), or a repetition inside an expression or on a
+    /// parenthesized sequence.
     Repetition,
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,
@@ -1256,7 +1327,7 @@ impl fmt::Display for Sequence {
         for (position, term) in self.terms.iter().enumerate() {
             if position > 0 {
                 write!(f, " {} ", term.delay)?;
-            } else if term.delay.max > 0 {
+            } else if term.delay.max != Some(0) {
                 write!(f, "{} ", term.delay)?;
             }
             write!(f, "{}", term.expr)?;
@@ -1270,10 +1341,10 @@ impl fmt::Display for Sequence {
 
 impl fmt::Display for Delay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.min == self.max {
-            write!(f, "##{}", self.min)
-        } else {
-            write!(f, "##[{}:{}]", self.min, self.max)
+        match self.max {
+            Some(max) if max == self.min => write!(f, "##{max}"),
+            Some(max) => write!(f, "##[{}:{max}]", self.min),
+            None => write!(f, "##[{}:$]", self.min),
         }
     }
 }
@@ -1281,10 +1352,10 @@ impl fmt::Display for Delay {
 impl fmt::Display for Repetition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let marker = self.kind.marker();
-        if self.min == self.max {
-            write!(f, "[{marker}{}]", self.min)
-        } else {
-            write!(f, "[{marker}{}:{}]", self.min, self.max)
+        match self.max {
+            Some(max) if max == self.min => write!(f, "[{marker}{max}]"),
+            Some(max) => write!(f, "[{marker}{}:{max}]", self.min),
+            None => write!(f, "[{marker}{}:$]", self.min),
         }
     }
 }

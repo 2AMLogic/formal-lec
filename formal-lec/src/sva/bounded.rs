@@ -103,6 +103,36 @@
 //! the latter first holds. The number of derivatives of `intersect` and
 //! `and` can grow with the product of those of their operands.
 //!
+//! # Open ranges
+//!
+//! A property with `##[m:$]`, `[*m:$]`, `[->m:$]`, `[=m:$]` or a shorthand
+//! of one is compiled by state machines, or by derivatives when composed.
+//! All the delays or counts from the lower bound on are one state.
+//!
+//! A [`Assertion::BoundedPass`] of such a property has `pending`: whether
+//! some enabled attempt can still be undecided at cycle `depth`, on a trace
+//! that meets every assumption through it. A `disable iff` that aborts an
+//! attempt leaves it decided. The pass applies through `depth` alone: it
+//! does not say that what is pending is ever met.
+//!
+//! The states can still grow with the depth, and with the product of the
+//! operands of a composed expression, so each item with an open range may
+//! take at most [`Options::open_range_steps`] matching steps
+//! ([`MAX_OPEN_RANGE_STEPS`] by default) over the whole check. A step is one
+//! delay or count state of one attempt advanced by one cycle; for a
+//! composed property, one move of one residual taken or derived. The count
+//! depends on the property, the netlist and the depth alone. The pairing of
+//! antecedent and consequent attempts, and the solver, are not counted: the
+//! conflicts of [`Options::budget`] limit the latter.
+//!
+//! An item that needs more has a [`DiagnosticKind::OpenRangeLimit`]
+//! diagnostic in an [`Assertion::Unknown`] or [`Cover::Unknown`] result,
+//! counted as unknown, never a pass or an unreached cover. A violation or a
+//! reached cover found at an earlier cycle stands. When the item is an
+//! assumption, the traces from that cycle on are not known, so every item
+//! still unjudged has that diagnostic, those without an open range too. With
+//! no assertion and no cover to carry it, the report is [`Report::Unknown`].
+//!
 //! # Verdicts
 //!
 //! An attempt starts at every cycle (16.14). At cycle `n`:
@@ -292,6 +322,11 @@ pub struct Options<'a> {
     /// The conflicts the whole run may spend. `None` for no limit. A budget
     /// is one run's: what it has spent stays spent.
     pub budget: Option<&'a Budget>,
+    /// The most matching steps one item with a range without an upper bound
+    /// (`##[m:$]`, `[*m:$]`, `[->m:$]`, `[=m:$]` and their shorthands) may
+    /// take over all the cycles of the check, as the module documentation
+    /// counts them under "Open ranges". Other items are not limited by it.
+    pub open_range_steps: usize,
 }
 
 impl Default for Options<'_> {
@@ -304,7 +339,44 @@ impl Default for Options<'_> {
             limits: Limits::default(),
             reset: None,
             budget: None,
+            open_range_steps: MAX_OPEN_RANGE_STEPS,
         }
+    }
+}
+
+/// The default of [`Options::open_range_steps`].
+pub const MAX_OPEN_RANGE_STEPS: usize = 1 << 20;
+
+/// The matching steps one item may still take. Only an item with a range
+/// without an upper bound is limited.
+#[derive(Clone, Copy, Debug)]
+struct Work {
+    left: usize,
+    exceeded: bool,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
+}
+
+impl Work {
+    fn new(left: usize) -> Self {
+        Self {
+            left,
+            exceeded: false,
+        }
+    }
+
+    /// Takes `steps`, and says whether the limit still holds. Once it has
+    /// not, it never does again.
+    fn charge(&mut self, steps: usize) -> bool {
+        match self.left.checked_sub(steps) {
+            Some(left) if !self.exceeded => self.left = left,
+            _ => self.exceeded = true,
+        }
+        !self.exceeded
     }
 }
 
@@ -525,6 +597,13 @@ pub enum Assertion {
         /// Whether the antecedent could match under the full assumptions
         /// from an attempt that is not disabled, or every attempt is.
         antecedent: Antecedent,
+        /// For a property with a range without an upper bound, whether
+        /// some enabled attempt can still be undecided at cycle `depth` on
+        /// a trace that meets the assumptions through it. The pass says
+        /// nothing past `depth` about such an attempt. `None`, and left
+        /// out of the JSON, for every other property.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<bool>,
     },
     /// An attempt of an `assert` property fails, first at `cycle`.
     Violated {
@@ -839,15 +918,19 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let mut cover_index = 0;
     let mut watched = vec![None; module.bit_count() as usize];
     let mut assumptions = Vec::new();
+    let mut assumption_items = Vec::new();
     let mut assertions = Vec::new();
     let mut index = 0;
     for (property, item) in items.iter().enumerate() {
         let clock = clock.expect("an item supplies the sampling clock");
         let plan = bind(module, &mut unrolling, &mut watched, item, clock, clock_bit)
-            .map(|()| Plan::new(item));
+            .map(|()| Plan::new(item, options.open_range_steps));
         let inline = item.inline.clone();
         match (item.directive, plan) {
-            (Directive::Assume, Ok(plan)) => assumptions.push(plan),
+            (Directive::Assume, Ok(plan)) => {
+                assumptions.push(plan);
+                assumption_items.push(property);
+            }
             (Directive::Assume, Err(found)) => {
                 diagnostics.extend(identified(found, items, property));
             }
@@ -857,6 +940,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 plan,
                 matched: Lit::ZERO,
                 not_disabled: None,
+                open: None,
                 failures: Vec::new(),
             }),
             (Directive::Assert, Err(mut diagnostics)) => {
@@ -956,6 +1040,8 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         },
         Vacuity::default(),
     ));
+    // The items that ran out of their open-range steps.
+    let (mut limited, mut limited_covers) = (0, 0);
     for cycle in 0..=options.depth {
         let tick = i64::try_from(cycle).expect("a cycle number fits in an i64");
         let (aig, frames) = unrolling.advance();
@@ -968,22 +1054,77 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             cache: &mut cache,
             disables: &mut disables,
         };
-        let assumed: Vec<_> = assumptions
-            .iter_mut()
-            .flat_map(|plan| {
-                compiler.scope = plan.scope;
-                compiler.failures(plan, tick)
-            })
-            .map(|(_, fail)| !fail)
-            .collect();
+        let mut assumed = Vec::new();
+        // The first assumption to run out of its steps: without all of it,
+        // the traces are not those the items speak of.
+        let mut exceeded = None;
+        for (plan, &property) in assumptions.iter_mut().zip(&assumption_items) {
+            compiler.scope = plan.scope;
+            assumed.extend(
+                compiler
+                    .failures(plan, tick)
+                    .into_iter()
+                    .map(|(_, fail)| !fail),
+            );
+            if plan.form.exceeded() {
+                exceeded = Some(property);
+                break;
+            }
+        }
+        if let Some(by) = exceeded {
+            let found = over_limit(items, by, cycle, options.open_range_steps, options.limits);
+            // With no assertion or cover, no result can carry it.
+            if total + cover_total == 0 {
+                return self::unknown(found.2, options.limits);
+            }
+            limited += assertions.len();
+            limited_covers += covers.len();
+            let assertions = assertions.drain(..).filter_map(|assertion| {
+                let result = results.get_mut(assertion.index)?;
+                let unjudged = limited_assertion(items, assertion.property, found.clone());
+                *result = Some(unjudged.clone());
+                Some((assertion.index, unjudged))
+            });
+            let assertions: Vec<_> = assertions.collect();
+            let covers = covers.drain(..).filter_map(|cover| {
+                let result = cover_results.get_mut(cover.index)?;
+                let unsearched = limited_cover(items, cover.property, found.clone());
+                *result = Some(unsearched.clone());
+                Some((cover.index, unsearched))
+            });
+            let covers: Vec<_> = covers.collect();
+            budget.amend(|snapshot| {
+                if let Snapshot::Sva(
+                    Report::Checked {
+                        results,
+                        covers: cover_report,
+                        ..
+                    },
+                    _,
+                ) = snapshot
+                {
+                    for (index, result) in assertions {
+                        results[index] = result;
+                    }
+                    if let Some(report) = cover_report {
+                        for (index, result) in covers {
+                            report.results[index] = result;
+                        }
+                    }
+                }
+            });
+            break;
+        }
         for assertion in &mut assertions {
             let plan = &mut assertion.plan;
             compiler.scope = plan.scope;
             assertion.failures = compiler.failures(plan, tick);
             if cycle == options.depth
                 && (detail != Detail::Results || assertion.index < results.len())
+                && !plan.form.exceeded()
             {
                 (assertion.matched, assertion.not_disabled) = compiler.vacuity(plan, tick);
+                assertion.open = compiler.pending(plan, tick);
             }
         }
         for cover in &mut covers {
@@ -1006,6 +1147,27 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             }
         }
         assertions.retain(|assertion| {
+            // What it gave at this cycle is incomplete.
+            if assertion.plan.form.exceeded() {
+                limited += 1;
+                if let Some(result) = results.get_mut(assertion.index) {
+                    let found = over_limit(
+                        items,
+                        assertion.property,
+                        cycle,
+                        options.open_range_steps,
+                        options.limits,
+                    );
+                    let unjudged = limited_assertion(items, assertion.property, found);
+                    *result = Some(unjudged.clone());
+                    budget.amend(|snapshot| {
+                        if let Snapshot::Sva(Report::Checked { results, .. }, _) = snapshot {
+                            results[assertion.index] = unjudged;
+                        }
+                    });
+                }
+                return false;
+            }
             let failures = &assertion.failures;
             let Some(Some((first, model))) =
                 unrolling.first_true(failures.iter().map(|&(_, fail)| fail))
@@ -1053,6 +1215,33 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         });
         // The assumptions through this cycle are asserted by now.
         covers.retain(|cover| {
+            if cover.plan.form.exceeded() {
+                limited_covers += 1;
+                if let Some(result) = cover_results.get_mut(cover.index) {
+                    let found = over_limit(
+                        items,
+                        cover.property,
+                        cycle,
+                        options.open_range_steps,
+                        options.limits,
+                    );
+                    let unsearched = limited_cover(items, cover.property, found);
+                    *result = Some(unsearched.clone());
+                    budget.amend(|snapshot| {
+                        if let Snapshot::Sva(
+                            Report::Checked {
+                                covers: Some(covers),
+                                ..
+                            },
+                            _,
+                        ) = snapshot
+                        {
+                            covers.results[cover.index] = unsearched;
+                        }
+                    });
+                }
+                return false;
+            }
             let hits = &cover.hits;
             let Some(Some((first, model))) = unrolling.first_true(hits.iter().map(|&(_, hit)| hit))
             else {
@@ -1108,7 +1297,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     // The assertions that hold so far and are not judged.
     let mut unjudged = 0;
     let mut vacuity = Vacuity::default();
-    let violated = bound_assertions - assertions.len();
+    let violated = bound_assertions - assertions.len() - limited;
     for assertion in assertions {
         let result = results.get_mut(assertion.index);
         let property = assertion.property;
@@ -1140,6 +1329,23 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 }
                 continue;
             };
+            let pending = match &assertion.open {
+                None => None,
+                Some(open) => match unrolling.first_true(open.iter().copied()) {
+                    Some(found) => Some(found.is_some()),
+                    None => {
+                        let limit = *stopped.get_or_insert(Stopped {
+                            hit: Limit::Conflicts,
+                            checked_through: Some(options.depth),
+                        });
+                        unjudged += 1;
+                        if let Some(result) = result {
+                            *result = Some(stopped_assertion(items, property, limit));
+                        }
+                        continue;
+                    }
+                },
+            };
             let mut judged = None;
             if detail != Detail::Results {
                 vacuity.record(property, antecedent, options.max_results);
@@ -1154,6 +1360,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                             inline,
                             depth: options.depth,
                             antecedent,
+                            pending,
                         })
                         .clone(),
                 );
@@ -1175,7 +1382,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             });
         }
     }
-    let reached = bound_covers - covers.len();
+    let reached = bound_covers - covers.len() - limited_covers;
     let unsearched_covers = unsearched.map_or(0, |_| covers.len());
     for cover in covers {
         if let Some(result) = cover_results.get_mut(cover.index) {
@@ -1205,7 +1412,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let covers = (cover_total > 0).then(|| Covers {
         total: cover_total,
         reached,
-        unknown: cover_total - bound_covers + unsearched_covers,
+        unknown: cover_total - bound_covers + unsearched_covers + limited_covers,
         truncated: cover_results.len() < cover_total,
         results: cover_results
             .into_iter()
@@ -1231,7 +1438,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             cycle,
             total,
             violated,
-            unknown,
+            unknown: unknown + limited,
             truncated,
             results,
             covers,
@@ -1239,7 +1446,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         None => Report::Checked {
             total,
             violated,
-            unknown: unknown + unjudged,
+            unknown: unknown + limited + unjudged,
             truncated,
             results,
             covers,
@@ -1387,6 +1594,9 @@ struct Pending<'p> {
     /// For a property with a disable condition: a literal that is 1 when
     /// some attempt survives until its decision or the end of the trace.
     not_disabled: Option<Lit>,
+    /// For a property with a range without an upper bound, at the bound:
+    /// per attempt that may still be undecided, whether it is.
+    open: Option<Vec<Lit>>,
     failures: Vec<(usize, Lit)>,
 }
 
@@ -1439,20 +1649,88 @@ pub(super) fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limit
     Diagnostic::bound(diagnostics, limits.diagnostics)
 }
 
+/// The result fields of an item that ran out of [`Options::open_range_steps`]
+/// at `cycle`: its own, or those of the assumption `by`.
+pub(super) fn over_limit(
+    items: &[Item],
+    by: usize,
+    cycle: usize,
+    steps: usize,
+    limits: Limits,
+) -> (usize, bool, Vec<Diagnostic>) {
+    let detail = format!(
+        "open-range matching takes more than {steps} steps at cycle {cycle}, so what depends on it \
+         is not judged from that cycle on: check to a smaller depth"
+    );
+    let found = vec![Diagnostic::new(
+        DiagnosticKind::OpenRangeLimit,
+        None,
+        items[by].name(),
+        detail,
+    )];
+    let mut diagnostics = identified(found, items, by);
+    let total = bound_diagnostics(&mut diagnostics, limits);
+    (total, total > diagnostics.len(), diagnostics)
+}
+
+/// The result of an assertion that [`over_limit`] leaves unjudged.
+fn limited_assertion(
+    items: &[Item],
+    property: usize,
+    (total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>),
+) -> Assertion {
+    Assertion::Unknown {
+        property,
+        label: items[property].label.clone(),
+        property_name: items[property].property_name.clone(),
+        inline: items[property].inline.clone(),
+        total,
+        truncated,
+        diagnostics,
+        limit: None,
+    }
+}
+
+/// The result of a cover that [`over_limit`] leaves unsearched.
+fn limited_cover(
+    items: &[Item],
+    property: usize,
+    (total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>),
+) -> Cover {
+    Cover::Unknown {
+        property,
+        label: items[property].label.clone(),
+        property_name: items[property].property_name.clone(),
+        inline: items[property].inline.clone(),
+        total,
+        truncated,
+        diagnostics,
+        limit: None,
+    }
+}
+
 /// A property laid out for the compiler.
 pub(super) struct Plan<'p> {
     /// How the names of the item find their bits below the top module, and
     /// `None` for the nets of the flattened module itself.
     pub(super) scope: Option<&'p Expansion>,
+    /// Whether a range of the property has no upper bound.
+    open: bool,
     form: Form<'p>,
 }
 
 impl<'p> Plan<'p> {
-    pub(super) fn new(item: &'p Item) -> Self {
+    pub(super) fn new(item: &'p Item, open_range_steps: usize) -> Self {
         Self {
             scope: item.expansion(),
-            form: Form::new(&item.property),
+            open: item.property.body.has_open_range(),
+            form: Form::new(&item.property, open_range_steps),
         }
+    }
+
+    /// Whether the property has run out of its open-range steps.
+    pub(super) fn exceeded(&self) -> bool {
+        self.form.exceeded()
     }
 
     /// The span of the attempts, when the property has a fixed window.
@@ -1463,7 +1741,7 @@ impl<'p> Plan<'p> {
 
 /// Composition uses sequence derivatives. For an uncomposed body, columns of
 /// prefixes handle nonempty consecutive repetitions, and state machines
-/// handle empty matches and unbounded waits.
+/// handle empty matches, unbounded waits and ranges without an upper bound.
 enum Form<'p> {
     Columns(Columns<'p>),
     Automata(automaton::Automata<'p>),
@@ -1471,10 +1749,16 @@ enum Form<'p> {
 }
 
 impl<'p> Form<'p> {
-    fn new(property: &'p Property) -> Self {
+    fn new(property: &'p Property, open_range_steps: usize) -> Self {
+        let work = if property.body.has_open_range() {
+            Work::new(open_range_steps)
+        } else {
+            Work::default()
+        };
+        let finite = !property.body.has_open_range();
         let plain = match &property.body {
             Body::Composed(body) => {
-                return Self::Composed(composed::Composed::new(property, body));
+                return Self::Composed(composed::Composed::new(property, body, work));
             }
             Body::Sequence(sequence) => {
                 sequence.terms.iter().all(|term| term.repetition.is_plain())
@@ -1489,10 +1773,19 @@ impl<'p> Form<'p> {
                 .chain(&consequent.terms)
                 .all(|term| term.repetition.is_plain()),
         };
-        if plain {
+        if plain && finite {
             Self::Columns(Columns::new(property))
         } else {
-            Self::Automata(automaton::Automata::new(property))
+            Self::Automata(automaton::Automata::new(property, work))
+        }
+    }
+
+    /// Whether the property has run out of its open-range steps.
+    fn exceeded(&self) -> bool {
+        match self {
+            Self::Columns(_) => false,
+            Self::Automata(plan) => plan.work.exceeded,
+            Self::Composed(plan) => plan.exceeded(),
         }
     }
 
@@ -1594,6 +1887,11 @@ pub(super) fn lookback(expr: &Expr) -> usize {
     }
 }
 
+/// The upper bound of a range in the columns, which hold only finite ones.
+fn finite(max: Option<u32>) -> i64 {
+    i64::from(max.expect("an open range is compiled by state machines"))
+}
+
 /// The term columns in dependency order.
 pub(super) struct Seq<'p> {
     terms: Vec<TermColumn<'p>>,
@@ -1604,7 +1902,7 @@ impl<'p> Seq<'p> {
         let (mut first, mut last) = (0i64, 0i64);
         let mut column = |delay: Delay, repetition: Repetition, expr| {
             first = first.saturating_add(i64::from(delay.min) + i64::from(repetition.min) - 1);
-            last = last.saturating_add(i64::from(delay.max) + i64::from(repetition.max) - 1);
+            last = last.saturating_add(finite(delay.max) + finite(repetition.max) - 1);
             let prefixes = if first == last {
                 Prefixes::Fixed(Vec::new())
             } else {
@@ -1680,11 +1978,11 @@ impl TermColumn<'_> {
     /// The most ticks from the end of the term before, or from the start,
     /// to the end of this term: its longest delay, then one a read.
     fn span(&self) -> i64 {
-        i64::from(self.delay.max) + i64::from(self.repetition.max) - 1
+        finite(self.delay.max) + finite(self.repetition.max) - 1
     }
 
     fn repeated(&self) -> bool {
-        self.repetition.max > 1
+        finite(self.repetition.max) > 1
     }
 
     /// Attempt starts whose term can end at this tick.
@@ -1710,7 +2008,7 @@ impl TermColumn<'_> {
             let t = self.runs_filled;
             let holds = compiler.holds_at(expr, t);
             // No count is longer than the ticks read so far.
-            for count in 1..=i64::from(self.repetition.max).min(t + 1) {
+            for count in 1..=finite(self.repetition.max).min(t + 1) {
                 let first = (t - count + 1) as usize;
                 if self.runs.len() < count as usize {
                     self.runs.push(Vec::new());
@@ -1776,7 +2074,7 @@ impl TermColumn<'_> {
     ) -> Lit {
         previous.map_or(
             if (start.saturating_add(i64::from(self.delay.min))
-                ..=start.saturating_add(i64::from(self.delay.max)))
+                ..=start.saturating_add(finite(self.delay.max)))
                 .contains(&first_read)
             {
                 Lit::ONE
@@ -1787,7 +2085,7 @@ impl TermColumn<'_> {
                 prev.any_prefix(
                     aig,
                     start,
-                    first_read - i64::from(self.delay.max),
+                    first_read - finite(self.delay.max),
                     first_read - i64::from(self.delay.min),
                 )
             },
@@ -2331,7 +2629,7 @@ impl Compiler<'_> {
         // The first read of the `count`th alternative lies `count - 1`
         // ticks before `tick`, and not before the earliest a delay can
         // put it.
-        let most = i64::from(column.repetition.max).min(tick - start - column.first + least);
+        let most = finite(column.repetition.max).min(tick - start - column.first + least);
         let mut any = Lit::ZERO;
         for count in least..=most {
             let first_read = tick - count + 1;
@@ -2425,6 +2723,16 @@ impl Compiler<'_> {
             }
             Form::Automata(plan) => plan.vacuity(self, depth),
             Form::Composed(plan) => plan.vacuity(self, depth),
+        }
+    }
+
+    /// At the bound, for a property with a range without an upper bound,
+    /// whether each attempt that may still be undecided is.
+    fn pending(&mut self, plan: &mut Plan<'_>, depth: i64) -> Option<Vec<Lit>> {
+        match &plan.form {
+            Form::Columns(_) => None,
+            Form::Automata(form) => plan.open.then(|| form.pending(self, depth)),
+            Form::Composed(form) => plan.open.then(|| form.pending(self, depth)),
         }
     }
 
@@ -2539,12 +2847,12 @@ impl Compiler<'_> {
     /// A completed path, or one that can still match: a term that has not
     /// been read yet and can be, or a repeated one in progress.
     fn alive(&mut self, seq: &mut Seq<'_>, start: i64, tick: i64) -> Lit {
-        if tick - start < i64::from(seq.terms[0].delay.max) {
+        if tick - start < finite(seq.terms[0].delay.max) {
             return Lit::ONE; // the first term can still wait for a longer delay
         }
         let mut alive = seq.last_term().any_prefix(self.aig, start, start, tick);
         for pair in seq.terms.windows(2) {
-            let from = tick - i64::from(pair[1].delay.max) + 1;
+            let from = tick - finite(pair[1].delay.max) + 1;
             let waiting = pair[0].any_prefix(self.aig, start, from, tick);
             alive = self.aig.or(alive, waiting);
         }
@@ -2567,7 +2875,7 @@ impl Compiler<'_> {
         let column = &mut at[0];
         let previous = before.last();
         let least = i64::from(column.repetition.min);
-        let most = (i64::from(column.repetition.max) - 1).min(tick - start - column.first + least);
+        let most = (finite(column.repetition.max) - 1).min(tick - start - column.first + least);
         let mut progress = Lit::ZERO;
         for count in 1..=most {
             let first_read = tick - count + 1;
@@ -2587,15 +2895,15 @@ impl Compiler<'_> {
     /// dead: none waits for a longer delay, and no repeated one is in
     /// progress.
     fn settled_from(&mut self, column: &mut TermColumn<'_>, end: i64, tick: i64) -> Lit {
-        if tick - end < i64::from(column.delay.max) {
+        if tick - end < finite(column.delay.max) {
             return Lit::ZERO;
         }
         // A path in progress at `tick` made its first read `count - 1`
         // ticks before it, `delay.min` to `delay.max` after `end`, and has
         // fewer than `repetition.max` reads so far.
-        let least = (tick - end - i64::from(column.delay.max) + 1).max(1);
-        let most = (i64::from(column.repetition.max) - 1)
-            .min(tick - end - i64::from(column.delay.min) + 1);
+        let least = (tick - end - finite(column.delay.max) + 1).max(1);
+        let most =
+            (finite(column.repetition.max) - 1).min(tick - end - i64::from(column.delay.min) + 1);
         let mut progress = Lit::ZERO;
         for count in least..=most {
             let run = column.run(self, count, tick);
@@ -2616,7 +2924,7 @@ impl Compiler<'_> {
         disable: &Expr,
         depth: i64,
     ) -> Lit {
-        let first_tick = end.saturating_add(i64::from(seq.terms[index].delay.max));
+        let first_tick = end.saturating_add(finite(seq.terms[index].delay.max));
         let last_tick = end.saturating_add(seq.terms[index].span()).min(depth);
         let mut any = Lit::ZERO;
         for tick in first_tick..=last_tick {

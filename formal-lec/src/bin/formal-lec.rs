@@ -1176,6 +1176,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
                 distinct: true,
                 max_results,
                 limits: bounds,
+                open_range_steps: bounded::MAX_OPEN_RANGE_STEPS,
             };
             let work =
                 move |_: &Watch| proved_assertions(&options, &checked, settings, max_results);
@@ -1239,6 +1240,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
             limits: bounds,
             reset,
             budget: Some(&watch.budget),
+            open_range_steps: bounded::MAX_OPEN_RANGE_STEPS,
         };
         check_properties(watch, checked, &settings, path)
     };
@@ -1642,6 +1644,7 @@ fn proved_assertions<'a>(
             limits: settings.limits,
             reset: settings.reset,
             budget: None,
+            open_range_steps: settings.open_range_steps,
         };
         match bounded::trace::vcd(netlist, items, &bounded, &witness) {
             Ok(text) => destinations.save(path, &text),

@@ -306,7 +306,7 @@ fn splice_changes_meaning(used: &Sequence, after_term: bool, step: &Step) -> boo
             let reached = if *index == 0 {
                 term.delay.min == 0
             } else {
-                term.delay.min <= 1 && term.delay.max >= 1
+                term.delay.min <= 1 && term.delay.max != Some(0)
             };
             reached && term.repetition.min == 0
         })
@@ -892,7 +892,10 @@ impl Expander<'_, '_> {
                             && (splice_changes_meaning(used, position > 0, step)
                                 || position > 0
                                     && step.delay.min == 0
-                                    && used.terms.first().is_some_and(|first| first.delay.max > 0))
+                                    && used
+                                        .terms
+                                        .first()
+                                        .is_some_and(|first| first.delay.max != Some(0)))
                     }
                     (_, Some(_)) => true,
                     (_, None) => false,
@@ -918,7 +921,7 @@ impl Expander<'_, '_> {
                 .collect();
             // One operand with no delay is that operand.
             return Ok(match parts.as_slice() {
-                [(delay, _)] if delay.max == 0 => parts.remove(0).1,
+                [(delay, _)] if delay.max == Some(0) => parts.remove(0).1,
                 _ => SequenceExpr::Concat(parts),
             });
         }
@@ -951,7 +954,10 @@ impl Expander<'_, '_> {
                 // An empty `r` does not fuse under `r ##0 s` (16.9.2.1).
                 // Adding the delay `s` starts with to the 0 would let it
                 // match.
-                let leads = used.terms.first().is_some_and(|first| first.delay.max > 0);
+                let leads = used
+                    .terms
+                    .first()
+                    .is_some_and(|first| first.delay.max != Some(0));
                 if position > 0 && step.delay.min == 0 && leads {
                     let before = Sequence {
                         terms: terms.clone(),
@@ -977,7 +983,10 @@ impl Expander<'_, '_> {
                 };
                 first.delay = Delay {
                     min: add(step.delay.min, first.delay.min)?,
-                    max: add(step.delay.max, first.delay.max)?,
+                    max: match (step.delay.max, first.delay.max) {
+                        (Some(a), Some(b)) => Some(add(a, b)?),
+                        _ => None,
+                    },
                 };
             }
             terms.append(&mut used.terms);

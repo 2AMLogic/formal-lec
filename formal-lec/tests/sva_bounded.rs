@@ -183,11 +183,28 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
         ..Options::default()
     };
     for (body, delay, kind) in [
-        ("1'b0", Delay { min: 2, max: 1 }, ErrorKind::Syntax),
-        ("1'b0", Delay { min: 0, max: 1024 }, ErrorKind::Limit),
+        (
+            "1'b0",
+            Delay {
+                min: 2,
+                max: Some(1),
+            },
+            ErrorKind::Syntax,
+        ),
+        (
+            "1'b0",
+            Delay {
+                min: 0,
+                max: Some(1024),
+            },
+            ErrorKind::Limit,
+        ),
         (
             "##[0:31] 1'b1 |-> 1'b0",
-            Delay { min: 0, max: 32 },
+            Delay {
+                min: 0,
+                max: Some(32),
+            },
             ErrorKind::Limit,
         ),
     ] {
@@ -208,7 +225,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
             Repetition {
                 kind: RepetitionKind::Goto,
                 min: 0,
-                max: 2,
+                max: Some(2),
             },
             ErrorKind::Unsupported(Construct::Repetition),
         ),
@@ -217,7 +234,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
             Repetition {
                 kind: RepetitionKind::Consecutive,
                 min: 2,
-                max: 1,
+                max: Some(1),
             },
             ErrorKind::Syntax,
         ),
@@ -226,7 +243,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
             Repetition {
                 kind: RepetitionKind::Consecutive,
                 min: 1,
-                max: 1025,
+                max: Some(1025),
             },
             ErrorKind::Limit,
         ),
@@ -235,7 +252,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
             Repetition {
                 kind: RepetitionKind::Consecutive,
                 min: 1,
-                max: 33,
+                max: Some(33),
             },
             ErrorKind::Limit,
         ),
@@ -244,7 +261,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
             Repetition {
                 kind: RepetitionKind::Consecutive,
                 min: 1,
-                max: 34,
+                max: Some(34),
             },
             ErrorKind::Limit,
         ),
@@ -414,6 +431,7 @@ impl Case {
             reset,
             limits: limits(),
             budget: None,
+            ..Options::default()
         };
         let report = check(&self.netlist(), items, &options);
         if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
@@ -877,6 +895,7 @@ fn against_exhaustive(case: &Case, reset: Option<Reset<'_>>, bodies: &[&str], ma
                 reset,
                 limits: limits(),
                 budget: None,
+                ..Options::default()
             };
             let report = single(check(&case.netlist(), &items, &options));
             if matches!(report, Assertion::Violated { .. }) {
@@ -1417,6 +1436,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         property_name: None,
         depth,
         antecedent,
+        pending: None,
     };
     // `wrap` is `en` and a count of 15, which `en` held high first reaches
     // in cycle 16.
@@ -1458,7 +1478,8 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             inline: None,
             property_name: None,
             depth: 20,
-            antecedent: Antecedent::Matches
+            antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // With `en` free the count holds still, so the count of 15 can stay.
@@ -1495,7 +1516,8 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             inline: None,
             property_name: None,
             depth: 15,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
     assert_eq!(
@@ -1532,7 +1554,8 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
             inline: None,
             property_name: None,
             depth: 15,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
 }
@@ -1552,6 +1575,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
             property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     let report = case.run(source, Some(RESET), 16);
@@ -1578,6 +1602,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
             property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
+            pending: None,
         }
     );
     let report = case.run(source, Some(RESET), 2);
@@ -1604,6 +1629,7 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
         property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
+        pending: None,
     };
     // `wrap` says the count is 15, so `wrap` with a count of 14 never holds.
     assert_eq!(
@@ -1714,6 +1740,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         property_name: None,
         depth,
         antecedent,
+        pending: None,
     };
     // A sequence and an implication that can only be disabled.
     assert_eq!(
@@ -1818,6 +1845,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         reset: Some(RESET),
         limits: limits(),
         budget: None,
+        ..Options::default()
     };
     assert_eq!(
         check(&case.netlist(), &items, &options).to_json(),
@@ -1916,7 +1944,10 @@ fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool
             overlapping: true,
             consequent: parsed.clone(),
         };
-        let only_empty = antecedent.terms.iter().all(|term| term.repetition.max == 0);
+        let only_empty = antecedent
+            .terms
+            .iter()
+            .all(|term| term.repetition.max == Some(0));
         let may_be_empty =
             only_empty || (antecedent.terms.len() == 1 && antecedent.terms[0].repetition.min == 0);
         matched = may_be_empty && reset.iter().any(|&r| !r);
@@ -2116,6 +2147,7 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
             property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // Negative control: the overlapping implication reads `q` in the same
@@ -2232,6 +2264,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The unknown value of `en` rising to 1 is a rise, and falling to 0 a
@@ -2302,6 +2335,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // Nothing changes before the first cycle: `$rose($past(en))` is false
@@ -2470,6 +2504,7 @@ fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
             property_name: None,
             depth: 12,
             antecedent: Antecedent::None,
+            pending: None,
         }
     );
     // Exactly one bit is no invariant of this netlist: the idle state sets
@@ -2565,6 +2600,7 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The free register starts at either value, and the witness says which.
@@ -2736,7 +2772,8 @@ fn assertions_have_independent_results_in_item_order() {
             inline: None,
             property_name: None,
             depth: 1,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
     assert!(matches!(
@@ -2785,7 +2822,8 @@ fn assertions_have_independent_results_in_item_order() {
                     inline: None,
                     property_name: None,
                     depth,
-                    antecedent
+                    antecedent,
+                    pending: None,
                 }
             );
         }
@@ -2809,6 +2847,7 @@ fn a_single_combinational_property_supplies_its_clock() {
             property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     assert_eq!(
@@ -2824,6 +2863,7 @@ fn a_single_combinational_property_supplies_its_clock() {
             property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The shared netlist uses the proposed sampling clock as data.
@@ -3477,6 +3517,7 @@ fn the_report_is_bounded() {
                 ..Limits::default()
             },
             budget: None,
+            ..Options::default()
         },
     ));
     let Assertion::Violated {
@@ -3508,6 +3549,7 @@ fn the_report_is_bounded() {
                 ..Limits::default()
             },
             budget: None,
+            ..Options::default()
         },
     ));
     assert!(
@@ -3526,6 +3568,7 @@ fn the_report_is_bounded() {
             reset: Some(RESET),
             limits: Limits::default(),
             budget: None,
+            ..Options::default()
         },
     ));
     assert!(
@@ -3552,6 +3595,7 @@ fn the_json_is_deterministic_and_round_trips() {
             depth,
             reset: Some(RESET),
             limits: limits(), budget: None,
+            ..Options::default()
 };
         let report = check(&case.netlist(), &items, &options);
         let again = check(&case.netlist(), &items, &options);
@@ -3566,6 +3610,7 @@ fn the_json_is_deterministic_and_round_trips() {
         reset: Some(RESET),
         limits: limits(),
         budget: None,
+        ..Options::default()
     };
     assert_eq!(
         check(&case.netlist(), &asserted, &options).to_json(),
@@ -3589,6 +3634,7 @@ fn the_json_is_deterministic_and_round_trips() {
         reset: Some(RESET),
         limits: limits(),
         budget: None,
+        ..Options::default()
     };
     let json = check(&case.netlist(), &items, &options).to_json();
     assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
@@ -3650,6 +3696,7 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
         reset: Some(RESET),
         limits: limits(),
         budget: None,
+        ..Options::default()
     };
     let Assertion::Violated {
         cycle,
@@ -3875,6 +3922,7 @@ impl Hier {
                 reset,
                 limits: limits(),
                 budget: None,
+                ..Options::default()
             },
         )
     }
@@ -4772,7 +4820,7 @@ fn a_label_the_top_module_shares_with_the_properties_file_is_an_error() {
 fn a_statement_outside_the_subset_is_an_error_at_its_line_of_the_netlist() {
     let source = leaf_with(
         "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
-        "    p_xor: assert property (@(posedge ck) n ##[*] a[0]);",
+        "    p_xor: assert property (@(posedge ck) n[->0] ##1 a[0]);",
     );
     let hier = Hier::new(&source);
     assert_eq!(
@@ -4781,8 +4829,9 @@ fn a_statement_outside_the_subset_is_an_error_at_its_line_of_the_netlist() {
             instance: "u0".to_owned(),
             error: formal_lec::sva::SvaError {
                 line: 68,
-                kind: ErrorKind::Unsupported(Construct::DelayRange),
-                message: "a delay range without a constant upper bound is not supported: found `*`"
+                kind: ErrorKind::Unsupported(Construct::Repetition),
+                message: "a goto or non-consecutive repetition with a zero lower bound is not \
+                          supported: found [->0]"
                     .to_owned(),
             },
         })
@@ -4791,7 +4840,7 @@ fn a_statement_outside_the_subset_is_an_error_at_its_line_of_the_netlist() {
     // the line of the netlist: the first statement outside the subset stops
     // the read.
     let top = Hier::new(&counter_with(
-        "    assert property (@(posedge clk) en[*] |-> wrap);",
+        "    assert property (@(posedge clk) en[->0] |-> wrap);",
     ));
     assert!(matches!(
         inline::read(&top.netlist(), &[]),
@@ -5161,6 +5210,7 @@ const ISLAND: &str = include_str!("../fixtures/lec/island_gate.v");
 /// `distinct` says, and the given reset.
 fn proving(max_k: usize, distinct: bool, reset: Option<Reset<'_>>) -> induction::Options<'_> {
     induction::Options {
+        open_range_steps: formal_lec::sva::bounded::MAX_OPEN_RANGE_STEPS,
         max_k,
         distinct,
         max_results: 100,
@@ -5206,6 +5256,7 @@ fn replay(case: &Case, result: &induction::Assertion, items: &[Item], reset: Opt
         panic!("{result:?} carries no witness");
     };
     let options = Options {
+        open_range_steps: formal_lec::sva::bounded::MAX_OPEN_RANGE_STEPS,
         depth: *cycle,
         max_results: 100,
         limits: limits(),
@@ -5456,6 +5507,7 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
     assert_eq!(
         case.run(&source, None, 2),
         Assertion::BoundedPass {
+            pending: None,
             property: 0,
             label: None,
             inline: None,

@@ -1280,8 +1280,9 @@ const REPEATED: &[Repeated] = &[
     },
 ];
 
-#[test]
-fn zero_goto_and_non_consecutive_repetitions_agree_with_yosys() {
+/// Compares each case with its observer, which `name` keeps apart from
+/// those of other tests.
+fn counter_observers_agree(name: &str, cases: &[Repeated]) {
     let program = match YosysOracle::discover() {
         Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
         Discovery::Unavailable { reason } => {
@@ -1289,10 +1290,10 @@ fn zero_goto_and_non_consecutive_repetitions_agree_with_yosys() {
             None
         }
     };
-    let dir = StubDir::new("repetition-observers");
+    let dir = StubDir::new(name);
     let library = Library::parse(CELLS).expect("the library parses");
     let design = Design::parse(COUNTER).expect("the netlist parses");
-    for repeated in REPEATED {
+    for repeated in cases {
         let depth = 8;
         let report = check(
             &Netlist {
@@ -1819,6 +1820,116 @@ fn the_property_file_of_the_assumed_cases_has_the_proved_and_the_violated_assert
             },
         ]
     ));
+}
+
+#[test]
+fn zero_goto_and_non_consecutive_repetitions_agree_with_yosys() {
+    counter_observers_agree("repetition-observers", REPEATED);
+}
+
+/// `##[m:$]` and `[*m:$]` with their relatives, each against a hand-written
+/// observer of the same meaning.
+const OPEN: &[Repeated] = &[
+    // An acknowledgement that has not arrived is no failure.
+    Repeated {
+        source: "assert property (@(posedge clk) en |-> ##[1:$] count == 4'd0);",
+        logic: "assign fail = 1'b0;",
+        expected: None,
+    },
+    // `count != 4'd2` at the start and at the tick after it.
+    Repeated {
+        source: "assert property (@(posedge clk) en |-> (count != 4'd2)[*2:$]);",
+        logic: "reg last = 1'b0;
+    always @(posedge clk) last <= en;
+    assign fail = (en | last) & count == 4'd2;",
+        expected: Some(3),
+    },
+    // Every end of an open antecedent: any tick without `en` after one with.
+    Repeated {
+        source: "assert property (@(posedge clk) en ##[1:$] !en |-> count != 4'd2);",
+        logic: "reg seen = 1'b0;
+    always @(posedge clk) if (en) seen <= 1'b1;
+    assign fail = seen & !en & count == 4'd2;",
+        expected: Some(3),
+    },
+    // `first_match` keeps the first tick without `en` alone, so the start of
+    // the attempt that reaches it may as well be the tick before.
+    Repeated {
+        source: "assert property (@(posedge clk)
+            first_match(en ##[+] !en) |-> ##1 count != 4'd2);",
+        logic: "reg last = 1'b0, due = 1'b0;
+    always @(posedge clk) begin
+        last <= en;
+        due <= last & !en;
+    end
+    assign fail = due & count == 4'd2;",
+        expected: Some(4),
+    },
+    Repeated {
+        source: "assert property (@(posedge clk) en[->1:$] |-> count != 4'd2);",
+        logic: "assign fail = en & count == 4'd2;",
+        expected: Some(3),
+    },
+    // Two or more `en`, and every tick after the second.
+    Repeated {
+        source: "assert property (@(posedge clk) en[=2:$] |-> count != 4'd3);",
+        logic: "reg [1:0] seen = 2'd0;
+    always @(posedge clk) if (en && seen != 2'd2) seen <= seen + 2'd1;
+    assign fail = (seen == 2'd2 | (seen == 2'd1 & en)) & count == 4'd3;",
+        expected: Some(4),
+    },
+    // A pending assumption removes no trace.
+    Repeated {
+        source: "assume property (@(posedge clk) en |-> ##[1:$] !en);
+            assert property (@(posedge clk) count != 4'd3);",
+        logic: "assign fail = count == 4'd3;",
+        expected: Some(4),
+    },
+    Repeated {
+        source: "cover property (@(posedge clk) en[*2:$] ##1 !en);",
+        logic: "reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin
+        one <= en;
+        two <= one & en;
+    end
+    assign fail = two & !en;",
+        expected: Some(2),
+    },
+];
+
+#[test]
+fn open_delays_and_repetitions_agree_with_yosys() {
+    counter_observers_agree("open-range-observers", OPEN);
+}
+
+/// Yosys reads no clocked concurrent assertion itself, so the comparisons
+/// above are with observers written by hand. A version that accepted one of
+/// these would make a direct comparison possible.
+#[test]
+fn with_yosys_present_its_reader_refuses_the_concurrent_open_range_forms() {
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => oracle.program().to_path_buf(),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            return;
+        }
+    };
+    let dir = StubDir::new("open-range-syntax");
+    for body in ["a |-> ##[1:$] b", "a |-> b[*2:$]"] {
+        let source = format!(
+            "module m (input clk, input a, input b);
+    assert property (@(posedge clk) {body});
+endmodule"
+        );
+        let file = dir.dir().join("concurrent.sv");
+        std::fs::write(&file, source).expect("the source is written");
+        let status = std::process::Command::new(&program)
+            .args(["-q", "-p", "read_verilog -sv -formal concurrent.sv"])
+            .current_dir(dir.dir())
+            .output()
+            .expect("Yosys runs");
+        assert!(!status.status.success(), "{body} is accepted now");
+    }
 }
 
 /// A composed property of the gate counter (IEEE Std 1800-2017, 16.9.5 to

@@ -5,12 +5,15 @@
 //!
 //! A state is held only while its literal is not constant false, and each of
 //! its numbers, a delay waited or a count reached, is at most the number of
-//! cycles stepped. So the work does not grow with the bounds written.
+//! cycles stepped. So the work does not grow with the bounds written. In a
+//! range without an upper bound, every number from the lower bound on means
+//! the same, and they are one state. Each state stepped is charged to the
+//! [`Work`] of the property.
 
 use std::collections::BTreeMap;
 
 use super::super::{Body, Property, RepetitionKind, Sequence, Term};
-use super::{Compiler, Expr};
+use super::{Compiler, Expr, Work};
 use crate::aig::{Aig, Lit};
 
 /// Literals by state number, false ones left out.
@@ -75,7 +78,7 @@ impl<'p> Machine<'p> {
             let lead = u64::from(position == 0);
             let empty = term.repetition.min == 0
                 && u64::from(term.delay.min) + lead <= 1
-                && u64::from(term.delay.max) + lead >= 1;
+                && term.delay.most().saturating_add(lead) >= 1;
             if !empty {
                 break;
             }
@@ -91,7 +94,13 @@ impl<'p> Machine<'p> {
 
     /// Steps `attempt` through the cycle `tick`, and gives the literal that
     /// is 1 when its last alternative goes there without a match ever.
-    fn step(&self, compiler: &mut Compiler<'_>, attempt: &mut Attempt, tick: i64) -> Lit {
+    fn step(
+        &self,
+        compiler: &mut Compiler<'_>,
+        work: &mut Work,
+        attempt: &mut Attempt,
+        tick: i64,
+    ) -> Lit {
         // The terms are taken in order, so that a prefix that ends at this
         // cycle can be read on by the next term in it, after `##0`.
         let mut ended = if self.terms.is_empty() && attempt.ends.is_empty() {
@@ -104,17 +113,19 @@ impl<'p> Machine<'p> {
             let lead = u64::from(position == 0);
             let (min, max) = (
                 u64::from(term.delay.min) + lead,
-                u64::from(term.delay.max) + lead,
+                term.delay.most().saturating_add(lead),
             );
-            let (least, most) = (
-                u64::from(term.repetition.min),
-                u64::from(term.repetition.max),
-            );
+            let (least, most) = (u64::from(term.repetition.min), term.repetition.most());
             let slot = &mut attempt.slots[position];
             add(compiler.aig, &mut slot.waiting, 0, ended);
             ended = Lit::ZERO;
             let mut reading = std::mem::take(&mut slot.reading);
             let waiting = std::mem::take(&mut slot.waiting);
+            // Past the limit the states are dropped: nothing this property
+            // gives from here on is used.
+            if !work.charge(waiting.len() + reading.len()) {
+                continue;
+            }
             for (w, lit) in waiting {
                 // A first read `w` cycles after the prefix.
                 if most > 0 && (min..=max).contains(&w) {
@@ -125,7 +136,11 @@ impl<'p> Machine<'p> {
                     ended = compiler.aig.or(ended, lit);
                 }
                 if most > 0 && w < max || least == 0 && w + 1 < max {
-                    slot.waiting.insert(w + 1, lit);
+                    let next = match term.delay.max {
+                        Some(_) => w + 1,
+                        None => (w + 1).min(min),
+                    };
+                    add(compiler.aig, &mut slot.waiting, next, lit);
                     alive = compiler.aig.or(alive, lit);
                 }
             }
@@ -135,7 +150,10 @@ impl<'p> Machine<'p> {
                 let (holds, fails) = compiler.sample_at(&term.expr, tick);
                 for (count, lit) in reading {
                     let held = compiler.aig.and(lit, holds);
-                    let next = count + 1;
+                    let next = match term.repetition.max {
+                        Some(_) => count + 1,
+                        None => (count + 1).min(least.max(1)),
+                    };
                     // The paths that stay, by their new count, and whether
                     // the term can end here with it.
                     let mut moves = [(next, held), (count, Lit::ZERO)];
@@ -195,10 +213,11 @@ pub(in crate::sva) struct Automata<'p> {
     matched: Lit,
     /// Some attempt has been decided while enabled.
     decided: Lit,
+    pub(super) work: Work,
 }
 
 impl<'p> Automata<'p> {
-    pub(super) fn new(property: &'p Property) -> Self {
+    pub(super) fn new(property: &'p Property, work: Work) -> Self {
         let mut empty_starts = false;
         let (antecedent, consequent) = match &property.body {
             Body::Composed(_) => unreachable!("compiled by derivatives"),
@@ -225,6 +244,7 @@ impl<'p> Automata<'p> {
             consequents: Vec::new(),
             matched: Lit::ZERO,
             decided: Lit::ZERO,
+            work,
         }
     }
 
@@ -242,7 +262,7 @@ impl<'p> Automata<'p> {
             Some((machine, _)) => {
                 self.antecedents.push(machine.start());
                 for attempt in &mut self.antecedents {
-                    machine.step(compiler, attempt, tick);
+                    machine.step(compiler, &mut self.work, attempt, tick);
                 }
                 // Some match starts the consequent here.
                 (0..=now).any(|s| self.obliged(s, now) != Lit::ZERO)
@@ -253,7 +273,9 @@ impl<'p> Automata<'p> {
         let mut fails = Vec::new();
         for (from, attempt) in self.consequents.iter_mut().enumerate() {
             if let Some(attempt) = attempt {
-                let fail = self.consequent.step(compiler, attempt, tick);
+                let fail = self
+                    .consequent
+                    .step(compiler, &mut self.work, attempt, tick);
                 if fail != Lit::ZERO {
                     fails.push((from, fail));
                 }
@@ -375,6 +397,44 @@ impl<'p> Automata<'p> {
             compiler.aig.or(at_bound, self.decided)
         });
         (self.matched, free)
+    }
+
+    /// Per start, whether its attempt is still undecided after the last
+    /// cycle stepped, `tick`, and enabled through it.
+    pub(super) fn pending(&self, compiler: &mut Compiler<'_>, tick: i64) -> Vec<Lit> {
+        let open = |aig: &mut Aig, attempt: &Attempt| aig.and(attempt.alive, !attempt.done);
+        (0..self.consequents.len())
+            .filter_map(|start| {
+                let pending = match self.antecedent {
+                    None => self.consequents[start]
+                        .as_ref()
+                        .map_or(Lit::ZERO, |attempt| open(compiler.aig, attempt)),
+                    Some((_, same_cycle)) => {
+                        let attempt = &self.antecedents[start];
+                        let mut any = attempt.alive;
+                        // A match that ends now under `|=>` has a consequent
+                        // that has not started yet.
+                        if !same_cycle {
+                            any = compiler.aig.or(any, attempt.matching);
+                        }
+                        for (from, consequent) in self.consequents.iter().enumerate().skip(start) {
+                            let obliged = self.obliged(start, from);
+                            let Some(consequent) = consequent else {
+                                continue;
+                            };
+                            if obliged != Lit::ZERO {
+                                let waiting = open(compiler.aig, consequent);
+                                let waiting = compiler.aig.and(obliged, waiting);
+                                any = compiler.aig.or(any, waiting);
+                            }
+                        }
+                        any
+                    }
+                };
+                let pending = self.enabled(compiler, pending, start, tick);
+                (pending != Lit::ZERO).then_some(pending)
+            })
+            .collect()
     }
 
     /// Per start, whether its attempt has succeeded at this cycle, enabled
