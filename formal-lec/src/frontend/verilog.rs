@@ -661,8 +661,19 @@ impl Design {
     /// expansion: the module returned holds none, so a netlist reads the
     /// same with and without them. [`Design::flattened_with_assertions`]
     /// keeps them.
-    pub(crate) fn flattened<'d>(&'d self, top: &'d Module) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default(), false)
+    ///
+    /// A module named in `black_boxes` is not expanded: each of its
+    /// instances is kept as an instance of that name, under its path, with
+    /// its connections by name, like an instance of a library cell. A
+    /// connection by position is resolved against the module's ports first,
+    /// and a connection to a port the module lacks or of another width is
+    /// an error as for an expanded module.
+    pub(crate) fn flattened<'d>(
+        &'d self,
+        top: &'d Module,
+        black_boxes: &[&str],
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), black_boxes, false)
     }
 
     /// [`Design::flattened`] with the concurrent assertions kept: the
@@ -676,7 +687,7 @@ impl Design {
         &'d self,
         top: &'d Module,
     ) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default(), true)
+        self.flattened_within(top, FlattenLimits::default(), &[], true)
     }
 
     /// [`Design::flattened`] under the bounds `limits`, keeping the
@@ -685,12 +696,13 @@ impl Design {
         &'d self,
         top: &'d Module,
         limits: FlattenLimits,
+        black_boxes: &[&str],
         assertions: bool,
     ) -> Result<Module, Vec<FlattenError>> {
         let identity: Vec<Signal> = (0..top.bit_count())
             .map(|index| Signal::Net(Bit(index)))
             .collect();
-        let mut flattener = Flattener::new(self, top, limits, assertions);
+        let mut flattener = Flattener::new(self, top, limits, black_boxes, assertions);
         flattener.expand(top, "", &identity, None);
         match flattener.errors.is_empty() {
             true => Ok(Module {
@@ -799,6 +811,8 @@ enum Pins<'p> {
 /// expanded so far, the names they took, and the errors found.
 struct Flattener<'d> {
     design: &'d Design,
+    /// The modules whose instances are kept, not expanded.
+    black_boxes: &'d [&'d str],
     nets: Vec<Net>,
     connections: Vec<Connection>,
     /// The replicated pins of the library cells kept, under their paths.
@@ -841,6 +855,7 @@ impl<'d> Flattener<'d> {
         design: &'d Design,
         top: &'d Module,
         limits: FlattenLimits,
+        black_boxes: &'d [&'d str],
         keeps_assertions: bool,
     ) -> Self {
         // The reader already gives the nets and instances of a module one
@@ -858,6 +873,7 @@ impl<'d> Flattener<'d> {
         }
         Self {
             design,
+            black_boxes,
             nets: top.nets.to_vec(),
             connections: Vec::new(),
             replicated: Replicated::new(),
@@ -1098,6 +1114,27 @@ impl<'d> Flattener<'d> {
             });
             return;
         };
+        if self.black_boxes.contains(&cell) {
+            // A black box: kept as an instance of the module's name, its
+            // connections by name against the module's ports.
+            let ports = self.ports(module, &full, map, pins);
+            let pins = module
+                .ports()
+                .zip(ports)
+                .filter_map(|(port, bits)| {
+                    bits.map(|bits| PinConnection {
+                        pin: port.name().to_owned(),
+                        bits,
+                    })
+                })
+                .collect();
+            self.connections.push(Connection::Instance {
+                name: full,
+                cell: cell.to_owned(),
+                pins,
+            });
+            return;
+        }
         if self.stack.contains(&module.name()) {
             self.error(
                 FlattenErrorKind::Recursive,
@@ -3903,10 +3940,45 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_child_property_is_collected_from_a_module_that_can_be_black_boxed() {
+        let design = Design::parse(
+            "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+            endmodule
+            module leaf (input ck, input a, output y);
+                assign y = a;
+                p: assert property (@(posedge ck) y);
+            endmodule",
+        )
+        .unwrap();
+        let top = design.module("top").unwrap();
+
+        let comparison = design.flattened(top, &["leaf"]).unwrap();
+        assert!(comparison.assertions().is_empty());
+        assert!(matches!(
+            comparison.connections(),
+            [Connection::Instance { name, cell, .. }] if name == "u" && cell == "leaf"
+        ));
+
+        let checked = design.flattened_with_assertions(top).unwrap();
+        let [assertion] = checked.assertions() else {
+            panic!("expected one assertion from the expanded leaf");
+        };
+        assert_eq!(assertion.instance.as_deref(), Some("u"));
+        let expansion = &checked.expansions()[assertion.expansion.unwrap()];
+        let local_clock = expansion.net("ck").unwrap().bits().next().unwrap();
+        let top_clock = top.net("clk").unwrap().bits().next().unwrap();
+        assert_eq!(
+            expansion.bits[local_clock.index() as usize],
+            Signal::Net(top_clock)
+        );
+    }
+
     fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
         let design = Design::parse(source).unwrap();
         let top = design.module("top").unwrap();
-        match design.flattened_within(top, limits, false) {
+        match design.flattened_within(top, limits, &[], false) {
             Ok(_) => Vec::new(),
             Err(errors) => errors
                 .into_iter()

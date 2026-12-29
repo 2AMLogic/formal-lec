@@ -1,3 +1,6 @@
+// The helpers wrap `certify`, whose `Err` is the whole report by value.
+#![allow(clippy::result_large_err)]
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

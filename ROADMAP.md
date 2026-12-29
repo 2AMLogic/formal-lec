@@ -66,7 +66,14 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
   functions and `ff` / `latch` state models (#10, #20), and structural Verilog
   parsed into bit-resolved netlists (#9).
 - [`formal-lec/src/lec.rs`](formal-lec/src/lec.rs): key points matched by name,
-  a SAT miter, and replayable JSON witnesses (#11).
+  a SAT miter, and replayable JSON witnesses (#11). Registers are paired by
+  the nets they drive through `assign` aliases, each name with its parity,
+  so a pair reached as the state on one side and its complement on the
+  other is compared complemented; and cells or modules named as black
+  boxes are compared by their pins alone, in `comb`, `seq` and the proof by
+  induction, with the inputs of every instance compared, the outputs free
+  variables the two sides share, and the assumption a verdict rests on in
+  the report, the certificate and the docs (#174).
 - [`formal-lec/src/lec/sweep.rs`](formal-lec/src/lec/sweep.rs): SAT sweeping,
   which merges only solver-proved nodes and changes no verdict (#12).
 - [`formal_lec::lec::certify`](formal-lec/src/lec.rs): a certificate with an
