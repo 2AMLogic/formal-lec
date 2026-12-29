@@ -857,3 +857,217 @@ fn syntax_variations_are_accepted() {
         Some(Direction::Inout)
     );
 }
+
+const STATETABLE_CELLS: &str = include_str!("../fixtures/lec/clock_gate_statetable.lib");
+
+/// A cell `C` with inputs `A`, `B` and `CK`, an internal node `N`, an output
+/// `Q` that is the node, and a `statetable` with `table` on line 7.
+fn table_cell(inputs: &str, table: &str) -> Result<Library, LibertyError> {
+    Library::parse(&format!(
+        r#"library (t) {{
+  cell (C) {{
+    pin (A) {{ direction : input; }}
+    pin (B) {{ direction : input; }}
+    pin (CK) {{ direction : input; }}
+    statetable ("{inputs}", "N") {{
+      table : "{table}";
+    }}
+    pin (N) {{ direction : internal; internal_node : "N"; }}
+    pin (Q) {{ direction : output; internal_node : "N"; }}
+    pin (QN) {{ direction : output; internal_node : "N"; inverted_output : true; }}
+  }}
+}}"#
+    ))
+}
+
+#[test]
+fn a_statetable_latch_is_the_latch_of_its_table() {
+    let library = Library::parse(STATETABLE_CELLS).unwrap();
+    for (name, data, table_data) in [
+        ("cg_plain", "EN", &["EN"][..]),
+        ("cg_test", "TE | EN", &["EN", "TE"][..]),
+    ] {
+        let cell = library.cell(name).unwrap();
+        let [Sequential::Latch {
+            states,
+            data_in: Some(data_in),
+            enable: Some(enable),
+            clear: None,
+            preset: None,
+        }] = cell.sequential()
+        else {
+            panic!("{name} holds one latch: {:?}", cell.sequential());
+        };
+        assert_eq!(states, &["IQ", "!IQ"]);
+        assert_eq!(enable.to_string(), "!CK", "{name}");
+        assert_eq!(data_in.supports(), Expr::parse(data).unwrap().supports());
+        for values in 0..1u32 << table_data.len() {
+            let value = |pin: &str| {
+                let bit = table_data.iter().position(|&found| found == pin).unwrap();
+                values >> bit & 1 == 1
+            };
+            assert_eq!(data_in.evaluate(value), values != 0, "{name} at {values}");
+        }
+        let output = cell.pin("GCK").unwrap().function().unwrap();
+        assert_eq!(output.to_string(), "CK & IQ");
+    }
+}
+
+#[test]
+fn a_statetable_with_an_edge_is_a_flip_flop() {
+    let library = table_cell(
+        "A B CK",
+        "- L ~F : - : N, L H F : - : L, H H F : - : H, - - - : - : N",
+    );
+    // The last row holds at a falling edge too, where it disagrees.
+    assert!(library.is_err());
+
+    let library = table_cell(
+        "A B CK",
+        "- L ~R : - : N, L H R : - : L, H H R : - : H, - L R : - : N, - H ~R : - : N",
+    )
+    .unwrap();
+    let cell = library.cell("C").unwrap();
+    let [Sequential::FlipFlop {
+        next_state: Some(next_state),
+        clocked_on: Some(clocked_on),
+        clocked_on_also: None,
+        clear: None,
+        preset: None,
+        ..
+    }] = cell.sequential()
+    else {
+        panic!("one flip-flop: {:?}", cell.sequential());
+    };
+    assert_eq!(clocked_on.to_string(), "CK");
+    // `A` loads while `B` is high, and the node holds otherwise.
+    for values in 0..8u32 {
+        let value = |name: &str| {
+            values >> ["A", "B", "N"].iter().position(|&n| n == name).unwrap() & 1 == 1
+        };
+        let expected = if value("B") { value("A") } else { value("N") };
+        assert_eq!(next_state.evaluate(value), expected, "{values}");
+    }
+    assert_eq!(cell.pin("Q").unwrap().function().unwrap().to_string(), "N");
+    assert_eq!(
+        cell.pin("QN").unwrap().function().unwrap().to_string(),
+        "!N"
+    );
+}
+
+#[test]
+fn a_statetable_flip_flop_has_its_clear_preset_and_falling_edge() {
+    // `B` clears and, with `B` low, `A` presets.
+    let library = table_cell(
+        "A B CK",
+        "- H - : - : L, H L - : - : H, L L ~F : - : N, L L F : - : L",
+    )
+    .unwrap();
+    let [Sequential::FlipFlop {
+        next_state: Some(next_state),
+        clocked_on: Some(clocked_on),
+        clear: Some(clear),
+        preset: Some(preset),
+        ..
+    }] = library.cell("C").unwrap().sequential()
+    else {
+        panic!("one flip-flop with a clear and a preset");
+    };
+    assert_eq!(clocked_on.to_string(), "!CK");
+    assert_eq!(clear.to_string(), "B");
+    assert_eq!(preset.to_string(), "!B & A");
+    assert_eq!(next_state.to_string(), "0");
+}
+
+#[test]
+fn an_internal_pin_may_name_the_node_otherwise() {
+    let library = Library::parse(
+        r#"library (t) { cell (C) {
+            pin (D) { direction : input; }
+            pin (CK) { direction : input; }
+            statetable ("CK D", "N") { table : "L L : - : L, L H : - : H, H - : - : N"; }
+            pin (P) { direction : internal; internal_node : "N"; }
+            pin (G) { direction : output; state_function : "CK * P"; }
+        } }"#,
+    )
+    .unwrap();
+    let function = library.cell("C").unwrap().pin("G").unwrap().function();
+    assert_eq!(function.unwrap().to_string(), "CK & N");
+}
+
+#[test]
+fn a_statetable_that_is_no_latch_or_flip_flop_is_a_diagnostic_at_its_table() {
+    for (inputs, table, why) in [
+        ("A", "L : - : L", "no row covers A=H"),
+        ("A", "- : - : N, H : - : H", "rows disagree at A=H"),
+        ("A", "L : - : N, H : L : H, H : H : L", "oscillates"),
+        ("A", "- : - : X", "next value \"X\""),
+        ("A", "- : - : -", "next value \"-\""),
+        ("A", "Z : - : N", "input value \"Z\""),
+        ("A", "- - : - : N", "2 input values for 1 inputs"),
+        ("A", "- : N", "three fields"),
+        (
+            "A CK",
+            "- R : - : H, - F : - : L, - ~R : - : N",
+            "rows disagree",
+        ),
+        (
+            "A CK",
+            "- R : - : H, - F : - : L, - L/H : - : N",
+            "both edges",
+        ),
+        ("A CK", "- R : - : N, - ~R : - : N", "no edge"),
+        (
+            "A CK",
+            "- L : - : L, - H : - : H, - R : - : H, - F : - : L",
+            "level of the clock",
+        ),
+        (
+            "A CK",
+            "H ~F : - : H, H F : - : L, L - : - : N",
+            "overrides",
+        ),
+        ("A B", "R - : - : H, - R : - : H", "more than one input"),
+    ] {
+        let err = table_cell(inputs, table).unwrap_err();
+        assert!(err.message.contains(why), "{table}: {err}");
+        assert_eq!(err.line, 7, "{table}: {err}");
+    }
+}
+
+#[test]
+fn a_statetable_beside_what_it_does_not_fit_is_a_diagnostic() {
+    let table = r#"statetable ("A", "N") { table : "- : - : N"; }"#;
+    for (body, why) in [
+        (format!("{table} {table}"), "second statetable"),
+        (
+            format!("{table} latch (IQ, IQN) {{ }}"),
+            "beside an ff or latch",
+        ),
+        (
+            r#"statetable ("A", "N M") { table : "- : - : N"; }"#.to_owned(),
+            "exactly one internal node",
+        ),
+        (r#"statetable ("A", "N") { }"#.to_owned(), "has no table"),
+        (
+            r#"statetable ("Z", "N") { table : "- : - : N"; }"#.to_owned(),
+            "not an input pin",
+        ),
+        (
+            format!(r#"{table} pin (P) {{ internal_node : "M"; }}"#),
+            "unknown internal_node",
+        ),
+        (
+            format!(r#"{table} pin (P) {{ input_map : "A"; }}"#),
+            "input_map",
+        ),
+        (
+            r#"pin (P) { function : "A"; state_function : "A"; }"#.to_owned(),
+            "both function and state_function",
+        ),
+    ] {
+        let text = format!("library (t) {{ cell (C) {{ pin (A) {{ }} {body} }} }}");
+        let err = Library::parse(&text).unwrap_err();
+        assert!(err.message.contains(why), "{body}: {err}");
+    }
+}

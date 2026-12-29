@@ -1,0 +1,26 @@
+/* The cells of `clock_gate_statetable.lib` written by hand as `latch`
+   groups, for Yosys, which does not read a `statetable`. A comparison with
+   these judges a netlist that uses the cells, not the reading of the
+   tables. */
+library ( lec_clock_gate_statetable_model ) {
+  cell ( cg_plain ) {
+    latch ( IQ, IQN ) {
+      data_in : "EN";
+      enable : "CK'";
+    }
+    pin ( EN ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( GCK ) { direction : output; function : "CK IQ"; }
+  }
+
+  cell ( cg_test ) {
+    latch ( IQ, IQN ) {
+      data_in : "EN | TE";
+      enable : "CK'";
+    }
+    pin ( EN ) { direction : input; }
+    pin ( TE ) { direction : input; }
+    pin ( CK ) { direction : input; }
+    pin ( GCK ) { direction : output; function : "CK IQ"; }
+  }
+}

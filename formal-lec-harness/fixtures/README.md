@@ -78,18 +78,27 @@ With Yosys installed, `tests/clock_gate_oracle.rs` checks the same checker on
 the pairs of `formal-lec/fixtures/lec/` whose flip-flops are clocked through a
 clock gate: `enable_gold.v` against `enable_gate.v`, `enable_icg.v` and
 `enable_bug.v`, and `enable_fall_gold.v` against `enable_fall_gate.v` and
-`enable_fall_icg.v`. The sequence oracle above cannot: `async2sync` gives
+`enable_fall_icg.v`, and `enable_gold.v` against `enable_statetable.v` and
+`enable_statetable_bug.v`. The sequence oracle above cannot: `async2sync` gives
 every flip-flop an edge at each step, whatever its clock, so a gated clock
 has no effect and the miter of `enable_gold.v` and `enable_gate.v` finds a
 false difference (`sat -seq 5 -set-at 1 in_rst_n 0 -prove-asserts m` finds a
-model, on Yosys 0.67+post). Here each side is read with the three libraries
+model, on Yosys 0.67+post). Here each side is read with the four libraries
 of the fixtures, `gold_cells.lib`, `gate_cells.lib` and
-`clock_gate_cells.lib`, since a clock-gated netlist takes its cells from all
-of them, and passed through `clk2fflogic`. That pass makes the clock an
-ordinary input: a flip-flop takes at a step the data of the step before when
+`clock_gate_cells.lib` and `clock_gate_statetable_model.lib`, since a
+clock-gated netlist takes its cells from all of them, and passed through
+`clk2fflogic`. That pass makes the clock an ordinary input: a flip-flop takes at a step the data of the step before when
 its clock made its edge between the two, or its reset value when the reset
 was active at the step before, and a latch loads at each step at which it is
 transparent.
+
+Yosys does not read a `statetable` cell: with 0.67+post, `read_liberty`
+stops at `Missing function on output` for its internal pin, and
+`-ignore_miss_func` drops the cell. The last library is therefore a
+hand-written `latch` model of the cells of `clock_gate_statetable.lib`, which
+the checker reads instead. On those two pairs the oracle judges the netlists,
+not the checker's reading of the tables, which `formal-lec/tests/liberty.rs`
+tests.
 
 `clocked_sequence_script` in `src/oracle/yosys.rs` writes the script. After
 the miter, `sat -seq <steps> -set-init-zero` fixes the clock at every step
@@ -103,7 +112,7 @@ is free at every step.
 Two steps are one cycle of the checker: the registers first show the values
 of cycle `k` at the even step `2k` and keep them through the odd step
 `2k + 1`, whose inputs are those of the cycle, and cycle 0 is step 1, where
-the registers start. So a check to depth `d` is `sat -seq 2d+1`. On the five
+the registers start. So a check to depth `d` is `sat -seq 2d+1`. On the seven
 pairs above, the oracle finds no difference over `2d + 1` steps when the
 checker reports `bounded_equivalent` at depth `d`, and finds one over
 `2N + 1` steps but not over `2N - 1` when the checker reports a difference at
@@ -124,10 +133,12 @@ all have a `clear`. Run it with:
 
 Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
 on the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset), with that
-command: the four equivalent pairs find no model at each depth from 0 to 8
+command: the five equivalent pairs find no model at each depth from 0 to 8
 and at depth 20 (`sat -seq 41`, under a second a run); `enable_gold.v`
 against `enable_bug.v` finds none over 3 steps and one over 4 and 5, where
-the checker reports cycle 2. Two gates the checker refuses are refuted by the
+the checker reports cycle 2, and the checker's cycle for
+`enable_statetable_bug.v` is 2 as well, with no model over 3 steps and one
+over 5. Two gates the checker refuses are refuted by the
 oracle alone, with no model over 3 steps and one over 5: `enable_gate.v` with
 each latch enabled by the clock itself, transparent on the wrong phase (a
 `ClockGate` diagnostic for the checker), and with each latch replaced by a
@@ -137,7 +148,7 @@ Yosys the live checks print `skipping: ...` and pass.
 ### Clock-gate induction oracle
 
 With Yosys installed, `tests/clock_gate_induction_oracle.rs` checks the
-induction checker (`formal_lec::seq::induction`) on the same five pairs by
+induction checker (`formal_lec::seq::induction`) on the same seven pairs by
 an unbounded method. The miter is the clock-gate oracle's, with the clock
 an input, and `sat -tempinduct -seq 1 -maxsteps 40` proves it by induction
 or fails its base case. A `-set-at` option reaches only the base case of
@@ -165,10 +176,11 @@ Run it with:
 
 Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
 on the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset), with that
-command: the four equivalent pairs are proved at induction length 1, where
+command: the five equivalent pairs are proved at induction length 1, where
 the checker proves them at `k = 1`; `enable_gold.v` against `enable_bug.v`
 fails the base case at length 3, the steps `1` to `4`, where the checker
-reports a difference at cycle 2; and the two gates the checker refuses,
+reports a difference at cycle 2, and `enable_statetable_bug.v` does the same;
+and the two gates the checker refuses,
 with the latch on the wrong phase and with no latch, fail the base case at
 length 3 too, the refusal and the refutation asserted as such and not as
 two equal verdicts. A limit reached or a log without a result fails the
