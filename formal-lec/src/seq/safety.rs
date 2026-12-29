@@ -296,6 +296,8 @@ pub(crate) struct Frame {
     /// The value each register shows in the cycle, after its controls act,
     /// in register order.
     pub(crate) state: Vec<Lit>,
+    /// Shown registers at the active level on a side with ordinary latches.
+    pub(crate) active: Option<Vec<Lit>>,
     /// The enable each clock gate's latch holds at the edge that ends the
     /// cycle, per latch in state element order.
     pub(crate) latches: Vec<Lit>,
@@ -385,7 +387,7 @@ impl<'a> Unrolling<'a> {
         let held = reset
             .filter(|(_, _, cycles)| *cycles > 0)
             .map(|(port, polarity, _)| (inputs[port], polarity));
-        let mut system = System::analyse(lowering, &mut aig, held, budget, diagnostics)?;
+        let mut system = System::analyse(lowering, &mut aig, held, None, budget, diagnostics)?;
         if let Some((name, falling)) =
             sampling_clock.and_then(|resolve| resolve(&system.lowering.flat))
         {
@@ -470,6 +472,10 @@ impl<'a> Unrolling<'a> {
 
     pub(crate) fn inputs(&self) -> &[&'a Net] {
         &self.inputs
+    }
+
+    pub(crate) fn gates(&self) -> &[usize] {
+        &self.system.gates
     }
 
     /// The name of each register, in register order.
@@ -576,6 +582,7 @@ impl<'a> Unrolling<'a> {
             inputs,
             watched,
             state: self.system.shown(),
+            active: cycle.active,
             latches: cycle.latches,
             next: cycle.next,
         });

@@ -82,4 +82,16 @@ library ( lec_gold_cells ) {
     pin ( G ) { direction : input; }
     pin ( Q ) { direction : output; function : "IQ"; }
   }
+
+  cell ( LATCHR ) {
+    latch ( IQ, IQN ) {
+      data_in : "D";
+      enable : "G";
+      clear : "!RN";
+    }
+    pin ( D ) { direction : input; }
+    pin ( G ) { direction : input; }
+    pin ( RN ) { direction : input; }
+    pin ( Q ) { direction : output; function : "IQ"; }
+  }
 }

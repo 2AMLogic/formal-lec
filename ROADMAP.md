@@ -117,13 +117,14 @@ Plan step 4, sequential LEC: landed (#61, #62).
   load enable, the gate recognised by its cells' functions (#121): one
   latch transparent while the clock is idle before the edge, and the clock
   ANDed with the latch output, as one cell or as separate cells, and the
-  mirror for the other edge. Every other gate or latch is a diagnostic that
+  mirror for the other edge. Every other clock gate is a diagnostic that
   names the failed condition. The fixtures `enable_gold.v`,
   `enable_gate.v`, `enable_icg.v`, `enable_bug.v` and `enable_fall_*.v` of
   `formal-lec/fixtures/lec/` hold the pairs, with the cells of
   `clock_gate_cells.lib`.
 - The scope below covers single-clock designs, including the supported
-  clock gates and retiming proved by register-to-net equalities (#132).
+  clock gates, ordinary single-clock latches (#180) and retiming proved by
+  register-to-net equalities (#132).
 
 Plan step 5, the SVA checker: landed (#81, #82, #83). A pass applies up to
 the requested depth. The writer of the VCD counterexample traces has landed,
@@ -230,7 +231,7 @@ halves.
   others: an enable that no latch holds or a gate of another function is
   `GatedClock` on the flip-flop; a latch with a `clear` or a `preset`, one
   transparent on the other phase for the gate it feeds, one whose value is
-  read as data or one through which no flip-flop is clocked is `ClockGate`
+  also read as data is `ClockGate`
   on the latch; a gated clock read as data is `ClockAsData` on its reader;
   and a latch enabled by an input no flip-flop is clocked by is `Latch`.
   A cell described by a `statetable` and a `state_function` (#179), as the
@@ -261,11 +262,20 @@ halves.
   phase or with no latch, which the checker refuses, is refuted. The script,
   the mapping of steps to cycles and the results are in
   `formal-lec-harness/fixtures/README.md`.
-- **Supported designs.** One clock port, one active edge, no latches but
-  those of clock gates, and a clock port that nothing reads as data. A
-  clock gate of any other form, a latch that is no clock gate's, two clocks
-  or edges, a clock read as data, and a reset port that is missing or wider
-  than one bit are each a diagnostic; none is guessed at.
+- **Ordinary latches** (#180). A latch enabled by the single one-bit
+  clock or its complement follows data at its transparent level and holds
+  while closed. A flip-flop on either side supplies the reference edge.
+  Cycle inputs apply through the active and idle levels. Outputs are
+  compared after the idle phase settles, just before flip-flops sample.
+  Asynchronous clear and preset act at both levels. Reset-forced latches
+  start at the forced value and each other latch starts independently free.
+  The `lockup_*` and `master_slave_*` fixtures exercise both phases in BMC,
+  induction and the Yosys oracle described in
+  [the harness](formal-lec-harness/fixtures/README.md#ordinary-latch-oracle).
+- **Supported designs.** Flip-flops share one active edge. A different
+  clock domain, data-dependent latch enable, feedback through simultaneously
+  transparent latches, an unsupported clock gate, a clock read as data, or
+  an invalid reset port gives a diagnostic.
 - **Verdicts.** `BoundedEquivalent { depth }` is not `Equivalent`, and its
   JSON says so. `NonEquivalent` carries the inputs of every cycle, the free
   initial values and the first cycle and output that differ, cut at a stated
@@ -516,8 +526,8 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   clock-gated pipelines", by `k`-induction and bounded model checking. The
   scope of what has landed and of #62 is written above; flip-flops behind a
   clock gate of the one recognised pattern landed with #121, and invariant
-  induction across retimed pipelines with #132. Latches other than a clock
-  gate's have neither an issue nor a scope.
+  induction across retimed pipelines with #132. Ordinary latches on the
+  reference clock are covered by #180.
 - **Bounded SVA safety property checker (step 5), after #83.** The checker
   is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
   a command-line tool, the `sva` command (#114), delay ranges (#105),
@@ -557,8 +567,8 @@ Only what the repository already rules out.
 - **Within the current slices:** Liberty timing, power and other non-functional
   groups are skipped rather than modelled (#10), the structural Verilog
   reader rejects behavioural constructs (#9), and the sequential checker
-  stops at the scope above rather than guessing at a latch that is no clock
-  gate's, a clock gate of another form or a second clock (#61, #121).
+  reports unsupported latch enables, clock gates of other forms and
+  separate clock domains (#61, #121, #180).
 
 ## Open direction questions
 
