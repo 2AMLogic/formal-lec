@@ -83,13 +83,16 @@
 //! A source is rejected, at its line and before anything of the rejected size
 //! is allocated, when it passes one of these:
 //!
-//! * no concatenation or replication is wider than 2^20 bits, whatever its
-//!   target;
+//! * no concatenation or replication on the right side of an assignment or
+//!   in a pin connection is wider than 2^20 bits, whatever reads it. A
+//!   concatenation on the left of an assignment has no bound of its own: it
+//!   names each declared bit at most once;
 //! * one source expands to at most 2^22 = 4,194,304 units of work. A
 //!   replication in a pin connection costs its width. An assignment with a
-//!   conditional or a replication costs its target width times an upper
-//!   bound on the terms of one of its bits, where a condition of width `w`
-//!   whose bits have `n` terms counts `w * (n + 1)`;
+//!   conditional, a replication or a concatenation with an operator in an
+//!   item costs its target width times an upper bound on the terms of one of
+//!   its bits, where a condition of width `w` whose bits have `n` terms
+//!   counts `w * (n + 1)`;
 //! * concatenations nest at most 256 deep, and so do parentheses,
 //!   conditionals and concatenations taken together;
 //! * the Boolean function of one bit is at most 1024 operators deep. A chain
@@ -1862,8 +1865,9 @@ struct Expr {
     terms: u64,
     /// An upper bound on the depth of one bit of the expression.
     height: usize,
-    /// Whether it holds a conditional or a replication, which are charged to
-    /// the expansion bound.
+    /// Whether it holds a conditional, a replication or a concatenation
+    /// with an operator in an item, which are charged to the expansion
+    /// bound.
     expands: bool,
 }
 
@@ -1968,7 +1972,9 @@ impl Expr {
                 low += item.width;
                 terms = item.terms.max(terms);
                 height = item.height.max(height);
-                expands |= item.expands;
+                // An item with an operator is built afresh for every bit
+                // it gives, so the assignment is charged for its terms.
+                expands |= item.expands || item.terms > 1;
                 (at, item)
             })
             .collect();
@@ -2854,7 +2860,8 @@ impl<'a> Parser<'a> {
             return Err(error(
                 line,
                 format!(
-                    "replications and conditionals expand the source past {MAX_EXPANSION} units"
+                    "concatenations, replications and conditionals expand the source past \
+                     {MAX_EXPANSION} units"
                 ),
             ));
         }

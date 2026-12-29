@@ -2883,6 +2883,27 @@ fn bounds_the_width_and_the_total_of_an_expansion() {
     let error = parse(&format!("{}\nsub z (.p({{1{{a}}}}));", pins(4))).unwrap_err();
     assert_eq!(error.line, 6);
     assert!(error.message.contains("past 4194304 units"), "{error}");
+    // So is a concatenation of bitwise expressions: `~(m & n)` has 4 terms
+    // a bit, so 2^20 bits of it are the whole bound.
+    let packed = |rest: &str| {
+        parse(&format!(
+            "  wire [1048575:0] m, n, w;\n  assign w = {{~(m & n)}};\n{rest}"
+        ))
+    };
+    assert!(packed("").is_ok());
+    let error = packed("  assign y = {~a};").unwrap_err();
+    assert_eq!(error.line, 4);
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    // Nesting and an operator around the concatenation do not hide it.
+    for source in ["{{~(m & n)}} | n", "{{~(m & n & m)}}"] {
+        let error = parse(&format!(
+            "  wire [1048575:0] m, n, w;\n  assign w = {source};"
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("past 4194304 units"), "{error}");
+    }
+    // A concatenation of nets alone builds one term a bit and costs nothing.
+    assert!(packed("  assign y = {a};").is_ok());
     // Conditions that multiply are counted before they are built.
     let error = parse("  assign y = {1048576{a & a}} ? a : a;").unwrap_err();
     assert!(error.message.contains("past 4194304 units"), "{error}");

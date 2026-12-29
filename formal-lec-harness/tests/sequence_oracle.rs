@@ -6,7 +6,9 @@
 //! `depth + 1` cycles exactly when the checker reports the pair bounded
 //! equivalent to that depth, and finds one from the cycle the checker names.
 //! A pair that needs its reset must differ at once for both without it.
-//! Without Yosys the test skips, with a message.
+//! Without Yosys these tests skip, with a message. Every witness from reset
+//! is also replayed on a cycle simulator that shares nothing with the
+//! checker, with or without Yosys.
 
 use std::path::Path;
 
@@ -17,9 +19,13 @@ use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 use formal_lec_harness::oracle::{
     parse_sequence_outcome, parse_version, sequence_script, Discovery, SequenceOutcome, YosysOracle,
 };
+use simulator::{side_inputs, Simulator};
 
 #[path = "support/run_dir.rs"]
 mod run_dir;
+#[allow(dead_code)]
+#[path = "../../formal-lec/tests/common/simulator.rs"]
+mod simulator;
 #[path = "support/yosys_run.rs"]
 mod yosys_run;
 
@@ -154,6 +160,65 @@ fn side<'a>(design: &'a Design, library: &'a Library) -> Netlist<'a> {
         library,
         top: None,
     }
+}
+
+/// Replays a witness of the pair from reset on both netlists: the outputs
+/// agree in every cycle before `cycle`, and in that cycle `output` has the
+/// two values reported.
+fn replay(pair: &Pair, report: &Report) {
+    let Report::NonEquivalent {
+        cycle,
+        output,
+        gold,
+        gate,
+        initial_gold,
+        initial_gate,
+        cycles,
+        truncated,
+        ..
+    } = report
+    else {
+        panic!("{}: {report:?} carries no witness", pair.name);
+    };
+    assert!(!truncated, "{}", pair.name);
+    assert_eq!(cycles.len(), cycle + 1, "{}", pair.name);
+    let designs =
+        [pair.gold, pair.gate].map(|source| Design::parse(source).expect("the fixture parses"));
+    let libraries = [pair.gold_cells, pair.gate_cells]
+        .map(|source| Library::parse(source).expect("the fixture library parses"));
+    let mut both = [(0, initial_gold), (1, initial_gate)].map(|(side, initial)| {
+        Simulator::new(&designs[side].modules()[0], &libraries[side])
+            .started(initial, Some(("rst_n", false)))
+    });
+    for (n, inputs) in cycles.iter().enumerate() {
+        if n == 0 {
+            assert_eq!(inputs["rst_n"], "1'b0", "{}: reset is held", pair.name);
+        }
+        let [left, right] = [0, 1].map(|side| both[side].step(&side_inputs(inputs, side)));
+        if n == *cycle {
+            assert_eq!(&left[output], gold, "{}", pair.name);
+            assert_eq!(&right[output], gate, "{}", pair.name);
+            assert_ne!(gold, gate, "{}", pair.name);
+        } else {
+            assert_eq!(left, right, "{} in cycle {n} under {inputs:?}", pair.name);
+        }
+    }
+}
+
+#[test]
+fn every_witness_from_reset_replays_on_both_netlists() {
+    let mut replayed = Vec::new();
+    for pair in PAIRS.iter().filter(|pair| pair.reset) {
+        let report = checker(pair, DEPTH, true);
+        if matches!(report, Report::NonEquivalent { .. }) {
+            replay(pair, &report);
+            replayed.push(pair.name);
+        }
+    }
+    assert!(
+        replayed.contains(&"expressions_gold / expressions_bug"),
+        "{replayed:?}"
+    );
 }
 
 /// The oracle's answer for the pair over `steps` cycles, with the version
