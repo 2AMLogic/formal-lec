@@ -166,7 +166,7 @@ fn named_sequences_and_properties_stand_in_composed_expressions() {
         ),
         ("", "i |-> b", ErrorKind::BadReference),
         ("", "a ##1 (i)", ErrorKind::BadReference),
-        ("", "t[*2]", ErrorKind::Unsupported(Construct::Repetition)),
+        ("", "t[->2]", ErrorKind::Unsupported(Construct::Repetition)),
         (
             "property d; disable iff (r) a; endproperty",
             "not d",
@@ -193,7 +193,7 @@ fn operators_outside_the_subset_and_misplaced_ones_keep_typed_errors() {
             "strong(a ##1 b)",
             ErrorKind::Unsupported(Construct::Liveness),
         ),
-        ("(a or b)[*2]", repetition),
+        ("(a or b)[=2]", repetition),
         ("(a ##1 b)[->1]", repetition),
         ("a intersect not b", other),
         ("a ##1 not b", other),

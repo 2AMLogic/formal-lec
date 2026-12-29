@@ -498,6 +498,14 @@ below.
   operands (both from `$countones`) is signed (IEEE Std 1800-2017, 11.6.1,
   11.8.1, 11.8.2). Constants need a size and a base.
 
+**Repeated sequences** (#193): `[*n]`, `[*m:n]`, `[*0:n]`, `[*m:$]`,
+`[*]` and `[+]` on parenthesized sequences and named instances (IEEE Std
+1800-2017, 16.9.2), each copy starting one tick after the one before it ends.
+Goto and non-consecutive suffixes stay Boolean-only. The copies are at most
+1024, a range without an upper bound needs an operand that cannot match
+empty, and under `intersect` or as the outer sequence of `within` it needs
+one whose match lengths leave no gap for enough copies.
+
 **Named sequences and properties** (#155): `sequence ... endsequence` and
 `property ... endproperty` with untyped formal arguments are expanded as the
 property file is read, so the checker sees only the written-out property. The
@@ -515,8 +523,8 @@ these items. Clocking blocks with signal items and `default clocking name;`
 are refused.
 
 **Left out**, each a typed error at its line: a goto or non-consecutive repetition with a
-zero lower bound (a choice of this subset), a repetition inside an
-expression or on a parenthesized sequence, a nested implication or
+zero lower bound (a choice of this subset) or of more than one Boolean, a
+repetition inside an expression, a nested implication or
 followed-by, a named sequence that can begin
 with an empty match where writing it out would change its meaning, local
 variables, typed or defaulted formal arguments, recursive sequences and

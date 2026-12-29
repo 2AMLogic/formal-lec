@@ -27,7 +27,7 @@
 //! containment = throughout { "within" throughout }
 //! throughout  = chain [ "throughout" throughout ]
 //! chain       = [ delay ] term { delay term }
-//! term        = ( boolean | instance ) [ repetition ] | "(" property ")"
+//! term        = ( boolean | instance ) [ repetition ] | "(" property ")" [ repetition ]
 //!             | "first_match" "(" property ")"
 //! delay      = "##" N | "##" "[" N ":" upper "]" | "##" "[*]" | "##" "[+]"
 //! repetition = ( "[*" | "[->" | "[=" ) N [ ":" upper ] "]" | "[*]" | "[+]"
@@ -45,7 +45,8 @@
 //!   (`a |-> (b |-> c)` and `a #-# b #-# c` are not accepted);
 //! - `if` as an operand of `not`, `and` or `or` is written in parentheses;
 //! - `first_match` takes no match items;
-//! - a parenthesized sequence carries no repetition;
+//! - a parenthesized sequence, or a named one that is more than one Boolean,
+//!   takes a consecutive repetition only (below), and a property none;
 //! - a `(` that holds only a Boolean expression is part of that expression,
 //!   so `(a) && b` and `(a || b) ##1 c` read as before. One that holds `##`,
 //!   a repetition, a sequence or property operator or a
@@ -106,7 +107,8 @@
 //!
 //! Everything else is an [`SvaError`] at its line, and nothing is returned:
 //! a goto or non-consecutive repetition with a zero lower bound,
-//! a repetition inside an expression or on a parenthesized sequence, an
+//! a repetition inside an expression, a goto or non-consecutive repetition of
+//! more than one Boolean, an
 //! empty match where none is allowed (below), `disable iff` anywhere but
 //! right after the clock of
 //! a statement or property, local variables,
@@ -146,7 +148,7 @@
 //! - A sequence stands where a term does, never inside a Boolean expression.
 //!   The delay written before it adds to the one it starts with: `a ##2 s`,
 //!   where `s` is `##1 b`, is `a ##3 b` (16.7). A repetition is accepted only
-//!   on a sequence that is a single Boolean with no delay or repetition.
+//!   of a sequence that is more than one Boolean is consecutive (below).
 //! - A named sequence is one operand, and it is written out term by term.
 //!   Where the terms it starts with can match no tick (below), the two differ:
 //!   `a ##0 s`, with `s` the sequence `b[*0] ##1 c`, is `a ##0 c`, while
@@ -341,6 +343,30 @@
 //!   `[=…]` included, and the antecedent is undecided, so the attempt is
 //!   pending, while another end can still come.
 //!
+//! # Repeated sequences
+//!
+//! `r[*n]`, with `r` a parenthesized sequence or the name of one, is
+//! `r ##1 r ##1 ... ##1 r` with `n` copies (16.9.2): each copy starts one tick
+//! after the match of the one before it ended. `r[*m:n]` is every count from
+//! `m` to `n`, `r[*m:$]` every count of at least `m`, `[*]` is `[*0:$]` and
+//! `[+]` is `[*1:$]`. Every end of every choice is kept, so from tick 0
+//! `(a ##[1:2] b)[*2]` can end at ticks 3, 4 and 5, each an obligation of an
+//! antecedent. `r[*0]` matches no tick, and empty matches, of `r` or of the
+//! whole, fuse as below. A group that is one Boolean is a repeated term.
+//!
+//! - `[->…]` and `[=…]` apply to one Boolean alone.
+//! - A repetition without an upper bound of an `r` that can match empty is
+//!   refused: its copies could follow each other without reading a tick.
+//! - The copies of a sequence, multiplied through nested repetitions, are at
+//!   most [`MAX_EXPANSION`]: the largest count, or the smallest where there is
+//!   no largest. Its alternatives count too ("Limits").
+//! - Under `intersect`, and as the outer sequence of `within`, match lengths
+//!   have to agree. There a repetition without an upper bound needs an `r`
+//!   whose non-zero match lengths are one run of numbers, either starting at 1
+//!   or of at least two, so that the lengths of enough copies leave no gap:
+//!   `(a ##[1:2] b)[+]` is accepted and `(a ##1 b)[+]`, of even lengths only,
+//!   is not. **This is a limit of this subset**, not a rule of the standard.
+//!
 //! # Composed sequences
 //!
 //! From the tightest binding: `##`, `throughout`, `within`, `intersect`,
@@ -504,7 +530,10 @@
 //! one property (the product of the widths of every `##[m:n]`, `[*m:n]`,
 //! `[->m:n]` and `[=m:n]` over its antecedent and consequent, a range up to
 //! `$` counting 1) are errors of the kind
-//! [`ErrorKind::Limit`]. The evaluator takes time polynomial in the ticks of
+//! [`ErrorKind::Limit`]. A repeated sequence of more than one Boolean counts
+//! the alternatives of one copy to the power of each count, added over the
+//! counts, and to the power of `m` for `[*m:$]`: `(a ##[1:2] b)[*10]` has
+//! 1024, and `[*11]` is too many. Its copies are limited as above. The evaluator takes time polynomial in the ticks of
 //! its trace for a range up to `$` and sets no further limit; [`bounded`]
 //! does, by [`bounded::MAX_OPEN_RANGE_STEPS`].
 //!
@@ -1257,8 +1286,9 @@ pub enum Construct {
     /// a range may be without an upper bound.
     DelayRange,
     /// A goto or non-consecutive repetition with a zero lower bound
-    /// (`[->0]`, `[=0]`), or a repetition inside an expression or on a
-    /// parenthesized sequence.
+    /// (`[->0]`, `[=0]`) or of more than one Boolean, a repetition inside an
+    /// expression, or one without an upper bound whose match lengths cannot
+    /// be told where they have to agree.
     Repetition,
     /// `disable iff` anywhere but right after the clocking event.
     DisableIff,

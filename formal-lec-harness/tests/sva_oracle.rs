@@ -1747,3 +1747,40 @@ endmodule",
         println!("agreed: {} -> {:?}", composed.property, composed.expected);
     }
 }
+
+/// A handshake, `en` high and then low, twice in a row (16.9.2): asserted and
+/// covered.
+const REPEATED_HANDSHAKE: &[Repeated] = &[
+    // The first match that counts both of its `en`s starts at cycle 1, the
+    // reset cycle counting none, and ends at cycle 4.
+    Repeated {
+        source: "assert property (@(posedge clk) (en ##1 !en)[*2] |-> count < 4'd2);",
+        logic: "reg e1 = 1'b0, e2 = 1'b0, e3 = 1'b0;
+    always @(posedge clk) begin
+        e1 <= en;
+        e2 <= e1;
+        e3 <= e2;
+    end
+    assign fail = e3 & !e2 & e1 & !en & count >= 4'd2;",
+        expected: Some(4),
+    },
+    // Two handshakes from cycle 1, and the count of both a cycle later.
+    Repeated {
+        source: "sequence handshake; en ##1 !en; endsequence
+            cover property (@(posedge clk) handshake[*2] ##1 count == 4'd2);",
+        logic: "reg e1 = 1'b0, e2 = 1'b0, e3 = 1'b0, e4 = 1'b0;
+    always @(posedge clk) begin
+        e1 <= en;
+        e2 <= e1;
+        e3 <= e2;
+        e4 <= e3;
+    end
+    assign fail = e4 & !e3 & e2 & !e1 & count == 4'd2;",
+        expected: Some(5),
+    },
+];
+
+#[test]
+fn a_repeated_handshake_agrees_with_yosys() {
+    counter_observers_agree("repeated-handshake-observers", REPEATED_HANDSHAKE);
+}

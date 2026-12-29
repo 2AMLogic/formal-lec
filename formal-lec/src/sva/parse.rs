@@ -1026,11 +1026,18 @@ impl<'a, 's> Parser<'a, 's> {
             // read once the expression is complete.
             let repeated =
                 self.peek().text == "[" && matches!(self.text_at(1), "*" | "+" | "->" | "=");
-            if (group || first_match) && repeated {
+            // A group takes a consecutive repetition; `first_match` takes
+            // one only in parentheses.
+            let refused = first_match || group && matches!(self.text_at(1), "->" | "=");
+            if refused && repeated {
                 return Err(error(
                     self.peek().line,
                     ErrorKind::Unsupported(Construct::Repetition),
-                    "a repetition of a parenthesized sequence is not supported",
+                    if first_match {
+                        "a repetition of `first_match` is written around parentheses"
+                    } else {
+                        "a goto or non-consecutive repetition applies to one Boolean, not to a sequence"
+                    },
                 ));
             }
             let repetition = self.repetition()?;
@@ -1067,6 +1074,7 @@ impl<'a, 's> Parser<'a, 's> {
             steps.as_slice(),
             [Step {
                 delayed: false,
+                repeated: false,
                 unit: Unit::Group(..),
                 ..
             }]

@@ -5,7 +5,8 @@
 use std::fmt;
 
 use super::{
-    error, Body, Delay, ErrorKind, Expr, Repetition, Sequence, SvaError, Term, MAX_EXPANSION,
+    error, width as repetition_width, Body, Construct, Delay, ErrorKind, Expr, Repetition,
+    RepetitionKind, Sequence, SvaError, Term, MAX_EXPANSION,
 };
 
 /// The deepest nesting of parenthesized sequences and properties, `not` and
@@ -42,6 +43,9 @@ pub enum SequenceExpr {
     Within(Box<SequenceExpr>, Box<SequenceExpr>),
     /// The matches of the operand that end earliest (16.9.8).
     FirstMatch(Box<SequenceExpr>),
+    /// Consecutive repetition of a sequence that is more than one Boolean
+    /// (16.9.2): each copy starts one tick after the one before it ended.
+    Repeat(Box<SequenceExpr>, Repetition),
 }
 
 /// A property built with property operators and parentheses.
@@ -97,7 +101,7 @@ impl<'a> Node<'a> {
                 of.iter().map(S).collect()
             }
             S(SequenceExpr::Throughout(a, b) | SequenceExpr::Within(a, b)) => vec![S(a), S(b)],
-            S(SequenceExpr::FirstMatch(inner)) => vec![S(inner)],
+            S(SequenceExpr::FirstMatch(inner) | SequenceExpr::Repeat(inner, _)) => vec![S(inner)],
             P(PropertyExpr::Sequence(sequence)) => vec![S(sequence)],
             P(PropertyExpr::Implication {
                 antecedent,
@@ -173,7 +177,118 @@ impl SequenceExpr {
             }),
             Self::Throughout(_, inner) | Self::FirstMatch(inner) => inner.alternatives(),
             Self::Within(inner, outer) => product(inner.alternatives(), outer.alternatives()),
+            // One choice for every copy, added over the counts. A range
+            // without an upper bound counts its smallest, as one.
+            Self::Repeat(inner, repetition) => {
+                let ways = inner.alternatives();
+                let power = |count: u32| ways.saturating_pow(count);
+                match repetition.max {
+                    None => power(repetition.min),
+                    Some(max) if ways <= 1 => repetition_width(repetition.min, Some(max)),
+                    // Each power is at least twice the one before it, so the
+                    // sum saturates within 64 steps.
+                    Some(max) => (repetition.min..=max)
+                        .take(65)
+                        .fold(0, |sum: u64, count| sum.saturating_add(power(count))),
+                }
+            }
         }
+    }
+
+    /// The rules of the repetitions of sequences under this one, which
+    /// stands inside `copies` copies: the copies together stay within
+    /// [`MAX_EXPANSION`], a range without an upper bound repeats no empty
+    /// match, and the lengths of `intersect` and of the outer sequence of
+    /// `within` can be told. The height has been checked.
+    fn validate_repetitions(&self, copies: u64) -> Result<(), SvaError> {
+        match self {
+            Self::Chain(_) => {}
+            Self::Concat(parts) => {
+                for (_, part) in parts {
+                    part.validate_repetitions(copies)?;
+                }
+            }
+            Self::And(of) | Self::Or(of) => {
+                for part in of {
+                    part.validate_repetitions(copies)?;
+                }
+            }
+            Self::Intersect(of) => {
+                for part in of {
+                    part.validate_repetitions(copies)?;
+                    part.require_known_lengths()?;
+                }
+            }
+            Self::Within(inner, outer) => {
+                inner.validate_repetitions(copies)?;
+                outer.validate_repetitions(copies)?;
+                outer.require_known_lengths()?;
+            }
+            Self::Throughout(_, inner) | Self::FirstMatch(inner) => {
+                inner.validate_repetitions(copies)?;
+            }
+            Self::Repeat(inner, repetition) => {
+                let line = self.line();
+                if repetition.kind != RepetitionKind::Consecutive {
+                    return Err(error(
+                        line,
+                        ErrorKind::Unsupported(Construct::Repetition),
+                        "a goto or non-consecutive repetition applies to one Boolean, not to a sequence",
+                    ));
+                }
+                if repetition.max.is_some_and(|max| max < repetition.min) {
+                    return Err(error(
+                        line,
+                        ErrorKind::Syntax,
+                        format!("the repetition {repetition} is empty: the first bound exceeds the second"),
+                    ));
+                }
+                let count = repetition.max.unwrap_or(repetition.min).max(1);
+                let copies = copies.saturating_mul(u64::from(count));
+                if copies > MAX_EXPANSION as u64 {
+                    return Err(error(
+                        line,
+                        ErrorKind::Limit,
+                        format!(
+                            "the repetitions make more than {MAX_EXPANSION} copies of a sequence"
+                        ),
+                    ));
+                }
+                inner.validate_repetitions(copies)?;
+                // The copies within are known to be few, so the lengths can
+                // be found.
+                if repetition.max.is_none() && super::eval::lengths(inner).contains(0) {
+                    return Err(error(
+                        line,
+                        ErrorKind::Syntax,
+                        "a repetition without an upper bound of a sequence that can match empty is not allowed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a repetition without an upper bound whose match lengths have
+    /// gaps without end, or too many to list, where lengths have to agree.
+    fn require_known_lengths(&self) -> Result<(), SvaError> {
+        let mut found = Ok(());
+        walk(Node::Sequence(self), |node, _| {
+            let Node::Sequence(sequence @ Self::Repeat(inner, repetition)) = node else {
+                return;
+            };
+            if found.is_ok()
+                && repetition.max.is_none()
+                && !super::eval::lengths(inner).repeats_exactly()
+            {
+                found = Err(error(
+                    sequence.line(),
+                    ErrorKind::Unsupported(Construct::Repetition),
+                    "under `intersect` or as the outer sequence of `within`, a repetition without an upper bound needs a sequence whose match lengths fill every number from some point on",
+                ));
+            }
+        });
+        found
     }
 
     /// Whether this is one Boolean read once, as the condition of
@@ -215,6 +330,18 @@ impl PropertyExpr {
                 a.alternatives().saturating_add(b.alternatives())
             }
         }
+    }
+
+    /// The sequences written directly in this node.
+    fn sequences(&self) -> Vec<&SequenceExpr> {
+        Node::Property(self)
+            .children()
+            .into_iter()
+            .filter_map(|child| match child {
+                Node::Sequence(sequence) => Some(sequence),
+                Node::Property(_) => None,
+            })
+            .collect()
     }
 
     pub(super) fn terms(&self) -> Vec<&Term> {
@@ -267,6 +394,9 @@ impl PropertyExpr {
                 found |= parts.iter().any(|(delay, _)| delay.max.is_none());
             }
             Node::Sequence(SequenceExpr::Chain(sequence)) => found |= sequence.has_open_range(),
+            Node::Sequence(SequenceExpr::Repeat(_, repetition)) => {
+                found |= repetition.max.is_none();
+            }
             _ => {}
         });
         found
@@ -342,6 +472,18 @@ impl PropertyExpr {
         if empty {
             return Err(error(line, ErrorKind::Syntax, "an operator has no operand"));
         }
+        let mut repetitions = Ok(());
+        walk(Node::Property(self), |node, _| {
+            // The outermost sequences: each walks its own.
+            if let Node::Property(property) = node {
+                for sequence in property.sequences() {
+                    if repetitions.is_ok() {
+                        repetitions = sequence.validate_repetitions(1);
+                    }
+                }
+            }
+        });
+        repetitions?;
         if self.alternatives() > MAX_EXPANSION as u64 {
             return limit(format!(
                 "the delay ranges, repetitions and `or` operands of the property have more than {MAX_EXPANSION} alternatives"
@@ -508,6 +650,9 @@ impl SequenceExpr {
             }
             Self::Within(a, b) => Self::Within(Box::new(a.try_map(f)?), Box::new(b.try_map(f)?)),
             Self::FirstMatch(inner) => Self::FirstMatch(Box::new(inner.try_map(f)?)),
+            Self::Repeat(inner, repetition) => {
+                Self::Repeat(Box::new(inner.try_map(f)?), *repetition)
+            }
         })
     }
 }
@@ -610,7 +755,7 @@ impl SequenceExpr {
                     CONCAT
                 }
             }
-            Self::Concat(_) => CONCAT,
+            Self::Concat(_) | Self::Repeat(..) => CONCAT,
             Self::Intersect(_) => INTERSECT,
             Self::And(_) => AND,
             Self::Or(_) => OR,
@@ -631,6 +776,8 @@ impl SequenceExpr {
                     // parentheses is an operand of its own.
                     match part {
                         Self::Chain(sequence) if is_one_term(sequence) => write!(f, "{sequence}")?,
+                        // Its own parentheses make it a term.
+                        part @ Self::Repeat(..) => part.write(f, OR)?,
                         part => grouped(f, true, |f| part.write(f, OR))?,
                     }
                 }
@@ -649,6 +796,10 @@ impl SequenceExpr {
                 condition.write(f, CONCAT)?;
                 write!(f, " throughout ")?;
                 body.write(f, THROUGHOUT)
+            }
+            Self::Repeat(inner, repetition) => {
+                grouped(f, true, |f| inner.write(f, OR))?;
+                write!(f, "{repetition}")
             }
             Self::FirstMatch(inner) => {
                 write!(f, "first_match(")?;
