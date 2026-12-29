@@ -187,7 +187,6 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
         ("s == c", BadReference),
         ("c && s", BadReference),
         ("!s", BadReference),
-        ("(s)", BadReference),
         ("$past(s)", BadReference),
         ("s[0]", BadReference),
         ("disable iff (s) a", BadReference),

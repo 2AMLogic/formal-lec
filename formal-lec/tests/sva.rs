@@ -478,10 +478,15 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         // The suffix ends a whole Boolean term of a sequence.
         ("a[*2] && b", Repetition),
         ("$past(a[*2])", Repetition),
-        ("(a[*2])", Repetition),
         ("disable iff (a[*2]) b", Repetition),
-        // A parenthesized sequence, repetition or not.
-        ("(a ##1 b)[*2]", Other),
+        // A repetition of a parenthesized sequence.
+        ("(a ##1 b)[*2]", Repetition),
+        // The other sequence and property operators.
+        ("first_match(a ##1 b)", Other),
+        ("a within b", Other),
+        ("a implies b", Other),
+        ("a iff b", Other),
+        ("(a ##1 b) && c", Other),
         ("disable iff (r) disable iff (q) a", DisableIff),
         ("a |-> disable iff (r) b", DisableIff),
         ("a disable iff (r)", DisableIff),
@@ -492,11 +497,7 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a until b", Liveness),
         ("a |-> nexttime b", Liveness),
         ("strong(a ##1 b)", Liveness),
-        ("not a", Other),
-        ("a and b", Other),
         ("a throughout b", Other),
-        ("(a ##1 b) |-> c", Other),
-        ("(a |-> b)", Other),
         ("a |-> b |-> c", Other),
         ("a #-# b", Other),
         ("a === b", Other),

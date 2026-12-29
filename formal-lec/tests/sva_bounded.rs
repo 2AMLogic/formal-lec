@@ -20,8 +20,8 @@ use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Antecedent, Assertion, Cover, Limits, Options, Report};
 use formal_lec::sva::{
-    parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Repetition,
-    RepetitionKind, Select, Trace, Verdict,
+    parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, PropertyExpr,
+    Repetition, RepetitionKind, Select, SequenceExpr, Trace, Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -99,6 +99,7 @@ fn empty_public_sequences_match_without_reading_a_sample() {
             Body::Sequence(sequence) => sequence,
             Body::Implication { antecedent, .. } if clear_antecedent => antecedent,
             Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
         };
         empty.terms.clear();
         assert_eq!(
@@ -187,6 +188,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
         let sequence = match &mut property.body {
             Body::Sequence(sequence) => sequence,
             Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
         };
         sequence.terms[0].delay = delay;
         checkers_refuse(&case, &mut items, &options, kind);
@@ -244,6 +246,7 @@ fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
         let sequence = match &mut property.body {
             Body::Sequence(sequence) => sequence,
             Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
         };
         sequence.terms[0].repetition = repetition;
         checkers_refuse(&case, &mut items, &options, kind);
@@ -737,14 +740,16 @@ fn expected(judged: &[Judged], assertion: usize, assumes: &[usize], depth: usize
 
 /// The disable condition and the terms of the sequences of a property.
 fn expressions(item: &Item) -> Vec<&Expr> {
-    let sequences: Vec<&formal_lec::sva::Sequence> = match &item.property.body {
-        formal_lec::sva::Body::Sequence(sequence) => vec![sequence],
-        formal_lec::sva::Body::Implication {
+    let mut sequences = Vec::new();
+    match &item.property.body {
+        Body::Sequence(sequence) => sequences.push(sequence),
+        Body::Implication {
             antecedent,
             consequent,
             ..
-        } => vec![antecedent, consequent],
-    };
+        } => sequences.extend([antecedent, consequent]),
+        Body::Composed(property) => property_chains(property, &mut sequences),
+    }
     item.property
         .disable
         .iter()
@@ -755,6 +760,36 @@ fn expressions(item: &Item) -> Vec<&Expr> {
                 .map(|term| &term.expr),
         )
         .collect()
+}
+
+fn property_chains<'a>(property: &'a PropertyExpr, found: &mut Vec<&'a formal_lec::sva::Sequence>) {
+    match property {
+        PropertyExpr::Sequence(sequence) => sequence_chains(sequence, found),
+        PropertyExpr::Implication {
+            antecedent,
+            consequent,
+            ..
+        } => {
+            sequence_chains(antecedent, found);
+            property_chains(consequent, found);
+        }
+        PropertyExpr::Not(inner) => property_chains(inner, found),
+        PropertyExpr::And(of) | PropertyExpr::Or(of) => {
+            of.iter().for_each(|part| property_chains(part, found))
+        }
+    }
+}
+
+fn sequence_chains<'a>(sequence: &'a SequenceExpr, found: &mut Vec<&'a formal_lec::sva::Sequence>) {
+    match sequence {
+        SequenceExpr::Chain(chain) => found.push(chain),
+        SequenceExpr::Concat(parts) => parts
+            .iter()
+            .for_each(|(_, part)| sequence_chains(part, found)),
+        SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of) => {
+            of.iter().for_each(|part| sequence_chains(part, found))
+        }
+    }
 }
 
 /// The union of bit selects, part selects and whole-net reads in the items.

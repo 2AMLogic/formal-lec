@@ -15,12 +15,29 @@
 //! item     = [ label ":" ] ("assert" | "assume" | "cover") "property"
 //!            "(" "@" "(" ("posedge" | "negedge") clock ")"
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
-//! body       = sequence [ ("|->" | "|=>") sequence ]
-//! sequence   = [ delay ] term { delay term }
-//! term       = ( boolean | instance ) [ repetition ]
+//! body        = property
+//! property    = disjunction [ ("|->" | "|=>") property ]
+//! disjunction = conjunction { "or" conjunction }
+//! conjunction = negation { "and" negation }
+//! negation    = "not" negation | intersection
+//! intersection = chain { "intersect" chain }
+//! chain       = [ delay ] term { delay term }
+//! term        = ( boolean | instance ) [ repetition ] | "(" property ")"
 //! delay      = "##" N | "##" "[" N ":" N "]"
 //! repetition = ( "[*" | "[->" | "[=" ) N [ ":" N ] "]"
 //! ```
+//!
+//! That is one grammar for sequences and properties, with these limits:
+//!
+//! - an antecedent, an operand of `intersect` and an operand of `##` are
+//!   sequences: they hold no `not` and no implication;
+//! - a consequent holds no implication (`a |-> (b |-> c)` is not accepted);
+//! - a parenthesized sequence carries no repetition;
+//! - a `(` that holds only a Boolean expression is part of that expression,
+//!   so `(a) && b` and `(a || b) ##1 c` read as before. One that holds `##`,
+//!   a repetition, `and`, `intersect`, `not`, `or`, an implication or a
+//!   declared name opens a sequence or a property, which is no operand of a
+//!   Boolean operator.
 //!
 //! The clocking event of an `item` may be left out when the property it names
 //! has one. Between the items may stand declarations of named sequences and
@@ -65,9 +82,10 @@
 //! empty match where none is allowed (below), `disable iff` anywhere but
 //! right after the clock and
 //! `default disable iff`, local variables,
-//! `cover sequence`, `restrict`, liveness operators, the other sequence and
-//! property operators, parenthesized sequences, action blocks and every
-//! other system function. Labels must be distinct.
+//! `cover sequence`, `restrict`, strong and liveness operators, the other
+//! sequence and property operators (`first_match`, `throughout`, `within`,
+//! `implies`, `iff`, `if`, `case`), action blocks and every other system
+//! function. Labels must be distinct.
 //!
 //! # Named sequences and properties
 //!
@@ -97,11 +115,14 @@
 //!   tick and `s` starts with a delay that can be above 0: `a[*0] ##0 s`,
 //!   with `s` the sequence `##1 b`, never matches, while the two delays
 //!   written out as one would.
-//! - A property stands as the whole body of a statement or declaration, or
-//!   as the consequent of an implication. As a consequent it is a sequence:
-//!   an implication there, or a `disable iff` of its own, is an error, and a
-//!   clocking event of its own has to be the one already written around it.
-//!   `disable iff` is not nested (16.12), and one property has one clock.
+//! - A property stands as the whole body of a statement or declaration, as
+//!   the consequent of an implication, or as an operand of `not`, `and` or
+//!   `or`. Anywhere but as the whole body, a `disable iff` of its own is an
+//!   error, and a clocking event of its own has to be the one already written
+//!   around it: `disable iff` is not nested (16.12), and one property has one
+//!   clock. A property with an implication is not used as a consequent.
+//! - A named sequence, and a named property that is a sequence, can be an
+//!   operand of the sequence operators.
 //! - Recursion, direct or mutual, is not supported.
 //! - Every declaration is checked, whether or not it is used.
 //!
@@ -261,6 +282,50 @@
 //!   `[=…]` included, and the antecedent is undecided, so the attempt is
 //!   pending, while another end can still come.
 //!
+//! # Composed sequences
+//!
+//! `##` binds tightest, then `intersect`, then `not`, `and` and `or`, and
+//! the implications loosest (16.9.1, 16.12.1). All start their operands at
+//! the tick they start at themselves.
+//!
+//! - `r and s` matches when both do, and ends at the later of the two ends
+//!   (16.9.5): every pair of a match of each is a match.
+//! - `r intersect s` matches when both do with the same end (16.9.6).
+//! - `r or s` matches when either does (16.9.7).
+//! - As properties, antecedents and consequents they follow the rules above:
+//!   every end of an antecedent is an obligation (16.12.7), and a sequence
+//!   used as a property holds at its first match and fails when no match can
+//!   come any more (16.12.2). "Can come" is judged with every expression not
+//!   yet read free to be true or false. So matches of `intersect` whose
+//!   lengths can no longer agree keep nothing alive: with `a` and `c` true at
+//!   tick 0 and `d` false at tick 1, `(a ##1 b) intersect (c ##[1:2] d)`
+//!   can still end at tick 2 on the right only, and fails at tick 1.
+//! - A parenthesized sequence is one operand. Where writing it out means the
+//!   same, the reader does so, and `(a ##1 b) ##1 c` is `a ##1 b ##1 c`.
+//!
+//! # Property operators
+//!
+//! An attempt of a property is true, false or pending, and is decided at one
+//! tick (16.12).
+//!
+//! - `not p` is false when `p` is true and true when `p` is false, at the
+//!   same tick, and pending while `p` is. So `not (err ##1 ack)` fails at the
+//!   tick of `ack`, and holds as soon as `err ##1 ack` has failed. A
+//!   [`Verdict::Holds`] carries no tick.
+//! - `p and q` is false once either is, at the earlier such tick, and true
+//!   once both are, at the later.
+//! - `p or q` is true once either is, and false once both are, at the later.
+//! - Vacuity passes through them (16.14.8). The evaluation of a sequence is
+//!   always nonvacuous; that of an implication when a match of its antecedent
+//!   has started the consequent; that of `not`, `and` or `or` when an operand
+//!   is. A true attempt is [`Verdict::Holds`] when nonvacuous and
+//!   [`Verdict::Vacuous`] otherwise, and a false one is [`Verdict::Fails`]
+//!   either way. So with `a` false, `not (a |-> b)` fails, `not not (a |->
+//!   b)` is vacuous, `(a |-> b) and c` holds where `c` does, and so does
+//!   `(a |-> b) or (c |-> c)` where `c` is true.
+//! - `disable iff` applies to the whole property: the rules below judge the
+//!   attempt of the composed body as one.
+//!
 //! # Empty matches
 //!
 //! `b[*0]` matches no tick, and `b[*0:n]` is one alternative per count from
@@ -283,6 +348,10 @@
 //!   `r ##1 1'b1 |-> s`.
 //!
 //! So `b[*0:2] ##1 c` is accepted, and `assert property (… b[*0:2]);` is not.
+//! The same holds of composed sequences as a whole, whose lengths follow from
+//! their operands: `b[*0:2] or c` can match no tick, so it is refused as a
+//! consequent or a property, also under `not`, `and` and `or`; so is a
+//! sequence with no length of match, such as `(a ##1 b) intersect (c ##2 d)`.
 //!
 //! # Disable condition
 //!
@@ -347,6 +416,17 @@
 //! the kind
 //! [`ErrorKind::Limit`].
 //!
+//! In a composed property the alternatives are counted over its structure:
+//! multiplied along `##`, `and`, `intersect` and an implication, and added
+//! over the operands of a sequence `or` and of a property `and` or `or`. A
+//! sequence or a property with no range counts as 1, so `or` alone allows
+//! [`MAX_EXPANSION`] operands. It also holds at most [`MAX_COMPOSED_TERMS`]
+//! terms, and its syntax tree is at most [`MAX_COMPOSITION_DEPTH`] high.
+//! The bounded checker computes sequence derivatives with a heap worklist,
+//! keeping call-stack depth independent of the number of terms in a chain.
+//! A property built in Rust is held to the same limits when it is evaluated
+//! or checked.
+//!
 //! Those limits hold for a property as expanded; the constants of the
 //! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of
 //! declarations each using the next is at most [`MAX_DEPTH`] references long,
@@ -402,12 +482,15 @@
 //! ```
 
 pub mod bounded;
+mod composed;
+mod ends;
 mod eval;
 mod expand;
 mod parse;
 
 use std::fmt;
 
+pub use composed::{PropertyExpr, SequenceExpr, MAX_COMPOSED_TERMS, MAX_COMPOSITION_DEPTH};
 pub use eval::{Trace, TraceError, Verdict};
 pub use expand::MAX_EXPANDED_SIZE;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
@@ -475,21 +558,12 @@ pub enum Body {
         overlapping: bool,
         consequent: Sequence,
     },
+    /// Anything that needs parentheses, `and`, `or`, `intersect` or `not` to
+    /// say.
+    Composed(PropertyExpr),
 }
 
 impl Body {
-    fn sequences(&self) -> impl Iterator<Item = &Sequence> {
-        let (antecedent, consequent) = match self {
-            Self::Sequence(sequence) => (None, sequence),
-            Self::Implication {
-                antecedent,
-                consequent,
-                ..
-            } => (Some(antecedent), consequent),
-        };
-        antecedent.into_iter().chain(std::iter::once(consequent))
-    }
-
     /// Checks where a sequence may match no tick (IEEE Std 1800-2017,
     /// 16.12.22, 16.9.2.1), with the line of its first term. A sequence
     /// built in Rust with no term is left as [`Sequence`] describes it.
@@ -499,6 +573,7 @@ impl Body {
             Err(error(line, ErrorKind::Syntax, message))
         };
         let property = match self {
+            Self::Composed(property) => return property.validate_matches(),
             Self::Sequence(sequence) => sequence,
             Self::Implication {
                 antecedent,
@@ -546,8 +621,17 @@ impl Body {
     /// The first part of [`Self::validate_terms`], which alone holds for a
     /// named sequence: where it may match no tick depends on where it is used.
     fn validate_expansion(&self) -> Result<(), SvaError> {
+        let (antecedent, consequent) = match self {
+            Self::Composed(property) => return property.validate_expansion(),
+            Self::Sequence(sequence) => (None, sequence),
+            Self::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => (Some(antecedent), consequent),
+        };
         let mut expansion = 1;
-        for sequence in self.sequences() {
+        for sequence in antecedent.into_iter().chain([consequent]) {
             for term in &sequence.terms {
                 let line = term.expr.line();
                 term.delay.include_in(&mut expansion, line)?;
@@ -1048,6 +1132,7 @@ impl fmt::Display for Property {
                 let arrow = if *overlapping { "|->" } else { "|=>" };
                 write!(f, "{antecedent} {arrow} {consequent}")
             }
+            Body::Composed(property) => write!(f, "{property}"),
         }
     }
 }
