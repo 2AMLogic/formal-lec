@@ -266,6 +266,14 @@ fn bit_expr_value(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
         BitExpr::And(lhs, rhs) => bit_expr_value(bits, lhs)? & bit_expr_value(bits, rhs)?,
         BitExpr::Or(lhs, rhs) => bit_expr_value(bits, lhs)? | bit_expr_value(bits, rhs)?,
         BitExpr::Xor(lhs, rhs) => bit_expr_value(bits, lhs)? ^ bit_expr_value(bits, rhs)?,
+        BitExpr::Mux(select, then, otherwise) => {
+            let chosen = if bit_expr_value(bits, select)? {
+                then
+            } else {
+                otherwise
+            };
+            bit_expr_value(bits, chosen)?
+        }
     })
 }
 
@@ -4026,5 +4034,73 @@ fn an_inverted_output_defined_through_another_pin_still_pairs() {
     assert_eq!(
         faulty.differing_paired(),
         [(EndpointKind::NextState, "_1_".to_owned())]
+    );
+}
+
+/// A module over expressions in concatenations, replications and
+/// conditionals, and the same function one bitwise operator at a time.
+const STRUCTURAL: &str = "module m (input s, input [1:0] b, input [2:0] v, input a,\n  \
+    output [3:0] y, output [3:0] z, output [3:0] w);\n  \
+    assign y = v ? ~a : b;\n  \
+    assign z = {2{s ^ a, b[0] ~^ b[1]}};\n  \
+    assign w = {a & s, ~b, s ? a : b[1]};\nendmodule\n";
+
+const BITWISE: &str = "module m (input s, input [1:0] b, input [2:0] v, input a,\n  \
+    output [3:0] y, output [3:0] z, output [3:0] w);\n  \
+    wire t, p, q;\n  \
+    assign t = v[2] | v[1] | v[0];\n  \
+    assign y[3] = t;\n  assign y[2] = t;\n  \
+    assign y[1] = t | b[1];\n  assign y[0] = t & ~a | ~t & b[0];\n  \
+    assign p = s & ~a | ~s & a;\n  assign q = b[0] & b[1] | ~b[0] & ~b[1];\n  \
+    assign z[3] = p;\n  assign z[2] = q;\n  assign z[1] = p;\n  assign z[0] = q;\n  \
+    assign w[3] = a & s;\n  assign w[2] = ~b[1];\n  assign w[1] = ~b[0];\n  \
+    assign w[0] = s & a | ~s & b[1];\nendmodule\n";
+
+#[test]
+fn proves_concatenations_replications_and_conditionals_with_a_certificate() {
+    let case = Case::gold_cells(STRUCTURAL, BITWISE);
+    assert!(matches!(case.check(), Report::Equivalent { .. }));
+    case.agrees_on_samples(256);
+    let certificate = case.certify().unwrap();
+    assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
+}
+
+#[test]
+fn replays_a_single_bit_mutant_of_a_conditional() {
+    let mutant = BITWISE.replace("y[1] = t | b[1];", "y[1] = t | b[0];");
+    assert_ne!(mutant, BITWISE);
+    let case = Case::gold_cells(STRUCTURAL, &mutant);
+    case.differing(&[(EndpointKind::Output, "y")]);
+}
+
+#[test]
+fn keeps_an_expression_through_a_hierarchy() {
+    let hierarchy = "module m (input s, input a, output [1:0] y);\n  \
+        sub u (.p({2{a}}), .s(s), .y(y));\nendmodule\n\
+        module sub (input [1:0] p, input s, output [1:0] y);\n  \
+        assign y = s ? ~p : {p[0], 1'b0};\nendmodule\n";
+    let flat = "module m (input s, input a, output [1:0] y);\n  \
+        assign y[1] = s & ~a | ~s & a;\n  assign y[0] = s & ~a;\nendmodule\n";
+    let case = Case::gold_cells(hierarchy, flat);
+    assert!(matches!(case.check(), Report::Equivalent { .. }));
+}
+
+#[test]
+fn reports_a_replication_on_an_output_pin_of_a_library_cell() {
+    let gold = "module m (input a, output y); BUF u (.A(a), .Y(y)); endmodule";
+    let library = "library (l) { cell (BUF) { pin (A) { direction : input; } \
+                   pin (Y) { direction : output; function : \"A\"; } } }";
+    let check = |gate: &str| Case::new(gold, library, gate, library).check();
+    // A replication at an input pin is a connection like any other.
+    let input = gold.replace(".A(a)", ".A({1{a}})");
+    assert!(matches!(check(&input), Report::Equivalent { .. }));
+    let output = gold.replace(".Y(y)", ".Y({1{y}})");
+    let found = diagnostics(check(&output));
+    assert!(
+        found.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::UnsupportedCell
+                && diagnostic.detail.contains("connected to a replication")
+        }),
+        "{found:?}"
     );
 }

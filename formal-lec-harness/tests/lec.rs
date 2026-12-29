@@ -1072,3 +1072,84 @@ fn with_yosys_present_witnesses_of_renamed_and_complemented_pairs_replay() {
         );
     }
 }
+
+/// Concatenations of expressions, replications and conditionals against the
+/// same function one bitwise operator at a time, and against a mutant of one
+/// bit, under Yosys and, when it is present, ABC `cec`.
+#[test]
+fn with_yosys_present_structural_expressions_agree_with_the_oracles() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    let abc = live_abc();
+    let side = |body: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input s, input [1:0] b, input [2:0] v, input a,\n  \
+             output [3:0] y, output [3:0] z, output [3:0] w);\n{body}\nendmodule\n"
+        ),
+        liberty: "library (l) { cell (BUF) { pin (A) { direction : input; } \
+                  pin (Y) { direction : output; function : \"A\"; } } }"
+            .to_owned(),
+    };
+    let gold = side(
+        "  assign y = v ? ~a : b;\n  assign z = {2{s ^ a, b[0] ~^ b[1]}};\n  \
+         assign w = {a & s, ~b, s ? a : b[1]};",
+    );
+    let bits = "  wire t, p, q;\n  assign t = v[2] | v[1] | v[0];\n  \
+                assign y[3] = t;\n  assign y[2] = t;\n  assign y[1] = t | b[1];\n  \
+                assign y[0] = t & ~a | ~t & b[0];\n  assign p = s & ~a | ~s & a;\n  \
+                assign q = b[0] & b[1] | ~b[0] & ~b[1];\n  assign z[3] = p;\n  \
+                assign z[2] = q;\n  assign z[1] = p;\n  assign z[0] = q;\n  \
+                assign w[3] = a & s;\n  assign w[2] = ~b[1];\n  assign w[1] = ~b[0];\n  \
+                assign w[0] = s & a | ~s & b[1];";
+    let mutant = bits.replace("y[1] = t | b[1];", "y[1] = t | ~b[1];");
+    assert_ne!(mutant, bits);
+    let pair = |name: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: gold.clone(),
+        gate: side(gate),
+    };
+    let report = lec::check(
+        &[pair("structural", bits), pair("structural_mutant", &mutant)],
+        Some(&yosys),
+        abc.as_ref(),
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+        if abc.is_some() {
+            let outcome = &entry.abc.as_ref().expect("ABC compares the pair").outcome;
+            assert!(
+                matches!(
+                    (outcome, &entry.checker),
+                    (
+                        AbcOutcome::Equivalent { .. },
+                        Some(Report::Equivalent { .. })
+                    ) | (
+                        AbcOutcome::Mismatch { .. },
+                        Some(Report::NonEquivalent { .. })
+                    )
+                ),
+                "{}: {outcome:?}",
+                entry.identity()
+            );
+        }
+    }
+    assert!(matches!(
+        report.entries[0].checker,
+        Some(Report::Equivalent { .. })
+    ));
+    assert!(matches!(
+        report.entries[1].checker,
+        Some(Report::NonEquivalent { .. })
+    ));
+    assert_eq!(
+        report.entries[1].witness_replay,
+        Some(WitnessReplay::Confirmed)
+    );
+    assert!(report.passed, "{:?}", report.failures());
+}

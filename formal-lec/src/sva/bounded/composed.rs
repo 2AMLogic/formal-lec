@@ -29,6 +29,10 @@ enum Read {
     True(usize),
     /// The expression with this index is false.
     False(usize),
+    /// The `first_match` with this number, started at this cycle, has had no
+    /// match before the cycle read, or, when the last field is set, through
+    /// it.
+    Unmatched(usize, i64, bool),
 }
 
 type Id = usize;
@@ -48,6 +52,12 @@ enum Node {
     Both(Id, Id),
     /// From `min` to `max` in a row, of an expression with no empty match.
     Repeat(Id, u64, u64),
+    /// `first_match` with this number, of an expression with no empty match,
+    /// before its first cycle.
+    First(usize, Id),
+    /// Inside `first_match` with this number, started at this cycle, with
+    /// this residual of its operand.
+    Inside(usize, i64, Id),
 }
 
 /// The ticks read, and the residual after them.
@@ -62,6 +72,10 @@ struct Pool<'p> {
     ids: BTreeMap<Node, Id>,
     moves: BTreeMap<Id, Moves>,
     exprs: Vec<&'p Expr>,
+    /// The operands of the `first_match`es, inner ones before outer ones.
+    firsts: Vec<Id>,
+    /// The cycle being stepped.
+    now: i64,
 }
 
 impl<'p> Pool<'p> {
@@ -78,6 +92,7 @@ impl<'p> Pool<'p> {
             Node::Fuse(a, b) => of(a).at_least(1).sum(&of(b).at_least(1)).less(1),
             Node::Either(a, b) => Ends::union([of(a).clone(), of(b).clone()]),
             Node::Both(a, b) => of(a).intersection(of(b)),
+            Node::First(_, a) | Node::Inside(_, _, a) => of(a).clone(),
             // The operand is one tick, or any number up to one, so the
             // lengths of `n` in a row are those from `n` times the shortest.
             Node::Repeat(a, min, max) => {
@@ -180,6 +195,15 @@ impl<'p> Pool<'p> {
         }
     }
 
+    /// The index under which the Boolean of a condition is read.
+    fn condition(&mut self, condition: &'p SequenceExpr) -> usize {
+        let SequenceExpr::Chain(chain) = condition else {
+            unreachable!("validated: a Boolean")
+        };
+        self.exprs.push(&chain.terms[0].expr);
+        self.exprs.len() - 1
+    }
+
     fn chain(&mut self, chain: &'p Sequence) -> Id {
         let mut all = None;
         for term in &chain.terms {
@@ -227,6 +251,33 @@ impl<'p> Pool<'p> {
                     .into_iter()
                     .reduce(|a, b| self.either(a, b))
                     .expect("validated: an operand")
+            }
+            // `b throughout r` is `b[*0:$] intersect r` (16.9.9).
+            SequenceExpr::Throughout(condition, body) => {
+                let index = self.condition(condition);
+                let held = self.ticks(Read::True(index), 0, UNBOUNDED);
+                let body = self.sequence(body);
+                self.both(held, body)
+            }
+            // `r within s` is `(1[*0:$] ##1 r ##1 1[*0:$]) intersect s`
+            // (16.9.10).
+            SequenceExpr::Within(inner, outer) => {
+                let inner = self.sequence(inner);
+                let outer = self.sequence(outer);
+                let any = self.ticks(Read::Any, 0, UNBOUNDED);
+                let before = self.then(any, inner);
+                let around = self.then(before, any);
+                self.both(around, outer)
+            }
+            SequenceExpr::FirstMatch(inner) => {
+                let operand = self.sequence(inner);
+                // An empty match is the first, whatever is read.
+                if self.lengths[operand].contains(0) {
+                    return self.intern(Node::Empty);
+                }
+                let number = self.firsts.len();
+                self.firsts.push(operand);
+                self.simplest(Node::First(number, operand))
             }
         }
     }
@@ -300,6 +351,14 @@ impl<'p> Pool<'p> {
                     }
                 }
             }
+            Node::First(number, a) => {
+                let moves = self.operand_moves(a)?;
+                self.first_moves(number, self.now, &moves, &mut found);
+            }
+            Node::Inside(number, start, a) => {
+                let moves = self.operand_moves(a)?;
+                self.first_moves(number, start, &moves, &mut found);
+            }
             Node::Repeat(a, min, max) => {
                 if max > 0 {
                     let fewer = |n: u64| {
@@ -321,6 +380,27 @@ impl<'p> Pool<'p> {
         found.dedup();
         Ok(found.into())
     }
+
+    /// The moves of a `first_match` from those of its operand: a match ends
+    /// it, so it goes on only where there has been none.
+    fn first_moves(
+        &mut self,
+        number: usize,
+        start: i64,
+        operand: &[(Vec<Read>, Id)],
+        found: &mut Vec<(Vec<Read>, Id)>,
+    ) {
+        for (reads, rest) in operand {
+            let matches = self.lengths[*rest].contains(0);
+            let next = if matches {
+                self.intern(Node::Empty)
+            } else {
+                self.simplest(Node::Inside(number, start, *rest))
+            };
+            let guard = Read::Unmatched(number, start, !matches);
+            found.push((union(reads, &[guard]), next));
+        }
+    }
 }
 
 fn union(a: &[Read], b: &[Read]) -> Vec<Read> {
@@ -341,10 +421,18 @@ struct Attempt {
     matching: Lit,
     /// Per cycle from the start: some alternative matches there.
     ends: Vec<Lit>,
+    /// Per cycle from the start: some alternative has matched by then.
+    done_by: Vec<Lit>,
 }
 
 impl Attempt {
-    fn step(&mut self, compiler: &mut Compiler<'_>, pool: &mut Pool<'_>, tick: i64) {
+    fn step(
+        &mut self,
+        compiler: &mut Compiler<'_>,
+        pool: &mut Pool<'_>,
+        firsts: &[Machine],
+        tick: i64,
+    ) {
         let mut states = BTreeMap::new();
         let mut ended = Lit::ZERO;
         for (id, lit) in std::mem::take(&mut self.states) {
@@ -358,6 +446,13 @@ impl Attempt {
                         Read::Any => Lit::ONE,
                         Read::True(index) => compiler.sample_at(pool.exprs[index], tick).0,
                         Read::False(index) => compiler.sample_at(pool.exprs[index], tick).1,
+                        Read::Unmatched(number, start, through) => {
+                            let done_by = &firsts[number].attempts[start as usize].done_by;
+                            let cycles = (tick - start) as usize + usize::from(through);
+                            cycles
+                                .checked_sub(1)
+                                .map_or(Lit::ONE, |last| !done_by[last])
+                        }
                     };
                     taken = compiler.aig.and(taken, held);
                 }
@@ -380,6 +475,7 @@ impl Attempt {
         self.done = compiler.aig.or(self.done, ended);
         self.matching = ended;
         self.ends.push(ended);
+        self.done_by.push(self.done);
     }
 
     fn alive(&self, compiler: &mut Compiler<'_>) -> Lit {
@@ -398,15 +494,34 @@ struct Machine {
 }
 
 impl Machine {
-    fn step(&mut self, compiler: &mut Compiler<'_>, pool: &mut Pool<'_>, tick: i64) {
+    fn new(root: Id, pool: &Pool<'_>) -> Self {
+        Self {
+            root,
+            empty: if pool.lengths[root].contains(0) {
+                Lit::ONE
+            } else {
+                Lit::ZERO
+            },
+            attempts: Vec::new(),
+        }
+    }
+
+    fn step(
+        &mut self,
+        compiler: &mut Compiler<'_>,
+        pool: &mut Pool<'_>,
+        firsts: &[Machine],
+        tick: i64,
+    ) {
         self.attempts.push(Attempt {
             states: BTreeMap::from([(self.root, Lit::ONE)]),
             done: Lit::ZERO,
             matching: Lit::ZERO,
             ends: Vec::new(),
+            done_by: Vec::new(),
         });
         for attempt in &mut self.attempts {
-            attempt.step(compiler, pool, tick);
+            attempt.step(compiler, pool, firsts, tick);
         }
     }
 }
@@ -418,10 +533,22 @@ enum Tree {
         antecedent: Machine,
         overlapping: bool,
         consequent: Box<Tree>,
+        /// The consequent is nonvacuous whatever it reads.
+        always_nonvacuous: bool,
     },
     Not(Box<Tree>),
     And(Vec<Tree>),
     Or(Vec<Tree>),
+    If {
+        /// The index of the condition among the expressions.
+        condition: usize,
+        /// Per start, whether the condition is true there.
+        taken: Vec<Lit>,
+        then: Box<Tree>,
+        otherwise: Option<Box<Tree>>,
+    },
+    Implies(Box<Tree>, Box<Tree>),
+    Iff(Box<Tree>, Box<Tree>),
 }
 
 /// What an attempt has decided by a cycle.
@@ -436,15 +563,7 @@ impl Tree {
     fn new<'p>(property: &'p PropertyExpr, pool: &mut Pool<'p>) -> Self {
         let machine = |sequence: &'p SequenceExpr, pool: &mut Pool<'p>| {
             let root = pool.sequence(sequence);
-            Machine {
-                root,
-                empty: if pool.lengths[root].contains(0) {
-                    Lit::ONE
-                } else {
-                    Lit::ZERO
-                },
-                attempts: Vec::new(),
-            }
+            Machine::new(root, pool)
         };
         match property {
             PropertyExpr::Sequence(sequence) => Self::Sequence(machine(sequence, pool)),
@@ -455,30 +574,82 @@ impl Tree {
             } => Self::Implication {
                 antecedent: machine(antecedent, pool),
                 overlapping: *overlapping,
+                always_nonvacuous: consequent.always_nonvacuous(),
                 consequent: Box::new(Self::new(consequent, pool)),
             },
+            // `r #-# p` is `not (r |-> not p)` (16.12.9).
+            PropertyExpr::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            } => Self::Not(Box::new(Self::Implication {
+                antecedent: machine(antecedent, pool),
+                overlapping: *overlapping,
+                always_nonvacuous: consequent.always_nonvacuous(),
+                consequent: Box::new(Self::Not(Box::new(Self::new(consequent, pool)))),
+            })),
             PropertyExpr::Not(inner) => Self::Not(Box::new(Self::new(inner, pool))),
             PropertyExpr::And(of) => Self::And(of.iter().map(|p| Self::new(p, pool)).collect()),
             PropertyExpr::Or(of) => Self::Or(of.iter().map(|p| Self::new(p, pool)).collect()),
+            PropertyExpr::If {
+                condition,
+                then,
+                otherwise,
+            } => Self::If {
+                condition: pool.condition(condition),
+                taken: Vec::new(),
+                then: Box::new(Self::new(then, pool)),
+                otherwise: otherwise
+                    .as_ref()
+                    .map(|otherwise| Box::new(Self::new(otherwise, pool))),
+            },
+            PropertyExpr::Implies(a, b) => {
+                Self::Implies(Box::new(Self::new(a, pool)), Box::new(Self::new(b, pool)))
+            }
+            PropertyExpr::Iff(a, b) => {
+                Self::Iff(Box::new(Self::new(a, pool)), Box::new(Self::new(b, pool)))
+            }
         }
     }
 
-    fn step(&mut self, compiler: &mut Compiler<'_>, pool: &mut Pool<'_>, tick: i64) {
+    fn step(
+        &mut self,
+        compiler: &mut Compiler<'_>,
+        pool: &mut Pool<'_>,
+        firsts: &[Machine],
+        tick: i64,
+    ) {
         match self {
-            Self::Sequence(machine) => machine.step(compiler, pool, tick),
+            Self::Sequence(machine) => machine.step(compiler, pool, firsts, tick),
             Self::Implication {
                 antecedent,
                 consequent,
                 ..
             } => {
-                antecedent.step(compiler, pool, tick);
-                consequent.step(compiler, pool, tick);
+                antecedent.step(compiler, pool, firsts, tick);
+                consequent.step(compiler, pool, firsts, tick);
             }
-            Self::Not(inner) => inner.step(compiler, pool, tick),
+            Self::Not(inner) => inner.step(compiler, pool, firsts, tick),
             Self::And(of) | Self::Or(of) => {
                 for part in of {
-                    part.step(compiler, pool, tick);
+                    part.step(compiler, pool, firsts, tick);
                 }
+            }
+            Self::If {
+                condition,
+                taken,
+                then,
+                otherwise,
+            } => {
+                taken.push(compiler.sample_at(pool.exprs[*condition], tick).0);
+                then.step(compiler, pool, firsts, tick);
+                if let Some(otherwise) = otherwise {
+                    otherwise.step(compiler, pool, firsts, tick);
+                }
+            }
+            Self::Implies(a, b) | Self::Iff(a, b) => {
+                a.step(compiler, pool, firsts, tick);
+                b.step(compiler, pool, firsts, tick);
             }
         }
     }
@@ -502,6 +673,7 @@ impl Tree {
                 antecedent,
                 overlapping,
                 consequent,
+                always_nonvacuous,
             } => {
                 let consequents = consequent.values(compiler);
                 antecedent
@@ -527,7 +699,8 @@ impl Tree {
                             if obliged == Lit::ZERO {
                                 continue;
                             }
-                            any = compiler.aig.or(any, obliged);
+                            let nonvacuous = compiler.aig.and(obliged, value.nonvacuous);
+                            any = compiler.aig.or(any, nonvacuous);
                             let failed = compiler.aig.and(obliged, value.false_by);
                             fails = compiler.aig.or(fails, failed);
                             let satisfied = compiler.aig.or(!obliged, value.true_by);
@@ -536,7 +709,9 @@ impl Tree {
                         // A match that ends now under `|=>` starts its
                         // consequent in the next cycle.
                         if !*overlapping {
-                            any = compiler.aig.or(any, attempt.matching);
+                            if *always_nonvacuous {
+                                any = compiler.aig.or(any, attempt.matching);
+                            }
                             holds = compiler.aig.and(holds, !attempt.matching);
                         }
                         Value {
@@ -580,6 +755,73 @@ impl Tree {
                 }
                 values
             }
+            Self::If {
+                taken,
+                then,
+                otherwise,
+                ..
+            } => {
+                let thens = then.values(compiler);
+                let others = otherwise.as_ref().map(|part| part.values(compiler));
+                // Without an `else` the attempt is true and vacuous.
+                let absent = Value {
+                    true_by: Lit::ONE,
+                    false_by: Lit::ZERO,
+                    nonvacuous: Lit::ZERO,
+                };
+                thens
+                    .into_iter()
+                    .enumerate()
+                    .map(|(start, then)| {
+                        let other = others.as_ref().map_or(absent, |values| values[start]);
+                        let taken = taken[start];
+                        let mut choose = |a: Lit, b: Lit| {
+                            let a = compiler.aig.and(taken, a);
+                            let b = compiler.aig.and(!taken, b);
+                            compiler.aig.or(a, b)
+                        };
+                        Value {
+                            true_by: choose(then.true_by, other.true_by),
+                            false_by: choose(then.false_by, other.false_by),
+                            nonvacuous: choose(then.nonvacuous, other.nonvacuous),
+                        }
+                    })
+                    .collect()
+            }
+            // `p implies q` is `(not p) or q` (16.12.8), with its own vacuity.
+            Self::Implies(a, b) => {
+                let (left, right) = (a.values(compiler), b.values(compiler));
+                left.into_iter()
+                    .zip(right)
+                    .map(|(a, b)| {
+                        let aig = &mut *compiler.aig;
+                        let held = aig.and(a.true_by, a.nonvacuous);
+                        Value {
+                            true_by: aig.or(a.false_by, b.true_by),
+                            false_by: aig.and(a.true_by, b.false_by),
+                            nonvacuous: aig.and(held, b.nonvacuous),
+                        }
+                    })
+                    .collect()
+            }
+            Self::Iff(a, b) => {
+                let (left, right) = (a.values(compiler), b.values(compiler));
+                left.into_iter()
+                    .zip(right)
+                    .map(|(a, b)| {
+                        let aig = &mut *compiler.aig;
+                        let both_true = aig.and(a.true_by, b.true_by);
+                        let both_false = aig.and(a.false_by, b.false_by);
+                        let left_only = aig.and(a.true_by, b.false_by);
+                        let right_only = aig.and(a.false_by, b.true_by);
+                        Value {
+                            true_by: aig.or(both_true, both_false),
+                            false_by: aig.or(left_only, right_only),
+                            nonvacuous: aig.or(a.nonvacuous, b.nonvacuous),
+                        }
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -589,6 +831,8 @@ pub(in crate::sva) struct Composed<'p> {
     disable: Option<&'p Expr>,
     pool: Pool<'p>,
     tree: Tree,
+    /// The attempts of the operand of each `first_match`, inner ones first.
+    firsts: Vec<Machine>,
     /// Whether the property is nonvacuous only where an antecedent matches.
     antecedent: bool,
     /// Per start, whether its attempt was false by the cycle before.
@@ -603,11 +847,17 @@ impl<'p> Composed<'p> {
     pub(super) fn new(property: &'p Property, body: &'p PropertyExpr) -> Self {
         let mut pool = Pool::default();
         let tree = Tree::new(body, &mut pool);
+        let firsts = pool
+            .firsts
+            .iter()
+            .map(|&root| Machine::new(root, &pool))
+            .collect();
         Self {
             disable: property.disable.as_ref(),
             pool,
             tree,
-            antecedent: !body.has_bare_sequence(),
+            firsts,
+            antecedent: !body.always_nonvacuous(),
             failed: Vec::new(),
             matched: Lit::ZERO,
             decided: Lit::ZERO,
@@ -629,7 +879,16 @@ impl<'p> Composed<'p> {
     }
 
     fn advance(&mut self, compiler: &mut Compiler<'_>, tick: i64) -> Vec<Value> {
-        self.tree.step(compiler, &mut self.pool, tick);
+        self.pool.now = tick;
+        // The moves of a `first_match` name the cycle it starts at.
+        if !self.firsts.is_empty() {
+            self.pool.moves.clear();
+        }
+        for number in 0..self.firsts.len() {
+            let (inner, rest) = self.firsts.split_at_mut(number);
+            rest[0].step(compiler, &mut self.pool, inner, tick);
+        }
+        self.tree.step(compiler, &mut self.pool, &self.firsts, tick);
         let values = self.tree.values(compiler);
         for (start, value) in values.iter().enumerate() {
             let matched = self.enabled(compiler, value.nonvacuous, start, tick);

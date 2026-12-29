@@ -17,26 +17,38 @@
 //!            "(" "@" "(" ("posedge" | "negedge") clock ")"
 //!            [ "disable" "iff" "(" boolean ")" ] body ")" ";"
 //! body        = property
-//! property    = disjunction [ ("|->" | "|=>") property ]
+//! property    = "if" "(" boolean ")" property [ "else" property ]
+//!             | implication [ ("|->" | "|=>" | "#-#" | "#=#") property ]
+//! implication = equivalence [ "implies" implication ]
+//! equivalence = disjunction [ "iff" equivalence ]
 //! disjunction = conjunction { "or" conjunction }
 //! conjunction = negation { "and" negation }
 //! negation    = "not" negation | intersection
-//! intersection = chain { "intersect" chain }
+//! intersection = containment { "intersect" containment }
+//! containment = throughout { "within" throughout }
+//! throughout  = chain [ "throughout" throughout ]
 //! chain       = [ delay ] term { delay term }
 //! term        = ( boolean | instance ) [ repetition ] | "(" property ")"
+//!             | "first_match" "(" property ")"
 //! delay      = "##" N | "##" "[" N ":" N "]"
 //! repetition = ( "[*" | "[->" | "[=" ) N [ ":" N ] "]"
 //! ```
 //!
 //! That is one grammar for sequences and properties, with these limits:
 //!
-//! - an antecedent, an operand of `intersect` and an operand of `##` are
-//!   sequences: they hold no `not` and no implication;
-//! - a consequent holds no implication (`a |-> (b |-> c)` is not accepted);
+//! - an antecedent, the left side of a followed-by, an operand of `##`,
+//!   `intersect`, `within` or `first_match` and the right operand of
+//!   `throughout` are sequences: they hold no property operator;
+//! - the left operand of `throughout` and the condition of `if` are Boolean
+//!   expressions, not sequences or names of them;
+//! - the consequent of an implication or a followed-by holds neither
+//!   (`a |-> (b |-> c)` and `a #-# b #-# c` are not accepted);
+//! - `if` as an operand of `not`, `and` or `or` is written in parentheses;
+//! - `first_match` takes no match items;
 //! - a parenthesized sequence carries no repetition;
 //! - a `(` that holds only a Boolean expression is part of that expression,
 //!   so `(a) && b` and `(a || b) ##1 c` read as before. One that holds `##`,
-//!   a repetition, `and`, `intersect`, `not`, `or`, an implication or a
+//!   a repetition, a sequence or property operator or a
 //!   declared name opens a sequence or a property, which is no operand of a
 //!   Boolean operator.
 //!
@@ -83,10 +95,8 @@
 //! empty match where none is allowed (below), `disable iff` anywhere but
 //! right after the clock and
 //! `default disable iff`, local variables,
-//! `cover sequence`, `restrict`, strong and liveness operators, the other
-//! sequence and property operators (`first_match`, `throughout`, `within`,
-//! `implies`, `iff`, `if`, `case`), action blocks and every other system
-//! function. Labels must be distinct.
+//! `cover sequence`, `restrict`, strong and liveness operators, `case`,
+//! match items, action blocks and every other system function. Labels must be distinct.
 //!
 //! # Named sequences and properties
 //!
@@ -285,14 +295,27 @@
 //!
 //! # Composed sequences
 //!
-//! `##` binds tightest, then `intersect`, then `not`, `and` and `or`, and
-//! the implications loosest (16.9.1, 16.12.1). All start their operands at
-//! the tick they start at themselves.
+//! From the tightest binding: `##`, `throughout`, `within`, `intersect`,
+//! `not`, `and`, `or`, `iff`, `implies`, and then the implications and
+//! followed-by; an `if` takes all that follows it (16.9.1, 16.12.1, Table
+//! 16-3). `throughout`, `iff`, `implies` and the arrows group to the right.
+//! All start their operands at the tick they start at themselves, except as
+//! `within` says.
 //!
 //! - `r and s` matches when both do, and ends at the later of the two ends
 //!   (16.9.5): every pair of a match of each is a match.
 //! - `r intersect s` matches when both do with the same end (16.9.6).
 //! - `r or s` matches when either does (16.9.7).
+//! - `b throughout s` is `b[*0:$] intersect s` (16.9.9): a match of `s`
+//!   during which `b` is true at every tick. It fails at the first tick at
+//!   which `b` is not true, when no match of `s` has ended before.
+//! - `r within s` is `(1[*0:$] ##1 r ##1 1[*0:$]) intersect s` (16.9.10): a
+//!   match of `s` with a match of `r` that starts no earlier and ends no
+//!   later. It ends where `s` does.
+//! - `first_match(r)` keeps, of the matches of `r` from one start, those with
+//!   the earliest end (16.9.8). Once that end is read, no later one is an
+//!   obligation of an antecedent or a way to go on. So
+//!   `first_match(req ##[1:2] ack) |-> ok` asks for `ok` at one tick only.
 //! - As properties, antecedents and consequents they follow the rules above:
 //!   every end of an antecedent is an obligation (16.12.7), and a sequence
 //!   used as a property holds at its first match and fails when no match can
@@ -324,6 +347,24 @@
 //!   either way. So with `a` false, `not (a |-> b)` fails, `not not (a |->
 //!   b)` is vacuous, `(a |-> b) and c` holds where `c` does, and so does
 //!   `(a |-> b) or (c |-> c)` where `c` is true.
+//! - `if (b) p else q` is `p` where `b` is true at the tick the attempt
+//!   starts at, and `q` otherwise, an `x` included (16.12.6). Without an
+//!   `else` it is true there when `b` is not. An `else` belongs to the
+//!   nearest `if`.
+//! - `p implies q` is `(not p) or q`, and `p iff q` is true when `p` and `q`
+//!   are both true or both false (16.12.8). `p iff q` is decided once both
+//!   are, at the later tick.
+//! - `r #-# p` is `not (r |-> not p)` and `r #=# p` is `not (r |=> not p)`
+//!   (16.12.9): some match of `r` is followed by a true `p`, at its last tick
+//!   or the next. It is true once one such `p` is, and false once no further
+//!   match can come and every `p` it started is false. So without any match
+//!   it fails, where an implication is vacuously true.
+//! - Vacuity of these (16.14.8): `if` is nonvacuous when the branch taken is
+//!   there and nonvacuous; `p implies q` when `p` is true and both are
+//!   nonvacuous; `iff` when an operand is; a followed-by as the implication
+//!   it negates, which is when a match starts a nonvacuous consequent.
+//! - A pending attempt is neither a failure nor a success, also at the bound
+//!   of a check: each operator above is weak, as its sequences are.
 //! - `disable iff` applies to the whole property: the rules below judge the
 //!   attempt of the composed body as one.
 //!
@@ -418,8 +459,9 @@
 //! [`ErrorKind::Limit`].
 //!
 //! In a composed property the alternatives are counted over its structure:
-//! multiplied along `##`, `and`, `intersect` and an implication, and added
-//! over the operands of a sequence `or` and of a property `and` or `or`. A
+//! multiplied along `##`, `and`, `intersect`, `within`, an implication and a
+//! followed-by, and added over the operands of a sequence `or` and of a
+//! property `and`, `or`, `implies`, `iff` or `if`. A
 //! sequence or a property with no range counts as 1, so `or` alone allows
 //! [`MAX_EXPANSION`] operands. It also holds at most [`MAX_COMPOSED_TERMS`]
 //! terms, and its syntax tree is at most [`MAX_COMPOSITION_DEPTH`] high.
@@ -560,8 +602,8 @@ pub enum Body {
         overlapping: bool,
         consequent: Sequence,
     },
-    /// Anything that needs parentheses, `and`, `or`, `intersect` or `not` to
-    /// say.
+    /// Anything that needs parentheses or a sequence or property operator
+    /// to say.
     Composed(PropertyExpr),
 }
 

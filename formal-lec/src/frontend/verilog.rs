@@ -7,8 +7,9 @@
 //! the built-in gate primitives `and`, `or`, `nand`, `nor`, `xor`, `xnor`,
 //! `not` and `buf`, module instances with named or positional port
 //! connections, sized constants, and continuous assignments over the bitwise
-//! Boolean operators `~`, `&`, `^`, `^~` and `|`, which bind in that order,
-//! and parentheses). One `assign`, gate or instance statement may list
+//! Boolean operators `~`, `&`, `^`, `^~` or `~^`, and `|`, which bind in
+//! that order, the conditional `?:`, concatenations, replications and
+//! parentheses). One `assign`, gate or instance statement may list
 //! several items apart by commas. A line ends at a line feed, a carriage
 //! return or the two together.
 //!
@@ -49,20 +50,54 @@
 //! The left side of a continuous assignment is a net, a bit or part select,
 //! or a concatenation of these and of further concatenations, its first item
 //! the most significant (IEEE Std 1364-2005, 6.1 and 5.1.14). No bit is
-//! listed twice within one left side. On the right, a concatenation of nets,
-//! selects, sized constants and further concatenations may stand wherever an
-//! operand may, so `{a, b} & c` is read. Each of its items has its own width,
-//! the width of the concatenation is their sum, and it is unsigned: like a
-//! net, it is extended with zeros or cut by its context. An item that is an
-//! expression, such as `{a & b, c}`, and a replication, such as `{2{a}}`, are
-//! rejected. Concatenations nest at most 256 deep, on either side of an
-//! assignment and in the connection of a pin.
+//! listed twice within one left side, and neither an expression nor a
+//! replication stands there.
+//!
+//! On the right, a concatenation may stand wherever an operand may, so
+//! `{a, b} & c` is read. Its items are expressions, nested concatenations and
+//! conditionals included: `{a & b, ~c}`. Each item has its own width, the
+//! width of the concatenation is their sum, leftmost most significant, and it
+//! is unsigned: like a net, it is extended with zeros or cut by its context.
+//! A replication `{N{item, item}}` repeats its whole group `N` times in
+//! order, where `N` is a positive decimal number without a size or a base.
+//!
+//! The conditional `c ? t : e` binds below `|` and associates to the right
+//! (IEEE Std 1364-2005, 5.1.2 and 5.1.13). Its condition has its own width
+//! and is true when any of its bits is set. Its branches take the wider of
+//! the context and their own widths.
+//!
+//! The connection of an instance pin is a list of signals, not an expression:
+//! nets, selects, sized constants, concatenations and replications of these.
+//! A replication cannot be connected to an output: of a module of the design
+//! that is an error of [`Design::parse`], and of a library cell one that the
+//! binding to the library reports.
 //!
 //! A continuous assignment is resolved bit by bit at the width of its
 //! context: every operand is extended with zeros to the wider of the two
 //! sides before an operator is applied to it, so `~a` drives ones into the
 //! bits of a target that is wider than `a`, and the bits of the right side
 //! above the target are cut.
+//!
+//! # Bounds
+//!
+//! A source is rejected, at its line and before anything of the rejected size
+//! is allocated, when it passes one of these:
+//!
+//! * no concatenation or replication on the right side of an assignment or
+//!   in a pin connection is wider than 2^20 bits, whatever reads it. A
+//!   concatenation on the left of an assignment has no bound of its own: it
+//!   names each declared bit at most once;
+//! * one source expands to at most 2^22 = 4,194,304 units of work. A
+//!   replication in a pin connection costs its width. An assignment with a
+//!   conditional, a replication or a concatenation with an operator in an
+//!   item costs its target width times an upper bound on the terms of one of
+//!   its bits, where a condition of width `w` whose bits have `n` terms
+//!   counts `w * (n + 1)`;
+//! * concatenations nest at most 256 deep, and so do parentheses,
+//!   conditionals and concatenations taken together;
+//! * the Boolean function of one bit is at most 1024 operators deep. A chain
+//!   of one operator, such as `a | b | c | d`, is balanced, so its depth
+//!   grows with the logarithm of its length.
 //!
 //! A sized constant in binary, octal, decimal or hexadecimal, such as `1'b0`
 //! or `4'ha`, may stand wherever a net is read: in an expression, at an input
@@ -104,6 +139,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range as Span;
 use std::{fmt, mem};
 
 /// One bit of one net of one module.
@@ -290,6 +326,9 @@ pub enum BitExpr {
     And(Box<BitExpr>, Box<BitExpr>),
     Or(Box<BitExpr>, Box<BitExpr>),
     Xor(Box<BitExpr>, Box<BitExpr>),
+    /// The second expression when the first, the select, is 1, and the third
+    /// when it is 0: one bit of a conditional `?:`.
+    Mux(Box<BitExpr>, Box<BitExpr>, Box<BitExpr>),
 }
 
 /// One bit of a continuous assignment.
@@ -366,9 +405,19 @@ pub struct Module {
     ports: Vec<u32>,
     connections: Vec<Connection>,
     bits: u32,
+    replicated: Replicated,
 }
 
 impl Module {
+    /// Whether the connection of `pin` of the instance `name` holds a
+    /// replication, so the pin must not drive it.
+    pub(crate) fn replicates(&self, name: &str, pin: &str) -> bool {
+        !self.replicated.is_empty()
+            && self
+                .replicated
+                .contains_key(&(name.to_owned(), PinKey::Named(pin.to_owned())))
+    }
+
     /// The name in the module declaration.
     pub fn name(&self) -> &str {
         &self.name
@@ -451,6 +500,52 @@ impl Design {
         self.modules.iter().find(|module| module.name == name)
     }
 
+    /// Reports a replication connected to an output of a module of the
+    /// design, at the first such line.
+    fn check_replicated_outputs(&self) -> Result<(), VerilogError> {
+        let mut first: Option<VerilogError> = None;
+        for module in &self.modules {
+            if module.replicated.is_empty() {
+                continue;
+            }
+            let cells: BTreeMap<&str, &Module> = module
+                .connections
+                .iter()
+                .filter_map(|connection| match connection {
+                    Connection::Instance { name, cell, .. }
+                    | Connection::Positional { name, cell, .. } => {
+                        Some((name.as_str(), self.module(cell)?))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for ((instance, pin), &line) in &module.replicated {
+                let Some(cell) = cells.get(instance.as_str()) else {
+                    continue;
+                };
+                let port = match pin {
+                    PinKey::Named(pin) => cell.ports().find(|port| port.name() == pin),
+                    PinKey::Position(position) => cell.ports().nth(*position),
+                };
+                let Some(port) = port.filter(|port| port.direction() == Some(Direction::Output))
+                else {
+                    continue;
+                };
+                if first.as_ref().is_none_or(|first| line < first.line) {
+                    first = Some(error(
+                        line,
+                        format!(
+                            "a replication cannot be connected to the output port `{}` of module `{}`",
+                            port.name(),
+                            cell.name()
+                        ),
+                    ));
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// The module `top` with every instance of a module of this design
     /// expanded into it, the one module a checker lowers.
     ///
@@ -499,6 +594,7 @@ impl Design {
                 ports: top.ports.clone(),
                 connections: flattener.connections,
                 bits: flattener.bits,
+                replicated: flattener.replicated,
             }),
             false => Err(flattener.errors),
         }
@@ -582,6 +678,7 @@ fn terms(expr: &BitExpr) -> usize {
         BitExpr::And(lhs, rhs) | BitExpr::Or(lhs, rhs) | BitExpr::Xor(lhs, rhs) => {
             1 + terms(lhs) + terms(rhs)
         }
+        BitExpr::Mux(select, then, otherwise) => 1 + terms(select) + terms(then) + terms(otherwise),
     }
 }
 
@@ -597,6 +694,8 @@ struct Flattener<'d> {
     design: &'d Design,
     nets: Vec<Net>,
     connections: Vec<Connection>,
+    /// The replicated pins of the library cells kept, under their paths.
+    replicated: Replicated,
     bits: u32,
     /// What each name of the flattened module stands for, for the error of
     /// a name that two nets or instances share.
@@ -643,6 +742,7 @@ impl<'d> Flattener<'d> {
             design,
             nets: top.nets.to_vec(),
             connections: Vec::new(),
+            replicated: Replicated::new(),
             bits: top.bits,
             names,
             stack: vec![top.name()],
@@ -759,6 +859,14 @@ impl<'d> Flattener<'d> {
                     });
                 }
                 Connection::Instance { name, cell, pins } => {
+                    if self.design.module(cell).is_none() {
+                        for pin in pins {
+                            if module.replicates(name, &pin.pin) {
+                                let key = PinKey::Named(pin.pin.clone());
+                                self.replicated.insert((under(path, name), key), 0);
+                            }
+                        }
+                    }
                     self.instance(path, map, name, cell, Pins::Named(pins));
                 }
                 Connection::Positional { name, cell, ports } => {
@@ -804,6 +912,11 @@ impl<'d> Flattener<'d> {
             BitExpr::Xor(lhs, rhs) => {
                 BitExpr::Xor(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
             }
+            BitExpr::Mux(select, then, otherwise) => BitExpr::Mux(
+                Box::new(self.expr(select, map)),
+                Box::new(self.expr(then, map)),
+                Box::new(self.expr(otherwise, map)),
+            ),
         }
     }
 
@@ -1084,6 +1197,20 @@ const MAX_NET_WIDTH: u64 = 1 << 20;
 /// stack.
 const MAX_CONCAT_DEPTH: usize = 256;
 
+/// The deepest parentheses, conditionals and concatenations may nest taken
+/// together. Each level is several frames of recursion in the parser.
+const MAX_EXPR_NESTING: usize = 256;
+
+/// The most operators on a path through the function of one bit. The function
+/// is a tree that is built, copied, evaluated and dropped by recursion.
+const MAX_EXPR_HEIGHT: usize = 1024;
+
+/// The widest concatenation or replication.
+const MAX_EXPR_WIDTH: usize = MAX_NET_WIDTH as usize;
+
+/// The most one source expands to, as the module documentation counts it.
+const MAX_EXPANSION: u64 = 1 << 22;
+
 /// Switch-level primitives, which have no Boolean function.
 const UNSUPPORTED_GATES: &[&str] = &[
     "bufif0", "bufif1", "notif0", "notif1", "nmos", "pmos", "cmos", "rnmos", "rpmos", "rcmos",
@@ -1299,6 +1426,30 @@ const OPERATORS: &[&str] = &[
     "~&", "~|", "~", "!", "&", "|", "^", "=", "<", ">", "+", "-", "*", "/", "%", "?",
 ];
 
+/// What a replication count must be.
+const COUNT: &str = "a replication count is a positive decimal number without a size or a base";
+
+/// Reports a concatenation or replication of more than [`MAX_EXPR_WIDTH`]
+/// bits.
+fn check_width(line: usize, width: usize) -> Result<(), VerilogError> {
+    if width > MAX_EXPR_WIDTH {
+        return Err(error(
+            line,
+            format!("a concatenation or replication is wider than {MAX_EXPR_WIDTH} bits"),
+        ));
+    }
+    Ok(())
+}
+
+/// The width of `count` copies of `group` bits.
+fn replicated_width(line: usize, count: u64, group: usize) -> Result<usize, VerilogError> {
+    let width = usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(group))
+        .unwrap_or(usize::MAX);
+    check_width(line, width).map(|()| width)
+}
+
 fn error(line: usize, message: impl Into<String>) -> VerilogError {
     VerilogError {
         line,
@@ -1309,7 +1460,10 @@ fn error(line: usize, message: impl Into<String>) -> VerilogError {
 /// The bits a reference to `net` selects, or `None` when it selects none:
 /// a select on a scalar, an index outside the declared range, or a slice
 /// that runs against the declared direction.
-fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
+///
+/// The selected bits are consecutive, so they are returned as the positions
+/// of the first and past the last, which takes no storage a bit.
+fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Span<u32>> {
     let range = net.range()?;
     let base = range.offset(left)?;
     let count = match right {
@@ -1322,11 +1476,8 @@ fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
             u64::from(left.abs_diff(right)) + 1
         }
     };
-    Some(
-        (0..count as u32)
-            .map(|k| Bit(net.first + base + k))
-            .collect(),
-    )
+    let first = net.first + base;
+    Some(first..first + count as u32)
 }
 
 /// Why a reference to `net` selecting `left`, or `[left:right]`, selects
@@ -1705,43 +1856,256 @@ impl<'a> Lexer<'a> {
 }
 
 /// A continuous-assignment expression as written, before the width of its
-/// context is applied to it.
-enum Expr {
-    /// A net reference or a constant: its bits from the most significant end.
-    Operand(Vec<Signal>),
+/// context is applied to it. Concatenations and replications are not expanded
+/// here: only the bits a context reads are ever built.
+struct Expr {
+    kind: ExprKind,
+    /// The self-determined width (IEEE Std 1364-2005, 5.4.1).
+    width: usize,
+    /// An upper bound on the terms of one bit of the expression.
+    terms: u64,
+    /// An upper bound on the depth of one bit of the expression.
+    height: usize,
+    /// Whether it holds a conditional, a replication or a concatenation
+    /// with an operator in an item, which are charged to the expansion
+    /// bound.
+    expands: bool,
+}
+
+enum ExprKind {
+    /// A net reference: the positions of its bits, the most significant
+    /// first. It is held as a span, so an operand takes no storage a bit
+    /// before a bit of it is read.
+    Nets(Span<u32>),
+    /// A constant: its bits from the most significant end, without its
+    /// leading zeros, which every bit above the ones held reads as.
+    Constant(Vec<bool>),
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Xor(Box<Expr>, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    /// The condition and the two branches.
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// The items from the least significant end, each with the position of
+    /// its lowest bit.
+    Concat(Vec<(usize, Expr)>),
+    /// A group repeated to the width of the expression.
+    Repeat(Box<Expr>),
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    And,
+    Or,
+    Xor,
 }
 
 impl Expr {
+    fn nets(bits: Span<u32>) -> Self {
+        Self::operand(bits.len(), ExprKind::Nets(bits))
+    }
+
+    /// The constant of these bits, the most significant first.
+    fn constant(mut bits: Vec<bool>) -> Self {
+        let width = bits.len();
+        let zeros = bits.iter().position(|&bit| bit).unwrap_or(width);
+        Self::operand(width, ExprKind::Constant(bits.split_off(zeros)))
+    }
+
+    /// An expression that holds no other.
+    fn operand(width: usize, kind: ExprKind) -> Self {
+        Self {
+            width,
+            kind,
+            terms: 1,
+            height: 1,
+            expands: false,
+        }
+    }
+
+    fn not(operand: Expr) -> Self {
+        Self {
+            width: operand.width,
+            terms: operand.terms.saturating_add(1),
+            height: operand.height + 1,
+            expands: operand.expands,
+            kind: ExprKind::Not(Box::new(operand)),
+        }
+    }
+
+    fn binary(op: BinaryOp, left: Expr, right: Expr) -> Self {
+        Self {
+            width: left.width.max(right.width),
+            terms: left.terms.saturating_add(right.terms).saturating_add(1),
+            height: left.height.max(right.height) + 1,
+            expands: left.expands || right.expands,
+            kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
+        }
+    }
+
+    /// Joins the operands of a chain of one associative operator in pairs,
+    /// keeping their order, until one expression is left.
+    fn balanced(op: BinaryOp, mut operands: Vec<Expr>) -> Self {
+        while operands.len() > 1 {
+            let mut rest = operands.into_iter();
+            let mut joined = Vec::new();
+            while let Some(left) = rest.next() {
+                joined.push(match rest.next() {
+                    Some(right) => Expr::binary(op, left, right),
+                    None => left,
+                });
+            }
+            operands = joined;
+        }
+        operands.pop().expect("a chain has an operand")
+    }
+
+    fn conditional(condition: Expr, then: Expr, otherwise: Expr) -> Self {
+        // The select is the OR of the bits of the condition, a balanced tree.
+        let width = condition.width as u64;
+        let select_terms = width.saturating_mul(condition.terms.saturating_add(1));
+        let select_height =
+            condition.height + condition.width.next_power_of_two().trailing_zeros() as usize;
+        Self {
+            width: then.width.max(otherwise.width),
+            terms: select_terms
+                .saturating_add(then.terms)
+                .saturating_add(otherwise.terms)
+                .saturating_add(1),
+            height: select_height.max(then.height).max(otherwise.height) + 1,
+            expands: true,
+            kind: ExprKind::Conditional(Box::new(condition), Box::new(then), Box::new(otherwise)),
+        }
+    }
+
+    /// A concatenation of `items`, the most significant first.
+    fn concat(items: Vec<Expr>) -> Self {
+        let mut low = 0;
+        let mut terms = 1;
+        let mut height = 1;
+        let mut expands = false;
+        let items = items
+            .into_iter()
+            .rev()
+            .map(|item| {
+                let at = low;
+                low += item.width;
+                terms = item.terms.max(terms);
+                height = item.height.max(height);
+                // An item with an operator is built afresh for every bit
+                // it gives, so the assignment is charged for its terms.
+                expands |= item.expands || item.terms > 1;
+                (at, item)
+            })
+            .collect();
+        Self {
+            kind: ExprKind::Concat(items),
+            width: low,
+            terms,
+            height,
+            expands,
+        }
+    }
+
+    /// `group` repeated to `width` bits, a multiple of its own width.
+    fn repeat(group: Expr, width: usize) -> Self {
+        Self {
+            width,
+            terms: group.terms,
+            height: group.height,
+            expands: true,
+            kind: ExprKind::Repeat(Box::new(group)),
+        }
+    }
+
     /// The function of the bit `from_right` bits from the least significant
     /// end of the expression in its context.
     ///
-    /// The operands of a bitwise operator take the width of their context,
-    /// the wider side of the assignment, before the operator is applied
-    /// (IEEE Std 1364-2005, 5.4 and 5.5): a net or a constant is unsigned,
-    /// so it reads as zero above its own width, and an operator is applied
-    /// at every bit of the context, the ones above its operands included.
+    /// The operands of a bitwise operator, and the branches of a conditional,
+    /// take the width of their context, the wider side of the assignment,
+    /// before the operator is applied (IEEE Std 1364-2005, 5.4 and 5.5): a
+    /// net, a constant or a concatenation is unsigned, so it reads as zero
+    /// above its own width, and an operator is applied at every bit of the
+    /// context, the ones above its operands included.
     fn bit(&self, from_right: usize) -> BitExpr {
         let bit = |operand: &Expr| Box::new(operand.bit(from_right));
-        match self {
-            Expr::Operand(bits) => match bits
-                .len()
-                .checked_sub(1 + from_right)
-                .map(|position| bits[position])
-            {
-                Some(Signal::Net(bit)) => BitExpr::Net(bit),
-                Some(Signal::Const(value)) => BitExpr::Const(value),
-                None => BitExpr::Const(false),
-            },
-            Expr::Not(operand) => BitExpr::Not(bit(operand)),
-            Expr::And(left, right) => BitExpr::And(bit(left), bit(right)),
-            Expr::Or(left, right) => BitExpr::Or(bit(left), bit(right)),
-            Expr::Xor(left, right) => BitExpr::Xor(bit(left), bit(right)),
+        match &self.kind {
+            ExprKind::Nets(bits) if from_right < bits.len() => {
+                BitExpr::Net(Bit(bits.end - 1 - from_right as u32))
+            }
+            ExprKind::Nets(_) => BitExpr::Const(false),
+            ExprKind::Constant(bits) => BitExpr::Const(
+                bits.len()
+                    .checked_sub(1 + from_right)
+                    .is_some_and(|position| bits[position]),
+            ),
+            ExprKind::Not(operand) => BitExpr::Not(bit(operand)),
+            ExprKind::Binary(op, left, right) => {
+                let (left, right) = (bit(left), bit(right));
+                match op {
+                    BinaryOp::And => BitExpr::And(left, right),
+                    BinaryOp::Or => BitExpr::Or(left, right),
+                    BinaryOp::Xor => BitExpr::Xor(left, right),
+                }
+            }
+            ExprKind::Conditional(condition, then, otherwise) => BitExpr::Mux(
+                Box::new(condition.any(0, condition.width)),
+                bit(then),
+                bit(otherwise),
+            ),
+            // An item and a group are read below their own widths only, at
+            // which they are self-determined.
+            ExprKind::Concat(items) if from_right < self.width => {
+                let after = items.partition_point(|&(low, _)| low <= from_right);
+                let (low, item) = &items[after - 1];
+                item.bit(from_right - low)
+            }
+            ExprKind::Repeat(group) if from_right < self.width => {
+                group.bit(from_right % group.width)
+            }
+            ExprKind::Concat(_) | ExprKind::Repeat(_) => BitExpr::Const(false),
         }
     }
+
+    /// Whether any of the `count` bits from `low` up is set.
+    fn any(&self, low: usize, count: usize) -> BitExpr {
+        if count == 1 {
+            return self.bit(low);
+        }
+        let half = count.div_ceil(2);
+        BitExpr::Or(
+            Box::new(self.any(low, half)),
+            Box::new(self.any(low + half, count - half)),
+        )
+    }
+}
+
+/// The operands read so far of the chains of `&`, of `^` and of `|` that are
+/// not yet ended, and the `~` before the next operand.
+#[derive(Default)]
+struct Chain {
+    ands: Vec<Expr>,
+    xors: Vec<Expr>,
+    ors: Vec<Expr>,
+    /// Whether an odd number of XNORs stands in the chain of `^`.
+    complemented: bool,
+    negate: bool,
+}
+
+/// What is open around the expression being read.
+enum Open {
+    /// A `(`, with the chains it is an operand of.
+    Parenthesis(Chain),
+    /// A `?` after its condition.
+    Then(Expr),
+    /// A `:` after the condition and the first branch.
+    Otherwise(Expr, Expr),
+    /// The `{` of a concatenation, or both of a replication.
+    Concatenation {
+        enclosing: Chain,
+        line: usize,
+        count: Option<u64>,
+        items: Vec<Expr>,
+        width: usize,
+    },
 }
 
 /// How a range reads in a diagnostic.
@@ -1752,7 +2116,19 @@ fn describe(range: Option<Range>) -> String {
     )
 }
 
+/// Which pin of an instance: its name, or its position from 0.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PinKey {
+    Named(String),
+    Position(usize),
+}
+
+/// The pins whose connection holds a replication, by instance and pin, each
+/// with its line: no output may be connected so.
+type Replicated = BTreeMap<(String, PinKey), usize>;
+
 struct ModuleBuilder<'a> {
+    replicated: Replicated,
     name: String,
     /// Whether the ports were declared in the module header.
     ansi: bool,
@@ -1777,6 +2153,7 @@ struct ModuleBuilder<'a> {
 impl<'a> ModuleBuilder<'a> {
     fn new(name: &'a str, ansi: bool) -> Self {
         Self {
+            replicated: Replicated::new(),
             name: name.to_owned(),
             ansi,
             nets: Vec::new(),
@@ -1986,6 +2363,7 @@ impl<'a> ModuleBuilder<'a> {
             ports: self.ports,
             connections: self.connections,
             bits: self.bits,
+            replicated: self.replicated,
         })
     }
 }
@@ -1995,6 +2373,13 @@ struct Parser<'a> {
     token: Token<'a>,
     /// How many concatenations are open around the current token.
     nesting: usize,
+    /// How many parentheses, conditionals and concatenations of an
+    /// expression are open around the current token.
+    depth: usize,
+    /// What the source has expanded to so far, at most [`MAX_EXPANSION`].
+    expanded: u64,
+    /// Whether a connection read a replication since this was last cleared.
+    replication: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -2011,6 +2396,9 @@ impl<'a> Parser<'a> {
             lexer,
             token,
             nesting: 0,
+            depth: 0,
+            expanded: 0,
+            replication: false,
         })
     }
 
@@ -2082,7 +2470,9 @@ impl<'a> Parser<'a> {
             }
             modules.push(module);
         }
-        Ok(Design { modules })
+        let design = Design { modules };
+        design.check_replicated_outputs()?;
+        Ok(design)
     }
 
     fn module(&mut self) -> Result<Module, VerilogError> {
@@ -2355,14 +2745,14 @@ impl<'a> Parser<'a> {
 
     /// Reads a reference to a declared net: a name with an optional bit or
     /// slice select, resolved to its bits from the most significant end.
-    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Bit>, VerilogError> {
+    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Span<u32>, VerilogError> {
         let line = self.token.line;
         let name = self.identifier("expected a net name")?;
         let net = builder
             .net(name)
             .ok_or_else(|| error(line, format!("unresolved reference to net `{name}`")))?;
         if !self.eat("[")? {
-            return Ok(net.bits().collect());
+            return Ok(net.first..net.first + net.width() as u32);
         }
         let left = self.bound()?;
         let right = if self.eat(":")? {
@@ -2377,10 +2767,10 @@ impl<'a> Parser<'a> {
     /// Reads the current number as the size of a sized constant, and the
     /// base and the digits after it. The constant is reported at the line of
     /// its size.
-    fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
+    fn constant(&mut self) -> Result<Vec<bool>, VerilogError> {
         let size = self.advance()?;
         if self.at("{") {
-            return Err(error(size.line, "a replication is not supported"));
+            return Err(error(size.line, "a replication is written `{count{...}}`"));
         }
         if self.token.kind != TokenKind::Based {
             return Err(error(
@@ -2392,37 +2782,119 @@ impl<'a> Parser<'a> {
             ));
         }
         let based = self.advance()?;
-        let bits =
-            constant_bits(size.text, based.text).map_err(|message| error(size.line, message))?;
-        Ok(bits.into_iter().map(Signal::Const).collect())
+        constant_bits(size.text, based.text).map_err(|message| error(size.line, message))
     }
 
     /// Reads a connection: a net reference, a sized constant, or a
-    /// concatenation of them.
+    /// concatenation or replication of them.
     fn connection(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Signal>, VerilogError> {
         if self.token.kind == TokenKind::Number {
-            return self.constant();
+            let bits = self.constant()?;
+            return Ok(bits.into_iter().map(Signal::Const).collect());
         }
         if !self.at("{") {
             let bits = self.net_reference(builder)?;
-            return Ok(bits.into_iter().map(Signal::Net).collect());
+            return Ok(bits.map(|bit| Signal::Net(Bit(bit))).collect());
         }
+        let line = self.token.line;
         self.open_concatenation()?;
-        let mut bits = Vec::new();
-        loop {
-            bits.extend(self.connection(builder)?);
-            // A count before a brace that is not a bare number, such as
-            // `2'd2 {a}`.
-            if self.at("{") {
-                return Err(self.error("a replication is not supported"));
+        let bits = if let Some(count) = self.replication_count()? {
+            if !self.at("{") {
+                return Err(self.error("expected `{` after a replication count"));
             }
-            if !self.eat(",")? {
-                break;
-            }
-        }
+            self.open_concatenation()?;
+            let group = self.connection_items(builder, line)?;
+            let width = replicated_width(line, count, group.len())?;
+            self.charge(line, width as u64)?;
+            self.replication = true;
+            self.expect("}")?;
+            self.nesting -= 1;
+            group.iter().copied().cycle().take(width).collect()
+        } else {
+            self.connection_items(builder, line)?
+        };
         self.expect("}")?;
         self.nesting -= 1;
         Ok(bits)
+    }
+
+    /// Reads the items of a concatenation in a connection, up to its `}`.
+    fn connection_items(
+        &mut self,
+        builder: &ModuleBuilder<'a>,
+        line: usize,
+    ) -> Result<Vec<Signal>, VerilogError> {
+        let mut bits = Vec::new();
+        loop {
+            let item = self.connection(builder)?;
+            check_width(line, bits.len() + item.len())?;
+            bits.extend(item);
+            // A count that is not a bare number, such as `2'd2 {a}`.
+            if self.at("{") {
+                return Err(self.error(COUNT));
+            }
+            if !self.eat(",")? {
+                return Ok(bits);
+            }
+        }
+    }
+
+    /// Reads the count of a replication after its `{`, or `None` when the
+    /// braces hold a concatenation.
+    fn replication_count(&mut self) -> Result<Option<u64>, VerilogError> {
+        // A name, a number or a parenthesis before `{` is meant as a count.
+        if self.token.kind == TokenKind::Ident {
+            if matches!(self.lexer.clone().next(), Ok(Token { text: "{", .. })) {
+                return Err(self.error(COUNT));
+            }
+            return Ok(None);
+        }
+        if self.token.kind != TokenKind::Number
+            || !matches!(
+                self.lexer.clone().next(),
+                Ok(Token {
+                    kind: TokenKind::Punct,
+                    text: "{",
+                    ..
+                })
+            )
+        {
+            return Ok(None);
+        }
+        let token = self.advance()?;
+        match token.text.replace('_', "").parse::<u64>() {
+            Ok(0) => Err(error(token.line, COUNT)),
+            Ok(count) => Ok(Some(count)),
+            Err(_) => Err(error(token.line, "the replication count is too large")),
+        }
+    }
+
+    /// Counts `cost` units of expansion, or reports that the source passes
+    /// the bound.
+    fn charge(&mut self, line: usize, cost: u64) -> Result<(), VerilogError> {
+        self.expanded = self.expanded.saturating_add(cost);
+        if self.expanded > MAX_EXPANSION {
+            return Err(error(
+                line,
+                format!(
+                    "concatenations, replications and conditionals expand the source past \
+                     {MAX_EXPANSION} units"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enters one level of an expression. The reader leaves it when it is
+    /// done; an error ends the parse, so it need not.
+    fn deepen(&mut self) -> Result<(), VerilogError> {
+        if self.depth == MAX_EXPR_NESTING {
+            return Err(self.error(format!(
+                "an expression nests more than {MAX_EXPR_NESTING} deep"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// Reads the `{` that opens a concatenation, one level deeper than the
@@ -2517,7 +2989,7 @@ impl<'a> Parser<'a> {
         if matches!(self.token.kind, TokenKind::Number | TokenKind::Op) || self.at("(") {
             return Err(self.error(ONLY));
         }
-        let bits = self.net_reference(builder)?;
+        let bits: Vec<Bit> = self.net_reference(builder)?.map(Bit).collect();
         builder.check_drivable(&bits, line)?;
         if self.nesting == 0 {
             *target = bits;
@@ -2546,12 +3018,13 @@ impl<'a> Parser<'a> {
         builder: &ModuleBuilder<'a>,
         width: usize,
     ) -> Result<Vec<BitExpr>, VerilogError> {
-        let expr = self.or_expr(builder)?;
+        let line = self.token.line;
+        let expr = self.conditional(builder)?;
         if self.token.kind == TokenKind::Op {
-            return Err(self.error(format!(
-                "the operator `{}` is not supported in a continuous assignment",
-                self.token.text
-            )));
+            return Err(self.unsupported_operator());
+        }
+        if expr.expands {
+            self.charge(line, expr.terms.saturating_mul(width as u64))?;
         }
         Ok((0..width)
             .rev()
@@ -2559,78 +3032,214 @@ impl<'a> Parser<'a> {
             .collect())
     }
 
-    fn or_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.xor_expr(builder)?;
-        while self.eat("|")? {
-            let right = self.xor_expr(builder)?;
-            left = Expr::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+    fn unsupported_operator(&self) -> VerilogError {
+        self.error(format!(
+            "the operator `{}` is not supported in a continuous assignment",
+            self.token.text
+        ))
     }
 
-    fn xor_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.and_expr(builder)?;
-        loop {
-            let xnor = self.eat("^~")? || self.eat("~^")?;
-            let xor = !xnor && self.eat("^")?;
-            if !xnor && !xor {
-                return Ok(left);
-            }
-            let right = self.and_expr(builder)?;
-            left = Expr::Xor(Box::new(left), Box::new(right));
-            if xnor {
-                left = Expr::Not(Box::new(left));
-            }
-        }
-    }
-
-    fn and_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.unary_expr(builder)?;
-        while self.eat("&")? {
-            let right = self.unary_expr(builder)?;
-            left = Expr::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    /// Reads an operand with an optional `~` before it. The operand of a
-    /// unary operator is a primary (IEEE Std 1364-2005, A.8.3), so a second
-    /// `~` stands in parentheses.
-    fn unary_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        if self.eat("~")? {
-            if self.at("~") {
-                return Err(self.error("a `~` directly after `~` needs parentheses"));
-            }
-            return Ok(Expr::Not(Box::new(self.primary(builder)?)));
-        }
-        self.primary(builder)
-    }
-
-    fn primary(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        if self.eat("(")? {
-            let expr = self.or_expr(builder)?;
-            self.expect(")")?;
-            return Ok(expr);
-        }
-        if self.token.kind == TokenKind::Number {
-            return Ok(Expr::Operand(self.constant()?));
-        }
-        if self.token.kind == TokenKind::Ident {
-            let bits = self.net_reference(builder)?;
-            return Ok(Expr::Operand(bits.into_iter().map(Signal::Net).collect()));
-        }
-        if self.token.kind == TokenKind::Op {
+    /// Rejects an expression whose bits are deeper than the bound.
+    fn bounded(&self, expr: Expr) -> Result<Expr, VerilogError> {
+        if expr.height > MAX_EXPR_HEIGHT {
             return Err(self.error(format!(
-                "the operator `{}` is not supported in a continuous assignment",
-                self.token.text
+                "an expression is more than {MAX_EXPR_HEIGHT} operators deep"
             )));
         }
-        if self.at("{") {
-            // Its bits are those of its items at their own widths, and it is
-            // unsigned, so it is one operand like a net.
-            return Ok(Expr::Operand(self.connection(builder)?));
+        Ok(expr)
+    }
+
+    /// Reads one expression: `condition ? then : otherwise`, which associates
+    /// to the right, or what binds tighter.
+    ///
+    /// The open parentheses, conditionals and concatenations are kept on a
+    /// stack of their own rather than in recursion, so the depth of a source
+    /// takes no call stack.
+    fn conditional(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
+        let mut open: Vec<Open> = Vec::new();
+        let mut chain = Chain::default();
+        loop {
+            // An operand, or what opens one.
+            if self.eat("~")? {
+                if self.at("~") {
+                    return Err(self.error("a `~` directly after `~` needs parentheses"));
+                }
+                chain.negate = true;
+            }
+            if self.at("(") {
+                self.deepen()?;
+                self.advance()?;
+                open.push(Open::Parenthesis(mem::take(&mut chain)));
+                continue;
+            }
+            if self.at("{") {
+                let line = self.token.line;
+                self.open_braces()?;
+                let count = self.replication_count()?;
+                if count.is_some() {
+                    if !self.at("{") {
+                        return Err(self.error("expected `{` after a replication count"));
+                    }
+                    self.open_braces()?;
+                }
+                open.push(Open::Concatenation {
+                    enclosing: mem::take(&mut chain),
+                    line,
+                    count,
+                    items: Vec::new(),
+                    width: 0,
+                });
+                continue;
+            }
+            let mut operand = self.leaf(builder)?;
+            // The operand, and whatever it closes, up to where another one
+            // is wanted.
+            loop {
+                if mem::take(&mut chain.negate) {
+                    operand = self.bounded(Expr::not(operand))?;
+                }
+                chain.ands.push(operand);
+                if self.eat("&")? {
+                    break;
+                }
+                let ands = mem::take(&mut chain.ands);
+                chain.xors.push(self.chain(BinaryOp::And, ands, false)?);
+                // XNOR complements XOR, so a chain of them is the XOR of
+                // its operands, complemented once for each XNOR.
+                let xnor = self.eat("^~")? || self.eat("~^")?;
+                if xnor || self.eat("^")? {
+                    chain.complemented ^= xnor;
+                    break;
+                }
+                let xors = mem::take(&mut chain.xors);
+                let complemented = mem::take(&mut chain.complemented);
+                chain
+                    .ors
+                    .push(self.chain(BinaryOp::Xor, xors, complemented)?);
+                if self.eat("|")? {
+                    break;
+                }
+                let ors = mem::take(&mut chain.ors);
+                let mut value = self.chain(BinaryOp::Or, ors, false)?;
+                if self.at("?") {
+                    self.deepen()?;
+                    self.advance()?;
+                    open.push(Open::Then(value));
+                    break;
+                }
+                // `value` is a whole expression: close what it completes.
+                let closed = loop {
+                    match open.pop() {
+                        None => return Ok(value),
+                        Some(Open::Then(condition)) => {
+                            if !self.at(":") {
+                                return Err(self.error("expected `:` in a conditional expression"));
+                            }
+                            self.advance()?;
+                            open.push(Open::Otherwise(condition, value));
+                            break None;
+                        }
+                        Some(Open::Otherwise(condition, then)) => {
+                            self.depth -= 1;
+                            value = self.bounded(Expr::conditional(condition, then, value))?;
+                        }
+                        Some(Open::Parenthesis(enclosing)) => {
+                            self.expect(")")?;
+                            self.depth -= 1;
+                            chain = enclosing;
+                            break Some(value);
+                        }
+                        Some(Open::Concatenation {
+                            enclosing,
+                            line,
+                            count,
+                            mut items,
+                            mut width,
+                        }) => {
+                            width += value.width;
+                            check_width(line, width)?;
+                            items.push(value);
+                            if self.at("{") {
+                                return Err(self.error(COUNT));
+                            }
+                            if self.token.kind == TokenKind::Op {
+                                return Err(self.unsupported_operator());
+                            }
+                            if self.eat(",")? {
+                                open.push(Open::Concatenation {
+                                    enclosing,
+                                    line,
+                                    count,
+                                    items,
+                                    width,
+                                });
+                                break None;
+                            }
+                            self.close_braces()?;
+                            let mut joined = Expr::concat(items);
+                            if let Some(count) = count {
+                                let width = replicated_width(line, count, width)?;
+                                joined = Expr::repeat(joined, width);
+                                self.close_braces()?;
+                            }
+                            chain = enclosing;
+                            break Some(joined);
+                        }
+                    }
+                };
+                match closed {
+                    Some(closed) => operand = closed,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// The expression of one chain of operands.
+    fn chain(
+        &self,
+        op: BinaryOp,
+        operands: Vec<Expr>,
+        complemented: bool,
+    ) -> Result<Expr, VerilogError> {
+        let joined = Expr::balanced(op, operands);
+        self.bounded(if complemented {
+            Expr::not(joined)
+        } else {
+            joined
+        })
+    }
+
+    /// Reads an operand that holds no other: a net reference or a constant.
+    fn leaf(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
+        if self.token.kind == TokenKind::Number {
+            return Ok(Expr::constant(self.constant()?));
+        }
+        if self.token.kind == TokenKind::Ident {
+            return Ok(Expr::nets(self.net_reference(builder)?));
+        }
+        if self.token.kind == TokenKind::Op {
+            return Err(self.unsupported_operator());
         }
         Err(self.error("expected an operand"))
+    }
+
+    /// Reads the `{` of a concatenation in an expression, which counts both
+    /// against the concatenations and against the nesting of the expression.
+    fn open_braces(&mut self) -> Result<(), VerilogError> {
+        // The bound on concatenations is reported before that on nesting.
+        if self.nesting < MAX_CONCAT_DEPTH {
+            self.deepen()?;
+        }
+        self.open_concatenation()
+    }
+
+    /// Reads the `}` that [`Parser::open_braces`] matches.
+    fn close_braces(&mut self) -> Result<(), VerilogError> {
+        self.expect("}")?;
+        self.nesting -= 1;
+        self.depth -= 1;
+        Ok(())
     }
 
     fn gate_instance(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
@@ -2667,8 +3276,11 @@ impl<'a> Parser<'a> {
         let line = self.token.line;
         self.expect("(")?;
         let mut terminals = Vec::new();
+        let mut replicated = Vec::new();
         loop {
+            self.replication = false;
             terminals.push(self.single_bit(builder, "a gate terminal")?);
+            replicated.push(self.replication);
             if !self.eat(",")? {
                 break;
             }
@@ -2701,6 +3313,16 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
+        // The outputs are the first terminals.
+        if replicated[..outputs.len()].contains(&true) {
+            return Err(error(
+                line,
+                format!(
+                    "a replication cannot be on an output of a `{}` instance",
+                    gate.name()
+                ),
+            ));
+        }
         let outputs = outputs
             .iter()
             .map(|&terminal| match terminal {
@@ -2790,6 +3412,7 @@ impl<'a> Parser<'a> {
             let pin_line = self.token.line;
             let pin = self.identifier("expected a pin name after `.`")?;
             self.expect("(")?;
+            self.replication = false;
             // A pin with empty brackets is unconnected: it holds no bit.
             let bits = if self.at(")") {
                 Vec::new()
@@ -2802,6 +3425,10 @@ impl<'a> Parser<'a> {
                     pin_line,
                     format!("the pin `{pin}` is connected twice on instance `{name}`"),
                 ));
+            }
+            if self.replication {
+                let key = (name.to_owned(), PinKey::Named(pin.to_owned()));
+                builder.replicated.insert(key, pin_line);
             }
             pins.push(PinConnection {
                 pin: pin.to_owned(),
@@ -2832,11 +3459,17 @@ impl<'a> Parser<'a> {
         loop {
             // An empty term, a comma or a closing bracket right after
             // another, connects nothing.
+            let line = self.token.line;
+            self.replication = false;
             let term = if self.at(",") || self.at(")") {
                 None
             } else {
                 Some(self.connection(builder)?)
             };
+            if self.replication {
+                let key = (name.to_owned(), PinKey::Position(ports.len()));
+                builder.replicated.insert(key, line);
+            }
             ports.push(term);
             if !self.eat(",")? {
                 break;

@@ -15,7 +15,7 @@ pub const MAX_COMPOSITION_DEPTH: usize = 64;
 /// The most Boolean terms a composed property may hold.
 pub const MAX_COMPOSED_TERMS: usize = 1 << 10;
 
-/// A sequence built with parentheses or with `and`, `or` and `intersect`.
+/// A sequence built with parentheses or with a sequence operator.
 ///
 /// The reader gives a [`Sequence`] wherever one says the same, so these
 /// appear only in [`Body::Composed`].
@@ -33,9 +33,18 @@ pub enum SequenceExpr {
     Intersect(Vec<SequenceExpr>),
     /// Some operand matches (16.9.7).
     Or(Vec<SequenceExpr>),
+    /// `condition throughout sequence`: the sequence matches and the
+    /// condition is true at every tick of the match (16.9.9). The condition
+    /// is a [`SequenceExpr::Chain`] of one term without delay or repetition.
+    Throughout(Box<SequenceExpr>, Box<SequenceExpr>),
+    /// `inner within outer`: `outer` matches and `inner` matches somewhere
+    /// inside that match (16.9.10).
+    Within(Box<SequenceExpr>, Box<SequenceExpr>),
+    /// The matches of the operand that end earliest (16.9.8).
+    FirstMatch(Box<SequenceExpr>),
 }
 
-/// A property built with `not`, `and`, `or` and parentheses.
+/// A property built with property operators and parentheses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyExpr {
     /// A sequence used as a property, which is weak.
@@ -50,6 +59,25 @@ pub enum PropertyExpr {
     Not(Box<PropertyExpr>),
     And(Vec<PropertyExpr>),
     Or(Vec<PropertyExpr>),
+    /// `antecedent #-# consequent` or `#=#` (16.12.9).
+    FollowedBy {
+        antecedent: SequenceExpr,
+        /// `true` for `#-#`, `false` for `#=#`.
+        overlapping: bool,
+        /// Holds no implication and no followed-by.
+        consequent: Box<PropertyExpr>,
+    },
+    /// `if (condition) then else otherwise` (16.12.6).
+    If {
+        /// A [`SequenceExpr::Chain`] of one term without delay or repetition.
+        condition: SequenceExpr,
+        then: Box<PropertyExpr>,
+        otherwise: Option<Box<PropertyExpr>>,
+    },
+    /// `left implies right` (16.12.8).
+    Implies(Box<PropertyExpr>, Box<PropertyExpr>),
+    /// `left iff right` (16.12.8).
+    Iff(Box<PropertyExpr>, Box<PropertyExpr>),
 }
 
 /// A node of either tree.
@@ -68,6 +96,8 @@ impl<'a> Node<'a> {
             S(SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of)) => {
                 of.iter().map(S).collect()
             }
+            S(SequenceExpr::Throughout(a, b) | SequenceExpr::Within(a, b)) => vec![S(a), S(b)],
+            S(SequenceExpr::FirstMatch(inner)) => vec![S(inner)],
             P(PropertyExpr::Sequence(sequence)) => vec![S(sequence)],
             P(PropertyExpr::Implication {
                 antecedent,
@@ -76,6 +106,20 @@ impl<'a> Node<'a> {
             }) => vec![S(antecedent), P(consequent)],
             P(PropertyExpr::Not(inner)) => vec![P(inner)],
             P(PropertyExpr::And(of) | PropertyExpr::Or(of)) => of.iter().map(P).collect(),
+            P(PropertyExpr::FollowedBy {
+                antecedent,
+                consequent,
+                ..
+            }) => vec![S(antecedent), P(consequent)],
+            P(PropertyExpr::If {
+                condition,
+                then,
+                otherwise,
+            }) => [S(condition), P(then)]
+                .into_iter()
+                .chain(otherwise.iter().map(|part| P(part)))
+                .collect(),
+            P(PropertyExpr::Implies(a, b) | PropertyExpr::Iff(a, b)) => vec![P(a), P(b)],
         }
     }
 }
@@ -127,7 +171,16 @@ impl SequenceExpr {
             Self::Or(of) => of.iter().fold(0, |ways: u64, part| {
                 ways.saturating_add(part.alternatives())
             }),
+            Self::Throughout(_, inner) | Self::FirstMatch(inner) => inner.alternatives(),
+            Self::Within(inner, outer) => product(inner.alternatives(), outer.alternatives()),
         }
+    }
+
+    /// Whether this is one Boolean read once, as the condition of
+    /// `throughout` and of `if` has to be.
+    fn is_condition(&self) -> bool {
+        matches!(self, Self::Chain(sequence) if is_one_term(sequence)
+            && sequence.terms[0].repetition == Repetition::ONCE)
     }
 }
 
@@ -139,6 +192,11 @@ impl PropertyExpr {
                 antecedent,
                 consequent,
                 ..
+            }
+            | Self::FollowedBy {
+                antecedent,
+                consequent,
+                ..
             } => antecedent
                 .alternatives()
                 .saturating_mul(consequent.alternatives()),
@@ -146,6 +204,16 @@ impl PropertyExpr {
             Self::And(of) | Self::Or(of) => of.iter().fold(0, |ways: u64, part| {
                 ways.saturating_add(part.alternatives())
             }),
+            Self::If {
+                then, otherwise, ..
+            } => then.alternatives().saturating_add(
+                otherwise
+                    .as_ref()
+                    .map_or(0, |otherwise| otherwise.alternatives()),
+            ),
+            Self::Implies(a, b) | Self::Iff(a, b) => {
+                a.alternatives().saturating_add(b.alternatives())
+            }
         }
     }
 
@@ -157,22 +225,35 @@ impl PropertyExpr {
         self.terms().first().map_or(1, |term| term.expr.line())
     }
 
-    /// Whether some part of the property is a sequence used as a property,
-    /// whose every evaluation is nonvacuous (16.14.8). Without one, the
-    /// property is nonvacuous only where an antecedent matches.
-    pub(super) fn has_bare_sequence(&self) -> bool {
+    /// Whether every evaluation of the property is nonvacuous (16.14.8),
+    /// whatever its expressions read: a sequence used as a property is, and
+    /// an implication, a followed-by or `implies` need not be.
+    pub(super) fn always_nonvacuous(&self) -> bool {
         match self {
             Self::Sequence(_) => true,
-            Self::Implication { .. } => false,
-            Self::Not(inner) => inner.has_bare_sequence(),
-            Self::And(of) | Self::Or(of) => of.iter().any(Self::has_bare_sequence),
+            Self::Implication { .. } | Self::FollowedBy { .. } | Self::Implies(..) => false,
+            Self::Not(inner) => inner.always_nonvacuous(),
+            Self::And(of) | Self::Or(of) => of.iter().any(Self::always_nonvacuous),
+            Self::Iff(a, b) => a.always_nonvacuous() || b.always_nonvacuous(),
+            Self::If {
+                then, otherwise, ..
+            } => {
+                then.always_nonvacuous()
+                    && otherwise
+                        .as_ref()
+                        .is_some_and(|otherwise| otherwise.always_nonvacuous())
+            }
         }
     }
 
+    /// Whether `|->`, `|=>`, `#-#` or `#=#` stands anywhere in the property.
     pub(super) fn has_implication(&self) -> bool {
         let mut found = false;
         walk(Node::Property(self), |node, _| {
-            found |= matches!(node, Node::Property(Self::Implication { .. }));
+            found |= matches!(
+                node,
+                Node::Property(Self::Implication { .. } | Self::FollowedBy { .. })
+            );
         });
         found
     }
@@ -225,14 +306,21 @@ impl PropertyExpr {
                 SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of),
             ) => empty |= of.is_empty(),
             Node::Property(PropertyExpr::And(of) | PropertyExpr::Or(of)) => empty |= of.is_empty(),
-            Node::Property(PropertyExpr::Implication { consequent, .. })
-                if delays.is_ok() && consequent.has_implication() =>
-            {
+            Node::Property(
+                PropertyExpr::Implication { consequent, .. }
+                | PropertyExpr::FollowedBy { consequent, .. },
+            ) if delays.is_ok() && consequent.has_implication() => {
                 delays = Err(error(
                     consequent.line(),
                     ErrorKind::Unsupported(super::Construct::Other),
                     "a nested implication is not supported",
                 ));
+            }
+            Node::Sequence(SequenceExpr::Throughout(condition, _)) if delays.is_ok() => {
+                delays = require_condition(condition);
+            }
+            Node::Property(PropertyExpr::If { condition, .. }) if delays.is_ok() => {
+                delays = require_condition(condition);
             }
             _ => {}
         });
@@ -272,17 +360,30 @@ impl PropertyExpr {
                 overlapping,
                 consequent,
             } => {
-                let lengths = super::eval::lengths(antecedent);
-                if *overlapping && lengths.last().is_none_or(|longest| longest == 0) {
-                    return refuse(
-                        antecedent,
-                        "the antecedent of `|->` has no match of one or more ticks",
-                    );
-                }
-                if lengths.is_empty() {
-                    return refuse(antecedent, "the antecedent of `|=>` has no match");
-                }
+                let arrow = if *overlapping { "|->" } else { "|=>" };
+                validate_antecedent(antecedent, *overlapping, arrow)?;
                 consequent.validate_matches()?;
+            }
+            Self::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            } => {
+                let arrow = if *overlapping { "#-#" } else { "#=#" };
+                validate_antecedent(antecedent, *overlapping, arrow)?;
+                consequent.validate_matches()?;
+            }
+            Self::If {
+                then, otherwise, ..
+            } => {
+                then.validate_matches()?;
+                if let Some(otherwise) = otherwise {
+                    otherwise.validate_matches()?;
+                }
+            }
+            Self::Implies(a, b) | Self::Iff(a, b) => {
+                a.validate_matches()?;
+                b.validate_matches()?;
             }
             Self::Not(inner) => inner.validate_matches()?,
             Self::And(of) | Self::Or(of) => {
@@ -318,6 +419,29 @@ impl PropertyExpr {
             Self::Not(inner) => Self::Not(Box::new(inner.try_map(f)?)),
             Self::And(of) => Self::And(all(of, f)?),
             Self::Or(of) => Self::Or(all(of, f)?),
+            Self::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            } => Self::FollowedBy {
+                antecedent: antecedent.try_map(f)?,
+                overlapping: *overlapping,
+                consequent: Box::new(consequent.try_map(f)?),
+            },
+            Self::If {
+                condition,
+                then,
+                otherwise,
+            } => Self::If {
+                condition: condition.try_map(f)?,
+                then: Box::new(then.try_map(f)?),
+                otherwise: match otherwise {
+                    Some(otherwise) => Some(Box::new(otherwise.try_map(f)?)),
+                    None => None,
+                },
+            },
+            Self::Implies(a, b) => Self::Implies(Box::new(a.try_map(f)?), Box::new(b.try_map(f)?)),
+            Self::Iff(a, b) => Self::Iff(Box::new(a.try_map(f)?), Box::new(b.try_map(f)?)),
         })
     }
 
@@ -365,17 +489,57 @@ impl SequenceExpr {
             Self::And(of) => Self::And(all(of, f)?),
             Self::Intersect(of) => Self::Intersect(all(of, f)?),
             Self::Or(of) => Self::Or(all(of, f)?),
+            Self::Throughout(a, b) => {
+                Self::Throughout(Box::new(a.try_map(f)?), Box::new(b.try_map(f)?))
+            }
+            Self::Within(a, b) => Self::Within(Box::new(a.try_map(f)?), Box::new(b.try_map(f)?)),
+            Self::FirstMatch(inner) => Self::FirstMatch(Box::new(inner.try_map(f)?)),
         })
     }
 }
 
+fn require_condition(condition: &SequenceExpr) -> Result<(), SvaError> {
+    if condition.is_condition() {
+        return Ok(());
+    }
+    Err(error(
+        condition.line(),
+        ErrorKind::Syntax,
+        "the condition of `throughout` and of `if` is one Boolean expression",
+    ))
+}
+
+/// The empty-match rules of the left side of an implication or a followed-by.
+fn validate_antecedent(
+    antecedent: &SequenceExpr,
+    overlapping: bool,
+    arrow: &str,
+) -> Result<(), SvaError> {
+    let refuse = |message: String| Err(error(antecedent.line(), ErrorKind::Syntax, message));
+    let lengths = super::eval::lengths(antecedent);
+    if overlapping && lengths.last().is_none_or(|longest| longest == 0) {
+        return refuse(format!(
+            "the antecedent of `{arrow}` has no match of one or more ticks"
+        ));
+    }
+    if lengths.is_empty() {
+        return refuse(format!("the antecedent of `{arrow}` has no match"));
+    }
+    Ok(())
+}
+
 /// How tightly the operators bind (16.9.1, 16.12.1): `##` the tightest,
-/// then `intersect`, `not`, `and` and `or`, and the implications last.
-const OR: u8 = 1;
-const AND: u8 = 2;
-const NOT: u8 = 3;
-const INTERSECT: u8 = 4;
-const CONCAT: u8 = 5;
+/// then `throughout`, `within`, `intersect`, `not`, `and`, `or`, `iff` and
+/// `implies`; the implications, followed-by and `if` come last.
+const IMPLIES: u8 = 1;
+const IFF: u8 = 2;
+const OR: u8 = 3;
+const AND: u8 = 4;
+const NOT: u8 = 5;
+const INTERSECT: u8 = 6;
+const WITHIN: u8 = 7;
+const THROUGHOUT: u8 = 8;
+const CONCAT: u8 = 9;
 
 /// Writes the operands of one operator, each in parentheses unless it binds
 /// tighter, so that what is printed is read back with the same grouping.
@@ -436,6 +600,9 @@ impl SequenceExpr {
             Self::Intersect(_) => INTERSECT,
             Self::And(_) => AND,
             Self::Or(_) => OR,
+            Self::Within(..) => WITHIN,
+            Self::Throughout(..) => THROUGHOUT,
+            Self::FirstMatch(_) => CONCAT + 1,
         };
         grouped(f, own < level, |f| match self {
             Self::Chain(sequence) => write!(f, "{sequence}"),
@@ -458,8 +625,39 @@ impl SequenceExpr {
             Self::Intersect(of) => operands(f, of, "intersect", own, Self::write),
             Self::And(of) => operands(f, of, "and", own, Self::write),
             Self::Or(of) => operands(f, of, "or", own, Self::write),
+            // `within` groups to the left, `throughout` to the right.
+            Self::Within(inner, outer) => {
+                inner.write(f, WITHIN)?;
+                write!(f, " within ")?;
+                outer.write(f, WITHIN + 1)
+            }
+            Self::Throughout(condition, body) => {
+                condition.write(f, CONCAT)?;
+                write!(f, " throughout ")?;
+                body.write(f, THROUGHOUT)
+            }
+            Self::FirstMatch(inner) => {
+                write!(f, "first_match(")?;
+                inner.write(f, OR)?;
+                write!(f, ")")
+            }
         })
     }
+}
+
+/// Writes an implication or a followed-by.
+fn suffix(
+    f: &mut fmt::Formatter<'_>,
+    group: bool,
+    antecedent: &SequenceExpr,
+    arrow: &str,
+    consequent: &PropertyExpr,
+) -> fmt::Result {
+    grouped(f, group, |f| {
+        antecedent.write(f, OR)?;
+        write!(f, " {arrow} ")?;
+        consequent.write(f, IMPLIES)
+    })
 }
 
 impl PropertyExpr {
@@ -470,10 +668,44 @@ impl PropertyExpr {
                 antecedent,
                 overlapping,
                 consequent,
+            } => {
+                let arrow = if *overlapping { "|->" } else { "|=>" };
+                suffix(f, level > 0, antecedent, arrow, consequent)
+            }
+            Self::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            } => {
+                let arrow = if *overlapping { "#-#" } else { "#=#" };
+                suffix(f, level > 0, antecedent, arrow, consequent)
+            }
+            Self::If {
+                condition,
+                then,
+                otherwise,
             } => grouped(f, level > 0, |f| {
-                antecedent.write(f, OR)?;
-                write!(f, " {} ", if *overlapping { "|->" } else { "|=>" })?;
-                consequent.write(f, OR)
+                write!(f, "if (")?;
+                condition.write(f, OR)?;
+                write!(f, ") ")?;
+                // A bare `if` here would take the `else` that follows.
+                then.write(f, IMPLIES)?;
+                if let Some(otherwise) = otherwise {
+                    write!(f, " else ")?;
+                    otherwise.write(f, 0)?;
+                }
+                Ok(())
+            }),
+            // Both group to the right.
+            Self::Implies(a, b) => grouped(f, IMPLIES < level, |f| {
+                a.write(f, IMPLIES + 1)?;
+                write!(f, " implies ")?;
+                b.write(f, IMPLIES)
+            }),
+            Self::Iff(a, b) => grouped(f, IFF < level, |f| {
+                a.write(f, IFF + 1)?;
+                write!(f, " iff ")?;
+                b.write(f, IFF)
             }),
             Self::Not(inner) => grouped(f, NOT < level, |f| {
                 write!(f, "not ")?;
