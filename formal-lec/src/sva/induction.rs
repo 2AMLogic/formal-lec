@@ -643,7 +643,6 @@ fn run(
         .max()
         .unwrap_or(0);
     let held = options.reset.map_or(0, |reset| reset.cycles);
-    let mut depth = 0;
     let mut windows = Vec::with_capacity(items.len());
     for (property, item) in items.iter().enumerate() {
         if base.plans[property].is_none() {
@@ -667,22 +666,21 @@ fn run(
             );
             return unknown(vec![diagnostic], options.limits);
         };
-        // Assumptions need a base check even when there are no bound assertions.
-        depth = depth.max(window.base);
         windows.push(Some(window));
     }
 
     // The base case: the bounded check from reset, without its vacuity.
     let mut contradiction = None;
-    for cycle in 0..depth {
-        // Keep the original horizon for shared assumptions: even after an
-        // early violation a later cycle may be the first contradiction.
-        // Otherwise only assertions still being searched require frames.
-        if assumptions.is_empty()
-            && !asserted
-                .iter()
-                .any(|&p| base.plans[p].is_some() && windows[p].is_some_and(|w| cycle < w.base))
-        {
+    for cycle in 0.. {
+        // Only live items need frames, each as far as its own window: a
+        // decided assertion needs none. An assumption stays live, as a later
+        // cycle of its window may be the first contradiction, and needs a
+        // base check even when there are no bound assertions.
+        let live = windows
+            .iter()
+            .zip(&base.plans)
+            .any(|(window, plan)| plan.is_some() && window.is_some_and(|w| cycle < w.base));
+        if !live {
             break;
         }
         let failures = base.lower();
@@ -1202,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn the_base_case_stops_at_an_early_violation_unless_assumptions_remain() {
+    fn the_base_case_unrolls_only_the_windows_of_live_items() {
         let design = Design::parse(HOLD).unwrap();
         let library = Library::parse(CELLS).unwrap();
         let netlist = Netlist {
@@ -1222,9 +1220,17 @@ mod tests {
         for mixed in [format!("{failing}\n{holds}"), format!("{holds}\n{failing}")] {
             assert_eq!(frames(&mixed), frames(holds));
         }
-        // An assumption may still contradict in a later cycle of the window.
-        let assumed = format!("{failing}\nassume property (@(posedge clk) 1'b1);");
-        assert!(frames(&assumed) > 64);
+        // An assumption keeps its own window, not that of a decided assertion:
+        // alone it needs what it needs beside the remaining constant one.
+        let assume = "assume property (@(posedge clk) 1'b1);";
+        for remaining in [String::new(), holds.to_string()] {
+            let live = format!("{assume}\n{remaining}");
+            let assumed = format!("{failing}\n{live}");
+            assert_eq!(frames(&assumed), frames(&live));
+        }
+        // An assumption may still contradict in a later cycle of its window.
+        let later = "assume property (@(posedge clk) 1'b1 ##8 1'b0);";
+        assert_eq!(frames(&format!("{holds}\n{later}")), 9);
     }
 
     #[test]

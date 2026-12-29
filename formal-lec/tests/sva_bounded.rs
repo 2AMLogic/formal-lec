@@ -4902,15 +4902,22 @@ fn base_only_plans_constrain_witnesses_and_preserve_the_first_contradiction() {
 }
 
 #[test]
-fn an_early_violation_keeps_the_shared_assumption_horizon() {
+fn an_early_violation_keeps_the_assumption_window() {
     // c starts free and loads zero. This one-cycle assumption can hold at
     // cycle 0, but never at cycle 1, after the long-window assertion failed.
+    // At k 2 the assumption's own window reaches cycle 1; at k 1 it does not,
+    // and the decided assertion's span does not extend it.
     let case = Case::new(REQUEST);
     let properties = items(
         "assume property (@(posedge clk) c);
          assert property (@(posedge clk) 1'b0 ##64 1'b1);",
     );
     let report = induction::check(&case.netlist(), &properties, &proving(1, true, None));
+    assert!(
+        matches!(report, induction::Report::Checked { violated: 1, .. }),
+        "{report:?}"
+    );
+    let report = induction::check(&case.netlist(), &properties, &proving(2, true, None));
     assert!(
         matches!(
             report,

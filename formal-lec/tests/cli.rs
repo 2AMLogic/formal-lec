@@ -3965,6 +3965,50 @@ fn long_temporal_windows_only_allocate_requested_state_comparisons() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settled_assertion_leaves_no_frames_to_unroll_beside_an_assumption() {
+    // The first assertion fails in cycle 0, so nothing needs the million
+    // cycles of its window, with or without another assertion pending.
+    let failing = "assert property (@(posedge clk) 1'b0 ##1048576 1'b1);\n\
+                   assume property (@(posedge clk) 1'b1);";
+    for extra in ["", "assert property (@(posedge clk) 1'b1);"] {
+        let args = proof(
+            "request_gate.v",
+            "proof-settled-window",
+            &format!("{failing}\n{extra}"),
+            "1",
+            false,
+            "1",
+            &[],
+        );
+        let output = Command::new("prlimit")
+            .args(["--as=268435456", "--", PROGRAM])
+            .args(args)
+            .output();
+        let output = match output {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping memory regression: prlimit unavailable");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["results"][0]["verdict"], "violated");
+        assert_eq!(json["results"][0]["cycle"], 0);
+        if !extra.is_empty() {
+            assert_eq!(json["results"][1]["verdict"], "proved");
+            assert_eq!(json["results"][1]["base_cycles"], 1);
+        }
+    }
+}
+
 #[test]
 fn an_unrepresentable_induction_window_cannot_certify_a_false_assertion() {
     let max = usize::MAX.to_string();
