@@ -794,6 +794,7 @@ fn property_chains<'a>(property: &'a PropertyExpr, found: &mut Vec<&'a formal_le
         PropertyExpr::And(of) | PropertyExpr::Or(of) => {
             of.iter().for_each(|part| property_chains(part, found))
         }
+        other => panic!("not one of the composed bodies here: {other}"),
     }
 }
 
@@ -806,6 +807,7 @@ fn sequence_chains<'a>(sequence: &'a SequenceExpr, found: &mut Vec<&'a formal_le
         SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of) => {
             of.iter().for_each(|part| sequence_chains(part, found))
         }
+        other => panic!("not one of the composed bodies here: {other}"),
     }
 }
 

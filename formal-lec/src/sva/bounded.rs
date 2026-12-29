@@ -91,12 +91,14 @@
 //! `$countones($past(a))` is 0, `$onehot0($past(a))` is true and
 //! `$onehot($past(a))` false.
 //!
-//! A composed property ([`super::Body::Composed`]: parentheses, `and`,
-//! `intersect`, `or` or `not`) is compiled a third way, repetitions of every
-//! kind included. Each sequence becomes a regular expression over cycles, by
+//! A composed property ([`super::Body::Composed`]: parentheses or a
+//! sequence or property operator) is compiled a third way, repetitions of
+//! every kind included. Each sequence becomes a regular expression over cycles, by
 //! the definitions of 16.9, and an attempt holds a literal for each of its
 //! derivatives that some length of match is left to. Per attempt and cycle,
-//! `not`, `and`, `or` and the implications then combine a literal for "true
+//! `first_match` steps the attempts of its operand beside them, and goes on
+//! only while its own start has had no match. The property operators and
+//! the implications then combine a literal for "true
 //! by now" with one for "false by now", and an assertion fails in the cycle
 //! the latter first holds. The number of derivatives of `intersect` and
 //! `and` can grow with the product of those of their operands.
@@ -122,9 +124,11 @@
 //! - For a composed property the [`Antecedent`] follows 16.14.8. One with a
 //!   sequence outside its antecedents, as in `not s` or `(a |-> b) and c`,
 //!   is nonvacuous in every enabled attempt and reports [`Antecedent::None`].
-//!   One made of implications alone reports [`Antecedent::Matches`] when
-//!   some antecedent of it can match, and [`Antecedent::NeverMatches`] when
-//!   none can.
+//!   One whose every evaluation need not be nonvacuous, such as
+//!   implications alone, a followed-by, `implies` or an `if` without `else`,
+//!   reports [`Antecedent::Matches`] when some attempt can be nonvacuous
+//!   (for an implication, when its antecedent can match), and
+//!   [`Antecedent::NeverMatches`] when none can.
 //!
 //! All assertions are checked. The report includes the first
 //! [`Options::max_results`] results in item order. The counts of violated and

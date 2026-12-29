@@ -1335,7 +1335,7 @@ endmodule",
 }
 
 /// A composed property of the gate counter (IEEE Std 1800-2017, 16.9.5 to
-/// 16.9.7 and 16.12), the observer logic that raises `fail` where an attempt
+/// 16.9.10 and 16.12), the observer logic that raises `fail` where an attempt
 /// of it fails, and the first such cycle.
 struct Composed {
     property: &'static str,
@@ -1448,6 +1448,131 @@ const COMPOSED: &[Composed] = &[
     always @(posedge clk) one <= count == 4'd0 & en;
     assign fail = one & count != 4'd1;",
         expected: Some(1),
+    },
+    // `throughout`: `en` has to stay through the match.
+    Composed {
+        property: "count == 4'd2 && en |-> en throughout (##1 count == 4'd3 || !rst_n)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & !(en & (count == 4'd3 | !rst_n));",
+        expected: Some(4),
+    },
+    Composed {
+        property: "count == 4'd2 && en |-> (count == 4'd2 || count == 4'd3 || !rst_n) throughout (##1 1'b1)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & !(count == 4'd2 | count == 4'd3 | !rst_n);",
+        expected: None,
+    },
+    // `within`: somewhere in three cycles; a reset in the second defeats it.
+    Composed {
+        property: "count == 4'd2 && en |-> (count == 4'd3) within (##2 1'b1)",
+        logic: "reg one = 1'b0, two = 1'b0, seen = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd2 & en;
+        two <= one;
+        seen <= count == 4'd3;
+    end
+    assign fail = two & !(seen | count == 4'd3);",
+        expected: Some(5),
+    },
+    Composed {
+        property: "count == 4'd2 && en |-> (count == 4'd3 || !rst_n) within (##2 1'b1)",
+        logic: "reg one = 1'b0, two = 1'b0, seen = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd2 & en;
+        two <= one;
+        seen <= count == 4'd3 | !rst_n;
+    end
+    assign fail = two & !(seen | count == 4'd3 | !rst_n);",
+        expected: None,
+    },
+    // `first_match` drops the obligation of the later end, which the range
+    // alone keeps and fails.
+    Composed {
+        property: "first_match(count == 4'd2 && en ##[1:2] en) |-> count != 4'd4",
+        logic: "reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= count == 4'd2 & en; two <= one & !en; end
+    assign fail = (one | two) & en & count == 4'd4;",
+        expected: None,
+    },
+    Composed {
+        property: "count == 4'd2 && en ##[1:2] en |-> count != 4'd4",
+        logic: "reg one = 1'b0, two = 1'b0;
+    always @(posedge clk) begin one <= count == 4'd2 & en; two <= one; end
+    assign fail = (one | two) & en & count == 4'd4;",
+        expected: Some(5),
+    },
+    // `if` with and without `else`.
+    Composed {
+        property: "if (en) ##1 count != 4'd0 || !$past(rst_n) || !rst_n else ##1 count == $past(count) || !$past(rst_n) || !rst_n",
+        logic: "reg seen = 1'b0, taken = 1'b0, live = 1'b0;
+    reg [3:0] before = 4'd0;
+    always @(posedge clk) begin seen <= 1'b1; taken <= en; before <= count; live <= rst_n; end
+    assign fail = seen & live & rst_n & (taken ? count == 4'd0 : count != before);",
+        expected: None,
+    },
+    Composed {
+        property: "if (en) count != 4'd2 else count != 4'd1",
+        logic: "assign fail = en ? count == 4'd2 : count == 4'd1;",
+        expected: Some(2),
+    },
+    Composed {
+        property: "if (count == 4'd3) en",
+        logic: "assign fail = count == 4'd3 & !en;",
+        expected: Some(4),
+    },
+    // `implies` and `iff`.
+    Composed {
+        property: "(count == 4'd2 && en) implies (##1 count == 4'd3 || !rst_n)",
+        logic: "reg one = 1'b0;
+    always @(posedge clk) one <= count == 4'd2 & en;
+    assign fail = one & count != 4'd3 & rst_n;",
+        expected: None,
+    },
+    Composed {
+        property: "count == 4'd2 implies en",
+        logic: "assign fail = count == 4'd2 & !en;",
+        expected: Some(3),
+    },
+    Composed {
+        property: "(count == 4'd2 && en) iff (en && count == 4'd2)",
+        logic: "assign fail = 1'b0;",
+        expected: None,
+    },
+    Composed {
+        property: "(count == 4'd0) iff (##1 count == 4'd1)",
+        logic: "reg seen = 1'b0, zero = 1'b0;
+    always @(posedge clk) begin seen <= 1'b1; zero <= count == 4'd0; end
+    assign fail = seen & (zero != (count == 4'd1));",
+        expected: Some(1),
+    },
+    // Followed-by: some match has to have a true consequent, a cycle later
+    // after `#=#`.
+    Composed {
+        property: "1'b1 ##[0:1] 1'b1 #-# count != 4'd15",
+        logic: "reg before = 1'b0;
+    always @(posedge clk) before <= count == 4'd15;
+    assign fail = before & count == 4'd15;",
+        expected: None,
+    },
+    Composed {
+        property: "1'b1 #=# count != 4'd2",
+        logic: "reg seen = 1'b0;
+    always @(posedge clk) seen <= 1'b1;
+    assign fail = seen & count == 4'd2;",
+        expected: Some(3),
+    },
+    Composed {
+        property: "1'b1 #-# count != 4'd2",
+        logic: "assign fail = count == 4'd2;",
+        expected: Some(3),
+    },
+    // Without a match a followed-by fails, where an implication is vacuous.
+    Composed {
+        property: "count == 4'd0 #-# 1'b1",
+        logic: "assign fail = count != 4'd0;",
+        expected: Some(2),
     },
 ];
 

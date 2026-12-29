@@ -119,7 +119,18 @@ const RESERVED: &[(Construct, &[&str])] = &[
 
 /// The words that compose sequences and properties. They are reserved, so
 /// no net has one of them as its name.
-const COMPOSING_WORDS: &[&str] = &["and", "intersect", "not", "or"];
+const COMPOSING_WORDS: &[&str] = &[
+    "and",
+    "first_match",
+    "if",
+    "iff",
+    "implies",
+    "intersect",
+    "not",
+    "or",
+    "throughout",
+    "within",
+];
 
 /// The words of the accepted grammar, which cannot name a net either.
 const GRAMMAR_WORDS: &[&str] = &[
@@ -352,6 +363,7 @@ impl<'a> Parser<'a> {
         let construct = match token.text {
             "##" => Some((Construct::Other, "a sequence inside an expression")),
             "|->" | "|=>" => Some((Construct::Other, "an implication here")),
+            "#-#" | "#=#" => Some((Construct::Other, "a followed-by here")),
             "[" if matches!(self.text_at(1), "*" | "+" | "->" | "=") => {
                 Some((Construct::Repetition, "a repetition inside an expression"))
             }
@@ -361,9 +373,10 @@ impl<'a> Parser<'a> {
             )),
             "," => Some((Construct::LocalVariable, "a sequence match item")),
             "@" => Some((Construct::Other, "a second clocking event")),
-            "#-#" | "#=#" | "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<<"
-            | ">>" | "^~" | "~^" | "~&" | "~|" | "+" | "-" | "*" | "/" | "%" | "?" | "{" | "."
-            | "[" => Some((Construct::Other, "this operator")),
+            "===" | "!==" | "==?" | "!=?" | "<->" | "<<<" | ">>>" | "->" | "<<" | ">>" | "^~"
+            | "~^" | "~&" | "~|" | "+" | "-" | "*" | "/" | "%" | "?" | "{" | "." | "[" => {
+                Some((Construct::Other, "this operator"))
+            }
             "disable" => Some((
                 Construct::DisableIff,
                 "`disable iff` anywhere but right after the clocking event",
@@ -598,21 +611,110 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// An implication, or anything that binds tighter (16.9.1, 16.12.1).
-    /// `depth` counts the parentheses, `not`s and arrows around it.
+    /// An `if`, an implication or a followed-by, or anything that binds
+    /// tighter (16.9.1, 16.12.1). `depth` counts the parentheses, `not`s and
+    /// right operands around it.
     fn property(&mut self, depth: usize) -> Result<Node, SvaError> {
-        let antecedent = self.operands(Operator::Or, depth)?;
+        if self.peek().text == "if" {
+            return self.condition(depth);
+        }
+        let antecedent = self.implies(depth)?;
         let token = self.peek();
-        if !matches!(token.text, "|->" | "|=>") {
+        if !matches!(token.text, "|->" | "|=>" | "#-#" | "#=#") {
             return Ok(antecedent);
         }
         let depth = self.deeper(depth)?;
         self.pos += 1;
+        // The consequent counts its alternatives with those before it.
         Ok(Node::Implication {
             antecedent: Box::new(antecedent),
-            overlapping: token.text == "|->",
+            overlapping: matches!(token.text, "|->" | "#-#"),
+            followed_by: token.text.starts_with('#'),
             consequent: Box::new(self.property(depth)?),
             line: token.line,
+        })
+    }
+
+    /// `if (b) p [else q]`. The branches extend as far as they can, so an
+    /// `else` belongs to the nearest `if`.
+    fn condition(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let line = self.peek().line;
+        let depth = self.deeper(depth)?;
+        self.pos += 1;
+        self.expect("(")?;
+        let condition = self.expression(0, 0)?;
+        self.expect(")")?;
+        let outer = self.expansion;
+        let then = Box::new(self.property(depth)?);
+        let otherwise = if self.eat("else") {
+            // Alternatives of the two branches are added, not multiplied.
+            self.expansion = outer;
+            Some(Box::new(self.property(depth)?))
+        } else {
+            None
+        };
+        Ok(Node::If {
+            condition,
+            then,
+            otherwise,
+            line,
+        })
+    }
+
+    /// `implies`, which groups to the right, or anything that binds tighter.
+    fn implies(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let left = self.equivalence(depth)?;
+        self.right_operand(left, "implies", Self::implies, depth)
+    }
+
+    /// `iff`, which groups to the right, or anything that binds tighter.
+    fn equivalence(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let left = self.operands(Operator::Or, depth)?;
+        self.right_operand(left, "iff", Self::equivalence, depth)
+    }
+
+    /// `left`, or `left word right` where `word` is next.
+    fn right_operand(
+        &mut self,
+        left: Node,
+        word: &str,
+        level: fn(&mut Self, usize) -> Result<Node, SvaError>,
+        depth: usize,
+    ) -> Result<Node, SvaError> {
+        let line = self.peek().line;
+        if self.peek().text != word {
+            return Ok(left);
+        }
+        let depth = self.deeper(depth)?;
+        self.pos += 1;
+        self.expansion = 1;
+        let right = if self.peek().text == "if" {
+            self.condition(depth)?
+        } else {
+            level(self, depth)?
+        };
+        Ok(Node::Property {
+            equivalence: word == "iff",
+            left: Box::new(left),
+            right: Box::new(right),
+            line,
+        })
+    }
+
+    /// `throughout`, which groups to the right (16.9.9), or a chain.
+    fn throughout(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let left = self.chain(depth)?;
+        let line = self.peek().line;
+        if self.peek().text != "throughout" {
+            return Ok(left);
+        }
+        let depth = self.deeper(depth)?;
+        self.pos += 1;
+        self.expansion = 1;
+        Ok(Node::Throughout {
+            condition: Box::new(left),
+            body: Box::new(self.throughout(depth)?),
+            line,
         })
     }
 
@@ -627,8 +729,8 @@ impl<'a> Parser<'a> {
         Ok(depth + 1)
     }
 
-    /// The operands of one of `or`, `and` and `intersect`, or the one node
-    /// that binds tighter.
+    /// The operands of one of `or`, `and`, `intersect` and `within`, or the
+    /// one node that binds tighter.
     fn operands(&mut self, operator: Operator, depth: usize) -> Result<Node, SvaError> {
         let word = operator.word();
         let line = self.peek().line;
@@ -637,7 +739,8 @@ impl<'a> Parser<'a> {
             operands.push(match operator {
                 Operator::Or => self.operands(Operator::And, depth)?,
                 Operator::And => self.negation(depth)?,
-                Operator::Intersect => self.chain(depth)?,
+                Operator::Intersect => self.operands(Operator::Within, depth)?,
+                Operator::Within => self.throughout(depth)?,
             });
             if !self.eat(word) {
                 break;
@@ -684,7 +787,7 @@ impl<'a> Parser<'a> {
                         return false;
                     }
                 }
-                "##" | "|->" | "|=>" => return true,
+                "##" | "|->" | "|=>" | "#-#" | "#=#" => return true,
                 "[" if matches!(self.tokens[at + 1].text, "*" | "+" | "->" | "=") => return true,
                 word if COMPOSING_WORDS.contains(&word) => return true,
                 word if self.declared.contains(word) && !self.formals.contains_key(word) => {
@@ -712,7 +815,20 @@ impl<'a> Parser<'a> {
                 && !self.formals.contains_key(token.text)
                 && (self.declared.contains(token.text) || self.text_at(1) == "(");
             let group = token.text == "(" && self.opens_group();
-            let unit = if instance {
+            let first_match = token.text == "first_match";
+            let unit = if first_match {
+                let inner = self.deeper(depth)?;
+                self.pos += 1;
+                self.expect("(")?;
+                let outer = std::mem::replace(&mut self.expansion, 1);
+                let node = self.property(inner)?;
+                if self.peek().text == "," {
+                    return Err(self.unexpected("`)`"));
+                }
+                self.expect(")")?;
+                self.expansion = outer;
+                Unit::FirstMatch(Box::new(node), token.line)
+            } else if instance {
                 Unit::Instance(self.instance()?)
             } else if group {
                 let inner = self.deeper(depth)?;
@@ -730,7 +846,7 @@ impl<'a> Parser<'a> {
             // read once the expression is complete.
             let repeated =
                 self.peek().text == "[" && matches!(self.text_at(1), "*" | "+" | "->" | "=");
-            if group && repeated {
+            if (group || first_match) && repeated {
                 return Err(error(
                     self.peek().line,
                     ErrorKind::Unsupported(Construct::Repetition),
@@ -738,7 +854,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             let repetition = self.repetition()?;
-            if instance || group {
+            if instance || group || first_match {
                 let next = self.peek().text;
                 if next == "[" || BinaryOp::ALL.iter().any(|op| op.symbol() == next) {
                     return Err(if instance {
