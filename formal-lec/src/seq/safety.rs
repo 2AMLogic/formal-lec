@@ -232,8 +232,7 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
     let Some(mut unrolling) = Unrolling::build(
         netlist,
         options.reset,
-        &watch,
-        None,
+        Observations::Nets(&watch),
         &budget,
         &mut diagnostics,
     ) else {
@@ -341,6 +340,11 @@ pub(crate) struct Trace {
 /// edge is falling. `None` declares no clock.
 pub(crate) type SamplingClock<'a> = &'a dyn Fn(&Module) -> Option<(String, bool)>;
 
+pub(crate) enum Observations<'a> {
+    Nets(&'a [(&'a str, Option<i32>)]),
+    Properties(Option<SamplingClock<'a>>),
+}
+
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
     /// unrolled with the net bits of `watch` read in every cycle, each given
@@ -351,12 +355,15 @@ impl<'a> Unrolling<'a> {
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
-        watch: &[(&str, Option<i32>)],
-        sampling_clock: Option<SamplingClock<'_>>,
+        observations: Observations<'_>,
         budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let lowering = Lowering::new(netlist, Side::Gold, &[], diagnostics)?;
+        let (hierarchy, watch, sampling_clock) = match observations {
+            Observations::Nets(watch) => (lec::Hierarchy::Netlist(&[]), watch, None),
+            Observations::Properties(clock) => (lec::Hierarchy::Sva, &[][..], clock),
+        };
+        let lowering = Lowering::new(netlist, Side::Gold, hierarchy, diagnostics)?;
         // A net below the compared module is watched by its path.
         let watched: Vec<(String, Bit)> = watch
             .iter()

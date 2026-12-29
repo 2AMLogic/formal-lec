@@ -147,6 +147,20 @@ $ formal-lec sva --netlist counter_gate.v --lib gate_cells.lib --properties cove
 
 The netlist may hold its properties: a module body may contain `[label :] assert property (...)`, and the same with `assume` and `cover`, over the subset a properties file accepts. `sva` checks the statements of the top module and of every instance under it, once per instance, before those of `--properties`, and `--properties` may be left out when the netlist holds a statement under its top module. In source order, the statements of the top module come first, then for each instance those of its module and of the modules below it. A module that the top module does not instantiate gives nothing.
 
+Supply checker module definitions in `--netlist` or repeat `--verilog <file>`
+for additional Verilog files. File-scope `bind` directives can appear in
+any of these files or among the statements in `--properties`. For example,
+`bind fifo : top.rx, top.tx checks chk (.payload({hi, lo}), .*);` attaches
+`checks` to the two named instances of `fifo`. The explicit connection reads
+`hi` and `lo` from each target. The wildcard connects the remaining ports
+by name and width. Leave an output open with `.port()`.
+
+Within each target, the checker instances follow the ordinary children in
+directive order. Their logic, assumptions and properties participate in
+checking and witness replay. A bound property's result label includes its
+instance path, such as `rx.chk.p_ack`. Its VCD names the replayed item in a
+header comment. `comb` and `seq` skip the bound instances.
+
 Each name a statement reads is a net of the module it is written in, bound as the logic of its instance binds the bits of that module: a port reads the net, the part select, the concatenation or the constant the instance joins it to, so `a[3]` of the module may be `w[7]` of the top module or `1'b0`, and an internal net is its own under the path of the instance. The clock must be the port the instance joins to the clock of the netlist. A name the module lacks is `unknown` for that assertion with a diagnostic, or `unknown` for the batch for an assumption, whatever a module above holds: it never binds to a net of the parent.
 
 Each result of an inline item carries `inline`, `{"instance": "u0", "line": 12}`: the path of the instance whose module holds the statement, empty in the top module, and the line of the netlist. An item of a properties file carries none. A diagnostic names an inline item under the path of its instance, `u0.p` or `u0.line 12`, so that two instances, or an inline item and one of a file, are never confused. A label of the properties file that the top module uses too is an error; one label in two instances of a module is not, since it names two items under two paths. The first item of all, inline or not, fixes the sampling clock of a combinational netlist.

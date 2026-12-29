@@ -80,6 +80,11 @@
 //! the signal of the flattened module for every bit of that module, as the
 //! logic of the instance binds them.
 //!
+//! File-scope `bind` directives (IEEE Std 1800-2017, 23.11) name a module
+//! or selected instance paths. SVA expansion attaches the checker as a
+//! child at each target and resolves its named and wildcard connections
+//! there. Equivalence checking expands only ordinary instances.
+//!
 //! Every bit of a module is one [`Bit`]. Bits are numbered per module: each
 //! net takes the next bits in declaration order, from its left range bound
 //! to its right, so a scalar is one bit and `wire [7:0] w` takes `w[7]`
@@ -179,6 +184,10 @@
 //! let a = module.net("a").unwrap().bits().next().unwrap();
 //! assert_eq!(*inputs, [Signal::Net(a)]);
 //! ```
+
+mod bind;
+use bind::BindPlan;
+pub(crate) use bind::{read_bind, Bind};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range as Span;
@@ -486,6 +495,8 @@ pub struct Expansion {
     pub nets: Vec<Net>,
     /// The signal of each bit of the module in the flattened module.
     pub bits: Vec<Signal>,
+    /// Whether the instance is in a bound checker.
+    pub bound_checker: bool,
 }
 
 impl Expansion {
@@ -617,6 +628,7 @@ impl Module {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Design {
     modules: Vec<Module>,
+    pub(crate) binds: Vec<Bind>,
 }
 
 impl Design {
@@ -625,7 +637,36 @@ impl Design {
     /// outside the grammar, or the first malformed or unresolved reference,
     /// stops the read at its line.
     pub fn parse(text: &str) -> Result<Self, VerilogError> {
-        Parser::new(text.strip_prefix('\u{feff}').unwrap_or(text))?.design()
+        let mut design = Self {
+            modules: Vec::new(),
+            binds: Vec::new(),
+        };
+        design.add_source(text)?;
+        Ok(design)
+    }
+
+    /// Reads another compilation unit, preserving its source line numbers.
+    /// References between modules are resolved across all units.
+    pub fn add_source(&mut self, text: &str) -> Result<(), VerilogError> {
+        let modules = self.modules.len();
+        let binds = self.binds.len();
+        let result = Parser::new(text.strip_prefix('\u{feff}').unwrap_or(text))?
+            .design(self)
+            .and_then(|()| self.check_replicated_outputs());
+        if result.is_err() {
+            self.modules.truncate(modules);
+            self.binds.truncate(binds);
+        }
+        result
+    }
+
+    /// Whether SVA must elaborate any bind directives in this design.
+    pub fn has_binds(&self) -> bool {
+        !self.binds.is_empty()
+    }
+
+    pub(crate) fn bound_checker(&self, module: &Module) -> bool {
+        self.binds.iter().any(|bind| bind.checker == module.name())
     }
 
     /// The modules in source order.
@@ -727,10 +768,15 @@ impl Design {
         top: &'d Module,
         black_boxes: &[&str],
     ) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default(), black_boxes, false)
+        self.flattened_within(
+            top,
+            FlattenLimits::default(),
+            black_boxes,
+            FlattenMode::Netlist,
+        )
     }
 
-    /// [`Design::flattened`] with the concurrent assertions kept: the
+    /// [`Design::flattened`] with bound checker modules attached and concurrent assertions kept: the
     /// assertions of `top` first, then those of every instance below it,
     /// once per instance, in the order of the expansion, each with the path
     /// of its instance and the [`Expansion`] its names bind through. They
@@ -741,23 +787,40 @@ impl Design {
         &'d self,
         top: &'d Module,
     ) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default(), &[], true)
+        self.flattened_within(top, FlattenLimits::default(), &[], FlattenMode::Assertions)
     }
 
-    /// [`Design::flattened`] under the bounds `limits`, keeping the
-    /// assertions of the modules when `assertions` is set.
+    /// The circuit for SVA checking and replay, including checker logic.
+    pub(crate) fn flattened_for_sva<'d>(
+        &'d self,
+        top: &'d Module,
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), &[], FlattenMode::Checkers)
+    }
+
+    /// Expands this hierarchy under the bounds of the requested mode.
     fn flattened_within<'d>(
         &'d self,
         top: &'d Module,
         limits: FlattenLimits,
         black_boxes: &[&str],
-        assertions: bool,
+        mode: FlattenMode,
     ) -> Result<Module, Vec<FlattenError>> {
         let identity: Vec<Signal> = (0..top.bit_count())
             .map(|index| Signal::Net(Bit(index)))
             .collect();
-        let mut flattener = Flattener::new(self, top, limits, black_boxes, assertions);
+        let mut flattener = Flattener::new(
+            self,
+            top,
+            limits,
+            black_boxes,
+            matches!(mode, FlattenMode::Assertions),
+        );
+        if !matches!(mode, FlattenMode::Netlist) {
+            flattener.bind_plan = BindPlan::new(self, top);
+        }
         flattener.expand(top, "", &identity, None);
+        flattener.finish_binds();
         match flattener.errors.is_empty() {
             true => Ok(Module {
                 name: top.name().to_owned(),
@@ -795,6 +858,12 @@ const MAX_MAPPED_BITS: u64 = 1 << 22;
 /// The most levels of module instances below the compared module. The
 /// expansion recurses once per level, and each level lengthens every path.
 const MAX_FLAT_DEPTH: usize = 256;
+
+enum FlattenMode {
+    Netlist,
+    Checkers,
+    Assertions,
+}
 
 /// The bounds of one expansion.
 #[derive(Clone, Copy, Debug)]
@@ -834,6 +903,10 @@ pub(crate) enum FlattenErrorKind {
     Bound,
     /// An output port connected to a constant.
     ConstantOutput,
+    /// An unresolved bind target or checker module.
+    BindTarget,
+    /// An invalid actual for a checker port.
+    BindConnection,
 }
 
 /// One reason a design cannot be flattened, with what it is about.
@@ -861,6 +934,7 @@ fn terms(expr: &BitExpr) -> usize {
 enum Pins<'p> {
     Named(&'p [PinConnection]),
     Positional(&'p [Option<Vec<Signal>>]),
+    Bound(&'p Bind, &'p Module),
 }
 
 /// Assembles the flattened module of a design: the nets and connections
@@ -890,6 +964,9 @@ struct Flattener<'d> {
     exhausted: bool,
     /// Whether the assertions of the modules are kept.
     keeps_assertions: bool,
+    bind_plan: BindPlan<'d>,
+    instance_path: Vec<&'d str>,
+    in_checker: bool,
     /// The assertions kept so far.
     assertions: Vec<Assertion>,
     /// An expansion per instance kept so far, in the order of the expansion.
@@ -944,6 +1021,9 @@ impl<'d> Flattener<'d> {
             mapped: 0,
             exhausted: false,
             keeps_assertions,
+            bind_plan: BindPlan::default(),
+            instance_path: Vec::new(),
+            in_checker: false,
             assertions: Vec::new(),
             expansions: Vec::new(),
             scopes: Vec::new(),
@@ -1005,7 +1085,7 @@ impl<'d> Flattener<'d> {
     /// module of the design is expanded in place. The assertions of the
     /// module are kept under `path` when they are kept at all, each bound
     /// through `expansion` when it stands below the compared module.
-    fn expand(&mut self, module: &Module, path: &str, map: &[Signal], expansion: Option<usize>) {
+    fn expand(&mut self, module: &'d Module, path: &str, map: &[Signal], expansion: Option<usize>) {
         if self.keeps_assertions {
             let items = module.assertions().len() + module.declarations().len();
             if !self.charge(path, items) {
@@ -1090,6 +1170,7 @@ impl<'d> Flattener<'d> {
                 }
             }
         }
+        self.expand_binds(module, path, map);
     }
 
     /// The bit of the flattened module that `map` gives a driven bit of an
@@ -1138,10 +1219,10 @@ impl<'d> Flattener<'d> {
 
     /// Copies or expands the instance `name` of `cell` in the module at
     /// `path`, its connections read through `map`.
-    fn instance(&mut self, path: &str, map: &[Signal], name: &str, cell: &str, pins: Pins<'_>) {
+    fn instance(&mut self, path: &str, map: &[Signal], name: &'d str, cell: &str, pins: Pins<'_>) {
         let full = under(path, name);
         // The compared module's own names are the reader's, already apart.
-        if !path.is_empty() {
+        if !path.is_empty() || matches!(pins, Pins::Bound(..)) {
             let what = match self.design.module(cell) {
                 Some(module) => format!("the instance `{full}` of module `{}`", module.name()),
                 None => format!("the instance `{full}` of cell `{cell}`"),
@@ -1152,6 +1233,14 @@ impl<'d> Flattener<'d> {
             // A library cell, or a cell the library lacks: kept under its
             // path for the binding to resolve.
             self.connections.push(match pins {
+                Pins::Bound(bind, _) => {
+                    self.error(
+                        FlattenErrorKind::BindTarget,
+                        full,
+                        format!("line {}: unknown checker module `{cell}`", bind.line),
+                    );
+                    return;
+                }
                 Pins::Named(pins) => Connection::Instance {
                     name: full,
                     cell: cell.to_owned(),
@@ -1231,7 +1320,12 @@ impl<'d> Flattener<'d> {
             );
             return;
         }
+        let was_in_checker = self.in_checker;
+        let bound = matches!(pins, Pins::Bound(..));
         let ports = self.ports(module, &full, map, pins);
+        if self.exhausted {
+            return;
+        }
         let mut joined: Vec<bool> = vec![false; module.nets().len()];
         for (index, bits) in ports.iter().enumerate() {
             if bits.is_some() {
@@ -1308,6 +1402,7 @@ impl<'d> Flattener<'d> {
             self.expansions.push(Expansion {
                 nets: module.nets().to_vec(),
                 bits: inner.clone(),
+                bound_checker: was_in_checker || bound,
             });
             Some(self.expansions.len() - 1)
         } else {
@@ -1315,7 +1410,11 @@ impl<'d> Flattener<'d> {
         };
         self.stack.push(module.name());
         self.mapped += size;
+        self.in_checker |= bound;
+        self.instance_path.push(name);
         self.expand(module, &full, &inner, expansion);
+        self.instance_path.pop();
+        self.in_checker = was_in_checker;
         self.mapped -= size;
         self.stack.pop();
     }
@@ -1335,6 +1434,9 @@ impl<'d> Flattener<'d> {
     ) -> Vec<Option<Vec<Signal>>> {
         let joined = |bits: &[Signal]| bits.iter().map(|&bit| Self::signal(bit, map)).collect();
         let mut ports: Vec<Option<Vec<Signal>>> = match pins {
+            Pins::Bound(bind, target) => {
+                return self.bound_ports(module, instance, map, bind, target)
+            }
             Pins::Named(pins) => {
                 for pin in pins {
                     if module
@@ -2626,6 +2728,24 @@ enum PinKey {
 /// with its line: no output may be connected so.
 type Replicated = BTreeMap<(String, PinKey), usize>;
 
+/// Net references in an expression can be resolved while reading a module
+/// or later, in the target module of a bind.
+trait NetScope {
+    fn net(&self, name: &str) -> Option<&Net>;
+}
+
+impl NetScope for Module {
+    fn net(&self, name: &str) -> Option<&Net> {
+        self.net(name)
+    }
+}
+
+impl NetScope for ModuleBuilder<'_> {
+    fn net(&self, name: &str) -> Option<&Net> {
+        self.net(name)
+    }
+}
+
 struct ModuleBuilder<'a> {
     replicated: Replicated,
     name: String,
@@ -2967,25 +3087,27 @@ impl<'a> Parser<'a> {
         Ok(self.advance()?.text)
     }
 
-    fn design(&mut self) -> Result<Design, VerilogError> {
-        let mut modules: Vec<Module> = Vec::new();
+    fn design(&mut self, design: &mut Design) -> Result<(), VerilogError> {
         while self.token.kind != TokenKind::Eof {
+            if self.at_keyword("bind") {
+                design.binds.push(self.bind()?);
+                self.expect(";")?;
+                continue;
+            }
             if !self.at_keyword("module") {
                 return Err(self.error("expected `module`"));
             }
             let line = self.token.line;
             let module = self.module()?;
-            if modules.iter().any(|other| other.name() == module.name()) {
+            if design.module(module.name()).is_some() {
                 return Err(error(
                     line,
                     format!("the module `{}` is defined twice", module.name()),
                 ));
             }
-            modules.push(module);
+            design.modules.push(module);
         }
-        let design = Design { modules };
-        design.check_replicated_outputs()?;
-        Ok(design)
+        Ok(())
     }
 
     fn module(&mut self) -> Result<Module, VerilogError> {
@@ -3493,7 +3615,7 @@ impl<'a> Parser<'a> {
 
     /// Reads a reference to a declared net: a name with an optional bit or
     /// slice select, resolved to its bits from the most significant end.
-    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Span<u32>, VerilogError> {
+    fn net_reference(&mut self, builder: &impl NetScope) -> Result<Span<u32>, VerilogError> {
         let line = self.token.line;
         let name = self.identifier("expected a net name")?;
         let net = builder
@@ -3803,7 +3925,7 @@ impl<'a> Parser<'a> {
     /// The open parentheses, conditionals and concatenations are kept on a
     /// stack of their own rather than in recursion, so the depth of a source
     /// takes no call stack.
-    fn conditional(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
+    fn conditional(&mut self, builder: &impl NetScope) -> Result<Expr, VerilogError> {
         let mut open: Vec<Open> = Vec::new();
         let mut chain = Chain::default();
         loop {
@@ -3959,7 +4081,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads an operand that holds no other: a net reference or a constant.
-    fn leaf(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
+    fn leaf(&mut self, builder: &impl NetScope) -> Result<Expr, VerilogError> {
         if self.token.kind == TokenKind::Number {
             return Ok(Expr::constant(self.constant()?));
         }
@@ -4320,7 +4442,7 @@ mod tests {
     fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
         let design = Design::parse(source).unwrap();
         let top = design.module("top").unwrap();
-        match design.flattened_within(top, limits, &[], false) {
+        match design.flattened_within(top, limits, &[], FlattenMode::Netlist) {
             Ok(_) => Vec::new(),
             Err(errors) => errors
                 .into_iter()

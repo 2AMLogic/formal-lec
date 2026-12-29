@@ -12,7 +12,7 @@ use super::{
     error, BinaryOp, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
     Repetition, RepetitionKind, Select, SvaError,
 };
-use crate::frontend::verilog::constant_bits;
+use crate::frontend::verilog::{constant_bits, read_bind, Bind, Design};
 
 /// The most tokens a source may hold.
 pub const MAX_TOKENS: usize = 1 << 16;
@@ -36,6 +36,7 @@ pub const MAX_EXPANSION: usize = 1 << 10;
 enum Kind {
     /// An identifier, a keyword or a system name such as `$past`.
     Word,
+    Bind,
     Number,
     /// The base and digits of a constant, from the apostrophe.
     Based,
@@ -145,6 +146,14 @@ fn reserved(word: &str) -> Option<Construct> {
 }
 
 fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
+    lex_file(text, first_line, None)
+}
+
+fn lex_file<'a>(
+    text: &'a str,
+    first_line: usize,
+    mut binds: Option<&mut Vec<Bind>>,
+) -> Result<Vec<Token<'a>>, SvaError> {
     let bytes = text.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
     let (mut pos, mut line) = (0, first_line);
@@ -183,7 +192,20 @@ fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
             pos = run(pos + 1, |byte| {
                 byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
             });
-            Kind::Word
+            // Recognize a whole directive. A structural net or a label
+            // named `bind` remains a word in an ordinary SVA statement.
+            let directive = match &text[start..pos] {
+                "bind" if binds.is_some() => read_bind(&text[start..], first_line).ok(),
+                _ => None,
+            };
+            if let (Some(found), Some((bind, bytes))) = (binds.as_deref_mut(), directive) {
+                pos = start + bytes;
+                line += (start..pos).filter(|&at| line_end(at)).count();
+                found.push(bind);
+                Kind::Bind
+            } else {
+                Kind::Word
+            }
         } else if byte.is_ascii_digit() {
             pos = run(pos, |byte| byte.is_ascii_digit() || byte == b'_');
             Kind::Number
@@ -225,7 +247,11 @@ fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
         }
         tokens.push(Token {
             kind,
-            text: &text[start..pos],
+            text: if kind == Kind::Bind {
+                "bind"
+            } else {
+                &text[start..pos]
+            },
             line: first_line,
         });
     }
@@ -260,7 +286,28 @@ pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
 /// [`parse`], keeping the names `source` declares, for
 /// [`super::inline::read_file`].
 pub fn parse_file(source: &str) -> Result<PropertiesFile, SvaError> {
-    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source), 1)?;
+    file_items(lex(source.strip_prefix('\u{feff}').unwrap_or(source), 1)?)
+}
+
+/// Reads a properties file and attaches its file-scope bind directives to
+/// the design used for both checking and replay. A read error leaves the
+/// design intact.
+pub fn parse_file_with_binds(
+    source: &str,
+    design: &mut Design,
+) -> Result<PropertiesFile, SvaError> {
+    let mut binds = Vec::new();
+    let tokens = lex_file(
+        source.strip_prefix('\u{feff}').unwrap_or(source),
+        1,
+        Some(&mut binds),
+    )?;
+    let file = file_items(tokens)?;
+    design.binds.extend(binds);
+    Ok(file)
+}
+
+fn file_items(tokens: Vec<Token<'_>>) -> Result<PropertiesFile, SvaError> {
     // A name may be used before its declaration, so every declared name is
     // found before anything is read.
     let declared = declared_names(&tokens).collect();
@@ -270,6 +317,10 @@ pub fn parse_file(source: &str) -> Result<PropertiesFile, SvaError> {
     let mut statements = Vec::new();
     let mut labels = BTreeSet::new();
     while parser.peek().kind != Kind::Eof {
+        if parser.peek().kind == Kind::Bind {
+            parser.bump();
+            continue;
+        }
         if parser.scope_item(&mut scope)? {
             continue;
         }

@@ -163,7 +163,7 @@ use super::{bind, declared_clock, identified, sampling_clock_of, Assertion, Cove
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{Diagnostic, Netlist, Side};
-use crate::seq::safety::{Frame, SamplingClock, Unrolling};
+use crate::seq::safety::{Frame, Observations, SamplingClock, Unrolling};
 use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
 use crate::sva::{Directive, Item, SvaError, Trace, Verdict};
@@ -595,8 +595,7 @@ fn replay(
     let unrolling = Unrolling::build(
         netlist,
         options.reset,
-        &[],
-        sampling,
+        Observations::Properties(sampling),
         &budget,
         &mut diagnostics,
     );
@@ -651,7 +650,7 @@ fn replay(
         unrolling.inputs().iter().copied(),
         unrolling.clock_port(),
         unrolling.gates(),
-        &[],
+        crate::lec::Hierarchy::Sva,
         &mut diagnostics,
     );
     let nets = match (nets, diagnostics.is_empty()) {
@@ -660,6 +659,9 @@ fn replay(
     };
 
     let mut writer = Writer::new();
+    if item.expansion().is_some_and(|scope| scope.bound_checker) {
+        writer.property_comment(&item.name());
+    }
     let variables = Variables::declare(&mut writer, module.name(), module, unrolling.registers())?;
     let mut dump = writer.end_definitions()?;
 

@@ -954,6 +954,11 @@ pub enum DiagnosticKind {
     /// modules. `name` is the instance path at which the module is met
     /// again. Only a design with a hierarchy gives it.
     RecursiveModule,
+    /// A bind names a missing checker or a target outside the selected hierarchy.
+    BindTarget,
+    /// A checker port expression cannot be read in the target scope, or a
+    /// checker output would drive the target.
+    BindConnection,
     /// A connection to a port that a module of the design lacks, or more
     /// connections by position than the module has ports. `name` is the
     /// instance path.
@@ -1894,8 +1899,18 @@ impl<'a> Product<'a> {
         let (held, ignored, black_boxes) = (options.held, options.ignored, options.black_boxes);
         // Read both sides before giving up, so that one report names the
         // problems of either.
-        let gold = Lowering::new(gold, Side::Gold, black_boxes, diagnostics);
-        let gate = Lowering::new(gate, Side::Gate, black_boxes, diagnostics);
+        let gold = Lowering::new(
+            gold,
+            Side::Gold,
+            Hierarchy::Netlist(black_boxes),
+            diagnostics,
+        );
+        let gate = Lowering::new(
+            gate,
+            Side::Gate,
+            Hierarchy::Netlist(black_boxes),
+            diagnostics,
+        );
         let (mut gold, mut gate) = (gold?, gate?);
         let (gold_module, gate_module) = (gold.module, gate.module);
 
@@ -2427,6 +2442,8 @@ pub(crate) fn flatten_diagnostics(errors: Vec<FlattenError>, side: Side) -> Vec<
             let kind = match error.kind {
                 FlattenErrorKind::Recursive => DiagnosticKind::RecursiveModule,
                 FlattenErrorKind::UnknownPort => DiagnosticKind::UnknownPort,
+                FlattenErrorKind::BindTarget => DiagnosticKind::BindTarget,
+                FlattenErrorKind::BindConnection => DiagnosticKind::BindConnection,
                 FlattenErrorKind::Width => DiagnosticKind::ConnectionWidth,
                 FlattenErrorKind::Ambiguous => DiagnosticKind::AmbiguousName,
                 FlattenErrorKind::Bound => DiagnosticKind::HierarchyBound,
@@ -2470,10 +2487,15 @@ pub(crate) fn top_module<'a>(
             })
         })
     };
-    let roots: Vec<&Module> = modules
+    let mut roots: Vec<&Module> = modules
         .iter()
         .filter(|module| !instantiated(module))
         .collect();
+    // A unique structural root is already determined, including a module
+    // erroneously bound inside itself. Expansion can then report the cycle.
+    if roots.len() > 1 {
+        roots.retain(|module| !netlist.design.bound_checker(module));
+    }
     match roots[..] {
         [module] => Some(module),
         [] => {
@@ -3436,6 +3458,15 @@ pub(crate) struct Lowering<'a> {
     visiting: Vec<bool>,
 }
 
+/// Which instances participate in circuit lowering.
+#[derive(Clone, Copy)]
+pub(crate) enum Hierarchy<'a> {
+    /// Functional netlist, with the named black boxes.
+    Netlist(&'a [&'a str]),
+    /// Functional netlist with bound checker instances.
+    Sva,
+}
+
 impl<'a> Lowering<'a> {
     /// Binds every instance of the compared module to its cell and records
     /// what drives each bit. An instance of a cell or module that
@@ -3443,14 +3474,18 @@ impl<'a> Lowering<'a> {
     pub(crate) fn new(
         netlist: &Netlist<'a>,
         side: Side,
-        black_boxes: &[&str],
+        hierarchy: Hierarchy<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let module = top_module(netlist, side, diagnostics)?;
         // The hierarchy is expanded first, so that an instance of a module
         // of the design is never bound to a library cell of that name. A
         // module declared a black box is kept as an instance.
-        let flat = match netlist.design.flattened(module, black_boxes) {
+        let (flat, black_boxes) = match hierarchy {
+            Hierarchy::Netlist(boxes) => (netlist.design.flattened(module, boxes), boxes),
+            Hierarchy::Sva => (netlist.design.flattened_for_sva(module), &[][..]),
+        };
+        let flat = match flat {
             Ok(flat) => flat,
             Err(errors) => {
                 diagnostics.extend(flatten_diagnostics(errors, side));
@@ -4292,7 +4327,13 @@ mod tests {
             top: None,
         };
         let mut diagnostics = Vec::new();
-        let mut lowering = Lowering::new(&netlist, Side::Gold, &[], &mut diagnostics).unwrap();
+        let mut lowering = Lowering::new(
+            &netlist,
+            Side::Gold,
+            Hierarchy::Netlist(&[]),
+            &mut diagnostics,
+        )
+        .unwrap();
         let cdn = lowering.module.net("cdn").unwrap().bits().next().unwrap();
         let either = lowering
             .module

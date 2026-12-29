@@ -522,6 +522,17 @@ a positional cell instance, and is an assertion where its module holds one of
 these items. Clocking blocks with signal items and `default clocking name;`
 are refused.
 
+**Bound checker modules** (#194, IEEE Std 1800-2017, 23.11). A file-scope
+`bind fifo checks chk (.*);` attaches a checker under every `fifo`.
+A dotted path selects one instance, and `bind fifo : top.u0, top.u1`
+selects the listed instances of that module. Paths start at the selected
+top and may include its name. Named input connections accept target-scope
+nets, selects, concatenations, replications, sized constants and the
+continuous-assignment expression subset. Explicit connections override
+`.*`. Each connection must match the port width. Checker output ports may
+be left open. The bounds on hierarchy expansion apply to the checker logic.
+Parameter overrides and binds inside module bodies are outside this subset.
+
 **Left out**, each a typed error at its line: a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset) or of more than one Boolean, a
 repetition inside an expression, a nested implication or
@@ -536,7 +547,7 @@ composed property the
 alternatives of `or` operands are added. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
 landed separately (#114), inline properties with #161, and inline
-declarations and the two defaults with #190. Immediate assertions, `bind` and
+declarations and the two defaults with #190. Immediate assertions and
 action blocks are left out.
 
 ## Now
