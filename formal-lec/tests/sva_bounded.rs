@@ -4272,6 +4272,27 @@ fn induction_checks_shared_inputs_without_assertions() {
             empty_report
         );
     }
+    for source in [
+        "cover property (@(posedge clk) req);",
+        "assume property (@(posedge clk) req or !req);",
+    ] {
+        let report = induction::check(&case.netlist(), &items(source), &options);
+        assert!(matches!(
+            report,
+            induction::Report::Unknown { total: 1, .. }
+        ));
+    }
+    let contradictory = items("assume property (@(posedge clk) req and !req);");
+    let report = induction::check(&case.netlist(), &contradictory, &options);
+    assert!(matches!(
+        report,
+        induction::Report::ContradictoryAssumptions {
+            cycle: 0,
+            total: 0,
+            unsupported: Some(_),
+            ..
+        }
+    ));
     for (body, cycle) in [("1'b0", 0), ("##3 1'b0", 3)] {
         let items = items(&format!("assume property (@(posedge clk) {body});"));
         assert_eq!(

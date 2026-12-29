@@ -403,8 +403,8 @@ pub enum Report {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unsupported: Option<Unsupported>,
     },
-    /// A shared input could not be bound or the requested induction window
-    /// exceeds the supported cycle range.
+    /// A shared input could not be bound, the requested induction window
+    /// exceeds the supported cycle range, or only shared diagnostics remain.
     Unknown {
         /// The number of diagnostics found.
         total: usize,
@@ -902,8 +902,8 @@ fn run(
             diagnostics: unsupported,
         }
     });
-    let report = match contradiction {
-        Some(cycle) => Report::ContradictoryAssumptions {
+    let report = match (contradiction, unsupported) {
+        (Some(cycle), unsupported) => Report::ContradictoryAssumptions {
             cycle,
             total,
             violated: count(Outcome::Violated),
@@ -912,7 +912,12 @@ fn run(
             results,
             unsupported,
         },
-        None => Report::Checked {
+        (None, Some(unsupported)) if total == 0 => Report::Unknown {
+            total: unsupported.total,
+            truncated: unsupported.truncated,
+            diagnostics: unsupported.diagnostics,
+        },
+        (None, unsupported) => Report::Checked {
             total,
             violated: count(Outcome::Violated),
             unknown: count(Outcome::Unknown),
