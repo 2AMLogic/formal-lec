@@ -159,14 +159,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bind, declared_clock, identified, sampling_clock_of, Assertion, Cover, Options};
+use super::{bind, declared_clock, identified, shared_clock, Assertion, Cover, Options};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{Diagnostic, Netlist, Side};
-use crate::seq::safety::{Frame, SamplingClock, Unrolling};
+use crate::seq::safety::{Frame, Unrolling};
 use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
-use crate::sva::{Directive, Item, SvaError, Trace, Verdict};
+use crate::sva::{induction, Directive, Item, SvaError, Trace, Verdict};
 use crate::vcd::{Value, Writer};
 
 /// Why a witness is not written as a trace.
@@ -479,7 +479,47 @@ pub fn vcd(
         cycles,
         truncated: *truncated,
     };
-    replay(netlist, items, options, &claim)
+    replay(netlist, items, options, &claim, <[Item]>::first)
+}
+
+/// Replay a violation from [`induction::check`] with the same participating
+/// assertions and assumptions that supplied the induction clock.
+pub fn induction_vcd(
+    netlist: &Netlist<'_>,
+    items: &[Item],
+    options: &induction::Options<'_>,
+    violated: &induction::Assertion,
+) -> Result<String, Error> {
+    let induction::Assertion::Violated {
+        cycle,
+        property,
+        start,
+        initial,
+        initial_truncated,
+        cycles,
+        truncated,
+        ..
+    } = violated
+    else {
+        return Err(Error::NoWitness);
+    };
+    let claim = Claim {
+        directive: Directive::Assert,
+        cycle: *cycle,
+        property: *property,
+        start: *start,
+        initial,
+        initial_truncated: *initial_truncated,
+        cycles,
+        truncated: *truncated,
+    };
+    let bounded = Options {
+        reset: options.reset,
+        limits: options.limits,
+        depth: *cycle,
+        ..Options::default()
+    };
+    replay(netlist, items, &bounded, &claim, induction::clock_item)
 }
 
 /// The trace of the witness of `reached`, a `Reached` result of
@@ -514,7 +554,7 @@ pub fn cover_vcd(
         cycles,
         truncated: *truncated,
     };
-    replay(netlist, items, options, &claim)
+    replay(netlist, items, options, &claim, <[Item]>::first)
 }
 
 /// What a result with a witness says.
@@ -535,6 +575,7 @@ fn replay(
     items: &[Item],
     options: &Options<'_>,
     claim: &Claim<'_>,
+    clock_item: fn(&[Item]) -> Option<&Item>,
 ) -> Result<String, Error> {
     let Claim {
         directive,
@@ -585,10 +626,8 @@ fn replay(
         }
     };
     let item = &items[*property];
-    let resolve = |module: &Module| declared_clock(module, items);
-    let sampling: Option<SamplingClock<'_>> = items
-        .first()
-        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
+    let first = clock_item(items);
+    let resolve = |module: &Module| declared_clock(module, first);
     // Lowering may ask the solver about controls, on the run's budget.
     let budget = options.budget.cloned().unwrap_or_default();
     let stopped = budget.stopped_queries();
@@ -596,7 +635,7 @@ fn replay(
         netlist,
         options.reset,
         &[],
-        sampling,
+        Some(&resolve),
         &budget,
         &mut diagnostics,
     );
@@ -609,20 +648,11 @@ fn replay(
     // The netlist with its hierarchy expanded, whose nets the trace names.
     let module = unrolling.module();
     let module: &Module = &module;
-    // On a combinational netlist the first item supplies the clock for the batch,
-    // even if a different assertion is being replayed.
-    let first_clock = items.first().map(|item| sampling_clock_of(module, item));
-    let clock = unrolling
-        .clock()
-        .or_else(|| {
-            first_clock
-                .as_ref()
-                .map(|clock| (clock.name.as_str(), clock.falling))
-        })
-        .expect("the result names an item, so there is a first item");
-    let port = unrolling
-        .clock_port()
-        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
+    let (clock, port) = shared_clock(&unrolling, first);
+    let (name, falling) = clock
+        .as_ref()
+        .expect("the witness names a participating item");
+    let clock = (name.as_str(), *falling);
     let mut watched = vec![None; module.bit_count() as usize];
     for (index, candidate) in items.iter().enumerate() {
         if index == *property || candidate.directive == Directive::Assume {

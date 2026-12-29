@@ -100,8 +100,10 @@
 //! search, even if its plan has no fixed span for the step. Such a plan
 //! adds no history to the requested base length. Its assertion, or every
 //! assertion if it is an assumption, cannot advance to the step. Covers
-//! receive a diagnostic and do not constrain the search. A window whose
-//! length cannot be represented gives a shared diagnostic.
+//! receive a diagnostic and do not constrain the search. On a combinational
+//! netlist the first assertion or assumption supplies the sampling clock for
+//! both proof and replay. A window whose length cannot be represented gives
+//! a shared diagnostic.
 //!
 //! # Ranges without an upper bound
 //!
@@ -189,7 +191,7 @@ use crate::limit::Budget;
 use crate::rup::Rejection;
 use crate::sat::{self, SolveResult};
 use crate::seq::induction::{refute_unlimited, DistinctStates, Refutation};
-use crate::seq::safety::{SamplingClock, Trace, Unrolling};
+use crate::seq::safety::{Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
@@ -636,6 +638,11 @@ impl Run {
     }
 }
 
+/// The first item that participates in induction and can supply its clock.
+pub(super) fn clock_item(items: &[Item]) -> Option<&Item> {
+    items.iter().find(|item| item.directive != Directive::Cover)
+}
+
 /// The proof, with `refuter` building each refutation of a certificate.
 fn run(
     netlist: &Netlist<'_>,
@@ -649,23 +656,21 @@ fn run(
         Ok(items) => items,
         Err(missing) => return unknown(unbound(missing, items), options.limits),
     };
-    let resolve = |module: &Module| declared_clock(module, items);
-    let sampling: Option<SamplingClock<'_>> = items
-        .first()
-        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
+    let first = clock_item(items);
+    let resolve = |module: &Module| declared_clock(module, first);
     // Induction takes no limit: its queries always end.
     let budget = Budget::default();
     let Some(unrolling) = Unrolling::build(
         netlist,
         options.reset,
         &[],
-        sampling,
+        Some(&resolve),
         &budget,
         &mut diagnostics,
     ) else {
         return unknown(diagnostics, options.limits);
     };
-    let (clock, clock_bit) = shared_clock(&unrolling, items);
+    let (clock, clock_bit) = shared_clock(&unrolling, first);
     let clock = clock
         .as_ref()
         .map(|(name, falling)| (name.as_str(), *falling));
@@ -906,7 +911,7 @@ fn run(
             netlist,
             options.reset,
             &[],
-            sampling,
+            Some(&resolve),
             &budget,
             &mut diagnostics,
         ) else {

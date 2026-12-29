@@ -1610,12 +1610,8 @@ fn proved_assertions<'a>(
             property,
             label,
             property_name,
-            inline,
             start,
-            initial,
-            initial_truncated,
-            cycles,
-            truncated,
+            ..
         } = witness
         else {
             return (File::missing(path, NO_ASSERTION_TRACE), false);
@@ -1631,28 +1627,7 @@ fn proved_assertions<'a>(
         if let Some(why) = &destinations.clash {
             return (File::missing(path, why.as_str()), true);
         }
-        // The witness is the bounded check's, and replays as one.
-        let witness = Assertion::Violated {
-            cycle: *cycle,
-            property: *property,
-            label: label.clone(),
-            property_name: property_name.clone(),
-            inline: inline.clone(),
-            start: *start,
-            initial: initial.clone(),
-            initial_truncated: *initial_truncated,
-            cycles: cycles.clone(),
-            truncated: *truncated,
-        };
-        let bounded = bounded::Options {
-            depth: *cycle,
-            max_results: settings.max_results,
-            limits: settings.limits,
-            reset: settings.reset,
-            budget: None,
-            open_range_steps: settings.open_range_steps,
-        };
-        match bounded::trace::vcd(netlist, items, &bounded, &witness) {
+        match bounded::trace::induction_vcd(netlist, items, &settings, witness) {
             Ok(text) => destinations.save(path, &text),
             Err(error) => {
                 destinations.discard(path);
@@ -2343,7 +2318,18 @@ fn identity(path: &Path) -> io::Result<FileIdentity> {
         .map(|file| FileIdentity::Inode(file.st_dev, file.st_ino))
         .map_err(io::Error::from);
     #[cfg(windows)]
-    let existing = same_file::Handle::from_path(path).map(FileIdentity::Handle);
+    let existing = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // A zero desired access queries file identity without reading data.
+        // BACKUP_SEMANTICS also permits opening directory handles.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .and_then(same_file::Handle::from_file)
+            .map(FileIdentity::Handle)
+    };
     #[cfg(not(any(unix, windows, target_os = "wasi")))]
     let existing = fs::canonicalize(path).map(FileIdentity::Path);
     match existing {

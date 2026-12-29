@@ -305,7 +305,6 @@ use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
-use crate::seq::safety::SamplingClock;
 
 /// How [`check`] runs a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -858,10 +857,8 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         Ok(items) => items,
         Err(missing) => return unknown(unbound(missing, items), options.limits),
     };
-    let resolve = |module: &Module| declared_clock(module, items);
-    let sampling: Option<SamplingClock<'_>> = items
-        .first()
-        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
+    let first = items.first();
+    let resolve = |module: &Module| declared_clock(module, first);
     // What a check stopped before it judged any item reports.
     let unbuilt = || Report::Unknown {
         total: 0,
@@ -877,7 +874,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         netlist,
         options.reset,
         &[],
-        sampling,
+        Some(&resolve),
         &budget,
         &mut diagnostics,
     );
@@ -900,7 +897,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     // the expansion of the instance.
     let module = unrolling.module();
     let module: &Module = &module;
-    let (clock, clock_bit) = shared_clock(&unrolling, items);
+    let (clock, clock_bit) = shared_clock(&unrolling, first);
     let clock = clock
         .as_ref()
         .map(|(name, falling)| (name.as_str(), *falling));
@@ -2261,11 +2258,11 @@ fn sampling_clock_of(module: &Module, item: &Item) -> ItemClock {
     }
 }
 
-/// The clock the first item declares to a netlist, as a net of the flattened
-/// `module` or a name it lacks. `None` for an empty batch, and for an
+/// The clock the first participating item declares to a netlist, as a net
+/// of the flattened `module` or a name it lacks. `None` for an empty batch, and for an
 /// external clock of an item below the top module.
-pub(super) fn declared_clock(module: &Module, items: &[Item]) -> Option<(String, bool)> {
-    let clock = sampling_clock_of(module, items.first()?);
+pub(super) fn declared_clock(module: &Module, first: Option<&Item>) -> Option<(String, bool)> {
+    let clock = sampling_clock_of(module, first?);
     clock.local.then_some((clock.name, clock.falling))
 }
 
@@ -2276,14 +2273,14 @@ pub(super) fn declared_clock(module: &Module, items: &[Item]) -> Option<(String,
 /// nothing.
 pub(super) fn shared_clock(
     unrolling: &Unrolling<'_>,
-    items: &[Item],
+    first: Option<&Item>,
 ) -> (Option<(String, bool)>, Option<Bit>) {
     let module = unrolling.module();
     let clock = unrolling
         .clock()
         .map(|(name, falling)| (name.to_owned(), falling))
         .or_else(|| {
-            let first = sampling_clock_of(&module, items.first()?);
+            let first = sampling_clock_of(&module, first?);
             Some((first.name, first.falling))
         });
     let port = unrolling

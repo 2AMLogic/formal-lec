@@ -5084,6 +5084,41 @@ fn new_traces_and_certificates_are_written_without_permission_to_remove_files() 
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn certificate_identity_allows_existing_files_open_only_for_writing() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = fresh("proof-write-only");
+    let base = dir.join("proof.property-0.base.cnf");
+    fs::write(&base, "old certificate").unwrap();
+    // While this handle is live, another writer can open the file but a
+    // data reader cannot. The identity check only needs metadata.
+    const FILE_SHARE_WRITE: u32 = 2;
+    let guard = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_WRITE)
+        .open(&base)
+        .unwrap();
+    assert!(fs::File::open(&base).is_err());
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-write-only",
+            "assert property (@(posedge clk) 1'b1);",
+            "1",
+            true,
+            "1",
+            &["--dimacs", dir.join("proof.cnf").to_str().unwrap()],
+        ),
+        &[],
+    );
+    drop(guard);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(run.json()["files"]["dimacs"]["written"], true);
+    assert!(fs::read_to_string(base).unwrap().starts_with("p cnf "));
+}
+
 #[test]
 fn property_trace_and_certificate_aliases_are_rejected_before_any_write() {
     let dir = fresh("sva-output-aliases");
@@ -5407,6 +5442,59 @@ fn induction_keeps_base_witnesses_with_an_unsupported_step_or_cover() {
         assert_eq!(json["trace"]["property"], index);
         assert_eq!(json["files"]["vcd"]["written"], true);
         assert!(vcd.metadata().unwrap().len() > 0);
+    }
+}
+
+#[test]
+fn an_unsupported_cover_cannot_choose_the_induction_or_replay_clock() {
+    let dir = fresh("proof-cover-clock");
+    let netlist = dir.join("comb.v");
+    let module = "module comb(input clk, input d, output q); assign q = d; endmodule";
+    fs::write(&netlist, module).unwrap();
+    let design = Design::parse(module).unwrap();
+    let cover = "unused: cover property (@(negedge clk) q);";
+    let assertion = "fails: assert property (@(posedge clk) q);";
+    for (property, source) in [
+        (1, format!("{cover}\n{assertion}")),
+        (0, format!("{assertion}\n{cover}")),
+    ] {
+        let vcd = dir.join(format!("failure-{property}.vcd"));
+        let run = launch(
+            &[],
+            &[
+                "sva",
+                "--netlist",
+                netlist.to_str().unwrap(),
+                "--lib",
+                &fixture("gate_cells.lib"),
+                "--properties",
+                &properties("proof-cover-clock", &source),
+                "--induction",
+                "1",
+                "--vcd",
+                vcd.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        let json = run.json();
+        let failure = &json["results"][0];
+        assert_eq!(failure["verdict"], "violated");
+        assert_eq!(failure["property"], property);
+        assert_eq!(failure["cycle"], 0);
+        assert_eq!(json["unsupported"]["total"], 1);
+        let diagnostic = &json["unsupported"]["diagnostics"][0];
+        assert_eq!(diagnostic["name"], "unused");
+        assert!(diagnostic["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cover property"));
+        assert_eq!(json["trace"]["property"], property);
+        assert_eq!(json["files"]["vcd"]["written"], true);
+        let text = fs::read_to_string(vcd).unwrap();
+        replays(&text, &design, &source, &json["trace"]);
+        let trace = vcd::Vcd::parse(&text);
+        assert_eq!(trace.value(trace.find("comb.clk"), 0), "1");
+        assert_eq!(trace.value(trace.find("comb.clk"), 5), "0");
     }
 }
 
