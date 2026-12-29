@@ -1126,6 +1126,7 @@ fn witness_trace(
 fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
     const TAKEN: &[&str] = &[
         "--netlist",
+        "--verilog",
         "--lib",
         "--properties",
         "--depth",
@@ -1140,7 +1141,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
         "--max-conflicts",
         "--timeout",
     ];
-    let options = Options::parse(arguments, "sva", TAKEN, &[])?;
+    let options = Options::parse(arguments, "sva", TAKEN, &["--verilog"])?;
     let checked = Checked::read(&options)?;
     let depth = options.number("--depth", "n", "sva")?;
     let defaults = PropertyLimits::default();
@@ -1153,6 +1154,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
     let reset = reset(&options)?;
     let (watch, timeout) = limits(&options)?;
     let path = options.get("--vcd");
+    let timeout_checked = checked.clone();
     let timed_out = move |watch: &Watch| {
         let (mut report, vacuity) = match watch.budget.latest() {
             Some(Snapshot::Sva(report, vacuity)) => (report, vacuity),
@@ -1190,7 +1192,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
                 max_results,
                 &vacuity,
                 items,
-                checked,
+                &timeout_checked,
                 None,
                 files,
             ),
@@ -1255,13 +1257,16 @@ fn check_properties(
     settings: &bounded::Options<'_>,
     path: Option<&str>,
 ) -> Result<Run, Error> {
-    let design = parsed(checked.netlist, Design::parse)?;
+    let mut design = parsed(checked.netlist, Design::parse)?;
+    for &path in &checked.verilog {
+        parsed(path, |text| design.add_source(text))?;
+    }
     let library = parsed(checked.library, Library::parse)?;
     // The items of the properties file, when one is given, come after those
     // of the modules of the netlist.
     let file = match checked.properties {
         Some(path) => text(path).and_then(|text| {
-            sva::parse_file(&text).map_err(|error| {
+            sva::parse_file_with_binds(&text, &mut design).map_err(|error| {
                 Error::read(format!("cannot read `{path}`: {error}")).at_line(error.line)
             })
         })?,
@@ -1270,12 +1275,12 @@ fn check_properties(
             declared: Default::default(),
         },
     };
-    if file.items.is_empty()
-        && !design
+    let no_statements = file.items.is_empty()
+        && design
             .modules()
             .iter()
-            .any(|module| !module.assertions().is_empty())
-    {
+            .all(|module| module.assertions().is_empty());
+    if no_statements && !design.has_binds() {
         return Err(Error::read(no_property(&checked)));
     }
     let netlist = Netlist {
@@ -1285,10 +1290,13 @@ fn check_properties(
     };
     let items = match inline::read_file(&netlist, &file) {
         Ok(items) if items.is_empty() => {
+            if no_statements {
+                return Err(Error::read(no_property(&checked)));
+            }
             return Err(Error::read(format!(
                 "no module under the top module of `{}` holds a property",
                 checked.netlist
-            )))
+            )));
         }
         Ok(items) => items,
         // The check reports why the hierarchy cannot be expanded, with its
@@ -1298,10 +1306,12 @@ fn check_properties(
             let InlineError::Assertion { error, .. } = &failure else {
                 unreachable!("matched above")
             };
-            return Err(
-                Error::read(format!("cannot read `{}`: {failure}", checked.netlist))
-                    .at_line(error.line),
-            );
+            let source = if checked.verilog.is_empty() {
+                format!("`{}`", checked.netlist)
+            } else {
+                "inline properties in the supplied Verilog files".to_owned()
+            };
+            return Err(Error::read(format!("cannot read {source}: {failure}")).at_line(error.line));
         }
         Err(error) => {
             return Err(Error::read(format!(
@@ -1319,7 +1329,7 @@ fn check_properties(
             .map(|(property, item)| Assumption {
                 property,
                 line: item.line,
-                label: item.label.clone(),
+                label: item.report_label(),
                 property_name: item.property_name.clone(),
                 instance: item.inline.as_ref().map(|inline| inline.instance.clone()),
                 source: item.to_string(),
@@ -1347,7 +1357,7 @@ fn check_properties(
                 settings.max_results,
                 &summary.vacuity,
                 items,
-                checked,
+                &checked,
                 trace,
                 files,
             ),
@@ -1740,9 +1750,11 @@ fn no_property(checked: &Checked<'_>) -> String {
 
 /// What was checked: the netlist, its library, the properties file when one
 /// is given, and the top module when it is named.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 struct Checked<'a> {
     netlist: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    verilog: Vec<&'a str>,
     library: &'a str,
     /// `None`, and `null` in the JSON, when the properties are those of the
     /// netlist alone.
@@ -1756,6 +1768,7 @@ impl<'a> Checked<'a> {
     fn read(options: &Options<'a>) -> Result<Self, Error> {
         Ok(Self {
             netlist: options.required("--netlist", "file", "sva")?,
+            verilog: options.all("--verilog"),
             library: options.required("--lib", "file", "sva")?,
             properties: options.get("--properties"),
             top: options.get("--top"),
@@ -1787,7 +1800,7 @@ struct Assumption {
 struct NeverTriggered<'a> {
     /// The index of the item in the property file.
     property: usize,
-    label: Option<&'a str>,
+    label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     property_name: Option<&'a str>,
     antecedent: Antecedent,
@@ -1825,7 +1838,7 @@ struct Sva<'a> {
     never_triggered_truncated: bool,
     /// The first vacuous passes in item order.
     never_triggered: Vec<NeverTriggered<'a>>,
-    checked: Checked<'a>,
+    checked: &'a Checked<'a>,
     /// The assertion the trace is of, when one was asked for and an
     /// assertion is violated.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1844,7 +1857,7 @@ impl<'a> Sva<'a> {
         max_results: usize,
         vacuity: &bounded::Vacuity,
         items: &'a [sva::Item],
-        checked: Checked<'a>,
+        checked: &'a Checked<'a>,
         trace: Option<Traced<'a>>,
         files: Files<'a>,
     ) -> Self {
@@ -1854,7 +1867,7 @@ impl<'a> Sva<'a> {
             .iter()
             .map(|&(property, antecedent)| NeverTriggered {
                 property,
-                label: items[property].label.as_deref(),
+                label: items[property].report_label(),
                 property_name: items[property].property_name.as_deref(),
                 antecedent,
             })
@@ -2045,7 +2058,7 @@ Usage:
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
                   [--max-conflicts <n>] [--timeout <seconds>]
-  formal-lec sva --netlist <file> --lib <file> [--properties <file>] --depth <n>
+  formal-lec sva --netlist <file> --lib <file> [--verilog <file>]... [--properties <file>] --depth <n>
                   [--reset <port> [--reset-polarity <level>]
                   [--reset-cycles <n>]] [--top <module>] [--max-results <n>]
                   [--max-cycles <n>] [--max-diagnostics <n>] [--vcd <file>]
@@ -2081,11 +2094,14 @@ Options:
                             alone, at its line. A module may also hold
                             `sequence` and `property` declarations, `default
                             clocking` and `default disable iff`, its own only.
+  --verilog <file>          (sva) Additional modules and file-scope bind
+                            directives. Repeatable.
   --lib <file>              (sva) The Liberty library of its cells.
   --properties <file>       (sva) A file of assert, assume and cover properties,
                             one per statement, with the sequence and property
                             declarations they use and the file's own
-                            defaults, checked after those of the
+                            defaults. It may also hold file-scope binds. Its
+                            own properties are checked after those of the
                             netlist. Optional when the netlist holds one; with
                             neither source holding a property, the command
                             errors. A label of the file that the top module uses

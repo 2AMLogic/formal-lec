@@ -296,6 +296,13 @@ impl Writer {
         Self::default()
     }
 
+    /// Identifies the property replayed in this trace.
+    pub(crate) fn property_comment(&mut self, name: &str) {
+        self.text.push_str("$comment ");
+        self.text.push_str(&reference(name));
+        self.text.push_str(" $end\n");
+    }
+
     /// Opens the scope `name`, a module scope, inside the innermost one open.
     pub fn scope(&mut self, name: &str) -> Result<(), Error> {
         if !writable(name) {

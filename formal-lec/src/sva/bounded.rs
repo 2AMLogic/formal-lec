@@ -299,7 +299,7 @@ use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist};
 use crate::limit::{Budget, Limit, Snapshot};
-use crate::seq::safety::{Frame, Trace, Unrolling};
+use crate::seq::safety::{Frame, Observations, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
@@ -874,8 +874,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let unrolling = Unrolling::build(
         netlist,
         options.reset,
-        &[],
-        sampling,
+        Observations::Properties(sampling),
         &budget,
         &mut diagnostics,
     );
@@ -957,7 +956,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     let total = bound_diagnostics(&mut diagnostics, options.limits);
                     *result = Some(Assertion::Unknown {
                         property,
-                        label: item.label.clone(),
+                        label: item.report_label(),
                         property_name: item.property_name.clone(),
                         inline,
                         total,
@@ -978,7 +977,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     let total = bound_diagnostics(&mut diagnostics, options.limits);
                     *result = Some(Cover::Unknown {
                         property,
-                        label: item.label.clone(),
+                        label: item.report_label(),
                         property_name: item.property_name.clone(),
                         inline,
                         total,
@@ -1303,7 +1302,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             if let Some(result) = result {
                 *result = Some(Assertion::ContradictoryAssumptions {
                     property,
-                    label: items[property].label.clone(),
+                    label: items[property].report_label(),
                     property_name: items[property].property_name.clone(),
                     inline,
                     cycle,
@@ -1352,7 +1351,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     result
                         .insert(Assertion::BoundedPass {
                             property,
-                            label: items[property].label.clone(),
+                            label: items[property].report_label(),
                             property_name: items[property].property_name.clone(),
                             inline,
                             depth: options.depth,
@@ -1384,7 +1383,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     for cover in covers {
         if let Some(result) = cover_results.get_mut(cover.index) {
             let property = cover.property;
-            let label = items[property].label.clone();
+            let label = items[property].report_label();
             let property_name = items[property].property_name.clone();
             let inline = items[property].inline.clone();
             *result = Some(match (contradiction, unsearched) {
@@ -1462,7 +1461,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
 fn stopped_assertion(items: &[Item], property: usize, limit: Stopped) -> Assertion {
     Assertion::Unknown {
         property,
-        label: items[property].label.clone(),
+        label: items[property].report_label(),
         property_name: items[property].property_name.clone(),
         inline: items[property].inline.clone(),
         total: 0,
@@ -1476,7 +1475,7 @@ fn stopped_assertion(items: &[Item], property: usize, limit: Stopped) -> Asserti
 fn stopped_cover(items: &[Item], property: usize, limit: Stopped) -> Cover {
     Cover::Unknown {
         property,
-        label: items[property].label.clone(),
+        label: items[property].report_label(),
         property_name: items[property].property_name.clone(),
         inline: items[property].inline.clone(),
         total: 0,
@@ -1539,7 +1538,7 @@ impl Found {
         Assertion::Violated {
             cycle: self.cycle,
             property: self.property,
-            label: items[self.property].label.clone(),
+            label: items[self.property].report_label(),
             property_name: items[self.property].property_name.clone(),
             inline: items[self.property].inline.clone(),
             start: self.start,
@@ -1560,7 +1559,7 @@ impl Found {
         Cover::Reached {
             cycle: self.cycle,
             property: self.property,
-            label: items[self.property].label.clone(),
+            label: items[self.property].report_label(),
             property_name: items[self.property].property_name.clone(),
             inline: items[self.property].inline.clone(),
             start: self.start,
@@ -1678,7 +1677,7 @@ fn limited_assertion(
 ) -> Assertion {
     Assertion::Unknown {
         property,
-        label: items[property].label.clone(),
+        label: items[property].report_label(),
         property_name: items[property].property_name.clone(),
         inline: items[property].inline.clone(),
         total,
@@ -1696,7 +1695,7 @@ fn limited_cover(
 ) -> Cover {
     Cover::Unknown {
         property,
-        label: items[property].label.clone(),
+        label: items[property].report_label(),
         property_name: items[property].property_name.clone(),
         inline: items[property].inline.clone(),
         total,

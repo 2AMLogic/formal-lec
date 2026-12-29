@@ -4263,3 +4263,116 @@ fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
     let finite = check("open-finite", "en |-> ##[0:2] (en || !en)");
     assert!(finite.get("pending").is_none());
 }
+
+#[test]
+fn sva_accepts_multiple_verilog_files_and_binds_in_the_properties_file() {
+    let top = netlist(
+        "bind-top",
+        "module top(input clk, input a); leaf u(clk, a); endmodule",
+    );
+    let leaf = netlist("bind-leaf", "module leaf(input clk, input a); endmodule");
+    let checker = netlist(
+        "bind-checker",
+        "
+module observer(input clk, input a);
+    wire inverse;
+    inv1 inv (.I(a), .ZN(inverse));
+    default clocking @(posedge clk); endclocking
+    p: assert property (inverse);
+endmodule",
+    );
+    let file = properties(
+        "bind-file",
+        "
+        // bind ignored observer chk (.*);
+        file_pass: assert property (@(posedge clk) a || !a);
+        bind top.u observer chk
+            (.a(a ^ 1'b1), .*);
+        file_cover: cover property (@(posedge clk) a);",
+    );
+    let output = scratch("bind-cli").join("failure.vcd");
+    let actual = run(Command::new(PROGRAM).args([
+        "sva",
+        "--netlist",
+        &top,
+        "--verilog",
+        &leaf,
+        "--verilog",
+        &checker,
+        "--properties",
+        &file,
+        "--lib",
+        &fixture("gate_cells.lib"),
+        "--depth",
+        "1",
+        "--vcd",
+        output.to_str().unwrap(),
+    ]));
+    assert_eq!(actual.code, 1, "{}", actual.stdout);
+    let json = actual.json();
+    assert_eq!(
+        json["checked"]["verilog"],
+        serde_json::json!([leaf, checker])
+    );
+    assert_eq!(json["results"][0]["label"], "u.chk.p");
+    assert_eq!(json["trace"]["label"], "u.chk.p");
+    assert_eq!(json["results"][1]["label"], "file_pass");
+    assert_eq!(json["covers"]["results"][0]["label"], "file_cover");
+    let vcd = fs::read_to_string(output).unwrap();
+    assert!(vcd.contains("$comment u.chk.p $end"));
+    assert!(vcd.contains("u.chk.inverse"));
+}
+
+#[test]
+fn comb_and_seq_ignore_bound_checkers_with_inferred_or_explicit_top() {
+    let plain = fixture("counter_gate.v");
+    let augmented = netlist(
+        "bound-counter",
+        &format!(
+            "{}\n{}",
+            fs::read_to_string(&plain).unwrap(),
+            "
+        module observer(input clk, input en);
+            wire monitored;
+            checker_only_cell monitor (.A(en), .Y(monitored));
+            p: assert property (@(posedge clk) monitored);
+        endmodule
+        bind counter observer chk (.*);
+    "
+        ),
+    );
+    let cells = fixture("gate_cells.lib");
+    for command in ["comb", "seq"] {
+        for top in [vec![], vec!["--top", "counter"]] {
+            let compare = |gate: &str| {
+                let mut job = Command::new(PROGRAM);
+                job.args([
+                    command,
+                    "--gold",
+                    &plain,
+                    "--gate",
+                    gate,
+                    "--gold-lib",
+                    &cells,
+                    "--gate-lib",
+                    &cells,
+                ])
+                .args(&top);
+                if command == "seq" {
+                    job.args([
+                        "--depth",
+                        "3",
+                        "--reset",
+                        "rst_n",
+                        "--reset-polarity",
+                        "active-low",
+                    ]);
+                }
+                let actual = run(&mut job);
+                assert_eq!(actual.code, 0, "{}", actual.stdout);
+                report_of(&actual.json())
+            };
+            assert_eq!(compare(&augmented), compare(&plain));
+        }
+    }
+}

@@ -130,6 +130,10 @@
 //! nets of the instance under its path. An item of a properties file, or of
 //! the top module, names the nets of the top module.
 //!
+//! A checker module attached by a file-scope `bind` contributes the same
+//! inline items as an explicit child. [`parse_file_with_binds`] reads a
+//! properties file that also supplies bind directives to the design.
+//!
 //! # Named sequences and properties
 //!
 //! [`parse`] expands every name, so an [`Item`] holds the property written
@@ -623,7 +627,8 @@ pub use eval::{Trace, TraceError, Verdict};
 pub use expand::MAX_EXPANDED_SIZE;
 pub use inline::Error as InlineError;
 pub use parse::{
-    parse, parse_file, PropertiesFile, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS,
+    parse, parse_file, parse_file_with_binds, PropertiesFile, MAX_CONSTANT_BITS, MAX_DEPTH,
+    MAX_EXPANSION, MAX_TOKENS,
 };
 
 /// An item read from the body of a module of the netlist rather than from a
@@ -694,6 +699,17 @@ impl PartialEq for Item {
 impl Eq for Item {}
 
 impl Item {
+    /// The result label. A bound checker is identified by its instance path.
+    pub fn report_label(&self) -> Option<String> {
+        self.label.as_ref().map(|label| {
+            if self.expansion().is_some_and(|scope| scope.bound_checker) {
+                self.name()
+            } else {
+                label.clone()
+            }
+        })
+    }
+
     /// How a diagnostic names the item: its label, or `line N` at its
     /// line, under the path of its instance when it stands below the top
     /// module, as `u0.p` and `u0.line 12`.

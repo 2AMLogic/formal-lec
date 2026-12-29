@@ -406,7 +406,7 @@ fn hierarchy(
         [error] if error.kind == FlattenErrorKind::Bound => Some(error),
         _ => None,
     };
-    match bound.filter(|_| netlist.design.flattened(top, &[]).is_ok()) {
+    match bound.filter(|_| netlist.design.flattened_for_sva(top).is_ok()) {
         Some(error) => Error::Bound {
             name: error.name.clone(),
             detail: error.detail.clone(),

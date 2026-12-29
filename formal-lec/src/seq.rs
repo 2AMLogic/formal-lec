@@ -858,8 +858,18 @@ impl<'a> Product<'a> {
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
         // problems of either.
-        let gold = Lowering::new(gold, Side::Gold, options.black_boxes, diagnostics);
-        let gate = Lowering::new(gate, Side::Gate, options.black_boxes, diagnostics);
+        let gold = Lowering::new(
+            gold,
+            Side::Gold,
+            lec::Hierarchy::Netlist(options.black_boxes),
+            diagnostics,
+        );
+        let gate = Lowering::new(
+            gate,
+            Side::Gate,
+            lec::Hierarchy::Netlist(options.black_boxes),
+            diagnostics,
+        );
         let (gold, gate) = (gold?, gate?);
         // A hold or an ignore that cannot be applied is the whole report:
         // the ports it names are then not matched, and to report them

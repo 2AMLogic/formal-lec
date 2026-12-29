@@ -718,7 +718,7 @@ impl<'a> Trace<'a> {
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
                 &product.systems[index].gates,
-                black_boxes,
+                lec::Hierarchy::Netlist(black_boxes),
                 &mut diagnostics,
             )
         };
@@ -958,10 +958,10 @@ impl Nets {
         ports: impl Iterator<Item = &'a Net>,
         clock: Option<(&str, usize)>,
         gates: &[usize],
-        black_boxes: &[&str],
+        hierarchy: lec::Hierarchy<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let mut lowering = Lowering::new(netlist, side, black_boxes, diagnostics)?;
+        let mut lowering = Lowering::new(netlist, side, hierarchy, diagnostics)?;
         let mut aig = Aig::for_ternary_simulation();
         let placeholders = super::placeholders(&mut lowering, &mut aig);
         let port_bit =
