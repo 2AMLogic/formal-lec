@@ -930,6 +930,8 @@ mod tests {
             total: 2,
             truncated: false,
             diagnostics: vec![diagnostic(DiagnosticKind::MultipleDrivers)],
+            limit: None,
+            constraints: Default::default(),
         };
         assert_eq!(
             classify(&unknown, &OracleVerdict::Undetermined, &None),

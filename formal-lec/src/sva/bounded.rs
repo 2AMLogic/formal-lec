@@ -208,6 +208,7 @@ use super::{
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Module};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist};
+use crate::limit::{Budget, Limit, Snapshot};
 use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
@@ -225,6 +226,9 @@ pub struct Options<'a> {
     pub limits: Limits,
     /// The reset. `None` asserts none, so every register starts free.
     pub reset: Option<Reset<'a>>,
+    /// The conflicts the whole run may spend. `None` for no limit. A budget
+    /// is one run's: what it has spent stays spent.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Default for Options<'_> {
@@ -236,6 +240,7 @@ impl Default for Options<'_> {
             max_results: 100,
             limits: Limits::default(),
             reset: None,
+            budget: None,
         }
     }
 }
@@ -262,10 +267,14 @@ pub enum Antecedent {
 }
 
 /// The outcome of [`check`].
+///
+/// A [`Report::Checked`] that a limit stopped is written with the verdict
+/// `unknown`, with all of its fields, and read back as `Checked`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "verdict", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "verdict", rename_all = "snake_case")]
 pub enum Report {
-    /// The assumptions are consistent through the requested depth.
+    /// The assumptions are consistent through the requested depth, or through
+    /// the cycles checked before a limit.
     Checked {
         /// The total number of assertions.
         total: usize,
@@ -281,6 +290,11 @@ pub enum Report {
         /// JSON, when the items hold none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         covers: Option<Covers>,
+        /// The limit that stopped the check, when one did. What it had not
+        /// judged by then is `unknown`, and counted as such. `None`, and left
+        /// out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
     },
     /// No trace that ends in `cycle` meets the assumptions, while a shorter
     /// one does or `cycle` is 0. Nothing is said about the `assert`
@@ -312,7 +326,75 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check before it judged this, and how
+        /// far it got. `None`, and left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
     },
+}
+
+impl Serialize for Report {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        /// A stopped check, its fields in the order of [`Report::Checked`].
+        #[derive(Serialize)]
+        struct Undecided<'a> {
+            verdict: &'static str,
+            total: usize,
+            violated: usize,
+            unknown: usize,
+            truncated: bool,
+            results: &'a [Assertion],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            covers: Option<&'a Covers>,
+            limit: Stopped,
+        }
+        match self {
+            Self::Checked {
+                total,
+                violated,
+                unknown,
+                truncated,
+                results,
+                covers,
+                limit: Some(limit),
+            } => Undecided {
+                verdict: "unknown",
+                total: *total,
+                violated: *violated,
+                unknown: *unknown,
+                truncated: *truncated,
+                results,
+                covers: covers.as_ref(),
+                limit: *limit,
+            }
+            .serialize(serializer),
+            // The derived form, the inherent function of `remote`.
+            _ => Report::serialize(self, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Report {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        // Only a stopped check has results under `unknown`.
+        if value["verdict"] == "unknown" && value.get("results").is_some() {
+            value["verdict"] = "checked".into();
+        }
+        // The derived form, the inherent function of `remote`.
+        Report::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// How far a property check got when a limit stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// The last cycle up to which every attempt still unjudged was shown not
+    /// to fail, or for a cover not to succeed. `None`, `null` in the JSON,
+    /// when not even cycle 0 was settled.
+    pub checked_through: Option<usize>,
 }
 
 /// The outcome for one assertion, identified by its index in the input items.
@@ -334,6 +416,10 @@ pub enum Assertion {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check before it judged this, and how
+        /// far it got. `None`, and left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
     },
     /// No earlier attempt failed, and no trace reaches `cycle` under the assumptions.
     ContradictoryAssumptions {
@@ -424,6 +510,10 @@ pub enum Cover {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check before it judged this, and how
+        /// far it got. `None`, and left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
     },
     /// No earlier attempt reaches it, and no trace reaches `cycle` under the
     /// assumptions.
@@ -506,7 +596,7 @@ pub struct Summary {
 }
 
 /// Vacuous passes through the requested depth.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Vacuity {
     /// Number of passes whose antecedent never matched or whose attempts were all disabled.
     pub total: usize,
@@ -546,6 +636,7 @@ impl Summary {
         match &self.report {
             Report::Checked { violated: 1.., .. }
             | Report::ContradictoryAssumptions { violated: 1.., .. } => Outcome::Violated,
+            Report::Checked { limit: Some(_), .. } => Outcome::Undecided,
             Report::Checked {
                 covers: Some(Covers { unknown: 1.., .. }),
                 ..
@@ -583,11 +674,39 @@ enum Detail {
 }
 
 fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
+    let budget = options.budget.cloned().unwrap_or_default();
     let mut diagnostics = Vec::new();
     let first_clock = items.first().map(sampling_clock);
-    let Some(mut unrolling) =
-        Unrolling::build(netlist, options.reset, &[], first_clock, &mut diagnostics)
-    else {
+    // What a check stopped before it judged any item reports.
+    let unbuilt = || Report::Unknown {
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+        limit: Some(Stopped {
+            hit: Limit::Conflicts,
+            checked_through: None,
+        }),
+    };
+    budget.publish(Snapshot::Sva(unbuilt(), Vacuity::default()));
+    let unrolling = Unrolling::build(
+        netlist,
+        options.reset,
+        &[],
+        first_clock,
+        &budget,
+        &mut diagnostics,
+    );
+    // Lowering asks the solver about controls: what it built on a stopped
+    // query is not to be relied on.
+    if budget.exhausted() {
+        return Summary {
+            report: unbuilt(),
+            vacuity: Vacuity::default(),
+            first_violation: None,
+            first_reached: None,
+        };
+    }
+    let Some(mut unrolling) = unrolling else {
         return unknown(diagnostics, options.limits);
     };
     // The netlist with its hierarchy expanded. A property names only nets
@@ -641,6 +760,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
+                        limit: None,
                     });
                 }
             }
@@ -660,6 +780,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
+                        limit: None,
                     });
                 }
             }
@@ -681,6 +802,49 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     // index seen, then expand only the final selection into a full witness.
     let mut first_violation: Option<Found> = None;
     let mut first_reached: Option<Found> = None;
+    // The report of a check stopped now: everything not yet judged is
+    // unknown. It is amended as items are judged.
+    let mut stopped = None;
+    budget.publish(Snapshot::Sva(
+        {
+            let limit = Stopped {
+                hit: Limit::Conflicts,
+                checked_through: None,
+            };
+            let mut results = results.clone();
+            let asserts = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.directive == Directive::Assert);
+            for (result, (property, _)) in results.iter_mut().zip(asserts) {
+                result.get_or_insert_with(|| stopped_assertion(items, property, limit));
+            }
+            let mut cover_results = cover_results.clone();
+            let cover_items = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.directive == Directive::Cover);
+            for (result, (property, _)) in cover_results.iter_mut().zip(cover_items) {
+                result.get_or_insert_with(|| stopped_cover(items, property, limit));
+            }
+            Report::Checked {
+                total,
+                violated: 0,
+                unknown: total,
+                truncated: results.len() < total,
+                results: results.into_iter().flatten().collect(),
+                covers: (cover_total > 0).then(|| Covers {
+                    total: cover_total,
+                    reached: 0,
+                    unknown: cover_total,
+                    truncated: cover_results.len() < cover_total,
+                    results: cover_results.into_iter().flatten().collect(),
+                }),
+                limit: Some(limit),
+            }
+        },
+        Vacuity::default(),
+    ));
     for cycle in 0..=options.depth {
         let tick = i64::try_from(cycle).expect("a cycle number fits in an i64");
         let (aig, frames) = unrolling.advance();
@@ -717,13 +881,25 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         for cover in &mut covers {
             cover.hits = compiler.hits(&mut cover.plan, tick);
         }
-        if !unrolling.assume(&assumed) {
-            contradiction = Some(cycle);
-            break;
+        let halted = Stopped {
+            hit: Limit::Conflicts,
+            checked_through: cycle.checked_sub(1),
+        };
+        match unrolling.assume(&assumed) {
+            Some(true) => {}
+            Some(false) => {
+                contradiction = Some(cycle);
+                break;
+            }
+            None => {
+                stopped = Some(halted);
+                break;
+            }
         }
         assertions.retain(|assertion| {
             let failures = &assertion.failures;
-            let Some((first, model)) = unrolling.first_true(failures.iter().map(|&(_, fail)| fail))
+            let Some(Some((first, model))) =
+                unrolling.first_true(failures.iter().map(|&(_, fail)| fail))
             else {
                 return true;
             };
@@ -734,9 +910,29 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 start: failures[first].0,
                 model,
             };
-            if let Some(result) = results.get_mut(assertion.index) {
-                *result = Some(failure.violation(&unrolling, items, options.limits));
-            }
+            let slot = results.get_mut(assertion.index);
+            let violation = slot.map(|result| {
+                let violation = failure.violation(&unrolling, items, options.limits);
+                result.insert(violation).clone()
+            });
+            budget.amend(|snapshot| {
+                if let Snapshot::Sva(
+                    Report::Checked {
+                        violated,
+                        unknown,
+                        results,
+                        ..
+                    },
+                    _,
+                ) = snapshot
+                {
+                    *violated += 1;
+                    *unknown -= 1;
+                    if let Some(violation) = violation {
+                        results[assertion.index] = violation;
+                    }
+                }
+            });
             if detail == Detail::SummaryAndWitness
                 && first_violation
                     .as_ref()
@@ -749,7 +945,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         // The assumptions through this cycle are asserted by now.
         covers.retain(|cover| {
             let hits = &cover.hits;
-            let Some((first, model)) = unrolling.first_true(hits.iter().map(|&(_, hit)| hit))
+            let Some(Some((first, model))) = unrolling.first_true(hits.iter().map(|&(_, hit)| hit))
             else {
                 return true;
             };
@@ -760,9 +956,27 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                 start: hits[first].0,
                 model,
             };
-            if let Some(result) = cover_results.get_mut(cover.index) {
-                *result = Some(found.reached(&unrolling, items, options.limits));
-            }
+            let slot = cover_results.get_mut(cover.index);
+            let hit = slot.map(|result| {
+                let hit = found.reached(&unrolling, items, options.limits);
+                result.insert(hit).clone()
+            });
+            budget.amend(|snapshot| {
+                if let Snapshot::Sva(
+                    Report::Checked {
+                        covers: Some(covers),
+                        ..
+                    },
+                    _,
+                ) = snapshot
+                {
+                    covers.reached += 1;
+                    covers.unknown -= 1;
+                    if let Some(hit) = hit {
+                        covers.results[cover.index] = hit;
+                    }
+                }
+            });
             if detail == Detail::SummaryAndWitness
                 && first_reached
                     .as_ref()
@@ -772,8 +986,18 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             }
             false
         });
+        if budget.exhausted() {
+            stopped = Some(halted);
+            break;
+        }
+        budget.amend(|snapshot| checked_through(snapshot, cycle));
     }
 
+    // A limit that stopped the cycles leaves the covers still pending
+    // unsearched; one that stops the judging below does not.
+    let unsearched = stopped;
+    // The assertions that hold so far and are not judged.
+    let mut unjudged = 0;
     let mut vacuity = Vacuity::default();
     let violated = bound_assertions - assertions.len();
     for assertion in assertions {
@@ -788,36 +1012,73 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     cycle,
                 });
             }
+        } else if let Some(limit) = unsearched {
+            unjudged += 1;
+            if let Some(result) = result {
+                *result = Some(stopped_assertion(items, property, limit));
+            }
         } else if detail != Detail::Results || result.is_some() {
-            let antecedent = assertion.antecedent(&mut unrolling);
+            let Some(antecedent) = assertion.antecedent(&mut unrolling) else {
+                let limit = *stopped.get_or_insert(Stopped {
+                    hit: Limit::Conflicts,
+                    checked_through: Some(options.depth),
+                });
+                unjudged += 1;
+                if let Some(result) = result {
+                    *result = Some(stopped_assertion(items, property, limit));
+                }
+                continue;
+            };
+            let mut judged = None;
             if detail != Detail::Results {
                 vacuity.record(property, antecedent, options.max_results);
             }
             if let Some(result) = result {
-                *result = Some(Assertion::BoundedPass {
-                    property,
-                    label: items[property].label.clone(),
-                    property_name: items[property].property_name.clone(),
-                    depth: options.depth,
-                    antecedent,
-                });
+                judged = Some(
+                    result
+                        .insert(Assertion::BoundedPass {
+                            property,
+                            label: items[property].label.clone(),
+                            property_name: items[property].property_name.clone(),
+                            depth: options.depth,
+                            antecedent,
+                        })
+                        .clone(),
+                );
             }
+            budget.amend(|snapshot| {
+                if let Snapshot::Sva(
+                    Report::Checked {
+                        unknown, results, ..
+                    },
+                    vacuous,
+                ) = snapshot
+                {
+                    *unknown -= 1;
+                    if let Some(judged) = judged {
+                        results[assertion.index] = judged;
+                    }
+                    vacuous.clone_from(&vacuity);
+                }
+            });
         }
     }
     let reached = bound_covers - covers.len();
+    let unsearched_covers = unsearched.map_or(0, |_| covers.len());
     for cover in covers {
         if let Some(result) = cover_results.get_mut(cover.index) {
             let property = cover.property;
             let label = items[property].label.clone();
             let property_name = items[property].property_name.clone();
-            *result = Some(match contradiction {
-                Some(cycle) => Cover::ContradictoryAssumptions {
+            *result = Some(match (contradiction, unsearched) {
+                (Some(cycle), _) => Cover::ContradictoryAssumptions {
                     property,
                     label,
                     property_name,
                     cycle,
                 },
-                None => Cover::NotReached {
+                (None, Some(limit)) => stopped_cover(items, property, limit),
+                (None, None) => Cover::NotReached {
                     property,
                     label,
                     property_name,
@@ -829,7 +1090,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let covers = (cover_total > 0).then(|| Covers {
         total: cover_total,
         reached,
-        unknown: cover_total - bound_covers,
+        unknown: cover_total - bound_covers + unsearched_covers,
         truncated: cover_results.len() < cover_total,
         results: cover_results
             .into_iter()
@@ -863,10 +1124,11 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         None => Report::Checked {
             total,
             violated,
-            unknown,
+            unknown: unknown + unjudged,
             truncated,
             results,
             covers,
+            limit: stopped,
         },
     };
     Summary {
@@ -874,6 +1136,65 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         vacuity,
         first_violation,
         first_reached,
+    }
+}
+
+/// The result of an assertion a limit stopped the check of.
+fn stopped_assertion(items: &[Item], property: usize, limit: Stopped) -> Assertion {
+    Assertion::Unknown {
+        property,
+        label: items[property].label.clone(),
+        property_name: items[property].property_name.clone(),
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+        limit: Some(limit),
+    }
+}
+
+/// The result of a cover a limit stopped the search for.
+fn stopped_cover(items: &[Item], property: usize, limit: Stopped) -> Cover {
+    Cover::Unknown {
+        property,
+        label: items[property].label.clone(),
+        property_name: items[property].property_name.clone(),
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+        limit: Some(limit),
+    }
+}
+
+/// Records in the report of a stopped check that `cycle` is settled for
+/// everything still unjudged.
+fn checked_through(snapshot: &mut Snapshot, cycle: usize) {
+    let Snapshot::Sva(
+        Report::Checked {
+            results,
+            covers,
+            limit,
+            ..
+        },
+        _,
+    ) = snapshot
+    else {
+        return;
+    };
+    let assertions = results.iter_mut().filter_map(|result| match result {
+        Assertion::Unknown { limit, .. } => Some(limit),
+        _ => None,
+    });
+    let covers = covers.iter_mut().flat_map(|covers| &mut covers.results);
+    let covers = covers.filter_map(|result| match result {
+        Cover::Unknown { limit, .. } => Some(limit),
+        _ => None,
+    });
+    for limit in std::iter::once(limit)
+        .chain(assertions)
+        .chain(covers)
+        .flatten()
+    {
+        limit.checked_through = Some(cycle);
     }
 }
 
@@ -951,25 +1272,27 @@ struct Pending<'p> {
 }
 
 impl Pending<'_> {
-    /// Judge vacuity under all assumptions through the bound.
-    fn antecedent(&self, unrolling: &mut Unrolling<'_>) -> Antecedent {
-        if self
-            .not_disabled
-            .is_some_and(|any| unrolling.first_true(std::iter::once(any)).is_none())
-        {
+    /// Judge vacuity under all assumptions through the bound. `None` when
+    /// the budget ran out.
+    fn antecedent(&self, unrolling: &mut Unrolling<'_>) -> Option<Antecedent> {
+        let disabled = match self.not_disabled {
+            Some(any) => unrolling.first_true(std::iter::once(any))?.is_none(),
+            None => false,
+        };
+        Some(if disabled {
             // Every attempt is disabled in every trace: vacuous,
             // whatever the antecedent does.
             Antecedent::Disabled
         } else if self.plan.antecedent.is_none() {
             Antecedent::None
         } else if unrolling
-            .first_true(std::iter::once(self.matched))
+            .first_true(std::iter::once(self.matched))?
             .is_some()
         {
             Antecedent::Matches
         } else {
             Antecedent::NeverMatches
-        }
+        })
     }
 }
 
@@ -981,6 +1304,7 @@ fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
             total,
             truncated: total > diagnostics.len(),
             diagnostics,
+            limit: None,
         },
         vacuity: Vacuity::default(),
         first_violation: None,

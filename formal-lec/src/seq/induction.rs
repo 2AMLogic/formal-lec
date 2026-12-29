@@ -245,6 +245,7 @@ use super::{placeholders, Formula, InitialState, Product, Reset, Start};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::verilog::{Bit, Direction};
 use crate::lec::{self, Constraints, Diagnostic, DiagnosticKind, Held, Netlist, Side};
+use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::rup::{self, Rejection};
 use crate::sat::{self, Cnf, Proof, SolveResult, Solver};
 use crate::tseitin::Encoder;
@@ -311,6 +312,9 @@ pub struct Options<'a> {
     /// The ports left out of the comparison, by name, as for
     /// [`crate::seq::check`].
     pub ignored: &'a [&'a str],
+    /// The conflicts the whole run may spend. `None` for no limit. A budget
+    /// is one run's: what it has spent stays spent.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Default for Options<'_> {
@@ -324,6 +328,7 @@ impl Default for Options<'_> {
             limits: Limits::default(),
             held: &[],
             ignored: &[],
+            budget: None,
         }
     }
 }
@@ -505,7 +510,22 @@ pub enum Report {
         /// the JSON, when there are none.
         #[serde(default, skip_serializing_if = "Constraints::is_empty")]
         constraints: Constraints,
+        /// The limit that stopped the proof. `None`, and left out of the
+        /// JSON, when no limit did. With it, `k` is the depth the proof had
+        /// reached, `base_cycles` the cycles from reset in which the outputs
+        /// were shown to agree, and `unproved` is not worked out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
     },
+}
+
+/// Which limit stopped a proof, and in which part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// What the proof was doing.
+    pub phase: Phase,
 }
 
 /// The `unproved_truncated` of JSON that has no list of unproved registers.
@@ -707,11 +727,41 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         reset: options.reset,
         held: options.held,
         ignored: options.ignored,
+        budget: options.budget,
     };
+    let budget = options.budget.cloned().unwrap_or_default();
+    // What a stopped proof reports: how far it got, and nothing it did not
+    // work out.
+    let stopped = |phase, k, base_cycles, candidates_cut| Report::Unknown {
+        k,
+        base_cycles,
+        unproved: Vec::new(),
+        unproved_truncated: true,
+        candidates_cut,
+        total: 0,
+        truncated: false,
+        diagnostics: Vec::new(),
+        constraints: Constraints::given(options.held, options.ignored),
+        limit: Some(Stopped {
+            hit: Limit::Conflicts,
+            phase,
+        }),
+    };
+    let publish = |report| budget.publish(Snapshot::Induction(report));
+    publish(stopped(Phase::Build, 0, 0, false));
     let mut diagnostics = Vec::new();
-    let Some(mut from_reset) =
-        Product::build(gold, gate, &bounded, Start::FromReset, &mut diagnostics)
-    else {
+    let from_reset = Product::build(
+        gold,
+        gate,
+        &bounded,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    if budget.exhausted() {
+        return stopped(Phase::Build, 0, 0, false);
+    }
+    let Some(mut from_reset) = from_reset else {
         let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
         return Report::Unknown {
             k: 0,
@@ -723,24 +773,35 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             truncated: total > diagnostics.len(),
             diagnostics,
             constraints: Constraints::given(options.held, options.ignored),
+            limit: None,
         };
     };
-    let from_any = Product::build(gold, gate, &bounded, Start::AnyState, &mut diagnostics)
-        .expect("a pair that unrolls from reset unrolls from any state");
+    let from_any = Product::build(
+        gold,
+        gate,
+        &bounded,
+        Start::AnyState,
+        &budget,
+        &mut diagnostics,
+    );
+    if budget.exhausted() {
+        return stopped(Phase::Build, 0, 0, false);
+    }
+    let from_any = from_any.expect("a pair that unrolls from reset unrolls from any state");
 
     let nets = if options.strengthen {
         candidate_nets(&mut from_reset)
     } else {
         [Vec::new(), Vec::new()]
     };
-    let mut base = Unrolling::new(from_reset, nets.clone());
+    let mut base = Unrolling::new(from_reset, nets.clone(), &budget);
     let (candidates, candidates_cut) = if options.strengthen {
         base.candidates(options.limits.candidates)
     } else {
         (Vec::new(), false)
     };
     base.watch(&candidates);
-    let mut step = Unrolling::new(from_any, nets);
+    let mut step = Unrolling::new(from_any, nets, &budget);
     step.distinct = options.strengthen;
     step.watch(&candidates);
     // The candidates no trace from reset has refuted.
@@ -757,7 +818,10 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         _ => 0,
     };
 
+    // The cycles from reset in which the outputs are shown to agree.
+    let mut agreed = 0;
     for k in 1..=options.max_k {
+        publish(stopped(Phase::Base, k, agreed, candidates_cut));
         // The base case: cycles 0 to k + held - 1 from reset.
         while checked < k.saturating_add(held) {
             let cycle = checked;
@@ -767,19 +831,24 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             }
             let any = base.any[cycle];
             match base.query(&[], any) {
-                SolveResult::Sat(model) => {
+                Some(SolveResult::Sat(model)) => {
                     return difference(base, cycle, model, options.limits, candidates_cut)
+                        .unwrap_or_else(|| stopped(Phase::Base, k, agreed, candidates_cut))
                 }
-                SolveResult::Unsat => base.assume(!any),
+                Some(SolveResult::Unsat) => base.assume(!any),
+                None => return stopped(Phase::Base, k, agreed, candidates_cut),
             }
+            agreed = checked;
+            publish(stopped(Phase::Base, k, agreed, candidates_cut));
             let mut refuted = Vec::new();
             for index in kept.iter().copied() {
                 let holds = base.holds[index][cycle];
                 match base.query(&[], !holds) {
                     // Some trace from reset breaks the equality: it is
                     // false, and no proof may assume it.
-                    SolveResult::Sat(_) => refuted.push(index),
-                    SolveResult::Unsat => base.assume(holds),
+                    Some(SolveResult::Sat(_)) => refuted.push(index),
+                    Some(SolveResult::Unsat) => base.assume(holds),
+                    None => return stopped(Phase::Base, k, agreed, candidates_cut),
                 }
             }
             kept.retain(|index| !refuted.contains(index));
@@ -788,10 +857,18 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         while step.cycles() < k + 1 {
             step.lower();
         }
+        publish(stopped(Phase::Step, k, agreed, candidates_cut));
         // What the whole set proves together with the outputs.
-        proved = step.inductive(k, &kept, true);
+        let Some(set) = step.inductive(k, &kept, true) else {
+            return stopped(Phase::Step, k, agreed, candidates_cut);
+        };
+        proved = set;
         let assumptions = step.assumptions(k, &proved);
-        if let SolveResult::Unsat = step.step_query(k, &assumptions, step.any[k]) {
+        let Some(result) = step.step_query(k, &assumptions, step.any[k]) else {
+            return stopped(Phase::Step, k, agreed, candidates_cut);
+        };
+        if let SolveResult::Unsat = result {
+            publish(stopped(Phase::Certificate, k, agreed, candidates_cut));
             return equivalent(
                 (k, checked),
                 &proved,
@@ -799,13 +876,23 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
                 step,
                 options.limits,
                 candidates_cut,
-            );
+            )
+            .unwrap_or_else(|| stopped(Phase::Certificate, k, agreed, candidates_cut));
         }
     }
     // The set above assumed that the outputs agree, which the failed step
     // did not show: the diagnostic names only what holds without it.
     if options.max_k > 0 {
-        proved = step.inductive(options.max_k, &kept, false);
+        publish(stopped(
+            Phase::Unproved,
+            options.max_k,
+            agreed,
+            candidates_cut,
+        ));
+        let Some(set) = step.inductive(options.max_k, &kept, false) else {
+            return stopped(Phase::Unproved, options.max_k, agreed, candidates_cut);
+        };
+        proved = set;
     }
     let (unproved, unproved_truncated) = unproved(&step, &proved, options.limits.unproved);
     Report::Unknown {
@@ -818,6 +905,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         truncated: false,
         diagnostics: Vec::new(),
         constraints: step.product.constraints.given.clone(),
+        limit: None,
     }
 }
 
@@ -864,11 +952,11 @@ fn difference(
     model: sat::Model,
     limits: Limits,
     candidates_cut: bool,
-) -> Report {
+) -> Option<Report> {
     let differs = std::mem::take(&mut base.differs[cycle]);
     let (output, model) = base
         .product
-        .first_differing(&mut base.formula, &differs, model);
+        .first_differing(&mut base.formula, &differs, model)?;
     let super::Report::NonEquivalent {
         cycle,
         output,
@@ -892,7 +980,7 @@ fn difference(
     else {
         unreachable!("a witness is a NonEquivalent report")
     };
-    Report::NonEquivalent(Witness {
+    Some(Report::NonEquivalent(Witness {
         cycle,
         output,
         gold,
@@ -903,7 +991,7 @@ fn difference(
         truncated,
         constraints,
         candidates_cut,
-    })
+    }))
 }
 
 /// The `Equivalent` report of a proof at `k`, with whether the limit on
@@ -916,10 +1004,11 @@ fn equivalent(
     mut step: Unrolling<'_>,
     limits: Limits,
     candidates_cut: bool,
-) -> Report {
+) -> Option<Report> {
     let certificate = match certificate((k, base_cycles), proved, &mut base, &mut step) {
         Ok(certificate) => certificate,
-        Err((what, rejection)) => {
+        Err(Uncertified::Stopped) => return None,
+        Err(Uncertified::Rejected(what, rejection)) => {
             let diagnostics = vec![Diagnostic::new(
                 DiagnosticKind::CertificateRejected,
                 None,
@@ -927,7 +1016,7 @@ fn equivalent(
                 format!("the proof checker rejected {what}: {rejection}"),
             )];
             let (unproved, unproved_truncated) = unproved(&step, proved, limits.unproved);
-            return Report::Unknown {
+            return Some(Report::Unknown {
                 k,
                 base_cycles,
                 unproved,
@@ -937,7 +1026,8 @@ fn equivalent(
                 truncated: false,
                 diagnostics,
                 constraints: step.product.constraints.given.clone(),
-            };
+                limit: None,
+            });
         }
     };
     let total = proved.len();
@@ -948,7 +1038,7 @@ fn equivalent(
         .take(limits.equalities)
         .collect();
     let truncated = total > equalities.len();
-    Report::Equivalent {
+    Some(Report::Equivalent {
         k,
         equalities,
         truncated,
@@ -956,7 +1046,15 @@ fn equivalent(
         candidates_cut,
         certificate,
         constraints: step.product.constraints.given.clone(),
-    }
+    })
+}
+
+/// Why a proof has no certificate.
+enum Uncertified {
+    /// The budget ran out while it was built.
+    Stopped,
+    /// The checker rejected the refutation of the named part.
+    Rejected(String, Rejection),
 }
 
 /// The certificate of a proof at `k`: for the outputs and for each equality
@@ -967,7 +1065,8 @@ fn certificate(
     proved: &[usize],
     base: &mut Unrolling<'_>,
     step: &mut Unrolling<'_>,
-) -> Result<Certificate, (String, Rejection)> {
+) -> Result<Certificate, Uncertified> {
+    let budget = base.formula.budget.clone();
     let mut assumptions = step.assumptions(k, proved);
     // The search refuted every part under these pairs or some of them.
     let state_pairs: Vec<(usize, usize)> = step
@@ -994,10 +1093,16 @@ fn certificate(
             .map(|cycle| !base.holds[index][cycle])
             .collect();
         let claim = disjunction(base, &violated);
-        let base_proof = refute(&base.product.aig, &[], claim)
-            .map_err(|rejection| (format!("the base case for {named}"), rejection))?;
-        let step_proof = refute(&step.product.aig, &assumptions, !step.holds[index][k])
-            .map_err(|rejection| (format!("the step for {named}"), rejection))?;
+        let base_proof = refute(&base.product.aig, &[], claim, &budget, || {
+            format!("the base case for {named}")
+        })?;
+        let step_proof = refute(
+            &step.product.aig,
+            &assumptions,
+            !step.holds[index][k],
+            &budget,
+            || format!("the step for {named}"),
+        )?;
         parts.push(Proved {
             equality,
             base: base_proof,
@@ -1006,10 +1111,16 @@ fn certificate(
     }
     let any = base.any[..base_cycles].to_vec();
     let claim = disjunction(base, &any);
-    let base_proof = refute(&base.product.aig, &[], claim)
-        .map_err(|rejection| ("the base case for the outputs".to_owned(), rejection))?;
-    let step_proof = refute(&step.product.aig, &assumptions, step.any[k])
-        .map_err(|rejection| ("the step for the outputs".to_owned(), rejection))?;
+    let base_proof = refute(&base.product.aig, &[], claim, &budget, || {
+        "the base case for the outputs".to_owned()
+    })?;
+    let step_proof = refute(
+        &step.product.aig,
+        &assumptions,
+        step.any[k],
+        &budget,
+        || "the step for the outputs".to_owned(),
+    )?;
     Ok(Certificate {
         k,
         base_cycles,
@@ -1025,7 +1136,13 @@ fn certificate(
 /// `assumptions` and `claim`, `assumptions` as unit clauses, and `claim` as
 /// the last clause. It is solved once with every lemma kept, and the proof
 /// is returned only if [`rup::check`] accepts it as a refutation.
-fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Rejection> {
+fn refute(
+    aig: &Aig,
+    assumptions: &[Lit],
+    claim: Lit,
+    budget: &Budget,
+    what: impl Fn() -> String,
+) -> Result<Refutation, Uncertified> {
     let mut cnf = Cnf::new();
     let mut encoder = Encoder::new();
     let mut encode = |root: Lit, cnf: &mut Cnf| encoder.encode(aig, root, cnf);
@@ -1037,12 +1154,15 @@ fn refute(aig: &Aig, assumptions: &[Lit], claim: Lit) -> Result<Refutation, Reje
     cnf.add_clause(&[lit]);
     let mut solver = Solver::from(&cnf);
     let mut proof = Proof::new();
-    if let SolveResult::Sat(_) = solver.solve_with_sink(&[], |lemma| proof.add(lemma)) {
+    let result = solver
+        .solve_limited(&[], budget, |lemma| proof.add(lemma))
+        .ok_or(Uncertified::Stopped)?;
+    if let SolveResult::Sat(_) = result {
         // The search found no model of the claim; the certificate must not.
-        return Err(Rejection::NoRefutation);
+        return Err(Uncertified::Rejected(what(), Rejection::NoRefutation));
     }
     let proof = lec::refutation(&proof);
-    rup::check(&cnf, &proof)?;
+    rup::check(&cnf, &proof).map_err(|rejection| Uncertified::Rejected(what(), rejection))?;
     Ok(Refutation { cnf, proof })
 }
 
@@ -1209,11 +1329,11 @@ struct Unrolling<'a> {
 }
 
 impl<'a> Unrolling<'a> {
-    fn new(product: Product<'a>, nets: [Vec<Net>; 2]) -> Self {
+    fn new(product: Product<'a>, nets: [Vec<Net>; 2], budget: &Budget) -> Self {
         let net_lits = std::array::from_fn(|side| vec![Vec::new(); nets[side].len()]);
         Self {
             product,
-            formula: Formula::default(),
+            formula: Formula::on(budget),
             candidates: Vec::new(),
             nets,
             net_lits,
@@ -1472,7 +1592,7 @@ impl<'a> Unrolling<'a> {
     /// Whether the step of depth `k` has a model that sets `assumptions` and
     /// `target` and, when the step is strengthened, has `k + 1` pairwise
     /// distinct states. The pairs are assumed only as models repeat them.
-    fn step_query(&mut self, k: usize, assumptions: &[Lit], target: Lit) -> SolveResult {
+    fn step_query(&mut self, k: usize, assumptions: &[Lit], target: Lit) -> Option<SolveResult> {
         if !self.distinct {
             return self.query(assumptions, target);
         }
@@ -1488,7 +1608,7 @@ impl<'a> Unrolling<'a> {
             let mut assumed = assumptions.to_vec();
             assumed.extend(self.apart.values().copied());
             match self.query(&assumed, target) {
-                SolveResult::Sat(model) if self.separate(k, &model) => {}
+                Some(SolveResult::Sat(model)) if self.separate(k, &model) => {}
                 result => return result,
             }
         }
@@ -1510,8 +1630,8 @@ impl<'a> Unrolling<'a> {
     /// own step fails, until no step fails. With `outputs`, the step also
     /// assumes that the outputs agree, and the subset is proved only if the
     /// step of the outputs holds too. Without it, the subset is proved on
-    /// its own.
-    fn inductive(&mut self, k: usize, candidates: &[usize], outputs: bool) -> Vec<usize> {
+    /// its own. `None` when the budget ran out.
+    fn inductive(&mut self, k: usize, candidates: &[usize], outputs: bool) -> Option<Vec<usize>> {
         let mut proved = candidates.to_vec();
         loop {
             let mut assumptions = self.assumptions(k, &proved);
@@ -1522,12 +1642,12 @@ impl<'a> Unrolling<'a> {
             let mut failing = Vec::new();
             for &index in &proved {
                 let broken = !self.holds[index][k];
-                if let SolveResult::Sat(_) = self.step_query(k, &assumptions, broken) {
+                if let SolveResult::Sat(_) = self.step_query(k, &assumptions, broken)? {
                     failing.push(index);
                 }
             }
             if failing.is_empty() {
-                return proved;
+                return Some(proved);
             }
             proved.retain(|index| !failing.contains(index));
         }
@@ -1535,7 +1655,7 @@ impl<'a> Unrolling<'a> {
 
     /// Defines the literals in the formula and asks whether any
     /// assignment sets them all and `target`.
-    fn query(&mut self, assumptions: &[Lit], target: Lit) -> SolveResult {
+    fn query(&mut self, assumptions: &[Lit], target: Lit) -> Option<SolveResult> {
         let mut lits: Vec<sat::Lit> = assumptions
             .iter()
             .map(|&lit| self.formula.push(&self.product.aig, lit))

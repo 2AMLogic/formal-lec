@@ -253,6 +253,9 @@ pub enum Error {
     Replay(Replay),
     /// A property cannot be judged on the replayed trace.
     Evaluate(SvaError),
+    /// The conflicts of [`Options::budget`] ran out while the netlist was
+    /// lowered for the replay.
+    Stopped,
     /// The file cannot be written.
     Format(crate::vcd::Error),
 }
@@ -319,6 +322,7 @@ pub enum Replay {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped => write!(f, "the conflict limit stopped the replay"),
             Self::NoWitness => write!(
                 f,
                 "the result carries no witness: only a `violated` or `reached` result does"
@@ -574,13 +578,21 @@ fn replay(
     // On a combinational netlist the first item supplies the clock for the batch,
     // even if a different assertion is being replayed.
     let first_clock = sampling_clock(&items[0]);
-    let Some(mut unrolling) = Unrolling::build(
+    // Lowering may ask the solver about controls, on the run's budget.
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = budget.stopped_queries();
+    let unrolling = Unrolling::build(
         netlist,
         options.reset,
         &[],
         Some(first_clock),
+        &budget,
         &mut diagnostics,
-    ) else {
+    );
+    if budget.stopped_queries() != stopped {
+        return Err(Error::Stopped);
+    }
+    let Some(mut unrolling) = unrolling else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
     // The netlist with its hierarchy expanded, whose nets the trace names.

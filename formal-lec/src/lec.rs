@@ -389,6 +389,7 @@ use crate::frontend::verilog::{
     Bit, BitExpr, Connection, Design, Direction, FlattenErrorKind, Gate, Module, Net,
     PinConnection, Signal,
 };
+use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::rup;
 use crate::sat::{self, Cnf, Proof, ProofStep, SolveResult, Solver};
 use crate::tseitin::Encoder;
@@ -445,6 +446,10 @@ pub struct Options<'a> {
     /// The ports left out of the comparison, by name: an output that is not
     /// compared, and an input that each side reads as its own.
     pub ignored: &'a [&'a str],
+    /// The conflicts the whole run may spend, over every solver it uses.
+    /// `None` for no limit. A budget is one run's: what it has spent stays
+    /// spent.
+    pub budget: Option<&'a Budget>,
     /// Whether state elements whose instance names do not identify them are
     /// paired by the nets they drive ([Matching
     /// registers](self#matching-registers)). `false` pairs by instance name
@@ -454,13 +459,14 @@ pub struct Options<'a> {
 
 impl Default for Options<'_> {
     /// The options of [`check`]: the default [`Limits`], sweeping under
-    /// seed 0, nothing held, nothing ignored and nets matched.
+    /// seed 0, nothing held, nothing ignored, no budget and nets matched.
     fn default() -> Self {
         Self {
             limits: Limits::default(),
             sweep: Some(0),
             held: &[],
             ignored: &[],
+            budget: None,
             match_nets: true,
         }
     }
@@ -1125,10 +1131,46 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the comparison and how far it got. `None`,
+        /// and left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
+/// How far a comparison got when a limit stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// What the comparison was doing.
+    pub phase: Phase,
+    /// The number of endpoints compared, 0 while they are not known.
+    pub endpoints: usize,
+    /// How many of them are settled: proved equal, or shown to differ. In
+    /// the certificate phase all are, and none is certified.
+    pub decided: usize,
+    /// How many of the settled endpoints differ.
+    pub differing: usize,
+}
+
 impl Report {
+    /// The `Unknown` report of a comparison a limit stopped.
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
+        Self::Unknown {
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            limit: Some(limit),
+            constraints,
+        }
+    }
+
     /// The report as compact JSON. Fields keep their declared order and maps
     /// are sorted by name, so equal reports give equal text.
     pub fn to_json(&self) -> String {
@@ -1148,8 +1190,28 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, limits: &Limits) -> Report 
 
 /// Compares `gold` with `gate` at every matched key point.
 pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> Report {
+    compare(
+        gold,
+        gate,
+        options,
+        &options.budget.cloned().unwrap_or_default(),
+    )
+}
+
+fn compare(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options, budget: &Budget) -> Report {
     let limits = &options.limits;
     let mut diagnostics = Vec::new();
+    let given = Constraints::given(options.held, options.ignored);
+    let publish = |limit| {
+        budget.publish(Snapshot::Comb(Report::stopped(limit, given.clone())));
+    };
+    publish(Stopped {
+        hit: Limit::Conflicts,
+        phase: Phase::Build,
+        endpoints: 0,
+        decided: 0,
+        differing: 0,
+    });
     match Product::build(gold, gate, options, &mut diagnostics) {
         Some(product) if product.probes.iter().all(|probe| probe.gold == probe.gate) => {
             Report::Equivalent {
@@ -1160,9 +1222,23 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
         }
         Some(mut product) => {
             if let Some(seed) = options.sweep {
-                product.sweep(seed);
+                // What structural hashing alone settles, before any query.
+                let stopped = Stopped {
+                    hit: Limit::Conflicts,
+                    phase: Phase::Sweep,
+                    endpoints: product.probes.len(),
+                    decided: product.probes.iter().filter(|p| p.gold == p.gate).count(),
+                    differing: 0,
+                };
+                publish(stopped);
+                if !product.sweep(seed, budget) {
+                    return Report::stopped(stopped, given);
+                }
             }
-            product.decide(limits, None).0
+            match product.decide(limits, None, Phase::Solve, budget) {
+                Ok((report, _)) => report,
+                Err(stopped) => Report::stopped(stopped, given),
+            }
         }
         None => no_verdict(diagnostics, limits),
     }
@@ -1188,7 +1264,8 @@ pub fn certify(
     gate: &Netlist<'_>,
     options: &Options,
 ) -> Result<Certificate, Report> {
-    let report = check_with(gold, gate, options);
+    let budget = options.budget.cloned().unwrap_or_default();
+    let report = compare(gold, gate, options, &budget);
     if !matches!(report, Report::Equivalent { .. }) {
         return Err(report);
     }
@@ -1198,7 +1275,34 @@ pub fn certify(
     let product = Product::build(gold, gate, options, &mut diagnostics)
         .expect("a product that gave a verdict builds again");
     let mut proof = Proof::new();
-    let (report, miter) = product.decide(&options.limits, Some(&mut proof));
+    // The verdict is known and not yet certified.
+    let endpoints = product.probes.len();
+    let given = Constraints::given(options.held, options.ignored);
+    budget.publish(Snapshot::Comb(Report::stopped(
+        Stopped {
+            hit: Limit::Conflicts,
+            phase: Phase::Certificate,
+            endpoints,
+            decided: endpoints,
+            differing: 0,
+        },
+        given.clone(),
+    )));
+    let (report, miter) = product
+        .decide(
+            &options.limits,
+            Some(&mut proof),
+            Phase::Certificate,
+            &budget,
+        )
+        .map_err(|stopped| {
+            let limit = Stopped {
+                decided: endpoints,
+                differing: 0,
+                ..stopped
+            };
+            Report::stopped(limit, given)
+        })?;
     let Report::Equivalent { endpoints, .. } = report else {
         return Err(report);
     };
@@ -1233,6 +1337,8 @@ fn no_verdict(mut diagnostics: Vec<Diagnostic>, limits: &Limits) -> Report {
         total,
         truncated: total > diagnostics.len(),
         diagnostics,
+        limit: None,
+        constraints: Constraints::default(),
     }
 }
 
@@ -1767,10 +1873,13 @@ impl<'a> Product<'a> {
 
     /// Replaces the graph by its sweep under `seed`, and the literals of
     /// every key point by their images. Each name stays with its literals.
-    fn sweep(&mut self, seed: u64) {
+    /// `false`, and nothing replaced, when `budget` ran out.
+    fn sweep(&mut self, seed: u64, budget: &Budget) -> bool {
         #[cfg(test)]
         tests::SWEEP_CALLS.set(tests::SWEEP_CALLS.get() + 1);
-        let swept = sweep::sweep(&self.aig, seed);
+        let Some(swept) = sweep::sweep_within(&self.aig, seed, budget) else {
+            return false;
+        };
         let probes = self.probes.iter_mut();
         let words = probes.flat_map(|probe| [&mut probe.gold, &mut probe.gate]);
         let words = words.chain(self.inputs.iter_mut().map(|(_, word)| word));
@@ -1780,6 +1889,7 @@ impl<'a> Product<'a> {
             *lit = swept.image(*lit);
         }
         self.aig = swept.aig;
+        true
     }
 
     /// Queries the miter and reports what it finds. With `proof`, every
@@ -1790,7 +1900,14 @@ impl<'a> Product<'a> {
     /// of the solver that decided it. With `proof`, the solver first proves
     /// the merges of the sweeping pass in the variables of the miter
     /// ([`sweep::prove`]), so that the queries of the disjuncts can use them.
-    fn decide(self, limits: &Limits, mut proof: Option<&mut Proof>) -> (Report, Formula<'a>) {
+    /// `Err` when `budget` ran out, with the progress made in `phase`.
+    fn decide(
+        self,
+        limits: &Limits,
+        mut proof: Option<&mut Proof>,
+        phase: Phase,
+        budget: &Budget,
+    ) -> Result<(Report, Formula<'a>), Stopped> {
         let Self {
             mut aig,
             inputs: input_words,
@@ -1830,6 +1947,19 @@ impl<'a> Product<'a> {
             }
         };
         let mut solver = Solver::from(&cnf);
+        let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
+        // The endpoints settled so far: those without a query, those an
+        // earlier model separated and those queried. Counted as they are
+        // settled, so that reporting progress costs no scan of them.
+        let mut decided = differs.iter().filter(|bits| bits.is_empty()).count();
+        let mut differing = 0;
+        let stopped = |decided, differing| Stopped {
+            hit: Limit::Conflicts,
+            phase,
+            endpoints: probes.len(),
+            decided,
+            differing,
+        };
         let open = differs.iter().any(|disjuncts| !disjuncts.is_empty());
         if let Some(lowered) = lowered.filter(|_| open) {
             sweep::prove(
@@ -1839,16 +1969,35 @@ impl<'a> Product<'a> {
                 &mut cnf,
                 &mut solver,
                 &mut record,
-            );
+                budget,
+            )
+            .ok_or_else(|| stopped(decided, differing))?;
         }
-        let mut differences: Vec<Option<Difference>> = probes.iter().map(|_| None).collect();
+        if phase == Phase::Solve {
+            budget.publish(Snapshot::Comb(Report::stopped(
+                stopped(decided, differing),
+                constraints.given.clone(),
+            )));
+        }
         for (index, disjuncts) in differs.iter().enumerate() {
+            if phase == Phase::Solve {
+                budget.amend(|snapshot| {
+                    if let Snapshot::Comb(Report::Unknown {
+                        limit: Some(limit), ..
+                    }) = snapshot
+                    {
+                        *limit = stopped(decided, differing);
+                    }
+                });
+            }
             for &(_, disjunct) in disjuncts {
                 if differences[index].is_some() {
                     break;
                 }
-                let SolveResult::Sat(model) = solver.solve_with_sink(&[disjunct], &mut record)
-                else {
+                let Some(result) = solver.solve_limited(&[disjunct], budget, &mut record) else {
+                    return Err(stopped(decided, differing));
+                };
+                let SolveResult::Sat(model) = result else {
                     // The formula only defines gates, so it implies the negation
                     // of a disjunct it cannot satisfy.
                     record(&[!disjunct]);
@@ -1894,10 +2043,14 @@ impl<'a> Product<'a> {
                 });
                 // One assignment may separate several endpoints: it is a witness
                 // for each of them, and none of those needs a query of its own.
-                for (probe, difference) in probes.iter().zip(&mut differences) {
+                let pairs = probes.iter().zip(&mut differences);
+                for ((probe, difference), bits) in pairs.zip(&differs) {
                     let gold = constant(&probe.gold, &values);
                     let gate = constant(&probe.gate, &values);
                     if difference.is_none() && gold != gate {
+                        // Only an endpoint not yet settled can be new here.
+                        decided += usize::from(!bits.is_empty());
+                        differing += 1;
                         *difference = Some(Difference {
                             assignment: Rc::clone(&assignment),
                             gold,
@@ -1910,10 +2063,11 @@ impl<'a> Product<'a> {
                     "a model of a miter disjunct separates its endpoint"
                 );
             }
+            // An endpoint every query left equal is settled now.
+            decided += usize::from(!disjuncts.is_empty() && differences[index].is_none());
         }
 
         let endpoints = probes.len();
-        let differing = differences.iter().flatten().count();
         let report = if differing == 0 {
             // Every disjunct is false, so the clause of them all is.
             record(&[]);
@@ -1949,7 +2103,7 @@ impl<'a> Product<'a> {
                 constraints: constraints.given.clone(),
             }
         };
-        (
+        Ok((
             report,
             Formula {
                 aig,
@@ -1964,7 +2118,7 @@ impl<'a> Product<'a> {
                 stats: solver.stats(),
                 constraints,
             },
-        )
+        ))
     }
 }
 
@@ -3498,7 +3652,7 @@ mod tests {
             assert!(stats.merged > 0, "{stats:?}");
 
             let lowered = product.aig.nodes().len();
-            product.sweep(0);
+            product.sweep(0, &Budget::default());
             assert_eq!(apart(&product), differing);
             assert!(product.aig.nodes().len() < lowered);
             // Every key point is where it was, under its name: the
@@ -3557,7 +3711,7 @@ mod tests {
         assert_eq!((stats.merged, stats.refuted), (0, 2));
 
         // The solver refutes both proposals, and the two sides stay apart.
-        product.sweep(1);
+        product.sweep(1, &Budget::default());
         assert_eq!(apart(&product), ["y"]);
         let [Probe { gold, gate, .. }] = &product.probes[..] else {
             panic!("the pair has one endpoint");
@@ -3668,6 +3822,8 @@ mod tests {
                     detail: "the proof checker rejected the certificate: proof step 0: lemma lacks the RUP property"
                         .to_owned(),
                 }],
+                limit: None,
+                constraints: Constraints::default(),
             }
         );
         // The report cuts that diagnostic at the limit like any other.

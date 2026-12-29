@@ -368,6 +368,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
         truncated: false,
         diagnostics: Vec::new(),
         constraints: Constraints::default(),
+        limit: None,
     };
     assert_eq!(plain, unknown);
     assert_eq!(
@@ -399,6 +400,7 @@ fn a_pair_that_needs_its_unreachable_states_ruled_out_needs_strengthening() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
 
@@ -487,6 +489,7 @@ fn drops_a_candidate_that_a_deep_reachable_state_refutes() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
     let report = case.check_with(
@@ -539,6 +542,7 @@ fn a_difference_beyond_the_base_depth_is_never_proved() {
                 truncated: false,
                 diagnostics: Vec::new(),
                 constraints: Constraints::default(),
+                limit: None,
             }
         );
         let report = case.prove_with(below + 1, strengthen);
@@ -642,6 +646,7 @@ fn gives_no_verdict_for_a_pair_it_cannot_compare_and_for_no_depth() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
 }
@@ -765,6 +770,7 @@ fn the_base_case_of_an_unknown_covers_the_reset_hold() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
 }
@@ -827,6 +833,7 @@ fn an_unknown_report_without_the_later_fields_still_reads() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
 }
@@ -1044,6 +1051,7 @@ fn proves_a_forward_and_a_backward_retimed_pair_by_a_register_against_a_net() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
 
@@ -1140,6 +1148,7 @@ fn the_candidate_limit_cuts_in_order_and_the_report_says_so() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
     assert!(cut.to_json().contains(r#""candidates_cut":true"#));
@@ -1286,6 +1295,7 @@ fn an_unproved_register_stays_listed_behind_a_proved_net() {
             truncated: false,
             diagnostics: Vec::new(),
             constraints: Constraints::default(),
+            limit: None,
         }
     );
     // Two transitions prove the states beside that equality, and the net
