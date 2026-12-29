@@ -54,8 +54,9 @@ fn what_is_refused_names_its_line() {
         ("b[->0:2]", unsupported),
         ("b[=0]", unsupported),
         ("b[=0:2]", unsupported),
-        ("b[->1:$]", unsupported),
-        ("b[=$]", unsupported),
+        ("b[->0:$]", unsupported),
+        ("b[=0:$]", unsupported),
+        ("b[=$]", syntax),
         ("b[->3:2]", syntax),
         ("b[=3:2]", syntax),
         ("b[*1:0]", syntax),
@@ -98,7 +99,7 @@ fn a_hand_built_empty_match_is_refused_by_the_evaluator() {
         sequence.terms[0].repetition.min = 0;
         // An antecedent of `|->` is degenerate only with no other count.
         if overlapping.is_some() {
-            sequence.terms[0].repetition.max = 0;
+            sequence.terms[0].repetition.max = Some(0);
         }
         let error = built.evaluate(&trace).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Syntax, "{body}");
@@ -197,7 +198,8 @@ fn terms(sequence: &Sequence) -> Vec<Term> {
         .map(|term| {
             let net = usize::from(term.expr.to_string() == "b");
             let (d, r) = (term.delay, term.repetition);
-            (d.min, d.max, r.kind, r.min, r.max, net)
+            let most = |max: Option<u32>| max.expect("the brute force reads finite ranges");
+            (d.min, most(d.max), r.kind, r.min, most(r.max), net)
         })
         .collect()
 }

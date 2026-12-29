@@ -792,7 +792,13 @@ fn rust_built_properties_are_held_to_the_limits() {
     for _ in 0..1000 {
         deep = PropertyExpr::Not(Box::new(deep));
     }
-    let delayed = SequenceExpr::Concat(vec![(Delay { min: 2, max: 1 }, operands[0].clone())]);
+    let delayed = SequenceExpr::Concat(vec![(
+        Delay {
+            min: 2,
+            max: Some(1),
+        },
+        operands[0].clone(),
+    )]);
     let nothing = PropertyExpr::And(Vec::new());
     for (item, kind) in [
         (built(PropertyExpr::Sequence(wide)), ErrorKind::Limit),

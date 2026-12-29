@@ -2459,9 +2459,9 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition without a constant count is a typed error at its line.
+    // A goto repetition from zero is a typed error at its line.
     let source = "// the request is seen any number of times\n\
-                  assert property (@(posedge clk) en[+] |-> wrap);\n";
+                  assert property (@(posedge clk) en[->0] |-> wrap);\n";
     let arguments = checking(
         "counter_gate.v",
         "gate_cells.lib",
@@ -2481,7 +2481,7 @@ fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
         )),
         "{message}"
     );
-    assert!(message.contains("without a constant count"), "{message}");
+    assert!(message.contains("with a zero lower bound"), "{message}");
     assert!(json.get("verdict").is_none());
     // A goto repetition with a zero lower bound is refused by name.
     let source = "assert property (@(posedge clk) en[->0:3] |-> wrap);\n";
@@ -3669,7 +3669,7 @@ fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
     // error.
     let odd = netlist(
         "odd",
-        &counter_inline("    assert property (@(posedge clk) en[*] |-> wrap);"),
+        &counter_inline("    assert property (@(posedge clk) en[->0] |-> wrap);"),
     );
     let run = launch(&inline_check(&odd, "3", "1", &[]), &[]);
     assert_eq!(run.code, 3);
@@ -3679,7 +3679,7 @@ fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
         (Some("read"), Some(31))
     );
     assert!(json["message"].as_str().unwrap().contains(&format!(
-        "cannot read `{odd}`: property line 31: a repetition without a constant count"
+        "cannot read `{odd}`: property line 31: a goto or non-consecutive repetition with a zero lower bound"
     )));
     let run = launch(
         &inline_check(&inline, "3", "1", &[]),
@@ -3907,7 +3907,7 @@ fn a_child_modules_assertion_is_identified_by_its_instance_in_the_json() {
     // A statement outside the subset in a child module names the instance.
     let odd = source.replace(
         "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
-        "    p_xor: assert property (@(posedge ck) n ##[*] a[0]);",
+        "    p_xor: assert property (@(posedge ck) n[->0] ##1 a[0]);",
     );
     let path = netlist("odd-leaf", &odd);
     let run = launch(&inline_check(&path, "4", "1", &[]), &[]);
@@ -3916,7 +3916,7 @@ fn a_child_modules_assertion_is_identified_by_its_instance_in_the_json() {
     // One line above the assertion of the top module is gone.
     assert_eq!(json["line"], 67);
     assert!(json["message"].as_str().unwrap().contains(
-        "property line 67 of instance `u0`: a delay range without a constant upper bound"
+        "property line 67 of instance `u0`: a goto or non-consecutive repetition with a zero lower bound"
     ));
 }
 
@@ -4236,4 +4236,30 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
     assert!(help
         .stdout
         .contains("--blackbox <name>         (comb, seq)"));
+}
+
+#[test]
+fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
+    let check = |name: &str, body: &str| {
+        let source = format!("assert property (@(posedge clk) {body});\n");
+        let arguments = checking(
+            "counter_gate.v",
+            "gate_cells.lib",
+            &properties(name, &source),
+        );
+        let run = launch(&arguments, &["--depth", "3"]);
+        assert_eq!(run.code, 0, "{body}");
+        let json = run.json();
+        let result = json["results"][0].clone();
+        assert_eq!(result["verdict"], "bounded_pass", "{body}");
+        assert_eq!(result["depth"], 3, "{body}");
+        result
+    };
+    let waiting = check("open-waiting", "en |-> ##[1:$] wrap");
+    assert_eq!(waiting["pending"], true);
+    assert_eq!(waiting["antecedent"], "matches");
+    let settled = check("open-settled", "en |-> ##[*] (en || !en)");
+    assert_eq!(settled["pending"], false);
+    let finite = check("open-finite", "en |-> ##[0:2] (en || !en)");
+    assert!(finite.get("pending").is_none());
 }

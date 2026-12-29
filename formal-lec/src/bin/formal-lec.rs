@@ -1203,6 +1203,7 @@ fn assertions(arguments: &'static [String]) -> Result<Job, Error> {
             limits: bounds,
             reset,
             budget: Some(&watch.budget),
+            open_range_steps: bounded::MAX_OPEN_RANGE_STEPS,
         };
         check_properties(watch, checked, &settings, path)
     };

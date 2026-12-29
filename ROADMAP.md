@@ -132,7 +132,8 @@ over the witness of the sequential checker (#84), and the `sva` command
 checks properties from the command line and traces a violated assertion
 (#114). Sequences accept delay ranges with `disable iff` (#105) and
 consecutive repetition with constant bounds (#134), goto, non-consecutive
-and zero-lower-bound repetition (#159), and `cover property` is
+and zero-lower-bound repetition (#159), delay ranges and repetitions
+without an upper bound (#182), and `cover property` is
 searched for to the same depth (#146). The properties may be written in the
 modules of the netlist, and are checked once per instance of their module,
 bound through what the instance joins the ports to (#161).
@@ -164,7 +165,10 @@ bound through what the instance joins the ports to (#161).
   evaluator, every witness is replayed on the cycle simulator and judged by
   the evaluator, and `formal-lec-harness/tests/sva_oracle.rs` compares the
   verdicts with Yosys through hand-written observer circuits, for repeated
-  properties among them (#134).
+  properties among them (#134) and open ranges (#182). The observers are
+  needed because `read_verilog -sv -formal` of Yosys 0.67+post (git
+  b8e7da6f) reports a syntax error at the `@` of a clocked
+  `assert property`.
 - [`formal-lec/src/vcd.rs`](formal-lec/src/vcd.rs) and
   [`formal-lec/src/seq/trace.rs`](formal-lec/src/seq/trace.rs): a writer for
   VCD files (IEEE Std 1364), and `formal_lec::seq::trace::vcd`, which
@@ -424,6 +428,12 @@ below.
   obligation. `disable iff (d)` aborts an attempt while it is pending and
   leaves a decided verdict; a disabled assumption removes no trace, and
   a pass whose every attempt is disabled is vacuous.
+- **Open ranges** (#182). A wait that has not ended leaves an attempt
+  pending. A `bounded_pass` of a property with such a range says whether an
+  attempt can still be pending at the last cycle. Matching takes a bounded
+  number of steps per item, and what needs more is `unknown` with an
+  `open_range_limit` diagnostic. The `formal_lec::sva::bounded` module
+  documentation says what a step is.
 - **Clock.** On a sequential netlist, the property must name the one-bit
   primary input and edge that clock the flip-flops. On a combinational
   netlist the first item supplies the sampling
@@ -463,9 +473,13 @@ below.
   consequent of an implication or a followed-by holds neither. The
   `formal_lec::sva` module documentation states the finite-trace verdicts,
   match ends and vacuity.
+- `##[m:$]`, `##[*]`, `##[+]`, `[*m:$]`, `[*]`, `[+]`, `[->m:$]` and
+  `[=m:$]` (#182), wherever the forms with constant bounds below are
+  accepted. Goto and non-consecutive repetition keep a lower bound of at
+  least 1.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
-  by `##[m:n]` with constant bounds, which may begin with either. A
-  Boolean term carries an optional repetition with constant bounds: a
+  by `##[m:n]`, which may begin with either. A
+  Boolean term carries an optional repetition: a
   consecutive `[*n]` or `[*m:n]` (#134), read at each of `n` (or `m` to `n`)
   ticks in a row, a goto `[->m:n]` or a non-consecutive `[=m:n]` (#159),
   which wait any number of ticks for the next true one. The suffix applies
@@ -489,9 +503,7 @@ below.
 property file is read, so the checker sees only the written-out property. The
 `formal_lec::sva` module documentation says where a name may stand.
 
-**Left out**, each a typed error at its line: a delay range or repetition
-without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
-`[*m:$]`, `[->m:$]`, `[=m:$]`), a goto or non-consecutive repetition with a
+**Left out**, each a typed error at its line: a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset), a repetition inside an
 expression or on a parenthesized sequence, a nested implication or
 followed-by, a named sequence that can begin
@@ -500,7 +512,8 @@ variables, typed or defaulted formal arguments, recursive sequences and
 properties, `cover sequence`, `restrict`, strong and liveness operators,
 `case`, match items, action blocks and other system functions.
 The product of the widths of every `##[m:n]`, `[*m:n]`, `[->m:n]` and
-`[=m:n]` of a property is at most 1024; in a composed property the
+`[=m:n]` of a property is at most 1024, a range up to `$` counting 1; in a
+composed property the
 alternatives of `or` operands are added. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
 landed separately (#114) and inline properties with #161. Inline `sequence`
@@ -533,10 +546,11 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   a command-line tool, the `sva` command (#114), delay ranges (#105),
   consecutive repetition with constant bounds (#134), zero-lower-bound,
   goto and non-consecutive repetition (#159), and properties written in the
-  modules of the netlist (#161). Not started, and with neither an issue nor
+  modules of the netlist (#161), and ranges without an upper bound (#182).
+  Not started, and with neither an issue nor
   a scope: the counterexample traces being read by
-  [wavequery](https://github.com/2AMLogic/wavequery), repetition without
-  constant bounds, and a proof of a property by induction.
+  [wavequery](https://github.com/2AMLogic/wavequery), strong and liveness
+  operators, and a proof of a property by induction.
 
 ## Blocked and waiting
 
