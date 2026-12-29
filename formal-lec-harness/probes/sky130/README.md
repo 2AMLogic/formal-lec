@@ -15,7 +15,7 @@ committed. `SKY130_PROBE_DIR` moves the work directory, `SKY130_PROBE_LIMIT`
 sets the time limit of each stage (600 s by default) and `YOSYS_BIN` names the
 Yosys to use. Exit status 0 means that the reduced block gave the expected
 result in both tools, for the pair and for the mutant; 1 that it did not; 2
-that the probe could not run. A run with the default limit took about 13
+that the probe could not run. A run with the default limit took about 15
 minutes [after #181](#seq-on-the-full-block-after-181), 10 of them in the one
 stage that reaches the limit, Yosys on the full block.
 
@@ -163,29 +163,29 @@ equivalent. That cut is not part of the probe script.
 `formal_lec::seq::induction`), and proposes the registers of one name first.
 
 - Date: 2026-12-29.
-- `formal-lec`: the sources of commit `de7eb27`, release build,
+- `formal-lec`: the sources of commit `42f41dd`, release build,
   rustc 1.100.0.
 - Yosys and Liberty: as above.
 - Host: Intel Xeon Platinum 8488C, 16 vCPUs, 30 GiB, Ubuntu 24.04.4, Linux
   7.0.0 x86_64. **The host was shared with other work** (one-minute load
-  average between about 50 and 110), so each time is one observation under
+  average between about 40 and 80), so each time is one observation under
   load, not a benchmark.
 - Command: `scripts/sky130-probe.sh`, default limit.
 
 | Stage | Result | Time |
 |---|---|---|
-| reduced, `seq --induction 2` | `equivalent`, `k` = 1 | 8.1 s |
-| reduced mutant, `seq --depth 3` | `non_equivalent` at cycle 3 | 1.4 s |
-| alumacc pair, `seq --depth 3` | `non_equivalent` at cycle 2 | 0.3 s |
-| full, `seq --depth 2` | `bounded_equivalent` to depth 2 (not a proof) | 1.2 s |
-| full, `seq --depth 4` | `bounded_equivalent` to depth 4 (not a proof) | 14.8 s |
-| full, `seq --induction 2` | `equivalent`, `k` = 1 | 37.4 s |
-| full mutant, `seq --depth 4` | `non_equivalent` at cycle 3, output `result` | 13.6 s |
+| reduced, `seq --induction 2` | `equivalent`, `k` = 1 | 10.5 s |
+| reduced mutant, `seq --depth 3` | `non_equivalent` at cycle 3 | 2.0 s |
+| alumacc pair, `seq --depth 3` | `non_equivalent` at cycle 2 | 0.4 s |
+| full, `seq --depth 2` | `bounded_equivalent` to depth 2 (not a proof) | 0.4 s |
+| full, `seq --depth 4` | `bounded_equivalent` to depth 4 (not a proof) | 10.3 s |
+| full, `seq --induction 2` | `equivalent`, `k` = 1 | 36.0 s |
+| full mutant, `seq --depth 4` | `non_equivalent` at cycle 3, output `result` | 21.6 s |
 | full, Yosys `equiv_*` | **did not finish** | 600 s |
 
 Peak memory, from a separate run of the two full-block commands under
-`/usr/bin/time` on the same host: 453 MB for `--induction 2` (49.7 s) and 29 MB
-for `--depth 4` (13.5 s). The commands, run in `target/sky130-probe/run/`:
+`/usr/bin/time` on the same host: 452 MB for `--induction 2` (54.9 s) and 29 MB
+for `--depth 4` (12.2 s). The commands, run in `target/sky130-probe/run/`:
 
 ```bash
 /usr/bin/time -f "%es %MkB" ../../release/formal-lec seq \
@@ -193,24 +193,25 @@ for `--depth 4` (13.5 s). The commands, run in `target/sky130-probe/run/`:
   --reset rst_n --reset-polarity active-low --induction 2   # or --depth 4
 ```
 
-Where the time of `--induction 2` goes, from that run with temporary timers and
-conflict counters in `formal-lec/src/seq/induction.rs` (not committed):
+Where the time of `--induction 2` goes, from one more run of the same sources
+with temporary timers and conflict counters (not committed), 50.6 s in all:
 
 | Part | Time | Conflicts |
 |---|---|---|
-| reading and lowering | 0.41 s | 0 |
-| unrolling 16 cycles from reset and simulating | 0.12 s | 0 |
-| base case: sweep and queries | 0.06 s | 0 |
-| candidate proof of the 207 registers of one name: sweep and queries | 2.78 s | 3,279 |
+| reading and lowering | 0.67 s | 0 |
+| unrolling 16 cycles from reset and simulating | 0.13 s | 0 |
+| base case: sweep and queries | 0.12 s | 0 |
+| candidate proof of the 207 registers of one name: sweep and queries | 2.04 s | 3,279 |
 | query of the outputs in the step | under 0.01 s | 0 |
-| certificate: the two shared sweeps | about 8 s, by difference | 3,371 |
+| certificate: the shared sweep of the base case | 0.01 s | 0 |
+| certificate: the shared sweep of the step (13,315 lemmas) | 5.16 s | 3,371 |
 | certificate: 207 base parts | 0.01 s | 0 |
-| certificate: 207 step parts, with their proof checks | 37.7 s | 0 |
-| certificate: the outputs | 0.44 s | 0 |
+| certificate: 207 step parts, with their proof checks | 41.00 s | 0 |
+| certificate: the outputs | 0.42 s | 0 |
 
 The certificate is most of the run: each step part takes its lemmas from the
-shared sweep and is checked on its own. The depths 0 to 4 of `--depth 4` had
-drawn 0, 0, 0, 397 and 3,255 conflicts by the start of each.
+shared sweep and is checked on its own. In a run of `--depth 4` the same way,
+the conflicts drawn before depths 0 to 4 were 0, 0, 0, 397 and 3,255.
 
 ## Integrated clock gating cells
 
