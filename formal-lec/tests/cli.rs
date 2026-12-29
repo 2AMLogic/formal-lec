@@ -3504,7 +3504,10 @@ fn black_box_files(name: &str, gate_address: &str) -> BlackBoxFiles {
     };
     BlackBoxFiles {
         gold: write("gold.v", netlist("", "q")),
-        gate: write("gate.v", netlist("XOR2 x (.A(q), .B(d), .Y(n));", gate_address)),
+        gate: write(
+            "gate.v",
+            netlist("XOR2 x (.A(q), .B(d), .Y(n));", gate_address),
+        ),
         library,
     }
 }
@@ -3534,11 +3537,17 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
     assert_eq!(run.json()["diagnostics"][0]["kind"], "unsupported_cell");
     // Declared, the pair is compared by the memory's pins, and the fault in
     // its address cone is found.
-    let run = launch(&black_box_comparison("comb", &files), &["--blackbox", "RAM"]);
+    let run = launch(
+        &black_box_comparison("comb", &files),
+        &["--blackbox", "RAM"],
+    );
     assert_eq!(run.code, 1);
     let json = run.json();
     assert_eq!(json["verdict"], "non_equivalent");
-    assert_eq!(json["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+    assert_eq!(
+        json["constraints"]["black_boxes"],
+        serde_json::json!(["RAM"])
+    );
     assert_eq!(json["witnesses"][0]["endpoint"]["kind"], "black_box_input");
     assert_eq!(json["witnesses"][0]["endpoint"]["name"], "u.A");
     assert_eq!(json["witnesses"][0]["black_boxes"]["u.Q"], "1'b0");
@@ -3555,13 +3564,30 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
     );
     assert_eq!(run.code, 0);
     assert_eq!(run.json()["verdict"], "equivalent");
-    assert_eq!(run.json()["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+    assert_eq!(
+        run.json()["constraints"]["black_boxes"],
+        serde_json::json!(["RAM"])
+    );
     assert_eq!(run.json()["files"]["drat"]["written"], true);
 
     // The bounded check and the proof, each under the declaration.
     for more in [
-        vec!["--depth", "1", "--reset", "rst_n", "--reset-polarity", "active-low"],
-        vec!["--induction", "4", "--reset", "rst_n", "--reset-polarity", "active-low"],
+        vec![
+            "--depth",
+            "1",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ],
+        vec![
+            "--induction",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ],
     ] {
         let mut options = vec!["--blackbox", "RAM"];
         options.extend(more.iter().copied());
@@ -3569,7 +3595,10 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
         assert_eq!(run.code, 1, "{}", run.stdout);
         assert_eq!(run.json()["verdict"], "non_equivalent");
         assert_eq!(run.json()["output"], "u.A");
-        assert_eq!(run.json()["constraints"]["black_boxes"], serde_json::json!(["RAM"]));
+        assert_eq!(
+            run.json()["constraints"]["black_boxes"],
+            serde_json::json!(["RAM"])
+        );
         assert_eq!(run.json()["black_boxes"][0]["u.Q"], "1'b0");
         let run = launch(&black_box_comparison("seq", &same), &options);
         assert_eq!(run.code, 0, "{}", run.stdout);
@@ -3607,6 +3636,11 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
     // The usage documents the flag for `comb` and `seq` alone.
     let help = launch(&["--help".to_owned()], &[]);
     assert!(help.stdout.contains("[--blackbox <cell_or_module>]..."));
-    assert_eq!(help.stdout.matches("--blackbox <cell_or_module>").count(), 2);
-    assert!(help.stdout.contains("--blackbox <name>         (comb, seq)"));
+    assert_eq!(
+        help.stdout.matches("--blackbox <cell_or_module>").count(),
+        2
+    );
+    assert!(help
+        .stdout
+        .contains("--blackbox <name>         (comb, seq)"));
 }

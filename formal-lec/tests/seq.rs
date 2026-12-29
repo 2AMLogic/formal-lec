@@ -2002,7 +2002,10 @@ fn a_fault_in_the_input_cone_of_a_black_box_is_found_with_its_outputs() {
     assert_eq!(constraints.black_boxes, ["RAM"]);
     // The trace replays the witness on both netlists: the black box shows
     // the output the witness gives it.
-    let (gold, gate) = (Design::parse(MEMORY_GOLD).unwrap(), Design::parse(MEMORY_FAULT).unwrap());
+    let (gold, gate) = (
+        Design::parse(MEMORY_GOLD).unwrap(),
+        Design::parse(MEMORY_FAULT).unwrap(),
+    );
     let cells = memory_cells();
     let side = |design| Netlist {
         design,
@@ -2033,7 +2036,10 @@ fn a_fault_in_the_input_cone_of_a_black_box_is_found_with_its_outputs() {
     let value = black_boxes[0]["u.Q"]
         .strip_prefix("1'b")
         .expect("a one-bit value");
-    assert!(vcd.lines().any(|line| line == format!("{value}{code}")), "{vcd}");
+    assert!(
+        vcd.lines().any(|line| line == format!("{value}{code}")),
+        "{vcd}"
+    );
 }
 
 #[test]
@@ -2046,7 +2052,10 @@ fn a_late_difference_in_a_black_box_input_is_found_and_never_proved() {
     ));
     let report = memory_check(MEMORY_GOLD, MEMORY_LATE, 2);
     let Report::NonEquivalent {
-        cycle, output, black_boxes, ..
+        cycle,
+        output,
+        black_boxes,
+        ..
     } = &report
     else {
         panic!("{report:?}");
@@ -2061,7 +2070,10 @@ fn a_black_box_clock_pin_driven_differently_never_yields_equivalent() {
         let gate = memory_clocked(clock);
         let report = memory_check(MEMORY_TWO_CLOCKS, &gate, 3);
         let Report::NonEquivalent {
-            cycle, output, constraints, ..
+            cycle,
+            output,
+            constraints,
+            ..
         } = &report
         else {
             panic!("{clock}: {report:?}");

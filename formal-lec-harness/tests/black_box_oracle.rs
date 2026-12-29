@@ -167,7 +167,10 @@ fn cells() -> Library {
 
 /// The bounded report of the reference against `gate`, from the reset.
 fn checker(gate: &Gate, depth: usize) -> Report {
-    let (gold, other) = (Design::parse(GOLD).unwrap(), Design::parse(&netlist(gate)).unwrap());
+    let (gold, other) = (
+        Design::parse(GOLD).unwrap(),
+        Design::parse(&netlist(gate)).unwrap(),
+    );
     let cells = cells();
     let side = |design| Netlist {
         design,
@@ -192,7 +195,10 @@ fn checker(gate: &Gate, depth: usize) -> Report {
 
 /// The proof of the reference against `gate`, from the reset.
 fn prover(gate: &Gate) -> InductionReport {
-    let (gold, other) = (Design::parse(GOLD).unwrap(), Design::parse(&netlist(gate)).unwrap());
+    let (gold, other) = (
+        Design::parse(GOLD).unwrap(),
+        Design::parse(&netlist(gate)).unwrap(),
+    );
     let cells = cells();
     let side = |design| Netlist {
         design,
@@ -250,7 +256,11 @@ fn with_yosys_present_bounded_verdicts_agree_on_every_black_box_pair() {
         match checker(gate, DEPTH) {
             Report::BoundedEquivalent { .. } => {
                 assert_eq!(gate.parts_at, None, "{}", gate.name);
-                let (log, seen) = yosys(&program, gate, &format!("sat -seq {} -set-at 1 rst_n 0 -prove err 0", DEPTH + 1));
+                let (log, seen) = yosys(
+                    &program,
+                    gate,
+                    &format!("sat -seq {} -set-at 1 rst_n 0 -prove err 0", DEPTH + 1),
+                );
                 assert_eq!(
                     parse_sequence_outcome(&log),
                     Some(SequenceOutcome::NoDifference),
@@ -265,7 +275,11 @@ fn with_yosys_present_bounded_verdicts_agree_on_every_black_box_pair() {
                 // cycles: one fewer shows no difference, and the cycle the
                 // checker names is the first in which the oracle does.
                 if cycle > 0 {
-                    let (log, _) = yosys(&program, gate, &format!("sat -seq {cycle} -set-at 1 rst_n 0 -prove err 0"));
+                    let (log, _) = yosys(
+                        &program,
+                        gate,
+                        &format!("sat -seq {cycle} -set-at 1 rst_n 0 -prove err 0"),
+                    );
                     assert_eq!(
                         parse_sequence_outcome(&log),
                         Some(SequenceOutcome::NoDifference),
@@ -273,7 +287,11 @@ fn with_yosys_present_bounded_verdicts_agree_on_every_black_box_pair() {
                         gate.name
                     );
                 }
-                let (log, seen) = yosys(&program, gate, &format!("sat -seq {} -set-at 1 rst_n 0 -prove err 0", cycle + 1));
+                let (log, seen) = yosys(
+                    &program,
+                    gate,
+                    &format!("sat -seq {} -set-at 1 rst_n 0 -prove err 0", cycle + 1),
+                );
                 assert_eq!(
                     parse_sequence_outcome(&log),
                     Some(SequenceOutcome::Difference),
@@ -302,14 +320,16 @@ fn with_yosys_present_proofs_agree_on_every_black_box_pair() {
             gate,
             "sat -tempinduct -seq 1 -maxsteps 8 -set-at 1 rst_n 0 -prove err 0",
         );
-        let found = parse_induction_outcome(&log).unwrap_or_else(|| {
-            panic!("{}: no induction outcome in the log:\n{log}", gate.name)
-        });
+        let found = parse_induction_outcome(&log)
+            .unwrap_or_else(|| panic!("{}: no induction outcome in the log:\n{log}", gate.name));
         let report = prover(gate);
         match (gate.parts_at, found, &report) {
             (None, InductionOutcome::Proved, InductionReport::Equivalent { .. }) => {}
             (Some(_), InductionOutcome::BaseCaseFailed, InductionReport::NonEquivalent(_)) => {}
-            _ => panic!("{}: the oracle says {found:?} and the checker {report:?}", gate.name),
+            _ => panic!(
+                "{}: the oracle says {found:?} and the checker {report:?}",
+                gate.name
+            ),
         }
     }
 }

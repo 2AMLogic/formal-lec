@@ -183,7 +183,13 @@ impl Case {
     fn replay(&self, witness: &Witness) {
         let value = |design: &Design, cells: &Library| {
             let module = &design.modules()[0];
-            let bits = settle(module, cells, &witness.inputs, &witness.state, &witness.black_boxes);
+            let bits = settle(
+                module,
+                cells,
+                &witness.inputs,
+                &witness.state,
+                &witness.black_boxes,
+            );
             endpoint_value(module, cells, &bits, &witness.state, &witness.endpoint)
         };
         let gold = value(&self.gold, &self.gold_cells);
@@ -370,13 +376,16 @@ fn settle(
                 Connection::Instance { name, cell, pins } => {
                     for connection in pins {
                         // A black box output: the value the witness gives it.
-                        if let Some(value) = black_boxes.get(&format!("{name}.{}", connection.pin)) {
+                        if let Some(value) = black_boxes.get(&format!("{name}.{}", connection.pin))
+                        {
                             for (signal, value) in connection
                                 .bits
                                 .iter()
                                 .zip(digits(value, connection.bits.len()))
                             {
-                                let Signal::Net(target) = signal else { continue };
+                                let Signal::Net(target) = signal else {
+                                    continue;
+                                };
                                 bits[target.index() as usize] = Some(value);
                             }
                         }
@@ -494,14 +503,17 @@ fn endpoint_value(
     }
     if endpoint.kind == EndpointKind::BlackBoxInput {
         // The bits the instance ties to the pin, most significant first.
-        let (instance, pin) = endpoint.name.rsplit_once('.').expect("an instance and a pin");
+        let (instance, pin) = endpoint
+            .name
+            .rsplit_once('.')
+            .expect("an instance and a pin");
         let connection = module
             .connections()
             .iter()
             .find_map(|connection| match connection {
-                Connection::Instance { name, pins, .. } if name == instance => pins
-                    .iter()
-                    .find(|connection| connection.pin == pin),
+                Connection::Instance { name, pins, .. } if name == instance => {
+                    pins.iter().find(|connection| connection.pin == pin)
+                }
                 _ => None,
             })
             .expect("the black box instance connects the pin");
@@ -4117,9 +4129,10 @@ fn aliased_gate(through: &str) -> String {
 #[test]
 fn an_assign_alias_of_an_output_net_names_the_register() {
     // A concatenation onto a wire, then a part select and a bit select of it.
-    let case = Case::registers_of(&aliased_gold("r0", "r1"), &aliased_gate(
-        "assign y[1] = mid[1]; assign y[0] = mid[0];",
-    ));
+    let case = Case::registers_of(
+        &aliased_gold("r0", "r1"),
+        &aliased_gate("assign y[1] = mid[1]; assign y[0] = mid[0];"),
+    );
     assert_eq!(
         pairing(&case.check()),
         [
@@ -4168,14 +4181,13 @@ fn an_inverted_alias_chain_pairs_complemented() {
     // invert it back onto the output: the alias is reached with the other
     // parity than the reference reaches `y`.
     let gold = aliased_gold("r0", "r1");
-    let complemented = aliased_gate(
-        "wire n0, n1; assign n0 = ~mid[0]; assign n1 = ~mid[1]; assign y = {n1, n0};",
-    )
-    .replace(
-        "DFF _1_ (.CK(clk), .D(a[0]), .Q(_7_)); DFF _2_ (.CK(clk), .D(a[1]), .Q(_8_));",
-        "wire _9_, _10_; INV i0 (.A(a[0]), .Y(_9_)); INV i1 (.A(a[1]), .Y(_10_));\n\
+    let complemented =
+        aliased_gate("wire n0, n1; assign n0 = ~mid[0]; assign n1 = ~mid[1]; assign y = {n1, n0};")
+            .replace(
+                "DFF _1_ (.CK(clk), .D(a[0]), .Q(_7_)); DFF _2_ (.CK(clk), .D(a[1]), .Q(_8_));",
+                "wire _9_, _10_; INV i0 (.A(a[0]), .Y(_9_)); INV i1 (.A(a[1]), .Y(_10_));\n\
              DFF _1_ (.CK(clk), .D(_9_), .Q(_7_)); DFF _2_ (.CK(clk), .D(_10_), .Q(_8_));",
-    );
+            );
     let case = Case::registers_of(&gold, &complemented);
     assert_eq!(
         pairing(&case.check()),
@@ -4218,7 +4230,12 @@ fn an_inverted_alias_chain_pairs_complemented() {
         registers
             .pairs
             .iter()
-            .map(|pair| (pair.gold.as_str(), pair.gate.as_str(), pair.matched_by, pair.complemented))
+            .map(|pair| (
+                pair.gold.as_str(),
+                pair.gate.as_str(),
+                pair.matched_by,
+                pair.complemented
+            ))
             .collect::<Vec<_>>(),
         [
             ("r0", "_1_", MatchedBy::NetName, true),
@@ -4270,7 +4287,9 @@ fn aliases_with_several_candidates_are_ambiguous() {
         (found[0].side, found[0].name.as_str()),
         (Some(Side::Gold), "_1_")
     );
-    assert!(found[0].detail.ends_with("`_7_` (net `s`), `_8_` (net `t`)"));
+    assert!(found[0]
+        .detail
+        .ends_with("`_7_` (net `s`), `_8_` (net `t`)"));
     assert!(found[1].detail.ends_with("`_1_` (net `s`)"));
     assert!(found[2].detail.ends_with("`_1_` (net `t`)"));
 }
@@ -4418,7 +4437,8 @@ endmodule";
 const STUB: &str = "module RAM (input CLK, input [3:0] A, input [7:0] D, input WE, output [7:0] Q);
     assign Q = 8'hff;
 endmodule";
-const STUB_GOLD: &str = "module m (input clk, input [3:0] addr, input [7:0] data, input we, output [7:0] q);
+const STUB_GOLD: &str =
+    "module m (input clk, input [3:0] addr, input [7:0] data, input we, output [7:0] q);
     wire [7:0] r;
     RAM u (.CLK(clk), .A(addr), .D(data), .WE(we), .Q(r));
     assign q = r;
@@ -4499,14 +4519,19 @@ fn a_black_box_cell_is_compared_by_its_pins() {
             {"kind":"output","name":"y","bits":1,"differs":[]}
         ])
     );
-    assert!(certificate.to_json().ends_with(r#","constraints":{"black_boxes":["RAM"]}}"#));
+    assert!(certificate
+        .to_json()
+        .ends_with(r#","constraints":{"black_boxes":["RAM"]}}"#));
 
     // The same function built differently, so the solver decides and the
     // formula holds the black box's variable.
     let distributed = BB_GOLD.replace("assign y = r & b;", "assign y = (r & b) | (r & a);");
     let factored = BB_GOLD.replace("assign y = r & b;", "assign y = r & (b | a);");
     let case = Case::black_box_cells(&distributed, &factored);
-    assert!(matches!(case.check_black_boxes(&["RAM"]), Report::Equivalent { endpoints: 2, .. }));
+    assert!(matches!(
+        case.check_black_boxes(&["RAM"]),
+        Report::Equivalent { endpoints: 2, .. }
+    ));
     let certificate = case.certify_black_boxes(&["RAM"]).unwrap();
     assert_eq!(certificate.basis(), Basis::Solver);
     assert_eq!(rup::check(certificate.cnf(), certificate.proof()), Ok(()));
@@ -4517,7 +4542,10 @@ fn a_black_box_cell_is_compared_by_its_pins() {
         map["black_boxes"],
         serde_json::json!([{"name":"u","cell":"RAM","outputs":[{"pin":"Q","variables":[3]}]}])
     );
-    assert_eq!(map["inputs"], serde_json::json!([{"name":"a","variables":[1]},{"name":"b","variables":[2]}]));
+    assert_eq!(
+        map["inputs"],
+        serde_json::json!([{"name":"a","variables":[1]},{"name":"b","variables":[2]}])
+    );
     // The variable is a free input of the formula: the clause count is that
     // of the gates under `y` on both sides, and the certificate's refutation
     // was checked above.
@@ -4549,7 +4577,10 @@ fn a_difference_in_the_input_cone_of_a_black_box_is_found_and_replayed() {
     );
     assert_eq!(witnesses[0].inputs["a"], "1'b0");
     assert_eq!(witnesses[0].inputs["b"], "1'b1");
-    assert_eq!((&witnesses[0].gold, &witnesses[0].gate), (&"1'b0".to_owned(), &"1'b1".to_owned()));
+    assert_eq!(
+        (&witnesses[0].gold, &witnesses[0].gate),
+        (&"1'b0".to_owned(), &"1'b1".to_owned())
+    );
     // The witness gives the black box's output, which replaying needs.
     assert_eq!(witnesses[0].black_boxes.keys().collect::<Vec<_>>(), ["u.Q"]);
     case.replay(&witnesses[0]);
@@ -4557,8 +4588,9 @@ fn a_difference_in_the_input_cone_of_a_black_box_is_found_and_replayed() {
     // not compared at all.
     let found = diagnostics(case.check());
     assert_eq!(found.len(), 2);
-    assert!(found.iter().all(|found| found.kind == DiagnosticKind::UnsupportedCell
-        && found.name == "u"));
+    assert!(found
+        .iter()
+        .all(|found| found.kind == DiagnosticKind::UnsupportedCell && found.name == "u"));
     assert!(case.certify_black_boxes(&["RAM"]).is_err());
 }
 
@@ -4575,7 +4607,12 @@ fn a_verilog_stub_module_is_a_black_box_that_is_never_expanded() {
         {STUB}"
     );
     let case = Case::gold_cells(&gold, &positional);
-    let Report::Equivalent { endpoints, constraints, .. } = case.check_black_boxes(&["RAM"]) else {
+    let Report::Equivalent {
+        endpoints,
+        constraints,
+        ..
+    } = case.check_black_boxes(&["RAM"])
+    else {
         panic!("the stub is a black box");
     };
     assert_eq!(endpoints, 5);
@@ -4588,7 +4625,12 @@ fn a_verilog_stub_module_is_a_black_box_that_is_never_expanded() {
     );
     // Expanded, the stub's constant output drives `q`, and the pins are
     // nothing to compare: the report has no black box and one endpoint.
-    let Report::Equivalent { endpoints, constraints, .. } = case.check() else {
+    let Report::Equivalent {
+        endpoints,
+        constraints,
+        ..
+    } = case.check()
+    else {
         panic!("the stub equals itself");
     };
     assert_eq!((endpoints, constraints.black_boxes.len()), (1, 0));
@@ -4610,7 +4652,10 @@ fn a_verilog_stub_module_is_a_black_box_that_is_never_expanded() {
     };
     assert_eq!(witnesses[0].endpoint.name, "u.A");
     assert_eq!(witnesses[0].endpoint.kind, EndpointKind::BlackBoxInput);
-    assert_eq!((&witnesses[0].gold, &witnesses[0].gate), (&"4'b0000".to_owned(), &"4'b0001".to_owned()));
+    assert_eq!(
+        (&witnesses[0].gold, &witnesses[0].gate),
+        (&"4'b0000".to_owned(), &"4'b0001".to_owned())
+    );
     assert_eq!(witnesses[0].black_boxes.len(), 1);
     assert!(witnesses[0].black_boxes["u.Q"].starts_with("8'b"));
     case.replay(&witnesses[0]);
@@ -4702,13 +4747,19 @@ fn a_black_box_that_cannot_be_matched_is_a_diagnostic() {
         "u",
         "input pin `A` of black box `RAM` is not connected"
     )));
-    let tied = BB_GOLD.replace(".Q(r));\n    assign y = r & b;", ".Q(1'b0));\n    assign y = b;");
+    let tied = BB_GOLD.replace(
+        ".Q(r));\n    assign y = r & b;",
+        ".Q(1'b0));\n    assign y = b;",
+    );
     let case = Case::black_box_cells(BB_GOLD, &tied);
     let found = diagnostics(case.check_black_boxes(&["RAM"]));
-    assert!(found.contains(&diagnostic(
-        DiagnosticKind::UnsupportedCell,
-        Some(Side::Gate),
-        "u",
-        "pin `Q` of black box `RAM` drives a constant"
-    )), "{found:?}");
+    assert!(
+        found.contains(&diagnostic(
+            DiagnosticKind::UnsupportedCell,
+            Some(Side::Gate),
+            "u",
+            "pin `Q` of black box `RAM` drives a constant"
+        )),
+        "{found:?}"
+    );
 }

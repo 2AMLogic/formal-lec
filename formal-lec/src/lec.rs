@@ -2006,17 +2006,15 @@ impl<'a> Product<'a> {
             .iter()
             .zip(&gate.black_boxes)
             .flat_map(|(gold_box, gate_box)| {
-                gold_box
-                    .inputs
-                    .iter()
-                    .zip(&gate_box.inputs)
-                    .map(move |((pin, gold_bits), (_, gate_bits))| {
+                gold_box.inputs.iter().zip(&gate_box.inputs).map(
+                    move |((pin, gold_bits), (_, gate_bits))| {
                         (
                             BlackBoxInstance::endpoint(&gold_box.name, pin),
                             gold_bits.clone(),
                             gate_bits.clone(),
                         )
-                    })
+                    },
+                )
             })
             .collect();
         for (name, gold_bits, gate_bits) in inputs {

@@ -536,7 +536,10 @@ impl<'a> Unrolling<'a> {
             self.frames.len(),
         );
         self.system.begin_cycle(
-            self.inputs.iter().copied().zip(inputs.iter().map(Vec::as_slice)),
+            self.inputs
+                .iter()
+                .copied()
+                .zip(inputs.iter().map(Vec::as_slice)),
             self.frames.last().map(|last| last.next.as_slice()),
             &self.initial,
             Start::FromReset,

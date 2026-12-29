@@ -1993,10 +1993,20 @@ fn proves_a_pair_with_a_black_box_and_names_it_in_the_certificate() {
     };
     assert_eq!(*k, 1);
     assert_eq!(constraints.black_boxes, ["RAM"]);
-    assert_eq!(rup::check(certificate.base().cnf(), certificate.base().proof()), Ok(()));
-    assert_eq!(rup::check(certificate.step().cnf(), certificate.step().proof()), Ok(()));
-    assert!(certificate.to_json().ends_with(r#","constraints":{"black_boxes":["RAM"]}}"#));
-    assert!(report.to_json().contains(r#""constraints":{"black_boxes":["RAM"]}"#));
+    assert_eq!(
+        rup::check(certificate.base().cnf(), certificate.base().proof()),
+        Ok(())
+    );
+    assert_eq!(
+        rup::check(certificate.step().cnf(), certificate.step().proof()),
+        Ok(())
+    );
+    assert!(certificate
+        .to_json()
+        .ends_with(r#","constraints":{"black_boxes":["RAM"]}}"#));
+    assert!(report
+        .to_json()
+        .contains(r#""constraints":{"black_boxes":["RAM"]}"#));
 }
 
 #[test]
@@ -2020,9 +2030,16 @@ fn never_proves_a_black_box_clocked_differently() {
         let Report::NonEquivalent(witness) = &report else {
             panic!("{clock}: {report:?}");
         };
-        assert_eq!((witness.cycle, witness.output.as_str()), (0, "u.CLK"), "{clock}");
+        assert_eq!(
+            (witness.cycle, witness.output.as_str()),
+            (0, "u.CLK"),
+            "{clock}"
+        );
     }
     // Clocked alike, the pair is proved.
     let report = memory_prove(&memory_clocked("clk"), &memory_clocked("clk"), 4);
-    assert!(matches!(report, Report::Equivalent { k: 1, .. }), "{report:?}");
+    assert!(
+        matches!(report, Report::Equivalent { k: 1, .. }),
+        "{report:?}"
+    );
 }
