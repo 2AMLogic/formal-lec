@@ -519,10 +519,13 @@ impl Expander<'_, '_> {
         around: &mut Around<'_>,
     ) -> Result<PropertyExpr, SvaError> {
         let antecedent = self.sequence(antecedent)?;
-        let name = match consequent {
-            Node::Chain(chain) => self.property_use(chain).map(|used| used.name.clone()),
+        let used = match consequent {
+            Node::Chain(chain) => self.property_use(chain),
             _ => None,
         };
+        // An error about a named consequent is at the line of its use.
+        let line = used.map_or(line, |used| used.line);
+        let name = used.map(|used| used.name.clone());
         let found = self.node(consequent, around)?;
         if found.has_implication() {
             return Err(error(

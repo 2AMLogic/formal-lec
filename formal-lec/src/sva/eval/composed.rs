@@ -192,8 +192,8 @@ fn term_ends(holds: &[Option<bool>], repetition: Repetition, from: u64, horizon:
     match repetition.kind {
         RepetitionKind::Consecutive => {
             // The reads that can all be true: unbounded when none of the
-            // ticks read is otherwise.
-            let most = (from..horizon)
+            // first `max` ticks read is otherwise.
+            let most = (from..horizon.min(from.saturating_add(max)))
                 .find(|&tick| read(tick) != Some(true))
                 .map_or(UNBOUNDED, |tick| tick - from);
             if min == 0 {
