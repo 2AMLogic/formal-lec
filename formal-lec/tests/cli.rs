@@ -745,6 +745,42 @@ fn the_reset_is_read_from_its_three_options() {
 }
 
 #[test]
+fn a_latch_fault_changes_the_vcd_only_in_the_sampled_phase() {
+    let path = scratch("latches").join("fault.vcd");
+    let run = launch(
+        &comparison(
+            "seq",
+            "master_slave_gold.v",
+            "master_slave_bug.v",
+            "gold_cells.lib",
+        ),
+        &[
+            "--depth",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(report["cycle"], 1);
+    assert_eq!(report["output"], "q");
+    assert_eq!(report["initial_gate"], serde_json::json!({}));
+    let trace = vcd::Vcd::parse(&fs::read_to_string(path).unwrap());
+    assert_eq!(trace.times(), [0, 5, 10, 15]);
+    for name in ["gate.master", "gate.slave", "gate.m", "gate.q"] {
+        let id = trace.find(name);
+        assert_eq!(trace.value(id, 10), "0", "{name} held high-clock");
+        assert_eq!(trace.value(id, 15), "1", "{name} transparent low-clock");
+    }
+    assert_eq!(trace.value(trace.find("gold.q"), 15), "0");
+}
+
+#[test]
 fn a_sequential_difference_writes_the_trace_of_its_witness() {
     let dir = scratch("trace");
     let vcd = dir.join("counter.vcd");
@@ -1905,7 +1941,7 @@ fn counter_options(depth: usize, held: usize, max_results: usize) -> bounded::Op
 
 /// Whether the trace in `text` replays, in the trace evaluator, to the
 /// assertion `traced` names: the nets of the scope of the module, read at
-/// the start of each cycle, make the attempt that starts at `start` of that
+/// the idle sample of each cycle, make the attempt that starts at `start` of that
 /// assertion fail in cycle `cycle`, and no attempt of it earlier.
 fn replays(text: &str, netlist: &Design, source: &str, traced: &Value) {
     let trace = vcd::Vcd::parse(text);
@@ -1932,7 +1968,7 @@ fn replays(text: &str, netlist: &Design, source: &str, traced: &Value) {
         let variable = trace.find(&format!("{}.{}", module.name(), net.name()));
         let column: Vec<Vec<bool>> = (0..=cycle)
             .map(|at| {
-                let value = trace.value(variable, 10 * at as u64);
+                let value = trace.value(variable, 10 * at as u64 + 5);
                 assert!(!value.contains('x'), "{net:?} in cycle {at}");
                 value.bytes().map(|byte| byte == b'1').collect()
             })
@@ -2698,6 +2734,36 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
         .as_str()
         .unwrap()
         .contains("`--reset-cycles` describes a reset"));
+}
+
+#[test]
+fn an_assertion_reads_the_lockup_latch_in_the_idle_phase() {
+    let path = scratch("sva-lockup").join("fault.vcd");
+    let source = "held_low: assert property (@(posedge clk) !held);";
+    let args = checking(
+        "lockup_gate.v",
+        "gold_cells.lib",
+        &properties("lockup", source),
+    );
+    let run = launch(
+        &args,
+        &[
+            "--depth",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
+    assert_eq!(run.json()["trace"]["cycle"], 2);
+    let trace = vcd::Vcd::parse(&fs::read_to_string(path).unwrap());
+    let held = trace.find("pipeline.held");
+    assert_eq!(trace.value(held, 20), "0");
+    assert_eq!(trace.value(held, 25), "1");
 }
 
 #[test]
@@ -5420,4 +5486,35 @@ fn sva_induction_reads_the_inline_properties_of_each_instance() {
             ("m0.inner", "violated"),
         ]
     );
+}
+
+#[test]
+fn sva_induction_models_an_ordinary_latch_through_both_phases() {
+    let dir = fresh("sva-induction-latch");
+    let properties = dir.join("delay.sv");
+    fs::write(
+        &properties,
+        "assert property (@(posedge clk) disable iff (!rst_n) \
+         1'b1 |-> ##2 (q == $past(d, 2)));\n",
+    )
+    .unwrap();
+    // The lock-up latch passes the first stage on within the cycle. The
+    // inverted one in the faulty netlist loses a cycle.
+    for (netlist, code, verdict) in [
+        ("lockup_gate.v", 0, "proved"),
+        ("lockup_bug.v", 1, "violated"),
+    ] {
+        let args = [
+            "sva".to_owned(),
+            "--netlist".to_owned(),
+            fixture(netlist),
+            "--lib".to_owned(),
+            fixture("gold_cells.lib"),
+            "--properties".to_owned(),
+            properties.to_str().unwrap().to_owned(),
+        ];
+        let run = proving_run(&args, 4, 1, &[]);
+        assert_eq!(run.code, code, "{netlist}: {}", run.stdout);
+        assert_eq!(run.json()["results"][0]["verdict"], verdict, "{netlist}");
+    }
 }

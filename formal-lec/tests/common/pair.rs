@@ -27,6 +27,23 @@ pub(super) const ENABLE_FALL_GOLD: &str = include_str!("../../fixtures/lec/enabl
 pub(super) const ENABLE_FALL_GATE: &str = include_str!("../../fixtures/lec/enable_fall_gate.v");
 pub(super) const ENABLE_FALL_ICG: &str = include_str!("../../fixtures/lec/enable_fall_icg.v");
 
+/// Reference, equivalent implementation, faulty implementation and first
+/// sampled cycle at which the fault can change q after one cycle of reset.
+pub(super) const LATCH_PAIRS: [(&str, &str, &str, usize); 2] = [
+    (
+        include_str!("../../fixtures/lec/lockup_gold.v"),
+        include_str!("../../fixtures/lec/lockup_gate.v"),
+        include_str!("../../fixtures/lec/lockup_bug.v"),
+        2,
+    ),
+    (
+        include_str!("../../fixtures/lec/master_slave_gold.v"),
+        include_str!("../../fixtures/lec/master_slave_gate.v"),
+        include_str!("../../fixtures/lec/master_slave_bug.v"),
+        1,
+    ),
+];
+
 /// A reference netlist and a netlist under test, each with its library.
 pub(super) struct Case {
     pub(super) gold: Design,

@@ -155,6 +155,52 @@ flip-flop cut by instance name (`Q` an input, every other pin an output), and
 it reports the same netlist B with one `nand2_1` made a `nor2_1` as not
 equivalent. That cut is not part of the probe script.
 
+## Integrated clock gating cells
+
+`dlclkp_{1,2,4}` and `sdlclkp_{1,2,4}` are described by a `statetable` and a
+`state_function` (#179). `formal-lec` reads each as a latch transparent while
+`CLK` is low, with data `GATE` and `GATE` or `SCE`. Yosys does not read them,
+so the probe's Yosys judgements have no part in this check, and the block of
+the probe holds none of them.
+
+- Date: 2026-12-29.
+- `formal-lec`: the sources of the commit that added this section, release
+  build.
+- Liberty: the pinned file above, `lib.lib` below.
+- Command, after `cargo build --release -p formal-lec`, with the two modules
+  below as `gold.v` and `gate.v`:
+
+```bash
+formal-lec seq --gold gold.v --gate gate.v --gold-lib lib.lib --gate-lib lib.lib \
+  --induction 2 --reset rst_n --reset-polarity active-low
+```
+
+```verilog
+module top(input clk, input rst_n, input en, input sce, input d, output q, output p);
+    wire a, b, load;
+    sky130_fd_sc_hd__mux2_1 m0 (.A0(q), .A1(d), .S(en), .X(a));
+    sky130_fd_sc_hd__or2_1 o (.A(en), .B(sce), .X(load));
+    sky130_fd_sc_hd__mux2_1 m1 (.A0(p), .A1(d), .S(load), .X(b));
+    sky130_fd_sc_hd__dfrtp_1 r0 (.CLK(clk), .D(a), .RESET_B(rst_n), .Q(q));
+    sky130_fd_sc_hd__dfrtp_1 r1 (.CLK(clk), .D(b), .RESET_B(rst_n), .Q(p));
+endmodule
+```
+
+```verilog
+module top(input clk, input rst_n, input en, input sce, input d, output q, output p);
+    wire g, h;
+    sky130_fd_sc_hd__dlclkp_1 u_g (.CLK(clk), .GATE(en), .GCLK(g));
+    sky130_fd_sc_hd__sdlclkp_1 u_h (.CLK(clk), .GATE(en), .SCE(sce), .GCLK(h));
+    sky130_fd_sc_hd__dfrtp_1 r0 (.CLK(g), .D(d), .RESET_B(rst_n), .Q(q));
+    sky130_fd_sc_hd__dfrtp_1 r1 (.CLK(h), .D(d), .RESET_B(rst_n), .Q(p));
+endmodule
+```
+
+Result: the library is read and the verdict is `equivalent`, `k` = 1. With
+`.SCE(sce)` made `.SCE(1'b0)` in `gate.v` it is `non_equivalent` at cycle 2,
+output `p`. Only the `_1` cells are instantiated; reading the library covers
+all six.
+
 ## Blockers
 
 Each is written to be filed as its own issue. None is fixed here. The netlists

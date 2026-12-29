@@ -27,13 +27,11 @@
 //! # Time
 //!
 //! One cycle takes 10 time units ([`CYCLE`]), and cycle `n` starts at time
-//! `10 * n`. The active clock edge is at the start of the cycle: a register
-//! takes there the value it shows in the cycle, and the inputs of the cycle
-//! appear there too. The outputs of the cycle are what the file shows from
-//! `10 * n` on, so the difference of cycle `c` is at time `10 * c`. At
-//! `10 * n + 5` the clock returns to its idle level, and the nets derived from
-//! it, the output of a clock inverter for example, take their other value
-//! there. For a design clocked on the rising edge the clock is high from
+//! `10 * n` with the new inputs and flip-flop state. The file shows the
+//! settled active phase there and the settled idle phase at `10 * n + 5`.
+//! An ordinary latch has a `reg` and its output nets follow these phases.
+//! The compared output value of cycle `n` is the idle sample at `10 * n + 5`.
+//! For a design clocked on the rising edge the clock is high from
 //! `10 * n` to `10 * n + 5` and low until `10 * n + 10`; for one clocked on
 //! the falling edge, the other way round. A pair without a clock port has no
 //! second time in a cycle. The unit of the time scale names no physical time:
@@ -44,7 +42,7 @@
 //! active in cycle `n + 1`. Its output shows the enable of the cycle before
 //! at `10 * n`, the enable of the cycle at `10 * n + 5`, and the gated clock
 //! is the clock and that value: it rises at `10 * n` exactly when the
-//! register loads. No witness says what a latch held before the first cycle,
+//! register loads. No witness says what a gate latch held before the first cycle,
 //! so its output, and the gated clock derived from it, are `x` at time 0.
 //!
 //! # What is `x`
@@ -149,7 +147,6 @@ use std::fmt;
 
 use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
-use crate::frontend::liberty::Sequential;
 use crate::frontend::verilog::{Bit, Module, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
 use crate::vcd::{reference, Dump, Type, Value, Variable, Writer};
@@ -720,6 +717,7 @@ impl<'a> Trace<'a> {
                 product
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
+                &product.systems[index].gates,
                 black_boxes,
                 &mut diagnostics,
             )
@@ -867,7 +865,17 @@ impl<'a> Trace<'a> {
             let nets = &self.nets[side];
             let variables = &self.variables[side];
             let shown = self.product.systems[side].shown();
-            let registers = shown.iter().map(|lit| lit.eval(values));
+            let frame = self
+                .product
+                .frames
+                .last()
+                .expect("the current cycle was lowered");
+            let phase = if clock == self.product.clock.map(|clock| !clock.falling) {
+                frame.active[side].as_deref().unwrap_or(&shown)
+            } else {
+                &shown
+            };
+            let registers = phase.iter().map(|lit| lit.eval(values));
             let latches: Vec<Value> = enables
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
@@ -928,10 +936,9 @@ pub(crate) struct Nets {
     /// Matched input ports in witness order, most significant bit first.
     pub(crate) inputs: Vec<Lit>,
     pub(crate) clock: Option<Lit>,
-    /// The placeholder of each flip-flop's state, in state element order.
+    /// Placeholders for the flip-flops and ordinary latches, in register order.
     pub(crate) registers: Vec<Lit>,
-    /// The placeholder of each latch's state, in state element order: every
-    /// latch of a design that unrolls is the latch of a clock gate.
+    /// Placeholders for the clock-gate latches, in state element order.
     pub(crate) latches: Vec<Lit>,
     /// One word per named net in declaration order, most significant bit first.
     pub(crate) lits: Vec<Vec<Lit>>,
@@ -950,6 +957,7 @@ impl Nets {
         side: Side,
         ports: impl Iterator<Item = &'a Net>,
         clock: Option<(&str, usize)>,
+        gates: &[usize],
         black_boxes: &[&str],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
@@ -972,10 +980,11 @@ impl Nets {
             *lit = aig.new_input();
         }
         let (mut registers, mut latches) = (Vec::new(), Vec::new());
-        for (element, &lit) in lowering.states.iter().zip(&lowering.state_lits) {
-            match element.model {
-                Sequential::FlipFlop { .. } => registers.push(lit),
-                Sequential::Latch { .. } => latches.push(lit),
+        for (state, &lit) in lowering.state_lits.iter().enumerate() {
+            if gates.binary_search(&state).is_ok() {
+                latches.push(lit);
+            } else {
+                registers.push(lit);
             }
         }
         let black_boxes = lowering
