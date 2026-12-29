@@ -197,7 +197,15 @@ pub(super) struct Statement {
 }
 
 /// A clocking event: an edge, and a net or a formal argument.
-type Clock = (Edge, String);
+pub(super) type Clock = (Edge, String);
+
+/// The `default clocking` and `default disable iff` of one scope (14.12,
+/// 16.15), which a statement takes where it says neither.
+#[derive(Default)]
+pub(super) struct Defaults {
+    pub clock: Option<Clock>,
+    pub disable: Option<Expr>,
+}
 
 /// A spec with every name it uses expanded.
 struct Expansion {
@@ -212,10 +220,17 @@ struct Expansion {
     property_name: Option<String>,
 }
 
+/// The items of `statements`, with the names of `declarations` expanded and
+/// `defaults` applied, and the size of what was copied to make them. With
+/// `each_alone` the limits on what is copied and on the constant bits hold for
+/// each statement on its own, as for the statements of a module body, and not
+/// for all together.
 pub(super) fn expand(
     declarations: &[Declaration<'_>],
     statements: Vec<Statement>,
-) -> Result<Vec<Item>, SvaError> {
+    defaults: &Defaults,
+    each_alone: bool,
+) -> Result<(Vec<Item>, usize), SvaError> {
     let mut expander = Expander {
         declarations,
         names: declarations
@@ -244,10 +259,35 @@ pub(super) fn expand(
         expander.expanded[index] = Some(expansion);
     }
     let mut constant_bits = 0;
+    let mut copied = 0usize;
+    let declared = (expander.size, expander.copied_bits);
     let mut items = Vec::new();
     for statement in statements {
         let line = statement.line;
-        let expansion = expander.spec(&statement.spec, true)?;
+        if each_alone {
+            (expander.size, expander.copied_bits) = declared;
+            constant_bits = 0;
+        }
+        let before = expander.size;
+        let mut expansion = expander.spec(&statement.spec, true)?;
+        // An explicit clock or condition, its own or that of the property it
+        // names, wins over the default.
+        if expansion.clock.is_none() {
+            if let Some(default) = &defaults.clock {
+                let default = Some(default.clone());
+                let mut unused = Vec::new();
+                for other in std::mem::take(&mut expansion.other_clocks) {
+                    require_clock(&default, &mut unused, other, line)?;
+                }
+                expansion.clock = default;
+            }
+        }
+        if expansion.disable.is_none() {
+            if let Some(condition) = &defaults.disable {
+                expansion.disable = Some(expander.expr(condition, &[], line)?);
+            }
+        }
+        copied = copied.saturating_add(expander.size - before);
         let Some((edge, clock)) = expansion.clock else {
             return Err(error(
                 line,
@@ -285,7 +325,7 @@ pub(super) fn expand(
             expansion: None,
         });
     }
-    Ok(items)
+    Ok((items, copied))
 }
 
 /// Whether writing the terms of `used` out after the terms before it, or

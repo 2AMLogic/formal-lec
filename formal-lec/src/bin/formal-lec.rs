@@ -34,8 +34,10 @@
 //! first reached cover. A cover that is reached or not changes no exit code.
 //! The items are the concurrent assertions written in the modules of the
 //! netlist under its top module, once per instance, followed by those of
-//! `--properties` when it is given. A comparison reads a netlist with such
-//! assertions as it reads one without.
+//! `--properties` when it is given. A module may hold its own `sequence` and
+//! `property` declarations, `default clocking` and `default disable iff`. A
+//! comparison reads a netlist with such assertions and items as it reads one
+//! without.
 //!
 //! `--max-conflicts` and `--timeout` limit any command: a run that reaches
 //! one prints an `unknown` report that says how far it got, and writes no
@@ -1259,13 +1261,16 @@ fn check_properties(
     // of the modules of the netlist.
     let file = match checked.properties {
         Some(path) => text(path).and_then(|text| {
-            sva::parse(&text).map_err(|error| {
+            sva::parse_file(&text).map_err(|error| {
                 Error::read(format!("cannot read `{path}`: {error}")).at_line(error.line)
             })
         })?,
-        None => Vec::new(),
+        None => sva::PropertiesFile {
+            items: Vec::new(),
+            declared: Default::default(),
+        },
     };
-    if file.is_empty()
+    if file.items.is_empty()
         && !design
             .modules()
             .iter()
@@ -1278,7 +1283,7 @@ fn check_properties(
         library: &library,
         top: checked.top,
     };
-    let items = match inline::read(&netlist, &file) {
+    let items = match inline::read_file(&netlist, &file) {
         Ok(items) if items.is_empty() => {
             return Err(Error::read(format!(
                 "no module under the top module of `{}` holds a property",
@@ -1288,7 +1293,7 @@ fn check_properties(
         Ok(items) => items,
         // The check reports why the hierarchy cannot be expanded, with its
         // diagnostics, as it does for a design without inline properties.
-        Err(InlineError::Hierarchy(_)) => file,
+        Err(InlineError::Hierarchy(_)) => file.items,
         Err(failure @ InlineError::Assertion { .. }) => {
             let InlineError::Assertion { error, .. } = &failure else {
                 unreachable!("matched above")
@@ -2073,11 +2078,14 @@ Options:
                             once per instance of their module under the top
                             module, and `comb` and `seq` skip them. A statement
                             outside the accepted subset is a read error of `sva`
-                            alone, at its line.
+                            alone, at its line. A module may also hold
+                            `sequence` and `property` declarations, `default
+                            clocking` and `default disable iff`, its own only.
   --lib <file>              (sva) The Liberty library of its cells.
   --properties <file>       (sva) A file of assert, assume and cover properties,
                             one per statement, with the sequence and property
-                            declarations they use, checked after those of the
+                            declarations they use and the file's own
+                            defaults, checked after those of the
                             netlist. Optional when the netlist holds one; with
                             neither source holding a property, the command
                             errors. A label of the file that the top module uses
