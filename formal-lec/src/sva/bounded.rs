@@ -168,8 +168,8 @@
 //! rules as a flip-flop clock. Each cycle represents one tick of that clock.
 //! For an item below the top module, the clock is judged through the
 //! instance: it must be the net the instance joins to that one-bit input,
-//! or, absent from its module, the name of the external clock; either way on
-//! the edge the check samples.
+//! or, absent from its module, the name of the external clock, which no port
+//! or net of a parent is; either way on the edge the check samples.
 //!
 //! A property that names a net the module lacks or selects outside a net is
 //! a [`DiagnosticKind::Property`] diagnostic. An assertion with a binding diagnostic has an
@@ -751,7 +751,7 @@ enum Detail {
 fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
     let budget = options.budget.cloned().unwrap_or_default();
     let mut diagnostics = Vec::new();
-    let resolve = |module: &Module| items.first().map(|item| sampling_clock_of(module, item));
+    let resolve = |module: &Module| declared_clock(module, items);
     let sampling: Option<SamplingClock<'_>> = items
         .first()
         .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
@@ -795,14 +795,12 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let module: &Module = &module;
     // On a combinational netlist the first item supplies the clock.
     let first_clock = items.first().map(|item| sampling_clock_of(module, item));
-    let clock = unrolling
-        .clock()
-        .or_else(|| {
-            first_clock
-                .as_ref()
-                .map(|(name, falling)| (name.as_str(), *falling))
-        })
-        .expect("the first item supplies the sampling clock");
+    // An empty batch has no sampling clock and binds nothing.
+    let clock = unrolling.clock().or_else(|| {
+        first_clock
+            .as_ref()
+            .map(|clock| (clock.name.as_str(), clock.falling))
+    });
     let clock_bit = unrolling
         .clock_port()
         .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
@@ -823,12 +821,15 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let mut assertions = Vec::new();
     let mut index = 0;
     for (property, item) in items.iter().enumerate() {
+        let clock = clock.expect("an item supplies the sampling clock");
         let plan = bind(module, &mut unrolling, &mut watched, item, clock, clock_bit)
             .map(|()| Plan::new(item));
         let inline = item.inline.clone();
         match (item.directive, plan) {
             (Directive::Assume, Ok(plan)) => assumptions.push(plan),
-            (Directive::Assume, Err(found)) => diagnostics.extend(found),
+            (Directive::Assume, Err(found)) => {
+                diagnostics.extend(identified(found, items, property));
+            }
             (Directive::Assert, Ok(plan)) => assertions.push(Pending {
                 index,
                 property,
@@ -1753,7 +1754,7 @@ fn bind(
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let scope = item.expansion();
-    check_clock(item, scope, clock, port, &mut diagnostics);
+    check_clock(module, item, scope, clock, port, &mut diagnostics);
     let mut report = |detail: String| {
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::Property,
@@ -1835,21 +1836,78 @@ fn sampling_clock(item: &Item) -> (&str, bool) {
     (&item.property.clock, item.property.edge == Edge::Negedge)
 }
 
-/// The clock the item samples on, as a name of the flattened `module`: the
-/// one it writes, or for an item below the top module whose clock is a net
-/// of its module, the net of the flattened module the instance joins that
-/// net to. A name the module of the item lacks stays as written, as an
-/// external clock.
-fn sampling_clock_of(module: &Module, item: &Item) -> (String, bool) {
+/// The clock an item samples on, as the flattened module sees it.
+struct ItemClock {
+    name: String,
+    falling: bool,
+    /// Whether `name` may be a net of the flattened module. `false` for an
+    /// item below the top module whose clock is no net the instance joins:
+    /// its name must not bind to a net of a parent that happens to share it.
+    local: bool,
+}
+
+/// The clock the item samples on: the one it writes, or for an item below
+/// the top module whose clock is a net of its module, the net of the
+/// flattened module the instance joins that net to. A name the module of
+/// the item lacks stays as written, as an external clock.
+fn sampling_clock_of(module: &Module, item: &Item) -> ItemClock {
     let (name, falling) = sampling_clock(item);
-    let joined = item
-        .expansion()
-        .and_then(|expansion| signals(Some(expansion), module, name, None).ok())
-        .and_then(|signals| match signals.as_slice() {
-            [Signal::Net(bit)] => module.location(*bit).map(|(net, _)| net.name().to_owned()),
-            _ => None,
-        });
-    (joined.unwrap_or_else(|| name.to_owned()), falling)
+    let Some(expansion) = item.expansion() else {
+        return ItemClock {
+            name: name.to_owned(),
+            falling,
+            local: true,
+        };
+    };
+    let joined =
+        signals(Some(expansion), module, name, None)
+            .ok()
+            .and_then(|signals| match signals.as_slice() {
+                [Signal::Net(bit)] => module.location(*bit).map(|(net, _)| net.name().to_owned()),
+                _ => None,
+            });
+    ItemClock {
+        local: joined.is_some(),
+        name: joined.unwrap_or_else(|| name.to_owned()),
+        falling,
+    }
+}
+
+/// The clock the first item declares to a netlist, as a net of the flattened
+/// `module` or a name it lacks. `None` for an empty batch, and for an
+/// external clock of an item below the top module.
+fn declared_clock(module: &Module, items: &[Item]) -> Option<(String, bool)> {
+    let clock = sampling_clock_of(module, items.first()?);
+    clock.local.then_some((clock.name, clock.falling))
+}
+
+/// Says in each diagnostic about an item itself which item of the batch
+/// that is, so that those of two items never merge into one in its list. The
+/// one item of a batch needs no telling apart.
+fn identified(
+    mut diagnostics: Vec<Diagnostic>,
+    items: &[Item],
+    property: usize,
+) -> Vec<Diagnostic> {
+    if items.len() == 1 {
+        return diagnostics;
+    }
+    let source = match &items[property].inline {
+        Some(inline) if !inline.instance.is_empty() => {
+            format!("instance `{}`", inline.instance)
+        }
+        Some(_) => "the top module".to_owned(),
+        None => "the properties file".to_owned(),
+    };
+    for diagnostic in &mut diagnostics {
+        if matches!(
+            diagnostic.kind,
+            DiagnosticKind::Property | DiagnosticKind::PropertyClock
+        ) {
+            diagnostic.detail = format!("{} (property {property} of {source})", diagnostic.detail);
+        }
+    }
+    diagnostics
 }
 
 /// Reports a clock the item does not share with the check: on a sequential
@@ -1857,9 +1915,11 @@ fn sampling_clock_of(module: &Module, item: &Item) -> (String, bool) {
 /// combinational one the clock of the first item, which may be external and
 /// then has no `port`. An item below the top module names a net of its
 /// module, and that net must be joined to the clock port and named on its
-/// edge; a net its module lacks is an external clock, and must be named as
-/// the first item names it, on the same edge.
+/// edge; a net its module lacks is an external clock, which is never a port,
+/// and must be named as the first item names it, on the same edge. Nor is a
+/// net of the top module an external clock of that name.
 fn check_clock(
+    module: &Module,
     item: &Item,
     scope: Option<&Expansion>,
     clock: (&str, bool),
@@ -1915,7 +1975,7 @@ fn check_clock(
             return;
         }
         // A name the module of the instance lacks is an external clock,
-        // judged by its name as at the top.
+        // judged by its name.
     }
     if (actual, falling) != (name, expected_falling) {
         report(format!(
@@ -1923,6 +1983,23 @@ fn check_clock(
             item.line,
             edge(falling),
             edge(expected_falling)
+        ));
+    } else if scope.is_some() && port.is_some() {
+        report(format!(
+            "property at line {} of instance `{}` samples the {} of `{actual}`, a name its \
+             module lacks, and not the port `{name}` the netlist is clocked by",
+            item.line,
+            item.inline
+                .as_ref()
+                .map_or("", |inline| inline.instance.as_str()),
+            edge(falling)
+        ));
+    } else if scope.is_none() && port.is_none() && module.net(actual).is_some() {
+        report(format!(
+            "property at line {} samples the {} of the net `{actual}`, not the external clock \
+             of that name an instance names",
+            item.line,
+            edge(falling)
         ));
     }
 }

@@ -446,12 +446,6 @@ pub struct Inline {
     /// The line of the netlist the statement starts on, which is the `line`
     /// of the item.
     pub line: usize,
-    /// How the names of the statement find their bits when it stands below
-    /// the top module: the nets of its module and the signal the flattened
-    /// netlist holds for each of their bits. `None` in the top module, whose
-    /// nets the flattened netlist keeps.
-    #[serde(skip)]
-    pub expansion: Option<Arc<Expansion>>,
 }
 
 /// Whether an item states a property to check, one to take as given, or one
@@ -490,6 +484,12 @@ pub struct Item {
     /// Where the item was read from the body of a module of the netlist;
     /// `None` for an item of a properties file.
     pub inline: Option<Inline>,
+    /// How the names of an inline statement find their bits when it stands
+    /// below the top module: the nets of its module and the signal the
+    /// flattened netlist holds for each of their bits. `None` in the top
+    /// module, whose nets the flattened netlist keeps, and for an item of a
+    /// properties file.
+    pub expansion: Option<Arc<Expansion>>,
 }
 
 impl PartialEq for Item {
@@ -520,9 +520,7 @@ impl Item {
     /// the top module; `None` for an item of the top module or of a
     /// properties file.
     pub fn expansion(&self) -> Option<&Expansion> {
-        self.inline
-            .as_ref()
-            .and_then(|inline| inline.expansion.as_deref())
+        self.expansion.as_deref()
     }
 }
 

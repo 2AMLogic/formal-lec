@@ -4099,9 +4099,8 @@ fn child_items_come_in_the_order_of_the_expansion_and_bind_through_the_instance(
     let hier = Hier::new(INLINE_LEAF);
     let expansion_of = |property: usize| {
         items[property]
-            .inline
-            .as_ref()
-            .and_then(|inline| inline.expansion.clone())
+            .expansion
+            .clone()
             .expect("an item below the top module has an expansion")
     };
     assert!(items[0].expansion().is_none());
@@ -4866,4 +4865,97 @@ fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
             assert_eq!(shape(result), expected, "{body} on {values:?}");
         }
     }
+}
+
+#[test]
+fn a_clock_a_child_lacks_is_never_a_port_of_its_parent() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.a(q));
+    p: assert property (@(posedge clk) q);
+endmodule
+module leaf (input wire a);
+    allow: assume property (@(posedge clk) a);
+endmodule";
+    let inline = inline_items(source);
+    let report = Hier::new(source).batch(&inline, None, 1);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+
+    // On a combinational netlist, the external clock of a child that comes
+    // first is not the port `clk` a property of the file names.
+    let source = "module top (input wire clk, input wire x, output wire y);
+    assign y = x;
+    leaf g (.a(y));
+endmodule
+module leaf (input wire a);
+    p: assert property (@(posedge clk) a == a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("q: assert property (@(posedge clk) y == x);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 1);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&results[0], Assertion::BoundedPass { .. }));
+    assert!(matches!(&results[1], Assertion::Unknown { .. }));
+}
+
+#[test]
+fn an_empty_batch_needs_no_sampling_clock() {
+    let hier = Hier::new("module top (input wire a, output wire y); assign y = a; endmodule");
+    let report = hier.batch(&[], None, 0);
+    assert!(
+        matches!(report, Report::Checked { total: 0, .. }),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn like_assumptions_keep_a_diagnostic_each() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf left (.ck(d), .a(q));
+    leaf right (.ck(d), .a(q));
+    assume property (@(negedge clk) q);
+endmodule
+module leaf (input wire ck, input wire a);
+    assume property (@(posedge ck) a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("\nassume property (@(negedge clk) q);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 0);
+    let Report::Unknown {
+        total: 4,
+        diagnostics,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+}
+
+#[test]
+fn a_report_on_a_child_item_round_trips() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.ck(clk), .a(q));
+endmodule
+module leaf (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a == a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 0);
+    let parsed: Report = serde_json::from_str(&report.to_json()).expect("the JSON reads back");
+    assert_eq!(parsed, report);
 }

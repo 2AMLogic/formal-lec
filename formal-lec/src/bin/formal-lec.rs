@@ -1243,17 +1243,11 @@ fn check_properties(
     // The items of the properties file, when one is given, come after those
     // of the modules of the netlist.
     let file = match checked.properties {
-        Some(path) => {
-            let items = text(path).and_then(|text| {
-                sva::parse(&text).map_err(|error| {
-                    Error::read(format!("cannot read `{path}`: {error}")).at_line(error.line)
-                })
-            })?;
-            if items.is_empty() {
-                return Err(Error::read(no_property(&checked)));
-            }
-            items
-        }
+        Some(path) => text(path).and_then(|text| {
+            sva::parse(&text).map_err(|error| {
+                Error::read(format!("cannot read `{path}`: {error}")).at_line(error.line)
+            })
+        })?,
         None => Vec::new(),
     };
     if file.is_empty()

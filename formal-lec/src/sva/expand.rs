@@ -173,6 +173,7 @@ pub(super) fn expand(
                 body: expansion.body,
             },
             inline: None,
+            expansion: None,
         });
     }
     Ok(items)

@@ -3564,6 +3564,15 @@ fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
         INLINE_COUNTER,
         &traced["trace"],
     );
+    // An empty file beside inline items adds none, and hides none.
+    let empty = properties("empty-beside-inline", "// nothing\n");
+    let both = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--properties", &empty],
+    );
+    let alone = launch(&inline_check(&inline, "3", "1", &[]), &[]);
+    assert_eq!(both.code, alone.code);
+    assert_eq!(both.json()["results"], alone.json()["results"]);
     // With neither source holding a property the command still errors.
     let plain = netlist(
         "plain",

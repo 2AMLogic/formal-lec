@@ -2888,3 +2888,43 @@ fn an_escaped_label_is_kept_as_written_for_the_property_reader_to_refuse() {
         [("\\p : assert property (@(posedge clk) a |-> y);", 2)]
     );
 }
+
+#[test]
+fn an_instance_named_property_of_a_cell_named_like_an_assertion_is_an_instance() {
+    for pins in [
+        "(.a(a), .y(y))",
+        "(a, y)",
+        "({a, 1'b0}, y[0:0], , 2'b01)",
+        "()",
+    ] {
+        for cell in ["assert", "assume", "cover"] {
+            let design = Design::parse(&source(&[
+                "module t (input a, output [0:0] y);",
+                &format!("  {cell} property {pins};"),
+                "endmodule",
+            ]))
+            .unwrap();
+            let module = design.module("t").unwrap();
+            assert!(module.assertions().is_empty(), "{cell} {pins}");
+            assert!(
+                matches!(
+                    module.connections(),
+                    [Connection::Instance { name, .. } | Connection::Positional { name, .. }]
+                        if name == "property"
+                ),
+                "{cell} {pins}"
+            );
+        }
+    }
+    // A property that is no pin list is still an assertion.
+    for property in ["(a |-> y)", "((a))", "(a == y)", "(@(posedge a) y)", "(!a)"] {
+        let design = Design::parse(&source(&[
+            "module t (input a, output y);",
+            &format!("  assert property {property};"),
+            "endmodule",
+        ]))
+        .unwrap();
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 1, "{property}");
+    }
+}

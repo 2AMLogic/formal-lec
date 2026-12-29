@@ -143,10 +143,10 @@ pub fn read(netlist: &Netlist<'_>, file: &[Item]) -> Result<Vec<Item>, Error> {
         item.inline = Some(Inline {
             line: assertion.line,
             instance,
-            expansion: assertion
-                .expansion
-                .map(|index| Arc::clone(&expansions[index])),
         });
+        item.expansion = assertion
+            .expansion
+            .map(|index| Arc::clone(&expansions[index]));
         items.push(item);
     }
     let mut labels = BTreeMap::new();

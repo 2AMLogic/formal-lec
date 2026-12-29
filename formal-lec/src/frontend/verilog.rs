@@ -1929,6 +1929,38 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Whether what follows the `(` last read by `lexer` is the pin list of an
+/// instance: empty, by name, or by position, where each term is empty, a net
+/// with an optional select, a constant or a concatenation.
+fn pin_list_follows(mut lexer: Lexer<'_>) -> bool {
+    let (mut braces, mut brackets) = (0usize, 0usize);
+    // Whether a term has ended, so only `[` , `,` or a close may follow.
+    let mut ended = false;
+    let mut first = true;
+    loop {
+        let Ok(token) = lexer.next() else {
+            return false;
+        };
+        let word = token.kind == TokenKind::Ident;
+        match token.text {
+            "." if first && !token.escaped => return true,
+            ")" if !token.escaped => return braces == 0 && brackets == 0,
+            "[" if !token.escaped => brackets += 1,
+            "]" if !token.escaped && brackets > 0 => (brackets, ended) = (brackets - 1, true),
+            ":" | "-" if !token.escaped && brackets > 0 => {}
+            "{" if !token.escaped && !ended => braces += 1,
+            "}" if !token.escaped && braces > 0 => (braces, ended) = (braces - 1, true),
+            "," if !token.escaped && brackets == 0 => ended = false,
+            _ if token.kind == TokenKind::Number && brackets > 0 => {}
+            // The base and digits of a sized constant follow its size.
+            _ if token.kind == TokenKind::Based => ended = true,
+            _ if (word || token.kind == TokenKind::Number) && !ended => ended = true,
+            _ => return false,
+        }
+        first = false;
+    }
+}
+
 /// A continuous-assignment expression as written, before the width of its
 /// context is applied to it.
 enum Expr {
@@ -2552,20 +2584,34 @@ impl<'a> Parser<'a> {
 
     /// Whether the current token is `assert`, `assume` or `cover` before
     /// `property`, each an unescaped word: a concurrent assertion with no
-    /// label. A cell of one of these names has an instance name next.
+    /// label. A cell of one of these names has an instance name next, which
+    /// may be `property`: what follows is then its parameters or its pin
+    /// list, and is read as an instance. So `(a)`, which reads either way,
+    /// is a pin list.
     fn at_assertion(&self) -> bool {
-        self.token.kind == TokenKind::Ident
-            && !self.token.escaped
-            && matches!(self.token.text, "assert" | "assume" | "cover")
-            && matches!(
-                self.lexer.clone().next(),
-                Ok(Token {
-                    kind: TokenKind::Ident,
-                    text: "property",
-                    escaped: false,
-                    ..
-                })
-            )
+        if self.token.kind != TokenKind::Ident
+            || self.token.escaped
+            || !matches!(self.token.text, "assert" | "assume" | "cover")
+        {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        if !matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "property",
+                escaped: false,
+                ..
+            })
+        ) {
+            return false;
+        }
+        match ahead.next() {
+            Ok(Token { text: "#", .. }) => false,
+            Ok(Token { text: "(", .. }) => !pin_list_follows(ahead),
+            _ => true,
+        }
     }
 
     /// Whether the current token is the label of a concurrent assertion: a

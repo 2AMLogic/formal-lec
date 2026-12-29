@@ -161,7 +161,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bind, sampling_clock_of, Assertion, Cover, Options};
+use super::{bind, declared_clock, identified, sampling_clock_of, Assertion, Cover, Options};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{Diagnostic, Netlist, Side};
@@ -577,7 +577,7 @@ fn replay(
             property: *property,
         })?;
     let mut diagnostics = Vec::new();
-    let resolve = |module: &Module| items.first().map(|item| sampling_clock_of(module, item));
+    let resolve = |module: &Module| declared_clock(module, items);
     let sampling: Option<SamplingClock<'_>> = items
         .first()
         .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
@@ -609,7 +609,7 @@ fn replay(
         .or_else(|| {
             first_clock
                 .as_ref()
-                .map(|(name, falling)| (name.as_str(), *falling))
+                .map(|clock| (clock.name.as_str(), clock.falling))
         })
         .expect("the result names an item, so there is a first item");
     let port = unrolling
@@ -619,7 +619,7 @@ fn replay(
     for (index, candidate) in items.iter().enumerate() {
         if index == *property || candidate.directive == Directive::Assume {
             if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock, port) {
-                diagnostics.extend(found);
+                diagnostics.extend(identified(found, items, index));
             }
         }
     }
