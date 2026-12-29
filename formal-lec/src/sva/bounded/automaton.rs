@@ -201,6 +201,7 @@ impl<'p> Automata<'p> {
     pub(super) fn new(property: &'p Property) -> Self {
         let mut empty_starts = false;
         let (antecedent, consequent) = match &property.body {
+            Body::Composed(_) => unreachable!("compiled by derivatives"),
             Body::Sequence(sequence) => (None, sequence),
             Body::Implication {
                 antecedent,

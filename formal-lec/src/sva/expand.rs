@@ -8,9 +8,11 @@
 
 use std::collections::BTreeMap;
 
+use super::composed::{body_exprs, MAX_COMPOSED_TERMS, MAX_COMPOSITION_DEPTH};
 use super::{
     error, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Property,
-    Repetition, Select, Sequence, SvaError, Term, MAX_CONSTANT_BITS, MAX_DEPTH,
+    PropertyExpr, Repetition, Select, Sequence, SequenceExpr, SvaError, Term, MAX_CONSTANT_BITS,
+    MAX_DEPTH,
 };
 
 /// The most the uses of named sequences and properties may copy, over the
@@ -44,6 +46,75 @@ pub(super) struct Step {
 pub(super) enum Unit {
     Expr(Expr),
     Instance(Instance),
+    /// A parenthesized sequence or property, with the line of its `(`.
+    Group(Box<Node>, usize),
+}
+
+/// A sequence or property as written.
+pub(super) enum Node {
+    Chain(Chain),
+    Not {
+        operand: Box<Node>,
+        line: usize,
+    },
+    /// Two or more operands of one operator.
+    Operands {
+        operator: Operator,
+        operands: Vec<Node>,
+        line: usize,
+    },
+    Implication {
+        antecedent: Box<Node>,
+        overlapping: bool,
+        consequent: Box<Node>,
+        line: usize,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operator {
+    Or,
+    And,
+    Intersect,
+}
+
+impl Operator {
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Self::Or => "or",
+            Self::And => "and",
+            Self::Intersect => "intersect",
+        }
+    }
+}
+
+/// Every use of a name under `node`, in source order.
+fn instances<'n>(node: &'n Node, found: &mut Vec<&'n Instance>) {
+    match node {
+        Node::Chain(chain) => {
+            for step in chain {
+                match &step.unit {
+                    Unit::Expr(_) => {}
+                    Unit::Instance(instance) => found.push(instance),
+                    Unit::Group(inner, _) => instances(inner, found),
+                }
+            }
+        }
+        Node::Not { operand, .. } => instances(operand, found),
+        Node::Operands { operands, .. } => {
+            for operand in operands {
+                instances(operand, found);
+            }
+        }
+        Node::Implication {
+            antecedent,
+            consequent,
+            ..
+        } => {
+            instances(antecedent, found);
+            instances(consequent, found);
+        }
+    }
 }
 
 pub(super) struct Instance {
@@ -63,10 +134,7 @@ pub(super) struct Actual {
 pub(super) struct Spec {
     pub clock: Option<(Edge, String)>,
     pub disable: Option<Expr>,
-    /// The sequence, or the antecedent when `then` is there.
-    pub first: Chain,
-    /// Whether the implication is overlapping, and the consequent.
-    pub then: Option<(bool, Chain)>,
+    pub body: Node,
 }
 
 pub(super) struct Declaration<'a> {
@@ -150,8 +218,7 @@ pub(super) fn expand(
             .body
             .validate_terms()
             .map_err(|found| SvaError { line, ..found })?;
-        let terms = expansion.body.sequences().flat_map(|s| &s.terms);
-        for expr in expansion.disable.iter().chain(terms.map(|term| &term.expr)) {
+        for expr in expansion.disable.iter().chain(body_exprs(&expansion.body)) {
             constant_bits += bits_in(expr);
         }
         if constant_bits > MAX_CONSTANT_BITS {
@@ -222,6 +289,51 @@ fn bits_in(expr: &Expr) -> usize {
     }
 }
 
+/// What surrounds a property that is part of another.
+struct Around<'a> {
+    clock: &'a Option<Clock>,
+    other_clocks: &'a mut Vec<Clock>,
+    /// The property the consequent of the body names.
+    property_name: &'a mut Option<String>,
+}
+
+fn property_of(body: Body) -> PropertyExpr {
+    match body {
+        Body::Sequence(sequence) => PropertyExpr::Sequence(SequenceExpr::Chain(sequence)),
+        Body::Implication {
+            antecedent,
+            overlapping,
+            consequent,
+        } => PropertyExpr::Implication {
+            antecedent: SequenceExpr::Chain(antecedent),
+            overlapping,
+            consequent: Box::new(PropertyExpr::Sequence(SequenceExpr::Chain(consequent))),
+        },
+        Body::Composed(property) => property,
+    }
+}
+
+fn combined(operator: Operator, operands: Vec<SequenceExpr>) -> SequenceExpr {
+    match operator {
+        Operator::Or => SequenceExpr::Or(operands),
+        Operator::And => SequenceExpr::And(operands),
+        Operator::Intersect => SequenceExpr::Intersect(operands),
+    }
+}
+
+fn line_of(node: &Node) -> usize {
+    match node {
+        Node::Chain(chain) => chain.first().map_or(1, |step| match &step.unit {
+            Unit::Expr(expr) => expr.line(),
+            Unit::Instance(instance) => instance.line,
+            Unit::Group(_, line) => *line,
+        }),
+        Node::Not { line, .. } | Node::Operands { line, .. } | Node::Implication { line, .. } => {
+            *line
+        }
+    }
+}
+
 struct Expander<'d, 'a> {
     declarations: &'d [Declaration<'a>],
     names: BTreeMap<&'a str, usize>,
@@ -246,14 +358,11 @@ impl Expander<'_, '_> {
             .declarations
             .iter()
             .map(|declaration| {
-                let spec = &declaration.spec;
-                spec.first
-                    .iter()
-                    .chain(spec.then.iter().flat_map(|(_, chain)| chain))
-                    .filter_map(|step| match &step.unit {
-                        Unit::Instance(instance) => Some((self.index(instance), instance.line)),
-                        Unit::Expr(_) => None,
-                    })
+                let mut found = Vec::new();
+                instances(&declaration.spec.body, &mut found);
+                found
+                    .into_iter()
+                    .map(|instance| (self.index(instance), instance.line))
                     .collect()
             })
             .collect();
@@ -317,76 +426,65 @@ impl Expander<'_, '_> {
         let mut other_clocks = Vec::new();
         let mut disable = spec.disable.clone();
         let mut property_name = None;
-        let body = match &spec.then {
-            None => match self.property_use(&spec.first).filter(|_| property) {
-                Some(instance) => {
-                    let used = self.instantiate(instance)?;
-                    match used.clock {
-                        Some(found) if clock.is_some() => {
-                            require_clock(&clock, &mut other_clocks, found, instance.line)?;
-                        }
-                        None => {}
-                        found => clock = found,
-                    }
-                    for found in used.other_clocks {
+        let whole = match &spec.body {
+            Node::Chain(chain) if property => self.property_use(chain),
+            _ => None,
+        };
+        let body = match whole {
+            // The body is a property by name, whose clock and disable
+            // condition become those here.
+            Some(instance) => {
+                let used = self.instantiate(instance)?;
+                match used.clock {
+                    Some(found) if clock.is_some() => {
                         require_clock(&clock, &mut other_clocks, found, instance.line)?;
                     }
-                    if used.disable.is_some() {
-                        if disable.is_some() {
-                            return Err(error(
-                                instance.line,
-                                ErrorKind::Unsupported(Construct::DisableIff),
-                                format!(
-                                    "`disable iff` cannot be nested: {} has one of its own",
-                                    instance.name
-                                ),
-                            ));
-                        }
-                        disable = used.disable;
-                    }
-                    property_name = Some(instance.name.clone());
-                    used.body
+                    None => {}
+                    found => clock = found,
                 }
-                None => Body::Sequence(self.sequence(&spec.first)?),
-            },
-            Some((overlapping, chain)) => {
-                let antecedent = self.sequence(&spec.first)?;
-                let consequent = match self.property_use(chain) {
-                    Some(instance) => {
-                        let used = self.instantiate(instance)?;
-                        if used.disable.is_some() {
-                            return Err(error(
-                                instance.line,
-                                ErrorKind::Unsupported(Construct::DisableIff),
-                                format!(
-                                    "{} has a `disable iff`, so it cannot be a consequent",
-                                    instance.name
-                                ),
-                            ));
-                        }
-                        // Only the clock written around it, here or further out.
-                        for found in used.clock.into_iter().chain(used.other_clocks) {
-                            require_clock(&clock, &mut other_clocks, found, instance.line)?;
-                        }
-                        let Body::Sequence(sequence) = used.body else {
-                            return Err(error(
-                                instance.line,
-                                ErrorKind::Unsupported(Construct::Other),
-                                format!(
-                                    "a nested implication is not supported: {} is an implication",
-                                    instance.name
-                                ),
-                            ));
-                        };
-                        property_name = Some(instance.name.clone());
-                        sequence
+                for found in used.other_clocks {
+                    require_clock(&clock, &mut other_clocks, found, instance.line)?;
+                }
+                if used.disable.is_some() {
+                    if disable.is_some() {
+                        return Err(error(
+                            instance.line,
+                            ErrorKind::Unsupported(Construct::DisableIff),
+                            format!(
+                                "`disable iff` cannot be nested: {} has one of its own",
+                                instance.name
+                            ),
+                        ));
                     }
-                    None => self.sequence(chain)?,
+                    disable = used.disable;
+                }
+                property_name = Some(instance.name.clone());
+                used.body
+            }
+            None => {
+                let mut around = Around {
+                    clock: &clock,
+                    other_clocks: &mut other_clocks,
+                    property_name: &mut property_name,
                 };
-                Body::Implication {
-                    antecedent,
-                    overlapping: *overlapping,
-                    consequent,
+                match &spec.body {
+                    node if !property => PropertyExpr::Sequence(self.sequence(node)?).into_body(),
+                    // The consequent of the whole body gives its name.
+                    Node::Implication {
+                        antecedent,
+                        overlapping,
+                        consequent,
+                        line,
+                    } => self
+                        .implication(antecedent, *overlapping, consequent, *line, &mut around)?
+                        .into_body(),
+                    node => {
+                        let found = self.node(node, &mut around)?;
+                        // Only a consequent names the property of an
+                        // implication.
+                        property_name = None;
+                        found.into_body()
+                    }
                 }
             }
         };
@@ -412,82 +510,317 @@ impl Expander<'_, '_> {
         }
     }
 
-    /// The terms of `chain`, with every sequence it names spliced in.
-    fn sequence(&mut self, chain: &Chain) -> Result<Sequence, SvaError> {
-        let mut terms = Vec::new();
-        for (position, step) in chain.iter().enumerate() {
-            let instance = match &step.unit {
-                Unit::Expr(expr) => {
-                    terms.push(Term {
-                        delay: step.delay,
-                        repetition: step.repetition,
-                        expr: expr.clone(),
-                    });
-                    continue;
+    fn implication(
+        &mut self,
+        antecedent: &Node,
+        overlapping: bool,
+        consequent: &Node,
+        line: usize,
+        around: &mut Around<'_>,
+    ) -> Result<PropertyExpr, SvaError> {
+        let antecedent = self.sequence(antecedent)?;
+        let name = match consequent {
+            Node::Chain(chain) => self.property_use(chain).map(|used| used.name.clone()),
+            _ => None,
+        };
+        let found = self.node(consequent, around)?;
+        if found.has_implication() {
+            return Err(error(
+                line,
+                ErrorKind::Unsupported(Construct::Other),
+                match name {
+                    Some(name) => {
+                        format!("a nested implication is not supported: {name} is an implication")
+                    }
+                    None => "a nested implication is not supported".to_string(),
+                },
+            ));
+        }
+        *around.property_name = name;
+        Ok(PropertyExpr::Implication {
+            antecedent,
+            overlapping,
+            consequent: Box::new(found),
+        })
+    }
+
+    /// A property that is part of another: a named one has to have the clock
+    /// written around it, and no `disable iff`.
+    fn node(&mut self, node: &Node, around: &mut Around<'_>) -> Result<PropertyExpr, SvaError> {
+        let found = match node {
+            Node::Chain(chain) => match self.property_use(chain) {
+                Some(instance) => {
+                    let used = self.instantiate(instance)?;
+                    if used.disable.is_some() {
+                        return Err(error(
+                            instance.line,
+                            ErrorKind::Unsupported(Construct::DisableIff),
+                            format!(
+                                "{} has a `disable iff`, so it cannot be a consequent or an operand",
+                                instance.name
+                            ),
+                        ));
+                    }
+                    // Only the clock written around it, here or further out.
+                    for found in used.clock.into_iter().chain(used.other_clocks) {
+                        require_clock(around.clock, around.other_clocks, found, instance.line)?;
+                    }
+                    property_of(used.body)
                 }
-                Unit::Instance(instance) => instance,
-            };
-            let line = instance.line;
-            if self.declarations[self.index(instance)].property {
-                return Err(error(
-                    line,
-                    ErrorKind::BadReference,
-                    format!(
-                        "the property {} cannot be used as a sequence",
-                        instance.name
-                    ),
-                ));
+                None => PropertyExpr::Sequence(self.sequence(node)?),
+            },
+            Node::Not { operand, .. } => PropertyExpr::Not(Box::new(self.node(operand, around)?)),
+            Node::Operands {
+                operator: Operator::Intersect,
+                ..
+            } => PropertyExpr::Sequence(self.sequence(node)?),
+            Node::Operands {
+                operator,
+                operands,
+                line,
+            } => {
+                let mut found = Vec::new();
+                for operand in operands {
+                    found.push(self.node(operand, around)?);
+                }
+                // Between sequences it is the sequence operator, which an
+                // antecedent may use too.
+                if found
+                    .iter()
+                    .all(|part| matches!(part, PropertyExpr::Sequence(_)))
+                {
+                    let sequences = found
+                        .into_iter()
+                        .map(|part| match part {
+                            PropertyExpr::Sequence(sequence) => sequence,
+                            _ => unreachable!("checked above"),
+                        })
+                        .collect();
+                    PropertyExpr::Sequence(combined(*operator, sequences))
+                } else if *operator == Operator::Or {
+                    PropertyExpr::Or(found)
+                } else {
+                    debug_assert!(*operator == Operator::And, "line {line}");
+                    PropertyExpr::And(found)
+                }
             }
-            let Body::Sequence(mut used) = self.instantiate(instance)?.body else {
-                unreachable!("a sequence declaration has no implication");
+            Node::Implication {
+                antecedent,
+                overlapping,
+                consequent,
+                line,
+            } => {
+                // The name kept is that of the consequent of the whole body.
+                let mut property_name = None;
+                let mut inner = Around {
+                    clock: around.clock,
+                    other_clocks: around.other_clocks,
+                    property_name: &mut property_name,
+                };
+                self.implication(antecedent, *overlapping, consequent, *line, &mut inner)?
+            }
+        };
+        self.bounded_height(found, node)
+    }
+
+    /// Names can nest properties further than any one source text does.
+    fn bounded_height(&self, found: PropertyExpr, node: &Node) -> Result<PropertyExpr, SvaError> {
+        let mut terms = 0;
+        let height = found.height();
+        if height <= MAX_COMPOSITION_DEPTH {
+            terms = found.terms().len();
+        }
+        if height > MAX_COMPOSITION_DEPTH
+            || terms > MAX_COMPOSED_TERMS
+                && !matches!(&found, PropertyExpr::Sequence(SequenceExpr::Chain(_)))
+        {
+            return Err(error(
+                line_of(node),
+                ErrorKind::Limit,
+                format!(
+                    "a property is composed more than {MAX_COMPOSITION_DEPTH} deep, or of more than {MAX_COMPOSED_TERMS} terms"
+                ),
+            ));
+        }
+        Ok(found)
+    }
+
+    /// The sequence `node` says.
+    fn sequence(&mut self, node: &Node) -> Result<SequenceExpr, SvaError> {
+        let found =
+            match node {
+                Node::Chain(chain) => self.chain(chain)?,
+                Node::Operands {
+                    operator, operands, ..
+                } => {
+                    let mut found = Vec::new();
+                    for operand in operands {
+                        found.push(self.sequence(operand)?);
+                    }
+                    combined(*operator, found)
+                }
+                Node::Not { line, .. } | Node::Implication { line, .. } => return Err(error(
+                    *line,
+                    ErrorKind::Unsupported(Construct::Other),
+                    "`not` and implications give a property, which cannot be used as a sequence",
+                )),
             };
-            if step.repeated {
-                // A repetition of anything but one Boolean would apply to
-                // a sequence.
-                match used.terms.as_mut_slice() {
+        let property = self.bounded_height(PropertyExpr::Sequence(found), node)?;
+        let PropertyExpr::Sequence(found) = property else {
+            unreachable!("made above")
+        };
+        Ok(found)
+    }
+
+    /// The sequence a sequence declaration stands for, when `instance` uses
+    /// one.
+    fn used_sequence(
+        &mut self,
+        instance: &Instance,
+        repeat: Option<Repetition>,
+    ) -> Result<SequenceExpr, SvaError> {
+        let line = instance.line;
+        if self.declarations[self.index(instance)].property {
+            return Err(error(
+                line,
+                ErrorKind::BadReference,
+                format!(
+                    "the property {} cannot be used as a sequence",
+                    instance.name
+                ),
+            ));
+        }
+        let PropertyExpr::Sequence(mut used) = property_of(self.instantiate(instance)?.body) else {
+            unreachable!("a sequence declaration holds a sequence");
+        };
+        if let Some(repetition) = repeat {
+            // A repetition of anything but one Boolean would apply to a
+            // sequence.
+            let term = match &mut used {
+                SequenceExpr::Chain(sequence) => match sequence.terms.as_mut_slice() {
                     [term]
                         if term.delay == Delay::fixed(0) && term.repetition == Repetition::ONCE =>
                     {
-                        term.repetition = step.repetition;
+                        Some(term)
                     }
-                    _ => {
-                        return Err(error(
-                            line,
-                            ErrorKind::Unsupported(Construct::Repetition),
-                            format!(
-                                "a repetition of a sequence is not supported: {} is more than one Boolean",
-                                instance.name
-                            ),
-                        ))
-                    }
-                }
-            }
-            if splice_changes_meaning(&used, position > 0, step) {
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(term) = term else {
                 return Err(error(
                     line,
                     ErrorKind::Unsupported(Construct::Repetition),
                     format!(
-                        "{} can begin with an empty match, which is not supported next to a delay of 0",
+                        "a repetition of a sequence is not supported: {} is more than one Boolean",
                         instance.name
                     ),
                 ));
-            }
-            // An empty `r` does not fuse under `r ##0 s` (16.9.2.1). Adding
-            // the delay `s` starts with to the 0 would let it match.
-            let leads = used.terms.first().is_some_and(|first| first.delay.max > 0);
-            if position > 0 && step.delay.min == 0 && leads {
-                let before = Sequence {
-                    terms: terms.clone(),
-                };
-                if before.matches().empty {
+            };
+            term.repetition = repetition;
+        }
+        Ok(used)
+    }
+
+    /// The terms of `chain`, with every sequence it names or groups spliced
+    /// in where writing it out means the same. A chain with an operand that
+    /// is more than terms keeps each operand on its own.
+    fn chain(&mut self, chain: &Chain) -> Result<SequenceExpr, SvaError> {
+        // The operand each step stands for, `None` for a Boolean.
+        let mut operands = Vec::new();
+        for step in chain {
+            let repeat = step.repeated.then_some(step.repetition);
+            operands.push(match &step.unit {
+                Unit::Expr(_) => None,
+                Unit::Instance(instance) => Some(self.used_sequence(instance, repeat)?),
+                Unit::Group(node, _) => Some(self.sequence(node)?),
+            });
+        }
+        let composite =
+            chain
+                .iter()
+                .zip(&operands)
+                .enumerate()
+                .any(|(position, (step, operand))| match (&step.unit, operand) {
+                    (_, Some(SequenceExpr::Chain(used))) => {
+                        matches!(step.unit, Unit::Group(..))
+                            && (splice_changes_meaning(used, position > 0, step)
+                                || position > 0
+                                    && step.delay.min == 0
+                                    && used.terms.first().is_some_and(|first| first.delay.max > 0))
+                    }
+                    (_, Some(_)) => true,
+                    (_, None) => false,
+                });
+        let term = |step: &Step, expr: &Expr, delay: Delay| Term {
+            delay,
+            repetition: step.repetition,
+            expr: expr.clone(),
+        };
+        if composite {
+            let mut parts: Vec<(Delay, SequenceExpr)> = chain
+                .iter()
+                .zip(operands)
+                .map(|(step, operand)| {
+                    let operand = match (&step.unit, operand) {
+                        (Unit::Expr(expr), _) => SequenceExpr::Chain(Sequence {
+                            terms: vec![term(step, expr, Delay::fixed(0))],
+                        }),
+                        (_, operand) => operand.expect("every other step is an operand"),
+                    };
+                    (step.delay, operand)
+                })
+                .collect();
+            // One operand with no delay is that operand.
+            return Ok(match parts.as_slice() {
+                [(delay, _)] if delay.max == 0 => parts.remove(0).1,
+                _ => SequenceExpr::Concat(parts),
+            });
+        }
+        let mut terms = Vec::new();
+        for (position, (step, operand)) in chain.iter().zip(operands).enumerate() {
+            let mut used = match (&step.unit, operand) {
+                (Unit::Expr(expr), _) => {
+                    terms.push(term(step, expr, step.delay));
+                    continue;
+                }
+                (_, Some(SequenceExpr::Chain(used))) => used,
+                _ => unreachable!("not composite"),
+            };
+            let line = match &step.unit {
+                Unit::Instance(instance) => instance.line,
+                Unit::Group(_, line) => *line,
+                Unit::Expr(expr) => expr.line(),
+            };
+            if let Unit::Instance(instance) = &step.unit {
+                if splice_changes_meaning(&used, position > 0, step) {
                     return Err(error(
                         line,
                         ErrorKind::Unsupported(Construct::Repetition),
                         format!(
-                            "{} starts with a delay, which is not supported after a delay of 0 where the terms before it can match no tick",
+                            "{} can begin with an empty match, which is not supported next to a delay of 0",
                             instance.name
                         ),
                     ));
+                }
+                // An empty `r` does not fuse under `r ##0 s` (16.9.2.1).
+                // Adding the delay `s` starts with to the 0 would let it
+                // match.
+                let leads = used.terms.first().is_some_and(|first| first.delay.max > 0);
+                if position > 0 && step.delay.min == 0 && leads {
+                    let before = Sequence {
+                        terms: terms.clone(),
+                    };
+                    if before.matches().empty {
+                        return Err(error(
+                            line,
+                            ErrorKind::Unsupported(Construct::Repetition),
+                            format!(
+                                "{} starts with a delay, which is not supported after a delay of 0 where the terms before it can match no tick",
+                                instance.name
+                            ),
+                        ));
+                    }
                 }
             }
             // `r ##N s` reads the first term of `s` N ticks after `r`, on
@@ -504,7 +837,7 @@ impl Expander<'_, '_> {
             }
             terms.append(&mut used.terms);
         }
-        Ok(Sequence { terms })
+        Ok(SequenceExpr::Chain(Sequence { terms }))
     }
 
     /// The expansion of the declaration `instance` uses, with its actual
@@ -550,6 +883,10 @@ impl Expander<'_, '_> {
                 overlapping: *overlapping,
                 consequent: self.terms(consequent, actuals, line)?,
             },
+            Body::Composed(property) => Body::Composed(property.try_map(&mut |sequence| {
+                self.charge(1, line)?;
+                self.terms(sequence, actuals, line)
+            })?),
         };
         Ok(Expansion {
             clock,

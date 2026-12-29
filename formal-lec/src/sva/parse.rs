@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::composed::MAX_COMPOSITION_DEPTH;
 use super::expand::{
-    expand, formal, Actual, Chain, Declaration, Instance, Spec, Statement, Step, Unit,
+    expand, formal, Actual, Chain, Declaration, Instance, Node, Operator, Spec, Statement, Step,
+    Unit,
 };
 use super::{
     error, BinaryOp, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item,
@@ -114,6 +116,10 @@ const RESERVED: &[(Construct, &[&str])] = &[
         ],
     ),
 ];
+
+/// The words that compose sequences and properties. They are reserved, so
+/// no net has one of them as its name.
+const COMPOSING_WORDS: &[&str] = &["and", "intersect", "not", "or"];
 
 /// The words of the accepted grammar, which cannot name a net either.
 const GRAMMAR_WORDS: &[&str] = &[
@@ -337,8 +343,8 @@ impl<'a> Parser<'a> {
     fn unexpected(&self, wanted: &str) -> SvaError {
         let token = self.peek();
         let construct = match token.text {
-            "##" => Some((Construct::Other, "a parenthesized sequence")),
-            "|->" | "|=>" => Some((Construct::Other, "a nested or parenthesized implication")),
+            "##" => Some((Construct::Other, "a sequence inside an expression")),
+            "|->" | "|=>" => Some((Construct::Other, "an implication here")),
             "[" if matches!(self.text_at(1), "*" | "+" | "->" | "=") => {
                 Some((Construct::Repetition, "a repetition inside an expression"))
             }
@@ -466,8 +472,7 @@ impl<'a> Parser<'a> {
             Spec {
                 clock: None,
                 disable: None,
-                first: self.sequence()?,
-                then: None,
+                body: self.property(0)?,
             }
         };
         self.eat(";");
@@ -579,24 +584,115 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let first = self.sequence()?;
-        let then = match self.peek().text {
-            arrow @ ("|->" | "|=>") => {
-                self.pos += 1;
-                Some((arrow == "|->", self.sequence()?))
-            }
-            _ => None,
-        };
         Ok(Spec {
             clock,
             disable,
-            first,
-            then,
+            body: self.property(0)?,
         })
     }
 
-    fn sequence(&mut self) -> Result<Chain, SvaError> {
-        let mut steps = Vec::new();
+    /// An implication, or anything that binds tighter (16.12.1, Table 16-3).
+    /// `depth` counts the parentheses, `not`s and arrows around it.
+    fn property(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let antecedent = self.operands(Operator::Or, depth)?;
+        let token = self.peek();
+        if !matches!(token.text, "|->" | "|=>") {
+            return Ok(antecedent);
+        }
+        let depth = self.deeper(depth)?;
+        self.pos += 1;
+        Ok(Node::Implication {
+            antecedent: Box::new(antecedent),
+            overlapping: token.text == "|->",
+            consequent: Box::new(self.property(depth)?),
+            line: token.line,
+        })
+    }
+
+    fn deeper(&self, depth: usize) -> Result<usize, SvaError> {
+        if depth == MAX_COMPOSITION_DEPTH {
+            return Err(error(
+                self.peek().line,
+                ErrorKind::Limit,
+                format!("a property is composed more than {MAX_COMPOSITION_DEPTH} deep"),
+            ));
+        }
+        Ok(depth + 1)
+    }
+
+    /// The operands of one of `or`, `and` and `intersect`, or the one node
+    /// that binds tighter.
+    fn operands(&mut self, operator: Operator, depth: usize) -> Result<Node, SvaError> {
+        let word = operator.word();
+        let line = self.peek().line;
+        let mut operands = Vec::new();
+        loop {
+            operands.push(match operator {
+                Operator::Or => self.operands(Operator::And, depth)?,
+                Operator::And => self.negation(depth)?,
+                Operator::Intersect => self.chain(depth)?,
+            });
+            if !self.eat(word) {
+                break;
+            }
+            // Alternatives are counted for the whole property once it is
+            // expanded; here each operand is counted on its own.
+            self.expansion = 1;
+        }
+        Ok(if operands.len() == 1 {
+            operands.remove(0)
+        } else {
+            Node::Operands {
+                operator,
+                operands,
+                line,
+            }
+        })
+    }
+
+    fn negation(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let line = self.peek().line;
+        if self.peek().text != "not" {
+            return self.operands(Operator::Intersect, depth);
+        }
+        let depth = self.deeper(depth)?;
+        self.pos += 1;
+        Ok(Node::Not {
+            operand: Box::new(self.negation(depth)?),
+            line,
+        })
+    }
+
+    /// Whether the `(` next in line opens a sequence or a property, and not a
+    /// Boolean expression: something up to its `)` only those can hold.
+    fn opens_group(&self) -> bool {
+        let mut depth = 0usize;
+        for at in self.pos..self.tokens.len() {
+            let text = self.tokens[at].text;
+            match text {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                "##" | "|->" | "|=>" => return true,
+                "[" if matches!(self.tokens[at + 1].text, "*" | "+" | "->" | "=") => return true,
+                word if COMPOSING_WORDS.contains(&word) => return true,
+                word if self.declared.contains(word) && !self.formals.contains_key(word) => {
+                    return true
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Terms joined by `##`. A group on its own, with nothing before or
+    /// after it, is what it holds.
+    fn chain(&mut self, depth: usize) -> Result<Node, SvaError> {
+        let mut steps: Chain = Vec::new();
         let mut delayed = self.peek().text == "##";
         let mut delay = if delayed {
             self.delay()?
@@ -608,8 +704,18 @@ impl<'a> Parser<'a> {
             let instance = is_name(token)
                 && !self.formals.contains_key(token.text)
                 && (self.declared.contains(token.text) || self.text_at(1) == "(");
+            let group = token.text == "(" && self.opens_group();
             let unit = if instance {
                 Unit::Instance(self.instance()?)
+            } else if group {
+                let inner = self.deeper(depth)?;
+                self.pos += 1;
+                // The group counts its own alternatives.
+                let outer = std::mem::replace(&mut self.expansion, 1);
+                let node = self.property(inner)?;
+                self.expect(")")?;
+                self.expansion = outer;
+                Unit::Group(Box::new(node), token.line)
             } else {
                 Unit::Expr(self.expression(0, 0)?)
             };
@@ -617,15 +723,28 @@ impl<'a> Parser<'a> {
             // read once the expression is complete.
             let repeated =
                 self.peek().text == "[" && matches!(self.text_at(1), "*" | "+" | "->" | "=");
+            if group && repeated {
+                return Err(error(
+                    self.peek().line,
+                    ErrorKind::Unsupported(Construct::Repetition),
+                    "a repetition of a parenthesized sequence is not supported",
+                ));
+            }
             let repetition = self.repetition()?;
-            if instance {
+            if instance || group {
                 let next = self.peek().text;
                 if next == "[" || BinaryOp::ALL.iter().any(|op| op.symbol() == next) {
-                    return Err(misplaced(
-                        token.text,
-                        token.line,
-                        "as an operand or with a select",
-                    ));
+                    return Err(if instance {
+                        misplaced(token.text, token.line, "as an operand or with a select")
+                    } else {
+                        error(
+                            self.peek().line,
+                            ErrorKind::Unsupported(Construct::Other),
+                            format!(
+                                "a sequence or property cannot be an operand of an expression or have a select: found `{next}`"
+                            ),
+                        )
+                    });
                 }
             }
             steps.push(Step {
@@ -636,11 +755,28 @@ impl<'a> Parser<'a> {
                 unit,
             });
             if self.peek().text != "##" {
-                return Ok(steps);
+                break;
             }
             delayed = true;
             delay = self.delay()?;
         }
+        if matches!(
+            steps.as_slice(),
+            [Step {
+                delayed: false,
+                unit: Unit::Group(..),
+                ..
+            }]
+        ) {
+            if let Some(Step {
+                unit: Unit::Group(node, _),
+                ..
+            }) = steps.pop()
+            {
+                return Ok(*node);
+            }
+        }
+        Ok(Node::Chain(steps))
     }
 
     /// A use of a declared name, with its actual arguments.

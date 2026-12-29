@@ -207,6 +207,7 @@
 //! ```
 
 mod automaton;
+mod composed;
 pub mod trace;
 
 use std::collections::BTreeMap;
@@ -214,6 +215,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
+use super::composed::body_exprs;
 use super::{
     BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Repetition, Select,
     Sequence, INT_BITS,
@@ -1332,15 +1334,28 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
 enum Plan<'p> {
     Columns(Columns<'p>),
     Automata(automaton::Automata<'p>),
+    Composed(composed::Composed<'p>),
 }
 
 impl<'p> Plan<'p> {
     fn new(property: &'p Property) -> Self {
-        let plain = property
-            .body
-            .sequences()
-            .flat_map(|sequence| &sequence.terms)
-            .all(|term| term.repetition.is_plain());
+        let plain = match &property.body {
+            Body::Composed(body) => {
+                return Self::Composed(composed::Composed::new(property, body));
+            }
+            Body::Sequence(sequence) => {
+                sequence.terms.iter().all(|term| term.repetition.is_plain())
+            }
+            Body::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => antecedent
+                .terms
+                .iter()
+                .chain(&consequent.terms)
+                .all(|term| term.repetition.is_plain()),
+        };
         if plain {
             Self::Columns(Columns::new(property))
         } else {
@@ -1352,6 +1367,7 @@ impl<'p> Plan<'p> {
         match self {
             Self::Columns(plan) => plan.antecedent.is_some(),
             Self::Automata(plan) => plan.has_antecedent(),
+            Self::Composed(plan) => plan.has_antecedent(),
         }
     }
 }
@@ -1370,6 +1386,7 @@ struct Columns<'p> {
 impl<'p> Columns<'p> {
     fn new(property: &'p Property) -> Self {
         match &property.body {
+            Body::Composed(_) => unreachable!("compiled by derivatives"),
             Body::Sequence(sequence) => Self {
                 disable: property.disable.as_ref(),
                 antecedent: None,
@@ -1621,13 +1638,7 @@ fn expressions(property: &Property) -> Vec<&Expr> {
     property
         .disable
         .iter()
-        .chain(
-            property
-                .body
-                .sequences()
-                .flat_map(|sequence| &sequence.terms)
-                .map(|term| &term.expr),
-        )
+        .chain(body_exprs(&property.body))
         .collect()
 }
 
@@ -1933,6 +1944,7 @@ impl Compiler<'_> {
         match plan {
             Plan::Columns(plan) => self.column_failures(plan, tick),
             Plan::Automata(plan) => plan.failures(self, tick),
+            Plan::Composed(plan) => plan.failures(self, tick),
         }
     }
 
@@ -2005,6 +2017,7 @@ impl Compiler<'_> {
                 (matched, free)
             }
             Plan::Automata(plan) => plan.vacuity(self, depth),
+            Plan::Composed(plan) => plan.vacuity(self, depth),
         }
     }
 
@@ -2015,6 +2028,7 @@ impl Compiler<'_> {
         match plan {
             Plan::Columns(plan) => self.column_hits(plan, tick),
             Plan::Automata(plan) => plan.hits(self, tick),
+            Plan::Composed(plan) => plan.hits(self, tick),
         }
     }
 

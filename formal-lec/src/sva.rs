@@ -402,12 +402,15 @@
 //! ```
 
 pub mod bounded;
+mod composed;
+mod ends;
 mod eval;
 mod expand;
 mod parse;
 
 use std::fmt;
 
+pub use composed::{PropertyExpr, SequenceExpr, MAX_COMPOSED_TERMS, MAX_COMPOSITION_DEPTH};
 pub use eval::{Trace, TraceError, Verdict};
 pub use expand::MAX_EXPANDED_SIZE;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
@@ -475,21 +478,12 @@ pub enum Body {
         overlapping: bool,
         consequent: Sequence,
     },
+    /// Anything that needs parentheses, `and`, `or`, `intersect` or `not` to
+    /// say.
+    Composed(PropertyExpr),
 }
 
 impl Body {
-    fn sequences(&self) -> impl Iterator<Item = &Sequence> {
-        let (antecedent, consequent) = match self {
-            Self::Sequence(sequence) => (None, sequence),
-            Self::Implication {
-                antecedent,
-                consequent,
-                ..
-            } => (Some(antecedent), consequent),
-        };
-        antecedent.into_iter().chain(std::iter::once(consequent))
-    }
-
     /// Checks where a sequence may match no tick (IEEE Std 1800-2017,
     /// 16.12.22, 16.9.2.1), with the line of its first term. A sequence
     /// built in Rust with no term is left as [`Sequence`] describes it.
@@ -499,6 +493,7 @@ impl Body {
             Err(error(line, ErrorKind::Syntax, message))
         };
         let property = match self {
+            Self::Composed(property) => return property.validate_matches(),
             Self::Sequence(sequence) => sequence,
             Self::Implication {
                 antecedent,
@@ -546,8 +541,17 @@ impl Body {
     /// The first part of [`Self::validate_terms`], which alone holds for a
     /// named sequence: where it may match no tick depends on where it is used.
     fn validate_expansion(&self) -> Result<(), SvaError> {
+        let (antecedent, consequent) = match self {
+            Self::Composed(property) => return property.validate_expansion(),
+            Self::Sequence(sequence) => (None, sequence),
+            Self::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => (Some(antecedent), consequent),
+        };
         let mut expansion = 1;
-        for sequence in self.sequences() {
+        for sequence in antecedent.into_iter().chain([consequent]) {
             for term in &sequence.terms {
                 let line = term.expr.line();
                 term.delay.include_in(&mut expansion, line)?;
@@ -1048,6 +1052,7 @@ impl fmt::Display for Property {
                 let arrow = if *overlapping { "|->" } else { "|=>" };
                 write!(f, "{antecedent} {arrow} {consequent}")
             }
+            Body::Composed(property) => write!(f, "{property}"),
         }
     }
 }
