@@ -91,7 +91,10 @@
 //!   `a ##0 s`, with `s` the sequence `b[*0] ##1 c`, is `a ##0 c`, while
 //!   `a ##0 b[*0] ##1 c` never matches. Such a use is refused: one where the
 //!   delay written before `s`, after a term, or the delay after those empty
-//!   terms, under a `##`, can be 0.
+//!   terms, under a `##`, can be 0. So is `r ##0 s` where `r` can match no
+//!   tick and `s` starts with a delay that can be above 0: `a[*0] ##0 s`,
+//!   with `s` the sequence `##1 b`, never matches, while the two delays
+//!   written out as one would.
 //! - A property stands as the whole body of a statement or declaration, or
 //!   as the consequent of an implication. As a consequent it is a sequence:
 //!   an implication there, or a `disable iff` of its own, is an error, and a
@@ -229,8 +232,12 @@
 //!   by which `b` has been true `m` to `n` times, those after the last
 //!   counted `b` at which `b` is false included.
 //! - The waits have no bound, even with constant counts. A goto repetition
-//!   never fails: an attempt that waits for it is pending. A non-consecutive
-//!   one fails at the tick at which `b` is true for the `n + 1`th time.
+//!   of a `b` that is never `x` never fails: an attempt that waits for it is
+//!   pending. A non-consecutive one fails at the tick at which `b` is true
+//!   for the `n + 1`th time.
+//! - A wait is a tick at which `!b` is true. At a tick at which `b` is `x`
+//!   (below) neither `b` nor `!b` is, so every alternative that reads it ends
+//!   there, and `$past(a)[->1]` fails at tick 0.
 //! - In an antecedent every end is an obligation, each trailing tick of a
 //!   `[=…]` included, and the antecedent is undecided, so the attempt is
 //!   pending, while another end can still come.

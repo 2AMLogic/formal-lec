@@ -130,7 +130,9 @@ impl<'p> Machine<'p> {
                 }
             }
             if !reading.is_empty() {
-                let holds = compiler.holds_at(&term.expr, tick);
+                // An `x` is neither: it is not counted and not waited
+                // through.
+                let (holds, fails) = compiler.sample_at(&term.expr, tick);
                 for (count, lit) in reading {
                     let held = compiler.aig.and(lit, holds);
                     let next = count + 1;
@@ -138,7 +140,7 @@ impl<'p> Machine<'p> {
                     // the term can end here with it.
                     let mut moves = [(next, held), (count, Lit::ZERO)];
                     if term.repetition.kind != RepetitionKind::Consecutive {
-                        moves[1].1 = compiler.aig.and(lit, !holds);
+                        moves[1].1 = compiler.aig.and(lit, fails);
                     }
                     for (index, (count, lit)) in moves.into_iter().enumerate() {
                         if lit == Lit::ZERO || count > most {
@@ -180,6 +182,9 @@ pub(super) struct Automata<'p> {
     /// The antecedent and whether its match starts the consequent in the
     /// same cycle.
     antecedent: Option<(Machine<'p>, bool)>,
+    /// An empty match of the antecedent starts the consequent at the
+    /// attempt's cycle: it can match no tick, under `|=>`.
+    empty_starts: bool,
     consequent: Machine<'p>,
     /// The antecedent attempts, by start.
     antecedents: Vec<Attempt>,
@@ -194,24 +199,26 @@ pub(super) struct Automata<'p> {
 
 impl<'p> Automata<'p> {
     pub(super) fn new(property: &'p Property) -> Self {
+        let mut empty_starts = false;
         let (antecedent, consequent) = match &property.body {
             Body::Sequence(sequence) => (None, sequence),
             Body::Implication {
                 antecedent,
                 overlapping,
                 consequent,
-            } => (
+            } => {
+                let machine = Machine::new(antecedent);
+                // Taken from the arrow as written, before the timing below.
+                empty_starts = machine.empty && !*overlapping;
                 // As in the columns, an empty consequent reads no sample.
-                Some((
-                    Machine::new(antecedent),
-                    *overlapping || consequent.terms.is_empty(),
-                )),
-                consequent,
-            ),
+                let same_cycle = *overlapping || consequent.terms.is_empty();
+                (Some((machine, same_cycle)), consequent)
+            }
         };
         Self {
             disable: property.disable.as_ref(),
             antecedent,
+            empty_starts,
             consequent: Machine::new(consequent),
             antecedents: Vec::new(),
             consequents: Vec::new(),
@@ -257,22 +264,13 @@ impl<'p> Automata<'p> {
     /// Whether a match of the antecedent attempt from `start` starts a
     /// consequent at `from`.
     fn obliged(&self, start: usize, from: usize) -> Lit {
-        let (machine, overlapping) = self.antecedent.expect("an implication");
+        let (_, same_cycle) = self.antecedent.expect("an implication");
         let ends = &self.antecedents[start].ends;
-        if overlapping {
-            from.checked_sub(start)
-                .map_or(Lit::ZERO, |offset| ends[offset])
-        } else if from == start {
-            // An empty match starts the consequent at the attempt's cycle.
-            if machine.empty {
-                Lit::ONE
-            } else {
-                Lit::ZERO
-            }
-        } else {
-            from.checked_sub(start + 1)
-                .map_or(Lit::ZERO, |offset| ends[offset])
+        if from == start && self.empty_starts {
+            return Lit::ONE;
         }
+        from.checked_sub(start + usize::from(!same_cycle))
+            .map_or(Lit::ZERO, |offset| ends[offset])
     }
 
     /// Whether the attempt from `start` has every alternative of its
@@ -343,10 +341,10 @@ impl<'p> Automata<'p> {
     /// Gathers, cycle by cycle, what [`Self::vacuity`] reports.
     fn record_vacuity(&mut self, compiler: &mut Compiler<'_>, tick: i64) {
         let now = self.consequents.len() - 1;
-        if let Some((machine, overlapping)) = self.antecedent {
+        if self.antecedent.is_some() {
             for start in 0..=now {
                 let mut matched = self.antecedents[start].matching;
-                if start == now && machine.empty && !overlapping {
+                if start == now && self.empty_starts {
                     matched = Lit::ONE;
                 }
                 let matched = self.enabled(compiler, matched, start, tick);

@@ -18,7 +18,7 @@ use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
+use formal_lec::sva::bounded::{check, Antecedent, Assertion, Cover, Limits, Options, Report};
 use formal_lec::sva::{
     parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Repetition,
     RepetitionKind, Select, Trace, Verdict,
@@ -112,6 +112,37 @@ fn empty_public_sequences_match_without_reading_a_sample() {
             "{body}: {result:?}"
         );
     }
+}
+
+/// An empty consequent built in Rust is timed as overlapping, which must not
+/// drop the empty match that `|=>` starts it on.
+#[test]
+fn an_empty_match_under_non_overlapping_reaches_an_empty_consequent() {
+    let case = Case::new(PAIR);
+    let mut items = items("cover property (@(posedge clk) en[*0] |=> en);");
+    let Body::Implication { consequent, .. } = &mut items[0].property.body else {
+        unreachable!()
+    };
+    consequent.terms.clear();
+    let mut trace = Trace::new(1);
+    trace.add_bit("en", &[false]).unwrap();
+    assert_eq!(
+        items[0].property.evaluate(&trace).unwrap(),
+        [Verdict::Holds]
+    );
+    let options = Options::default();
+    let report = check(&case.netlist(), &items, &options);
+    let Report::Checked {
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(covers.results[..], [Cover::Reached { .. }]),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -1136,6 +1167,13 @@ fn zero_goto_and_non_consecutive_repetitions_match_an_exhaustive_search() {
             "disable iff (en) !en[->1] ##1 1'b0",
             "disable iff (en) en[=1] |-> 1'b0",
             "disable iff ($past(en)) en[*0:2] |=> !en[->1]",
+            // Unknown at the first cycles: neither counted nor waited through.
+            "$past(en)[->1]",
+            "$past(en)[=1]",
+            "$past(en, 2)[->1:2] ##1 !en",
+            "$past(en)[=1:2] |-> wrap",
+            "##1 $past(en, 3)[->1] |=> en",
+            "en |-> $past(en, 2)[=1]",
         ],
         5,
     );

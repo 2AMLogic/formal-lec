@@ -370,9 +370,9 @@ fn net(line: usize, name: &str, select: Option<Select>, trace: &Trace) -> Result
     })
 }
 
-/// The delay, the repetition and whether the expression is true at each
-/// tick, for each term.
-type Terms = Vec<(Delay, Repetition, Vec<bool>)>;
+/// The delay, the repetition and the truth of the expression at each tick,
+/// for each term; `None` is `x`, which is neither true nor false.
+type Terms = Vec<(Delay, Repetition, Vec<Option<bool>>)>;
 
 fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
     sequence
@@ -380,7 +380,7 @@ fn terms(sequence: &Sequence, trace: &Trace) -> Result<Terms, SvaError> {
         .iter()
         .map(|term| {
             let column = column(&term.expr, trace)?;
-            let holds = column.ticks.iter().map(|v| truth(v) == Some(true));
+            let holds = column.ticks.iter().map(|v| truth(v));
             Ok((term.delay, term.repetition, holds.collect()))
         })
         .collect()
@@ -438,9 +438,10 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
                 // `later` ticks after the end of the prefix. A tick past the
                 // end of the trace, or of the numbers, cannot be read: nor
                 // can any later one.
-                let Some(first) = usize::try_from(later)
-                    .ok()
-                    .and_then(|later| (after + later).checked_sub(1))
+                // The sum is taken in `u64`: `usize` may have 32 bits.
+                let Some(first) = (after as u64 + later)
+                    .checked_sub(1)
+                    .and_then(|first| usize::try_from(first).ok())
                     .filter(|&first| first <= ticks)
                 else {
                     step.cut = true;
@@ -490,7 +491,7 @@ fn attempt(terms: &Terms, start: usize, ticks: usize) -> Outcome {
 /// The term is read at each first tick and at each tick after it, once per
 /// count. The first false read ends every longer count at its tick, and the
 /// end of the trace cuts them.
-fn consecutive(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut Step) {
+fn consecutive(repetition: Repetition, holds: &[Option<bool>], firsts: &[usize], step: &mut Step) {
     for &first in firsts {
         for count in 1..=repetition.max as usize {
             let Some(tick) = first
@@ -500,7 +501,7 @@ fn consecutive(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &
                 step.cut = true;
                 break;
             };
-            if !holds[tick] {
+            if holds[tick] != Some(true) {
                 step.died = step.died.max(tick);
                 break;
             }
@@ -511,12 +512,57 @@ fn consecutive(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &
     }
 }
 
+/// A goto or non-consecutive repetition waits only through ticks at which
+/// its expression is false, so an `x` ends every alternative that reads it.
+/// The ticks between two of those are counted on their own.
+fn counting(repetition: Repetition, holds: &[Option<bool>], firsts: &[usize], step: &mut Step) {
+    let mut rest = firsts;
+    let mut from = 0;
+    while let Some(&first) = rest.first() {
+        // The next `x` at or after the first read left, if there is one.
+        from = from.max(first);
+        let unknown = holds[from..].iter().position(Option::is_none);
+        let end = unknown.map_or(holds.len(), |offset| from + offset);
+        let (here, later) = rest.split_at(rest.partition_point(|&first| first < end));
+        if !here.is_empty() {
+            let known: Vec<bool> = holds[first..end].iter().map(|&v| v == Some(true)).collect();
+            let here: Vec<usize> = here.iter().map(|&tick| tick - first).collect();
+            let mut part = Step::default();
+            let alive = counting_known(repetition, &known, &here, &mut part);
+            step.next.extend(part.next.iter().map(|&next| next + first));
+            // Only a non-consecutive one dies at a known tick.
+            if repetition.kind == RepetitionKind::NonConsecutive && part.died > 0 {
+                step.died = step.died.max(part.died + first);
+            }
+            if alive {
+                match unknown {
+                    Some(_) => step.died = step.died.max(end),
+                    None => step.cut = true,
+                }
+            }
+        }
+        // A first read at an `x` dies there.
+        let (gone, later) = later.split_at(later.partition_point(|&first| first <= end));
+        if !gone.is_empty() {
+            step.died = step.died.max(end);
+        }
+        rest = later;
+        from = end + 1;
+    }
+}
+
 /// A goto or non-consecutive repetition counts the true ticks from each
 /// first read, of which `firsts` are in order. In time and memory linear in
-/// the trace but for a logarithm, whatever the counts.
-fn counting(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut Step) {
+/// the ticks but for a logarithm, whatever the counts. Whether some
+/// alternative still waits after the last of the ticks.
+fn counting_known(
+    repetition: Repetition,
+    holds: &[bool],
+    firsts: &[usize],
+    step: &mut Step,
+) -> bool {
     let Some(&last) = firsts.last() else {
-        return;
+        return false;
     };
     let goto = repetition.kind == RepetitionKind::Goto;
     let (min, max) = (repetition.min as usize, repetition.max as usize);
@@ -550,7 +596,7 @@ fn counting(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut
     // repetition is done at its `max`th true tick, a non-consecutive one
     // fails at the true tick after that.
     let counted = trues.len() - before[last];
-    step.cut |= counted < max || !goto && counted == max;
+    let alive = counted < max || !goto && counted == max;
     if !goto {
         for &first in firsts {
             if let Some(&tick) = trues.get(before[first].saturating_add(max)) {
@@ -558,6 +604,7 @@ fn counting(repetition: Repetition, holds: &[bool], firsts: &[usize], step: &mut
             }
         }
     }
+    alive
 }
 
 impl Property {

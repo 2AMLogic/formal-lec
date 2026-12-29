@@ -472,6 +472,24 @@ impl Expander<'_, '_> {
                     ),
                 ));
             }
+            // An empty `r` does not fuse under `r ##0 s` (16.9.2.1). Adding
+            // the delay `s` starts with to the 0 would let it match.
+            let leads = used.terms.first().is_some_and(|first| first.delay.max > 0);
+            if position > 0 && step.delay.min == 0 && leads {
+                let before = Sequence {
+                    terms: terms.clone(),
+                };
+                if before.matches().empty {
+                    return Err(error(
+                        line,
+                        ErrorKind::Unsupported(Construct::Repetition),
+                        format!(
+                            "{} starts with a delay, which is not supported after a delay of 0 where the terms before it can match no tick",
+                            instance.name
+                        ),
+                    ));
+                }
+            }
             // `r ##N s` reads the first term of `s` N ticks after `r`, on
             // top of the delay `s` itself starts with (16.7).
             if let Some(first) = used.terms.first_mut() {

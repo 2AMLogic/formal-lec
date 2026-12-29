@@ -150,6 +150,25 @@ fn goto_and_non_consecutive_repetitions_end_where_they_say() {
 }
 
 #[test]
+fn an_unknown_sample_is_neither_counted_nor_waited_through() {
+    use Verdict::*;
+    // `$past(a)` is `x` at tick 0, where neither it nor `!$past(a)` is true.
+    for body in ["$past(a)[->1]", "$past(a)[=1]"] {
+        assert_eq!(judge(body, "11", "00")[0], Fails { tick: 0 }, "{body}");
+        assert_eq!(judge(body, "11", "00")[1], Holds, "{body}");
+    }
+    // An alternative that reads it first later is not touched.
+    assert_eq!(judge("##1 $past(a)[->1]", "10", "00")[0], Holds);
+    assert_eq!(judge("##[0:1] $past(a)[->1]", "10", "00")[0], Holds);
+    assert_eq!(judge("##[0:1] $past(a)[->1]", "00", "00")[0], Pending);
+    // Unknown for two ticks: the last read to die says where it fails.
+    assert_eq!(
+        judge("##[0:1] $past(a, 2)[=1]", "000", "000")[0],
+        Fails { tick: 1 }
+    );
+}
+
+#[test]
 fn a_huge_count_takes_no_time_or_memory_of_its_size() {
     let ticks = 2000;
     let a: String = "1".repeat(ticks);
@@ -159,6 +178,8 @@ fn a_huge_count_takes_no_time_or_memory_of_its_size() {
         "b[->4294967294:4294967295]",
         "b[=4000000000] |-> a",
         "##4294967295 b[->1]",
+        // The sum of this delay and a later start leaves 32 bits.
+        "a ##4294967295 b",
         "a ##4294967295 b[*0]",
     ] {
         assert_eq!(judge(body, &a, &a)[0], Verdict::Pending, "{body}");
@@ -449,6 +470,28 @@ fn named_sequences_that_begin_with_an_empty_match_keep_their_meaning() {
         parse(source).unwrap_err().kind,
         ErrorKind::Unsupported(Construct::Repetition)
     );
+    // A leading delay of the sequence does not give an empty left operand
+    // something to fuse with.
+    let delayed = "sequence s; ##1 b; endsequence\n\
+                   sequence r; ##[0:1] b; endsequence\n";
+    for used in ["a[*0:1] ##0 s", "a[*0:1] ##[0:1] s", "a[*0] ##0 r"] {
+        let source = format!("{delayed}assert property (@(posedge clk) {used});");
+        let error = parse(&source).expect_err(used);
+        assert_eq!(
+            error.kind,
+            ErrorKind::Unsupported(Construct::Repetition),
+            "{used}: {error}"
+        );
+    }
+    for (used, written) in [
+        ("a[*0:1] ##1 s", "a[*0:1] ##2 b"),
+        ("a ##0 s", "a ##1 b"),
+        ("##0 s", "##1 b"),
+    ] {
+        let source = format!("{delayed}assert property (@(posedge clk) {used});");
+        let items = parse(&source).unwrap_or_else(|error| panic!("{used}: {error}"));
+        assert_eq!(items[0].property, property(written), "{used}");
+    }
     // Alone, a named sequence that admits an empty match is no property.
     let source = format!("{declared}assert property (@(posedge clk) z);");
     assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::Syntax);

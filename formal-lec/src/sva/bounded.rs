@@ -2031,9 +2031,18 @@ impl Compiler<'_> {
     /// A literal that is 1 when `expr` is true at `tick`: a value that is
     /// unknown is not true, as in an `if` (16.6).
     fn holds_at(&mut self, expr: &Expr, tick: i64) -> Lit {
+        self.sample_at(expr, tick).0
+    }
+
+    /// Whether `expr` is true at `tick`, and whether it is false there. An
+    /// unknown one is neither.
+    fn sample_at(&mut self, expr: &Expr, tick: i64) -> (Lit, Lit) {
         let value = self.value(expr, tick);
         let truth = self.truth(&value);
-        self.aig.and(truth.known, truth.value)
+        (
+            self.aig.and(truth.known, truth.value),
+            self.aig.and(truth.known, !truth.value),
+        )
     }
 
     /// The truth of a value used as a condition: true when a bit is 1,
