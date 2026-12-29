@@ -595,8 +595,8 @@ fn run(
                 None,
                 name_of(item),
                 "k-induction needs a fixed attempt window: empty matches, unbounded \
-                 delays or repetitions, and goto and non-consecutive repetitions \
-                 are not supported",
+                 delays or repetitions, goto and non-consecutive repetitions, and \
+                 composed properties are not supported",
             )]),
         });
         match (item.directive, plan) {

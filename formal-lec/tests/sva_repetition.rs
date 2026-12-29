@@ -93,6 +93,7 @@ fn a_hand_built_empty_match_is_refused_by_the_evaluator() {
             (Body::Sequence(sequence), _) => sequence,
             (Body::Implication { antecedent, .. }, Some(_)) => antecedent,
             (Body::Implication { consequent, .. }, None) => consequent,
+            (Body::Composed(_), _) => unreachable!(),
         };
         sequence.terms[0].repetition.min = 0;
         // An antecedent of `|->` is degenerate only with no other count.
@@ -383,6 +384,7 @@ fn the_evaluator_agrees_with_the_definitions_on_every_trace() {
                 overlapping,
                 consequent,
             } => (Some((terms(antecedent), *overlapping)), consequent),
+            Body::Composed(_) => unreachable!(),
         };
         let consequent = terms(consequent);
         let mut memo = Memo::default();

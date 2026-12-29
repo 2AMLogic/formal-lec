@@ -80,6 +80,16 @@
 //! `$countones($past(a))` is 0, `$onehot0($past(a))` is true and
 //! `$onehot($past(a))` false.
 //!
+//! A composed property ([`super::Body::Composed`]: parentheses, `and`,
+//! `intersect`, `or` or `not`) is compiled a third way, repetitions of every
+//! kind included. Each sequence becomes a regular expression over cycles, by
+//! the definitions of 16.9, and an attempt holds a literal for each of its
+//! derivatives that some length of match is left to. Per attempt and cycle,
+//! `not`, `and`, `or` and the implications then combine a literal for "true
+//! by now" with one for "false by now", and an assertion fails in the cycle
+//! the latter first holds. The number of derivatives of `intersect` and
+//! `and` can grow with the product of those of their operands.
+//!
 //! # Verdicts
 //!
 //! An attempt starts at every cycle (16.14). At cycle `n`:
@@ -98,6 +108,12 @@
 //!   attempt is disabled, or whether a trace satisfying the assumptions
 //!   through the full depth matches the antecedent within that depth, from
 //!   an attempt that is not disabled before the match.
+//! - For a composed property the [`Antecedent`] follows 16.14.8. One with a
+//!   sequence outside its antecedents, as in `not s` or `(a |-> b) and c`,
+//!   is nonvacuous in every enabled attempt and reports [`Antecedent::None`].
+//!   One made of implications alone reports [`Antecedent::Matches`] when
+//!   some antecedent of it can match, and [`Antecedent::NeverMatches`] when
+//!   none can.
 //!
 //! All assertions are checked. The report includes the first
 //! [`Options::max_results`] results in item order. The counts of violated and
@@ -209,6 +225,7 @@
 //! ```
 
 mod automaton;
+mod composed;
 pub mod trace;
 
 use std::collections::BTreeMap;
@@ -216,6 +233,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
+use super::composed::body_exprs;
 use super::{
     BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Repetition, Select,
     Sequence, INT_BITS,
@@ -1334,15 +1352,28 @@ pub(super) fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limit
 pub(super) enum Plan<'p> {
     Columns(Columns<'p>),
     Automata(automaton::Automata<'p>),
+    Composed(composed::Composed<'p>),
 }
 
 impl<'p> Plan<'p> {
     pub(super) fn new(property: &'p Property) -> Self {
-        let plain = property
-            .body
-            .sequences()
-            .flat_map(|sequence| &sequence.terms)
-            .all(|term| term.repetition.is_plain());
+        let plain = match &property.body {
+            Body::Composed(body) => {
+                return Self::Composed(composed::Composed::new(property, body));
+            }
+            Body::Sequence(sequence) => {
+                sequence.terms.iter().all(|term| term.repetition.is_plain())
+            }
+            Body::Implication {
+                antecedent,
+                consequent,
+                ..
+            } => antecedent
+                .terms
+                .iter()
+                .chain(&consequent.terms)
+                .all(|term| term.repetition.is_plain()),
+        };
         if plain {
             Self::Columns(Columns::new(property))
         } else {
@@ -1352,11 +1383,11 @@ impl<'p> Plan<'p> {
 
     /// The latest cycle, counted from the start of an attempt, at which the
     /// attempt can fail, or `None` for a property compiled by state
-    /// machines, whose attempts have no fixed window.
+    /// machines or derivatives, for which no fixed window is computed.
     pub(super) fn span(&self) -> Option<usize> {
         match self {
             Self::Columns(plan) => Some(plan.span()),
-            Self::Automata(_) => None,
+            Self::Automata(_) | Self::Composed(_) => None,
         }
     }
 
@@ -1364,6 +1395,7 @@ impl<'p> Plan<'p> {
         match self {
             Self::Columns(plan) => plan.antecedent.is_some(),
             Self::Automata(plan) => plan.has_antecedent(),
+            Self::Composed(plan) => plan.has_antecedent(),
         }
     }
 }
@@ -1382,6 +1414,7 @@ pub(super) struct Columns<'p> {
 impl<'p> Columns<'p> {
     fn new(property: &'p Property) -> Self {
         match &property.body {
+            Body::Composed(_) => unreachable!("compiled by derivatives"),
             Body::Sequence(sequence) => Self {
                 disable: property.disable.as_ref(),
                 antecedent: None,
@@ -1669,13 +1702,7 @@ pub(super) fn expressions(property: &Property) -> Vec<&Expr> {
     property
         .disable
         .iter()
-        .chain(
-            property
-                .body
-                .sequences()
-                .flat_map(|sequence| &sequence.terms)
-                .map(|term| &term.expr),
-        )
+        .chain(body_exprs(&property.body))
         .collect()
 }
 
@@ -1981,6 +2008,7 @@ impl Compiler<'_> {
         match plan {
             Plan::Columns(plan) => self.column_failures(plan, tick),
             Plan::Automata(plan) => plan.failures(self, tick),
+            Plan::Composed(plan) => plan.failures(self, tick),
         }
     }
 
@@ -2053,6 +2081,7 @@ impl Compiler<'_> {
                 (matched, free)
             }
             Plan::Automata(plan) => plan.vacuity(self, depth),
+            Plan::Composed(plan) => plan.vacuity(self, depth),
         }
     }
 
@@ -2063,6 +2092,7 @@ impl Compiler<'_> {
         match plan {
             Plan::Columns(plan) => self.column_hits(plan, tick),
             Plan::Automata(plan) => plan.hits(self, tick),
+            Plan::Composed(plan) => plan.hits(self, tick),
         }
     }
 
