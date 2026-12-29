@@ -333,16 +333,24 @@ pub(crate) struct Trace {
     pub(crate) truncated: bool,
 }
 
+/// Resolves, against the netlist with its hierarchy expanded, the clock a
+/// property check samples on when the netlist has no flip-flop: the name of
+/// a one-bit input, or of a clock external to the module, and whether its
+/// edge is falling. `None` declares no clock.
+pub(crate) type SamplingClock<'a> = &'a dyn Fn(&Module) -> Option<(String, bool)>;
+
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
     /// unrolled with the net bits of `watch` read in every cycle, each given
     /// as in a [`Condition`]. A combinational netlist may be sampled on
-    /// an input clock or on a clock external to the module.
+    /// an input clock or on a clock external to the module: `sampling_clock`
+    /// resolves that clock against the expanded netlist, or is `None` for
+    /// no declared clock.
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
         watch: &[(&str, Option<i32>)],
-        sampling_clock: Option<(&str, bool)>,
+        sampling_clock: Option<SamplingClock<'_>>,
         budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
@@ -378,13 +386,15 @@ impl<'a> Unrolling<'a> {
             .filter(|(_, _, cycles)| *cycles > 0)
             .map(|(port, polarity, _)| (inputs[port], polarity));
         let mut system = System::analyse(lowering, &mut aig, held, budget, diagnostics)?;
-        if let Some((name, falling)) = sampling_clock {
+        if let Some((name, falling)) =
+            sampling_clock.and_then(|resolve| resolve(&system.lowering.flat))
+        {
             // Use the inferred clock on a sequential netlist. Otherwise a
             // declared input or an external event can supply the ticks.
             let port = system
                 .clock
                 .map(|clock| clock.port)
-                .or_else(|| module.net(name));
+                .or_else(|| module.net(&name));
             if let Some(port) = port {
                 if port.direction() != Some(Direction::Input) || port.width() != 1 {
                     diagnostics.push(Diagnostic::new(

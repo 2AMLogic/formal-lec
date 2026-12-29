@@ -460,7 +460,7 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit};
 use crate::frontend::liberty::{self, Cell, Expr, Library, Reference, Sequential};
 use crate::frontend::verilog::{
-    Bit, BitExpr, Connection, Design, Direction, FlattenErrorKind, Gate, Module, Net,
+    Bit, BitExpr, Connection, Design, Direction, FlattenError, FlattenErrorKind, Gate, Module, Net,
     PinConnection, Signal,
 };
 use crate::limit::{Budget, Limit, Phase, Snapshot};
@@ -2417,6 +2417,25 @@ fn pin_function<'a>(
     }
 }
 
+/// The errors of an expansion of the hierarchy as the diagnostics that
+/// say why a netlist cannot be compared or checked.
+pub(crate) fn flatten_diagnostics(errors: Vec<FlattenError>, side: Side) -> Vec<Diagnostic> {
+    errors
+        .into_iter()
+        .map(|error| {
+            let kind = match error.kind {
+                FlattenErrorKind::Recursive => DiagnosticKind::RecursiveModule,
+                FlattenErrorKind::UnknownPort => DiagnosticKind::UnknownPort,
+                FlattenErrorKind::Width => DiagnosticKind::ConnectionWidth,
+                FlattenErrorKind::Ambiguous => DiagnosticKind::AmbiguousName,
+                FlattenErrorKind::Bound => DiagnosticKind::HierarchyBound,
+                FlattenErrorKind::ConstantOutput => DiagnosticKind::UnsupportedCell,
+            };
+            Diagnostic::new(kind, Some(side), error.name, error.detail)
+        })
+        .collect()
+}
+
 /// The module `netlist` asks to compare.
 pub(crate) fn top_module<'a>(
     netlist: &Netlist<'a>,
@@ -3433,17 +3452,7 @@ impl<'a> Lowering<'a> {
         let flat = match netlist.design.flattened(module, black_boxes) {
             Ok(flat) => flat,
             Err(errors) => {
-                for error in errors {
-                    let kind = match error.kind {
-                        FlattenErrorKind::Recursive => DiagnosticKind::RecursiveModule,
-                        FlattenErrorKind::UnknownPort => DiagnosticKind::UnknownPort,
-                        FlattenErrorKind::Width => DiagnosticKind::ConnectionWidth,
-                        FlattenErrorKind::Ambiguous => DiagnosticKind::AmbiguousName,
-                        FlattenErrorKind::Bound => DiagnosticKind::HierarchyBound,
-                        FlattenErrorKind::ConstantOutput => DiagnosticKind::UnsupportedCell,
-                    };
-                    diagnostics.push(Diagnostic::new(kind, Some(side), error.name, error.detail));
-                }
+                diagnostics.extend(flatten_diagnostics(errors, side));
                 return None;
             }
         };

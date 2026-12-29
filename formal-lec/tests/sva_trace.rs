@@ -17,8 +17,8 @@ use formal_lec::frontend::verilog::{Design, Module};
 use formal_lec::lec::Netlist;
 use formal_lec::seq::trace::CYCLE;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, trace, Assertion, Limits, Options, Report};
-use formal_lec::sva::{parse, Directive, Item, Verdict};
+use formal_lec::sva::bounded::{check, trace, Assertion, Cover, Limits, Options, Report};
+use formal_lec::sva::{inline, parse, Directive, Item, Verdict};
 use simulator::Simulator;
 use vcd::{digit, Vcd};
 
@@ -30,6 +30,8 @@ const GOLD_CELLS: &str = include_str!("../fixtures/lec/gold_cells.lib");
 /// and the same register as Yosys writes it after `flatten`.
 const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
 const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// A hierarchy with the assertions written in its leaf module.
+const INLINE_LEAF: &str = include_str!("../fixtures/lec/inline_leaf.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -843,6 +845,204 @@ fn a_name_the_format_cannot_hold_is_spelled_after_a_backslash() {
     let text = trace::vcd(&netlist, &items, &options, &result).expect("the trace is written");
     let file = Vcd::parse(&text);
     assert_eq!(file.variables()[file.find("\\$m.\\$stage.r")].kind, "reg");
+}
+
+/// The bits of the net `net` of the leaf module in the instance `instance`
+/// of the hierarchy, at the start of cycle `at`, as the file shows them
+/// under the names of the flattened netlist.
+fn leaf_bits(file: &Vcd, instance: &str, net: &str, at: u64) -> Vec<bool> {
+    let word = |name: &str| {
+        let value = file.value(file.find(&format!("top.{name}")), CYCLE * at);
+        assert!(!value.contains('x'), "`{name}` in cycle {at}");
+        value
+            .bytes()
+            .map(|byte| byte == b'1')
+            .collect::<Vec<bool>>()
+    };
+    match (instance, net) {
+        (_, "ck") => word("clk"),
+        (_, "rst_n") => word("rst_n"),
+        (_, "n") => word(&format!("{instance}.n")),
+        (_, "d") => word(&format!("{instance}.d")),
+        ("u0", "a") => word("x"),
+        ("u0", "b") => word("b0"),
+        ("u0", "y") => word("y0"),
+        // `w[7:6]` of a bus declared `[7:4]`: the first two bits of `w`.
+        ("u1", "a") => word("w")[..2].to_vec(),
+        ("u1", "b") => word("b1"),
+        ("u1", "y") => word("y1"),
+        // `{c, 1'b0}`: the concatenation of an input and a constant.
+        ("u2", "a") => vec![word("c")[0], false],
+        ("u2", "b") => word("b1"),
+        ("u2", "y") => word("u2.y"),
+        ("m0.inner", "a") => word("x"),
+        ("m0.inner", "b") => word("b2"),
+        ("m0.inner", "y") => word("y2"),
+        // The module `mid` above the leaf has the same ports and no
+        // internal nets.
+        ("m0", "a") => word("x"),
+        ("m0", "b") => word("b2"),
+        ("m0", "y") => word("y2"),
+        _ => panic!("no net `{net}` in `{instance}`"),
+    }
+}
+
+/// The nets of the module of the instance `instance` of the file, over
+/// `ticks` cycles, as the evaluator reads them: those of the leaf, or of
+/// the module `mid` above it, which has the same ports.
+fn leaf_trace(file: &Vcd, instance: &str, ticks: usize) -> formal_lec::sva::Trace {
+    let mut trace = formal_lec::sva::Trace::new(ticks);
+    trace
+        .add_bus_with_signed_bounds(
+            "a",
+            (1, 0),
+            (0..ticks)
+                .map(|at| leaf_bits(file, instance, "a", at as u64))
+                .collect(),
+        )
+        .unwrap();
+    let nets: &[&str] = if instance == "m0" {
+        &["ck", "rst_n", "b", "y"]
+    } else {
+        &["ck", "rst_n", "b", "y", "n", "d"]
+    };
+    for net in nets {
+        let bits: Vec<bool> = (0..ticks)
+            .map(|at| leaf_bits(file, instance, net, at as u64)[0])
+            .collect();
+        trace.add_bit(net, &bits).unwrap();
+    }
+    trace
+}
+
+#[test]
+fn an_assertion_of_a_child_module_traces_and_replays_on_the_nets_of_its_instance() {
+    let case = Case::new(INLINE_LEAF);
+    let items = inline::read(&case.netlist(), &[]).expect("the inline assertions read");
+    let options = Options {
+        depth: 4,
+        reset: Some(RESET),
+        limits: Limits {
+            cycles: usize::MAX,
+            ..Limits::default()
+        },
+        ..Options::default()
+    };
+    let report = check(&case.netlist(), &items, &options);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    // The file is the same for every instance: the flattened netlist under
+    // one scope, with the nets and registers below the top module by path.
+    let first = results
+        .iter()
+        .find(|result| matches!(result, Assertion::Violated { .. }))
+        .unwrap();
+    let names: Vec<String> = {
+        let text = trace::vcd(&case.netlist(), &items, &options, first).unwrap();
+        let file = Vcd::parse(&text);
+        file.variables().iter().map(|v| v.name.clone()).collect()
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "clk",
+            "rst_n",
+            "x",
+            "b0",
+            "w",
+            "b1",
+            "c",
+            "b2",
+            "y0",
+            "y1",
+            "y2",
+            "u0.n",
+            "u0.d",
+            "u1.n",
+            "u1.d",
+            "u2.y",
+            "u2.n",
+            "u2.d",
+            "m0.inner.n",
+            "m0.inner.d",
+            "u0.r",
+            "u1.r",
+            "u2.r",
+            "m0.inner.r",
+        ]
+    );
+    // Every violated assertion of a child module, and every reached cover of
+    // one, judged by the evaluator on the nets of its own instance as the
+    // file shows them: the attempt the result names fails where it says, or
+    // holds where it says and nowhere earlier.
+    let mut judged = 0;
+    for result in results {
+        let Assertion::Violated {
+            property,
+            cycle,
+            start,
+            inline: Some(inline),
+            ..
+        } = result
+        else {
+            continue;
+        };
+        // The top module's own names the nets of the file as they are.
+        if inline.instance.is_empty() {
+            continue;
+        }
+        let text = trace::vcd(&case.netlist(), &items, &options, result).unwrap();
+        let file = Vcd::parse(&text);
+        assert_eq!(file.times().last(), Some(&(10 * *cycle as u64 + 5)));
+        let trace = leaf_trace(&file, &inline.instance, cycle + 1);
+        let verdicts = items[*property].property.evaluate(&trace).unwrap();
+        assert_eq!(
+            verdicts[*start],
+            Verdict::Fails { tick: *cycle },
+            "{result:?}"
+        );
+        assert!(!verdicts[..*start]
+            .iter()
+            .any(|verdict| matches!(verdict, Verdict::Fails { tick } if *tick <= *cycle)));
+        judged += 1;
+    }
+    assert_eq!(judged, 8);
+    let mut reached = 0;
+    for cover in &covers.results {
+        let Cover::Reached {
+            property,
+            cycle,
+            start,
+            inline: Some(inline),
+            ..
+        } = cover
+        else {
+            panic!("{cover:?}")
+        };
+        let text = trace::cover_vcd(&case.netlist(), &items, &options, cover).unwrap();
+        let file = Vcd::parse(&text);
+        let trace = leaf_trace(&file, &inline.instance, cycle + 1);
+        assert_eq!(
+            items[*property].property.evaluate(&trace).unwrap()[*start],
+            Verdict::Holds,
+            "{cover:?}"
+        );
+        let before = leaf_trace(&file, &inline.instance, *cycle);
+        assert!(!items[*property]
+            .property
+            .evaluate(&before)
+            .unwrap()
+            .contains(&Verdict::Holds));
+        reached += 1;
+    }
+    assert_eq!(reached, 4);
 }
 
 #[test]

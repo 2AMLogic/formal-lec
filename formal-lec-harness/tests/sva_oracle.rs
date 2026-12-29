@@ -28,7 +28,7 @@ use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
-use formal_lec::sva::parse;
+use formal_lec::sva::{inline, parse};
 use formal_lec_harness::oracle::{Discovery, YosysOracle};
 
 mod support;
@@ -42,6 +42,9 @@ const COUNTER: &str = include_str!("../../formal-lec/fixtures/lec/counter_gate.v
 const PIPE: &str = include_str!("../../formal-lec/fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../../formal-lec/fixtures/lec/safety_pair.v");
 const FSM: &str = include_str!("../../formal-lec/fixtures/lec/fsm_onehot.v");
+/// A hierarchy with its assertions written in the leaf module it
+/// instantiates four times.
+const INLINE_LEAF: &str = include_str!("../../formal-lec/fixtures/lec/inline_leaf.v");
 
 /// One case: a netlist, a property, and an observer that raises `fail`
 /// where an attempt of the property fails.
@@ -911,6 +914,105 @@ fn the_cover_cases_hit_at_the_hand_computed_cycle_and_agree_with_yosys() {
                     ),
                 }
             }
+        }
+    }
+}
+
+/// The `leaf` module of the hierarchy as Yosys can read it: without the
+/// assertions, which its Verilog reader refuses.
+fn leaf_for_yosys() -> String {
+    let start = INLINE_LEAF
+        .find("module leaf (")
+        .expect("the fixture holds the leaf module");
+    INLINE_LEAF[start..]
+        .lines()
+        .filter(|line| !line.contains("property"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_child_modules_assertion_agrees_with_an_observer_of_its_module() {
+    // The request `b && a == 2'b11 |=> y` is written in the leaf. The
+    // checker reads it in the hierarchy, under the top module, and binds
+    // `a` and `b` of `u0` to the inputs `x` and `b0` the instance joins
+    // them to. The observer instantiates the same leaf with free inputs
+    // and the same statement in plain registers, so Yosys judges the one
+    // assertion of the one module: the two agree when the binding through
+    // the instance is right.
+    let program = match YosysOracle::discover() {
+        Discovery::Found(oracle) => oracle.program().to_path_buf(),
+        Discovery::Unavailable { reason } => {
+            eprintln!("skipping the comparison: {reason}");
+            return;
+        }
+    };
+    let dir = StubDir::new("inline-observers");
+    let observer =
+        "module observer (input clk, input rst_n, input a1, input a0, input b, output fail);
+    wire y;
+    leaf dut (.ck(clk), .rst_n(rst_n), .a({a1, a0}), .b(b), .y(y));
+    reg due = 1'b0;
+    always @(posedge clk) due <= b & a1 & a0;
+    assign fail = due & !y;
+endmodule";
+    let case = Case {
+        netlist: leaf_for_yosys(),
+        cells: CELLS,
+        observer,
+        property: "b && a == 2'b11 |=> y",
+        reset: true,
+        depth: 0,
+    };
+    let library = Library::parse(CELLS).expect("the library parses");
+    let design = Design::parse(INLINE_LEAF).expect("the netlist parses");
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = inline::read(&netlist, &[]).expect("the inline assertions read");
+    for depth in [0usize, 1, 6] {
+        let report = check(
+            &netlist,
+            &items,
+            &Options {
+                depth,
+                reset: Some(Reset {
+                    input: "rst_n",
+                    polarity: Polarity::ActiveLow,
+                    cycles: 1,
+                }),
+                ..Options::default()
+            },
+        );
+        let Report::Checked { results, .. } = &report else {
+            panic!("{report:?}")
+        };
+        // The third assertion of the check: the second of `u0`.
+        let found = match &results[2] {
+            Assertion::Violated {
+                cycle,
+                property: 2,
+                start: 0,
+                ..
+            } => Some(*cycle),
+            Assertion::BoundedPass { property: 2, .. } => None,
+            other => panic!("unexpected verdict: {other:?}"),
+        };
+        assert_eq!(found, (depth >= 1).then_some(1), "{report:?}");
+        match found {
+            Some(cycle) => {
+                assert!(!violable(&program, dir.dir(), &case, cycle), "{report:?}");
+                assert!(
+                    violable(&program, dir.dir(), &case, cycle + 1),
+                    "{report:?}"
+                );
+            }
+            None => assert!(
+                !violable(&program, dir.dir(), &case, depth + 1),
+                "{report:?}"
+            ),
         }
     }
 }

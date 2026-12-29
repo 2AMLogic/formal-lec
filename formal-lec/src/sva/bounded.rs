@@ -10,8 +10,19 @@
 //! [`super::Property::evaluate`] judges a trace by.
 //!
 //! The netlist is read as [`crate::lec`] reads it, with every instance of a
-//! module of the design expanded into the compared module. A property
-//! names nets of the top module: its grammar has no hierarchical name.
+//! module of the design expanded into the compared module. A property of a
+//! properties file names nets of the top module, which keep their names and
+//! bits: its grammar has no hierarchical name. A property written in a
+//! module below the top module ([`super::inline`]) names the nets of that
+//! module, and binds through the instance: a port reads the bits, or the
+//! constant, the instance joins it to, so `a[3]` of the module may be `w[7]`
+//! of the top module, and an internal net its own net under the path of the
+//! instance, as `u0.n`. The clock it names must be the port the instance
+//! joins to the clock of the netlist. A name the module of the instance
+//! lacks binds nothing, whatever a module above holds: it is a diagnostic,
+//! never a net of the parent. Every instance of a module gives its own
+//! results, once per instance, and [`super::inline::read`] says in which
+//! order its items come.
 //!
 //! # Compilation
 //!
@@ -175,12 +186,26 @@
 //! the module denotes an external clock. A declared sampling clock must
 //! be a one-bit primary input and follows the same clock-as-data and reset
 //! rules as a flip-flop clock. Each cycle represents one tick of that clock.
+//! For an item below the top module, the clock is judged through the
+//! instance: it must be the net the instance joins to that one-bit input,
+//! or, absent from its module, the name of the external clock, which no port
+//! or net of a parent is; either way on the edge the check samples.
 //!
 //! A property that names a net the module lacks or selects outside a net is
 //! a [`DiagnosticKind::Property`] diagnostic. An assertion with a binding diagnostic has an
 //! [`Assertion::Unknown`] result. The other assertions are still checked.
 //! A binding diagnostic in an assumption or a defect in the shared netlist,
 //! sampling clock or reset gives a [`Report::Unknown`] for the batch.
+//!
+//! # Where an item was read
+//!
+//! Each result says, besides the index of its item, whether that item was
+//! read from the body of a module of the netlist: its `inline` field holds
+//! an [`Inline`], the path of the instance whose module holds the statement,
+//! empty in the top module, and the line of the netlist. An item of a
+//! properties file has none. A diagnostic names the item it is about by its
+//! label, or `line N`, under the path of its instance when it stands below
+//! the top module, as `u0.p` and `u0.line 12`.
 //!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
@@ -237,17 +262,18 @@ use serde::{Deserialize, Serialize};
 
 use super::composed::body_exprs;
 use super::{
-    BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Item, Property, Repetition, Select,
-    Sequence, INT_BITS,
+    BinaryOp, Body, Delay, Directive, Edge, Expr, ExprKind, Inline, Item, Property, Repetition,
+    Select, Sequence, INT_BITS,
 };
 use crate::aig::{Aig, Lit};
-use crate::frontend::verilog::{Bit, Module};
+use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{self, Diagnostic, DiagnosticKind, Netlist};
 use crate::limit::{Budget, Limit, Snapshot};
 use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
+use crate::seq::safety::SamplingClock;
 
 /// How [`check`] runs a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +459,9 @@ pub struct Stopped {
 }
 
 /// The outcome for one assertion, identified by its index in the input items.
+/// An item read from a module of the netlist also carries `inline`: the path
+/// of its instance, empty in the top module, and its line of the netlist. One
+/// of a properties file carries none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Assertion {
@@ -445,6 +474,10 @@ pub enum Assertion {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The number of diagnostics found for this assertion.
         total: usize,
         /// Whether the diagnostic limit omitted any diagnostics.
@@ -465,6 +498,10 @@ pub enum Assertion {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The first cycle the assumptions prevent reaching.
         cycle: usize,
     },
@@ -477,6 +514,10 @@ pub enum Assertion {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The last cycle checked.
         depth: usize,
         /// Whether the antecedent could match under the full assumptions
@@ -494,6 +535,10 @@ pub enum Assertion {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The cycle the failing attempt starts at: the first start whose
         /// attempt can fail at `cycle`.
         start: usize,
@@ -527,6 +572,7 @@ pub struct Covers {
 }
 
 /// The outcome for one cover, identified by its index in the input items.
+/// `inline` is as in [`Assertion`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Cover {
@@ -539,6 +585,10 @@ pub enum Cover {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The number of diagnostics found for this cover.
         total: usize,
         /// Whether the diagnostic limit omitted any diagnostics.
@@ -560,6 +610,10 @@ pub enum Cover {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The first cycle the assumptions prevent reaching.
         cycle: usize,
     },
@@ -572,6 +626,10 @@ pub enum Cover {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The last cycle searched.
         depth: usize,
     },
@@ -586,6 +644,10 @@ pub enum Cover {
         /// The named property it uses, when it uses one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         property_name: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The first start whose attempt can complete at `cycle`.
         start: usize,
         /// The first registers that start free, as in
@@ -711,7 +773,14 @@ enum Detail {
 fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
     let budget = options.budget.cloned().unwrap_or_default();
     let mut diagnostics = Vec::new();
-    let first_clock = items.first().map(sampling_clock);
+    let items = &*match super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => return unknown(unbound(missing, items), options.limits),
+    };
+    let resolve = |module: &Module| declared_clock(module, items);
+    let sampling: Option<SamplingClock<'_>> = items
+        .first()
+        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
     // What a check stopped before it judged any item reports.
     let unbuilt = || Report::Unknown {
         total: 0,
@@ -727,7 +796,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         netlist,
         options.reset,
         &[],
-        first_clock,
+        sampling,
         &budget,
         &mut diagnostics,
     );
@@ -744,11 +813,23 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let Some(mut unrolling) = unrolling else {
         return unknown(diagnostics, options.limits);
     };
-    // The netlist with its hierarchy expanded. A property names only nets
-    // of the compared module, which keep their names and bits.
+    // The netlist with its hierarchy expanded. A property of the top module
+    // names its nets, which keep their names and bits; one of an instance
+    // below names the nets of that instance's module, and binds through
+    // the expansion of the instance.
     let module = unrolling.module();
     let module: &Module = &module;
-    let clock = unrolling.clock().or(first_clock);
+    // On a combinational netlist the first item supplies the clock.
+    let first_clock = items.first().map(|item| sampling_clock_of(module, item));
+    // An empty batch has no sampling clock and binds nothing.
+    let clock = unrolling.clock().or_else(|| {
+        first_clock
+            .as_ref()
+            .map(|clock| (clock.name.as_str(), clock.falling))
+    });
+    let clock_bit = unrolling
+        .clock_port()
+        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
     let total = items
         .iter()
         .filter(|item| item.directive == Directive::Assert)
@@ -766,17 +847,18 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let mut assertions = Vec::new();
     let mut index = 0;
     for (property, item) in items.iter().enumerate() {
-        let plan = bind(
-            module,
-            &mut unrolling,
-            &mut watched,
-            item,
-            clock.expect("each item supplies a sampling clock"),
-        )
-        .map(|()| Plan::new(&item.property));
+        let clock = clock.expect("an item supplies the sampling clock");
+        let plan =
+            bind(module, &mut unrolling, &mut watched, item, clock, clock_bit).map(|()| Plan {
+                scope: item.expansion(),
+                form: Form::new(&item.property),
+            });
+        let inline = item.inline.clone();
         match (item.directive, plan) {
             (Directive::Assume, Ok(plan)) => assumptions.push(plan),
-            (Directive::Assume, Err(found)) => diagnostics.extend(found),
+            (Directive::Assume, Err(found)) => {
+                diagnostics.extend(identified(found, items, property));
+            }
             (Directive::Assert, Ok(plan)) => assertions.push(Pending {
                 index,
                 property,
@@ -792,6 +874,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                         property,
                         label: item.label.clone(),
                         property_name: item.property_name.clone(),
+                        inline,
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
@@ -812,6 +895,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                         property,
                         label: item.label.clone(),
                         property_name: item.property_name.clone(),
+                        inline,
                         total,
                         truncated: total > diagnostics.len(),
                         diagnostics,
@@ -887,17 +971,22 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             aig,
             frames,
             module,
+            scope: None,
             watched: &watched,
             cache: &mut cache,
             disables: &mut disables,
         };
         let assumed: Vec<_> = assumptions
             .iter_mut()
-            .flat_map(|plan| compiler.failures(plan, tick))
+            .flat_map(|plan| {
+                compiler.scope = plan.scope;
+                compiler.failures(plan, tick)
+            })
             .map(|(_, fail)| !fail)
             .collect();
         for assertion in &mut assertions {
             let plan = &mut assertion.plan;
+            compiler.scope = plan.scope;
             assertion.failures = compiler.failures(plan, tick);
             if cycle == options.depth
                 && (detail != Detail::Results || assertion.index < results.len())
@@ -906,6 +995,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             }
         }
         for cover in &mut covers {
+            compiler.scope = cover.plan.scope;
             cover.hits = compiler.hits(&mut cover.plan, tick);
         }
         let halted = Stopped {
@@ -1030,12 +1120,14 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     for assertion in assertions {
         let result = results.get_mut(assertion.index);
         let property = assertion.property;
+        let inline = items[property].inline.clone();
         if let Some(cycle) = contradiction {
             if let Some(result) = result {
                 *result = Some(Assertion::ContradictoryAssumptions {
                     property,
                     label: items[property].label.clone(),
                     property_name: items[property].property_name.clone(),
+                    inline,
                     cycle,
                 });
             }
@@ -1067,6 +1159,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                             property,
                             label: items[property].label.clone(),
                             property_name: items[property].property_name.clone(),
+                            inline,
                             depth: options.depth,
                             antecedent,
                         })
@@ -1097,11 +1190,13 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             let property = cover.property;
             let label = items[property].label.clone();
             let property_name = items[property].property_name.clone();
+            let inline = items[property].inline.clone();
             *result = Some(match (contradiction, unsearched) {
                 (Some(cycle), _) => Cover::ContradictoryAssumptions {
                     property,
                     label,
                     property_name,
+                    inline,
                     cycle,
                 },
                 (None, Some(limit)) => stopped_cover(items, property, limit),
@@ -1109,6 +1204,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
                     property,
                     label,
                     property_name,
+                    inline,
                     depth: options.depth,
                 },
             });
@@ -1172,6 +1268,7 @@ fn stopped_assertion(items: &[Item], property: usize, limit: Stopped) -> Asserti
         property,
         label: items[property].label.clone(),
         property_name: items[property].property_name.clone(),
+        inline: items[property].inline.clone(),
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
@@ -1185,6 +1282,7 @@ fn stopped_cover(items: &[Item], property: usize, limit: Stopped) -> Cover {
         property,
         label: items[property].label.clone(),
         property_name: items[property].property_name.clone(),
+        inline: items[property].inline.clone(),
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
@@ -1247,6 +1345,7 @@ impl Found {
             property: self.property,
             label: items[self.property].label.clone(),
             property_name: items[self.property].property_name.clone(),
+            inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
             initial_truncated,
@@ -1267,6 +1366,7 @@ impl Found {
             property: self.property,
             label: items[self.property].label.clone(),
             property_name: items[self.property].property_name.clone(),
+            inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
             initial_truncated,
@@ -1310,7 +1410,7 @@ impl Pending<'_> {
             // Every attempt is disabled in every trace: vacuous,
             // whatever the antecedent does.
             Antecedent::Disabled
-        } else if !self.plan.has_antecedent() {
+        } else if !self.plan.form.has_antecedent() {
             Antecedent::None
         } else if unrolling
             .first_true(std::iter::once(self.matched))?
@@ -1347,17 +1447,24 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
     Diagnostic::bound(diagnostics, limits.diagnostics)
 }
 
-/// A property laid out for the compiler. One whose repetitions are all
-/// consecutive and read at least once is compiled by columns of prefixes;
-/// any other by state machines, as an empty match or an unbounded wait has
-/// no fixed window of cycles.
-enum Plan<'p> {
+/// A property laid out for the compiler.
+struct Plan<'p> {
+    /// How the names of the item find their bits below the top module, and
+    /// `None` for the nets of the flattened module itself.
+    scope: Option<&'p Expansion>,
+    form: Form<'p>,
+}
+
+/// Composition uses sequence derivatives. For an uncomposed body, columns of
+/// prefixes handle nonempty consecutive repetitions, and state machines
+/// handle empty matches and unbounded waits.
+enum Form<'p> {
     Columns(Columns<'p>),
     Automata(automaton::Automata<'p>),
     Composed(composed::Composed<'p>),
 }
 
-impl<'p> Plan<'p> {
+impl<'p> Form<'p> {
     fn new(property: &'p Property) -> Self {
         let plain = match &property.body {
             Body::Composed(body) => {
@@ -1663,21 +1770,28 @@ fn expressions(property: &Property) -> Vec<&Expr> {
 }
 
 /// Checks the clock, names and selects of one item and registers
-/// the bits it reads. Each bit has one column shared by all valid items.
+/// the bits it reads. Each bit has one column shared by all valid items. An
+/// item below the top module binds through `scope`: the net it names is one
+/// of the nets of its module, and reads the signal the flattened module
+/// holds for its bits. `clock` is the clock every item must sample on, as a
+/// name of the flattened module, and `port` the bit of that clock port, when
+/// the netlist has one.
 fn bind(
     module: &Module,
     unrolling: &mut Unrolling<'_>,
     watched: &mut [Option<usize>],
     item: &Item,
     clock: (&str, bool),
+    port: Option<Bit>,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
-    check_clock(item, clock, &mut diagnostics);
+    let scope = item.expansion();
+    check_clock(module, item, scope, clock, port, &mut diagnostics);
     let mut report = |detail: String| {
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::Property,
             None,
-            name_of(item),
+            item.name(),
             detail,
         ))
     };
@@ -1689,8 +1803,11 @@ fn bind(
     for expr in expressions(&item.property) {
         visit(expr, &mut |expr| {
             if let ExprKind::Net { name, select } = expr.kind() {
-                match select_bits(module, name, *select) {
-                    Ok(found) => bits.extend(found),
+                match signals(scope, module, name, *select) {
+                    Ok(found) => bits.extend(found.into_iter().filter_map(|signal| match signal {
+                        Signal::Net(bit) => Some(bit),
+                        Signal::Const(_) => None,
+                    })),
                     Err(detail) => report(detail),
                 }
             }
@@ -1746,49 +1863,208 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
     }
 }
 
-/// The name a diagnostic about `item` carries: its label, or its line.
-fn name_of(item: &Item) -> String {
-    item.label
-        .clone()
-        .unwrap_or_else(|| format!("line {}", item.line))
-}
-
+/// The clock and the edge the item names, as it writes them.
 fn sampling_clock(item: &Item) -> (&str, bool) {
     (&item.property.clock, item.property.edge == Edge::Negedge)
 }
 
-fn check_clock(item: &Item, clock: (&str, bool), diagnostics: &mut Vec<Diagnostic>) {
+/// The clock an item samples on, as the flattened module sees it.
+struct ItemClock {
+    name: String,
+    falling: bool,
+    /// Whether `name` may be a net of the flattened module. `false` for an
+    /// item below the top module whose clock is no net the instance joins:
+    /// its name must not bind to a net of a parent that happens to share it.
+    local: bool,
+}
+
+/// The clock the item samples on: the one it writes, or for an item below
+/// the top module whose clock is a net of its module, the net of the
+/// flattened module the instance joins that net to. A name the module of
+/// the item lacks stays as written, as an external clock.
+fn sampling_clock_of(module: &Module, item: &Item) -> ItemClock {
+    let (name, falling) = sampling_clock(item);
+    let Some(expansion) = item.expansion() else {
+        return ItemClock {
+            name: name.to_owned(),
+            falling,
+            local: true,
+        };
+    };
+    let joined =
+        signals(Some(expansion), module, name, None)
+            .ok()
+            .and_then(|signals| match signals.as_slice() {
+                [Signal::Net(bit)] => module.location(*bit).map(|(net, _)| net.name().to_owned()),
+                _ => None,
+            });
+    ItemClock {
+        local: joined.is_some(),
+        name: joined.unwrap_or_else(|| name.to_owned()),
+        falling,
+    }
+}
+
+/// The clock the first item declares to a netlist, as a net of the flattened
+/// `module` or a name it lacks. `None` for an empty batch, and for an
+/// external clock of an item below the top module.
+fn declared_clock(module: &Module, items: &[Item]) -> Option<(String, bool)> {
+    let clock = sampling_clock_of(module, items.first()?);
+    clock.local.then_some((clock.name, clock.falling))
+}
+
+/// The diagnostics of a batch whose items below the top module cannot be
+/// bound to the netlist, as [`super::inline::rebind`] says.
+fn unbound(missing: Vec<super::inline::Unbound>, items: &[Item]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (property, detail) in missing {
+        let name = property.map_or_else(String::new, |index| items[index].name());
+        let found = vec![Diagnostic::new(
+            DiagnosticKind::Property,
+            None,
+            name,
+            detail,
+        )];
+        match property {
+            Some(index) => diagnostics.extend(identified(found, items, index)),
+            None => diagnostics.extend(found),
+        }
+    }
+    diagnostics
+}
+
+/// Says in each diagnostic returned while binding an item which item of the
+/// batch that is, and where it stands, so that those of two items never merge
+/// into one in its list, whatever they are about. The one item of a batch
+/// needs no telling apart, unless it stands somewhere in the netlist.
+fn identified(
+    mut diagnostics: Vec<Diagnostic>,
+    items: &[Item],
+    property: usize,
+) -> Vec<Diagnostic> {
+    if items.len() == 1 && items[property].inline.is_none() {
+        return diagnostics;
+    }
+    let source = match &items[property].inline {
+        Some(inline) if !inline.instance.is_empty() => {
+            format!("instance `{}`", inline.instance)
+        }
+        Some(_) => "the top module".to_owned(),
+        None => "the properties file".to_owned(),
+    };
+    let line = items[property].line;
+    for diagnostic in &mut diagnostics {
+        diagnostic.detail = format!(
+            "{} (property {property} of {source}, line {line})",
+            diagnostic.detail
+        );
+    }
+    diagnostics
+}
+
+/// Reports a clock the item does not share with the check: on a sequential
+/// netlist the clock port of the flip-flops and its edge, and on a
+/// combinational one the clock of the first item, which may be external and
+/// then has no `port`. An item below the top module names a net of its
+/// module, and that net must be joined to the clock port and named on its
+/// edge; a net its module lacks is an external clock, which is never a port,
+/// and must be named as the first item names it, on the same edge. Nor is a
+/// net of the top module an external clock of that name.
+fn check_clock(
+    module: &Module,
+    item: &Item,
+    scope: Option<&Expansion>,
+    clock: (&str, bool),
+    port: Option<Bit>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let (name, expected_falling) = clock;
     let (actual, falling) = sampling_clock(item);
-    if (actual, falling) == clock {
-        return;
-    }
     let edge = |falling: bool| if falling { "negedge" } else { "posedge" };
-    let detail = format!(
-        "property at line {} samples the {} of `{actual}`, expected the {} of `{name}`",
-        item.line,
-        edge(falling),
-        edge(expected_falling)
-    );
-    diagnostics.push(Diagnostic::new(
-        DiagnosticKind::PropertyClock,
-        None,
-        actual,
-        detail,
-    ));
+    let mut report = |detail: String| {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::PropertyClock,
+            None,
+            actual,
+            detail,
+        ))
+    };
+    if let Some(expansion) = scope {
+        if let Some(net) = expansion.net(actual) {
+            let joined: Vec<Signal> = selected(net, None)
+                .expect("a whole net selects its bits")
+                .into_iter()
+                .map(|bit| expansion.bits[bit.index() as usize])
+                .collect();
+            if falling != expected_falling || port.is_none_or(|port| joined != [Signal::Net(port)])
+            {
+                let instance = item
+                    .inline
+                    .as_ref()
+                    .map_or("", |inline| inline.instance.as_str());
+                // With a clock port, the net must be joined to it; without
+                // one, the first item names an external clock, which no net
+                // of the instance is.
+                let detail = if port.is_some() {
+                    format!(
+                        "property at line {} of instance `{instance}` samples the {} of `{actual}`, \
+                         which is not the {} of `{name}` the netlist is clocked by",
+                        item.line,
+                        edge(falling),
+                        edge(expected_falling)
+                    )
+                } else {
+                    format!(
+                        "property at line {} of instance `{instance}` samples the {} of `{actual}`, \
+                         a net of its module, and not the external {} of `{name}`",
+                        item.line,
+                        edge(falling),
+                        edge(expected_falling)
+                    )
+                };
+                report(detail);
+            }
+            return;
+        }
+        // A name the module of the instance lacks is an external clock,
+        // judged by its name.
+    }
+    if (actual, falling) != (name, expected_falling) {
+        report(format!(
+            "property at line {} samples the {} of `{actual}`, expected the {} of `{name}`",
+            item.line,
+            edge(falling),
+            edge(expected_falling)
+        ));
+    } else if scope.is_some() && port.is_some() {
+        report(format!(
+            "property at line {} of instance `{}` samples the {} of `{actual}`, a name its \
+             module lacks, and not the port `{name}` the netlist is clocked by",
+            item.line,
+            item.inline
+                .as_ref()
+                .map_or("", |inline| inline.instance.as_str()),
+            edge(falling)
+        ));
+    } else if scope.is_none() && port.is_none() && module.net(actual).is_some() {
+        report(format!(
+            "property at line {} samples the {} of the net `{actual}`, not the external clock \
+             of that name an instance names",
+            item.line,
+            edge(falling)
+        ));
+    }
 }
 
 /// The bits of `net` that `select` reads, most significant first, or why it
 /// cannot, as in the trace evaluator.
-fn select_bits(module: &Module, net: &str, select: Option<Select>) -> Result<Vec<Bit>, String> {
-    let Some(found) = module.net(net) else {
-        return Err(format!("`{net}` is not a net of the module"));
-    };
+fn selected(net: &Net, select: Option<Select>) -> Result<Vec<Bit>, String> {
+    let name = net.name();
     let Some(select) = select else {
-        return Ok(found.bits().collect());
+        return Ok(net.bits().collect());
     };
-    let Some(range) = found.range() else {
-        return Err(format!("`{net}` is a scalar and has no bits"));
+    let Some(range) = net.range() else {
+        return Err(format!("`{name}` is a scalar and has no bits"));
     };
     let (left, right) = (i64::from(range.msb()), i64::from(range.lsb()));
     let (high, low) = match select {
@@ -1798,19 +2074,51 @@ fn select_bits(module: &Module, net: &str, select: Option<Select>) -> Result<Vec
     let (high, low) = (i64::from(high), i64::from(low));
     let within = |index: i64| left.min(right) <= index && index <= left.max(right);
     if !within(high) || !within(low) {
-        return Err(format!("a select of `{net}` is outside [{left}:{right}]"));
+        return Err(format!("a select of `{name}` is outside [{left}:{right}]"));
     }
     if high != low && (high > low) != (left > right) {
         return Err(format!(
-            "a part select of `{net}` runs against [{left}:{right}]"
+            "a part select of `{name}` runs against [{left}:{right}]"
         ));
     }
     // The positions counted from the left bound, as `Net::bits` orders them.
     let (from, to) = ((left - high).abs(), (left - low).abs());
-    Ok(found
+    Ok(net
         .bits()
         .skip(from as usize)
         .take((to - from + 1) as usize)
+        .collect())
+}
+
+/// The bits of the net `name` of the flattened module that `select` reads,
+/// most significant first, or why it cannot.
+fn select_bits(module: &Module, name: &str, select: Option<Select>) -> Result<Vec<Bit>, String> {
+    let Some(found) = module.net(name) else {
+        return Err(format!("`{name}` is not a net of the module"));
+    };
+    selected(found, select)
+}
+
+/// The signals `select` reads of the net `name` as the item binds it: the
+/// bits of the flattened module, or for an item below the top module what
+/// the instance joins the bits of that net of its module to, a bit of
+/// another net or a constant. A name the module lacks binds nothing.
+fn signals(
+    scope: Option<&Expansion>,
+    module: &Module,
+    name: &str,
+    select: Option<Select>,
+) -> Result<Vec<Signal>, String> {
+    let Some(expansion) = scope else {
+        return select_bits(module, name, select)
+            .map(|bits| bits.into_iter().map(Signal::Net).collect());
+    };
+    let net = expansion
+        .net(name)
+        .ok_or_else(|| format!("`{name}` is not a net of the module"))?;
+    Ok(selected(net, select)?
+        .into_iter()
+        .map(|bit| expansion.bits[bit.index() as usize])
         .collect())
 }
 
@@ -1868,6 +2176,10 @@ struct Compiler<'a> {
     aig: &'a mut Aig,
     frames: &'a [Frame],
     module: &'a Module,
+    /// How the names of the property being compiled find their bits below
+    /// the top module; `None` for one that names the nets of the flattened
+    /// module itself. Set before the expressions of an item are compiled.
+    scope: Option<&'a Expansion>,
     /// Where each bit of the module that a property reads is in
     /// [`Frame::watched`]: the `index` of [`Watched`].
     watched: &'a [Option<usize>],
@@ -1961,10 +2273,10 @@ impl Compiler<'_> {
 
     /// The failing attempts due at this tick, in start order.
     fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
-        match plan {
-            Plan::Columns(plan) => self.column_failures(plan, tick),
-            Plan::Automata(plan) => plan.failures(self, tick),
-            Plan::Composed(plan) => plan.failures(self, tick),
+        match &mut plan.form {
+            Form::Columns(plan) => self.column_failures(plan, tick),
+            Form::Automata(plan) => plan.failures(self, tick),
+            Form::Composed(plan) => plan.failures(self, tick),
         }
     }
 
@@ -2023,8 +2335,8 @@ impl Compiler<'_> {
     /// antecedent, and for a property with a disable condition whether some
     /// attempt escapes it.
     fn vacuity(&mut self, plan: &mut Plan<'_>, depth: i64) -> (Lit, Option<Lit>) {
-        match plan {
-            Plan::Columns(plan) => {
+        match &mut plan.form {
+            Form::Columns(plan) => {
                 let mut matched = Lit::ZERO;
                 if let Some((antecedent, _)) = &plan.antecedent {
                     for lit in self.matches_by_start(antecedent, plan.disable, depth) {
@@ -2036,8 +2348,8 @@ impl Compiler<'_> {
                     .map(|expr| self.some_enabled(plan, expr, depth));
                 (matched, free)
             }
-            Plan::Automata(plan) => plan.vacuity(self, depth),
-            Plan::Composed(plan) => plan.vacuity(self, depth),
+            Form::Automata(plan) => plan.vacuity(self, depth),
+            Form::Composed(plan) => plan.vacuity(self, depth),
         }
     }
 
@@ -2045,10 +2357,10 @@ impl Compiler<'_> {
     /// whether it has, enabled through the tick. An attempt that succeeded
     /// earlier may be among them; the search has ruled it out by then.
     fn hits(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
-        match plan {
-            Plan::Columns(plan) => self.column_hits(plan, tick),
-            Plan::Automata(plan) => plan.hits(self, tick),
-            Plan::Composed(plan) => plan.hits(self, tick),
+        match &mut plan.form {
+            Form::Columns(plan) => self.column_hits(plan, tick),
+            Form::Automata(plan) => plan.hits(self, tick),
+            Form::Composed(plan) => plan.hits(self, tick),
         }
     }
 
@@ -2551,23 +2863,31 @@ impl Compiler<'_> {
             .collect()
     }
 
+    /// The bits of `expr` at `tick`, most significant first. Every net read
+    /// before the first cycle is unknown, a bit joined to a constant
+    /// included, as the trace evaluator reads a net of the module.
     fn net(&mut self, name: &str, select: Option<Select>, tick: i64) -> Vec<Sample> {
-        let bits =
-            select_bits(self.module, name, select).expect("every name and select was checked");
+        let signals = signals(self.scope, self.module, name, select)
+            .expect("every name and select was checked");
         let Ok(tick) = usize::try_from(tick) else {
-            return vec![Sample::unknown(); bits.len()];
+            return vec![Sample::unknown(); signals.len()];
         };
         assert!(
             tick < self.frames.len(),
             "a term is read in a lowered cycle"
         );
         let frame = &self.frames[tick];
-        bits.into_iter()
-            .map(|bit| {
-                let watched = self.watched[bit.index() as usize].expect("a read bit is watched");
-                Sample {
-                    known: Lit::ONE,
-                    value: frame.watched[watched],
+        signals
+            .into_iter()
+            .map(|signal| match signal {
+                Signal::Const(value) => Sample::constant(value),
+                Signal::Net(bit) => {
+                    let watched =
+                        self.watched[bit.index() as usize].expect("a read bit is watched");
+                    Sample {
+                        known: Lit::ONE,
+                        value: frame.watched[watched],
+                    }
                 }
             })
             .collect()
@@ -2675,6 +2995,7 @@ mod tests {
                 aig: &mut Aig::new(),
                 frames: &[],
                 module: &design.modules()[0],
+                scope: None,
                 watched: &[],
                 cache: &mut BTreeMap::new(),
                 disables: &mut BTreeMap::new(),
