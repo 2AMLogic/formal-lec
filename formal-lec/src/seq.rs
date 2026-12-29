@@ -322,6 +322,7 @@ use serde::{Deserialize, Serialize};
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
 use crate::frontend::verilog::{Bit, Direction, Net, Signal};
+use crate::lec::sweep::Incremental;
 use crate::lec::{
     self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
     Side, Solo,
@@ -744,6 +745,10 @@ struct Product<'a> {
     frames: Vec<Frame>,
 }
 
+/// The conflicts the bounded search gives a depth's query before it sweeps.
+/// A sweep reads the whole graph, which an easy query need not pay for.
+const UNSWEPT_CONFLICTS: u64 = 1_000;
+
 /// One formula under construction, its solver kept from call to call.
 struct Formula {
     cnf: Cnf,
@@ -792,9 +797,42 @@ impl Formula {
         }
     }
 
+    /// Merges, in the solver, the nodes in the cones of `roots` that compute
+    /// one function under what it holds, so that a query over them need not
+    /// find that out. It changes no answer. `sink` sees every clause learnt.
+    /// `None` when the budget ran out.
+    fn sweep(
+        &mut self,
+        sweeper: &mut Incremental,
+        aig: &Aig,
+        roots: &[Lit],
+        alias: &BTreeMap<usize, Lit>,
+        sink: &mut impl FnMut(&[sat::Lit]),
+    ) -> Option<()> {
+        let finished = sweeper.sweep(
+            aig,
+            roots,
+            alias,
+            &mut self.encoder,
+            &mut self.cnf,
+            &mut self.solver,
+            sink,
+            &self.budget,
+        );
+        // The sweep gives the solver every variable it adds.
+        self.synced = self.cnf.num_vars();
+        finished
+    }
+
     /// `None` when the budget ran out, which answers nothing.
     fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
         self.solver.solve_limited(assumptions, &self.budget, |_| {})
+    }
+
+    /// [`Formula::solve`] that also gives up, with `None`, after `cap`
+    /// conflicts.
+    fn solve_capped(&mut self, assumptions: &[sat::Lit], cap: u64) -> Option<SolveResult> {
+        self.solver.solve_capped(assumptions, &self.budget, cap)
     }
 
     /// Whether any assignment sets every literal of `lits`, or `None` when
@@ -1217,6 +1255,7 @@ impl<'a> Product<'a> {
     /// Asks at each depth whether an output differs, and reports the first.
     fn search(mut self, options: &Options<'_>, budget: &Budget) -> Report {
         let mut formula = Formula::on(budget);
+        let mut sweeper = Incremental::default();
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
             let stopped = Report::stopped(
@@ -1236,8 +1275,24 @@ impl<'a> Product<'a> {
             );
             let found = {
                 let (differs, any) = self.difference();
-                let any = formula.push(&self.aig, any);
-                match formula.solve(&[any]) {
+                let query = formula.push(&self.aig, any);
+                let mut answer = formula.solve_capped(&[query], UNSWEPT_CONFLICTS);
+                // A hard query, or a budget that ran out: then the sweep or
+                // the query after it says so.
+                if answer.is_none() {
+                    let swept = formula.sweep(
+                        &mut sweeper,
+                        &self.aig,
+                        &[any],
+                        &BTreeMap::new(),
+                        &mut |_| {},
+                    );
+                    if swept.is_none() {
+                        return stopped;
+                    }
+                    answer = formula.solve(&[query]);
+                }
+                match answer {
                     Some(SolveResult::Sat(model)) => {
                         let Some(found) = self.first_differing(&mut formula, &differs, model)
                         else {
@@ -1248,7 +1303,7 @@ impl<'a> Product<'a> {
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
                     Some(SolveResult::Unsat) => {
-                        formula.solver.add_clause(&[!any]);
+                        formula.solver.add_clause(&[!query]);
                         None
                     }
                     None => return stopped,
@@ -2733,4 +2788,47 @@ fn enabled(aig: &mut Aig, enable: Lit, load: Lit, hold: Lit) -> Lit {
 fn mux(aig: &mut Aig, clear: Option<Lit>, preset: Option<Lit>, value: Lit) -> Lit {
     let value = clear.map_or(value, |clear| aig.and(value, !clear));
     preset.map_or(value, |preset| aig.or(value, preset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::liberty::Library;
+    use crate::frontend::verilog::Design;
+    use crate::lec::sweep::INCREMENTAL_SWEEPS;
+
+    #[test]
+    fn a_bounded_search_of_easy_queries_does_not_sweep() {
+        let library = |source| Library::parse(source).unwrap();
+        let gold_library = library(include_str!("../fixtures/lec/gold_cells.lib"));
+        let gate_library = library(include_str!("../fixtures/lec/gate_cells.lib"));
+        let design = |source| Design::parse(source).unwrap();
+        let gold = design(include_str!("../fixtures/lec/counter_gold.v"));
+        let gate = design(include_str!("../fixtures/lec/counter_gate.v"));
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let options = Options {
+            depth: 64,
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            ..Options::default()
+        };
+        let before = INCREMENTAL_SWEEPS.get();
+        let report = check(
+            &side(&gold, &gold_library),
+            &side(&gate, &gate_library),
+            &options,
+        );
+        assert!(matches!(
+            report,
+            Report::BoundedEquivalent { depth: 64, .. }
+        ));
+        assert_eq!(INCREMENTAL_SWEEPS.get(), before);
+    }
 }

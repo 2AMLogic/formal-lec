@@ -221,6 +221,13 @@ lec_stage full-seq-4 seq --gold full_a.v --gate full_b.v --depth 4 "${reset[@]}"
 lec_stage full-induction seq --gold full_a.v --gate full_b.v --induction 2 "${reset[@]}"
 
 echo
+echo "== mutant of the full block: one nand2 of mapping B made a nor2"
+sed '0,/sky130_fd_sc_hd__nand2_1 /s//sky130_fd_sc_hd__nor2_1 /' full_b.v >full_mutant.v
+changed=$(diff full_b.v full_mutant.v | grep -c '^>' || true)
+[[ $changed == 1 ]] || die "the mutant changes $changed lines, not 1"
+lec_stage full-mutant-seq seq --gold full_a.v --gate full_mutant.v --depth 4 "${reset[@]}"
+
+echo
 if [[ $ok == 1 ]]; then
     echo "result: the reduced pair and its mutant gave the expected verdicts in both tools"
 else

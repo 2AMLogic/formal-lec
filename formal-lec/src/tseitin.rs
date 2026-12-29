@@ -29,6 +29,8 @@
 //! assert!(only_b.eval(&values) && !a.eval(&values) && b.eval(&values));
 //! ```
 
+use std::collections::BTreeSet;
+
 use crate::aig::{self, Aig, Node};
 use crate::sat::{self, Cnf};
 
@@ -57,11 +59,17 @@ impl Encoder {
     pub fn encode(&mut self, aig: &Aig, root: aig::Lit, cnf: &mut Cnf) -> sat::Lit {
         let nodes = aig.nodes();
         self.vars.resize(self.vars.len().max(nodes.len()), None);
-        for node in aig.cone_of_influence(root) {
-            let id = node.node_id();
-            if self.vars[id].is_some() {
-                continue;
+        // An encoded node has its cone encoded, so the walk stops there.
+        let mut missing = BTreeSet::new();
+        let mut pending = vec![root.node_id()];
+        while let Some(id) = pending.pop() {
+            if self.vars[id].is_none() && missing.insert(id) {
+                if let Node::And(lhs, rhs) = nodes[id] {
+                    pending.extend([lhs.node_id(), rhs.node_id()]);
+                }
             }
+        }
+        for id in missing {
             let out = cnf.new_var();
             self.vars[id] = Some(out);
             match nodes[id] {
