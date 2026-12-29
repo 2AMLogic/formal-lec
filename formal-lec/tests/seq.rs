@@ -1904,8 +1904,21 @@ fn memory_clocked(clock: &str) -> String {
     )
 }
 
-/// The sequential report of two netlists in the memory library, from the
-/// reset `rst_n` low for one cycle, with `RAM` a black box.
+/// The options for the memory fixtures, from reset with `RAM` a black box.
+fn memory_options(depth: usize) -> Options<'static> {
+    Options {
+        depth,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        black_boxes: &["RAM"],
+        ..Options::default()
+    }
+}
+
+/// The sequential report of two netlists in the memory library.
 fn memory_check(gold: &str, gate: &str, depth: usize) -> Report {
     let (gold, gate) = (Design::parse(gold).unwrap(), Design::parse(gate).unwrap());
     let cells = memory_cells();
@@ -1914,20 +1927,7 @@ fn memory_check(gold: &str, gate: &str, depth: usize) -> Report {
         library: &cells,
         top: None,
     };
-    check(
-        &side(&gold),
-        &side(&gate),
-        &Options {
-            depth,
-            reset: Some(Reset {
-                input: "rst_n",
-                polarity: Polarity::ActiveLow,
-                cycles: 1,
-            }),
-            black_boxes: &["RAM"],
-            ..Options::default()
-        },
-    )
+    check(&side(&gold), &side(&gate), &memory_options(depth))
 }
 
 fn memory_constraints() -> Constraints {
@@ -2012,16 +2012,7 @@ fn a_fault_in_the_input_cone_of_a_black_box_is_found_with_its_outputs() {
         library: &cells,
         top: None,
     };
-    let options = Options {
-        depth: 1,
-        reset: Some(Reset {
-            input: "rst_n",
-            polarity: Polarity::ActiveLow,
-            cycles: 1,
-        }),
-        black_boxes: &["RAM"],
-        ..Options::default()
-    };
+    let options = memory_options(1);
     let vcd = formal_lec::seq::trace::vcd(&side(&gold), &side(&gate), &options, &report).unwrap();
     assert!(vcd.contains("$scope module gold $end"));
     // The net the black box drives is sampled on both sides, and shows the
@@ -2062,6 +2053,36 @@ fn a_late_difference_in_a_black_box_input_is_found_and_never_proved() {
     };
     assert_eq!((*cycle, output.as_str()), (2, "u.A"));
     assert_eq!(black_boxes.len(), 3);
+}
+
+#[test]
+fn replay_requires_black_box_outputs_in_each_witness_cycle() {
+    use formal_lec::seq::trace::{vcd, Error};
+
+    let gold = Design::parse(MEMORY_GOLD).unwrap();
+    let gate = Design::parse(MEMORY_LATE).unwrap();
+    let cells = memory_cells();
+    let side = |design| Netlist {
+        design,
+        library: &cells,
+        top: None,
+    };
+    let (gold, gate) = (side(&gold), side(&gate));
+    let options = memory_options(2);
+    let mut report = check(&gold, &gate, &options);
+    vcd(&gold, &gate, &options, &report).unwrap();
+
+    let Report::NonEquivalent { black_boxes, .. } = &mut report else {
+        panic!("{report:?}");
+    };
+    black_boxes.truncate(2);
+    assert_eq!(
+        vcd(&gold, &gate, &options, &report),
+        Err(Error::Missing {
+            cycle: Some(2),
+            name: "u.Q".to_owned(),
+        })
+    );
 }
 
 #[test]

@@ -1277,29 +1277,32 @@ impl<'a> Product<'a> {
                 .collect()
         };
         let span = cycle + 1;
+        let frames = &self.frames[..span.min(limits.cycles)];
         let values = values.as_slice();
-        let black_boxes: Vec<BTreeMap<String, String>> = self.frames[..span]
-            .iter()
-            .take(limits.cycles)
-            .map(|frame| {
-                frame
-                    .black_boxes
-                    .iter()
-                    .zip(&self.black_boxes)
-                    .flat_map(|(word, black_box)| {
-                        let mut at = 0;
-                        black_box.outputs.iter().map(move |&(pin, width)| {
-                            let value = lec::constant(&word[at..at + width], values);
-                            at += width;
-                            (format!("{}.{pin}", black_box.name), value)
+        let black_boxes = if self.black_boxes.is_empty() {
+            Vec::new()
+        } else {
+            frames
+                .iter()
+                .map(|frame| {
+                    frame
+                        .black_boxes
+                        .iter()
+                        .zip(&self.black_boxes)
+                        .flat_map(|(word, black_box)| {
+                            let mut at = 0;
+                            black_box.outputs.iter().map(move |&(pin, width)| {
+                                let value = lec::constant(&word[at..at + width], values);
+                                at += width;
+                                (format!("{}.{pin}", black_box.name), value)
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .collect();
-        let cycles: Vec<BTreeMap<String, String>> = self.frames[..span]
+                        .collect()
+                })
+                .collect()
+        };
+        let cycles = frames
             .iter()
-            .take(limits.cycles)
             .map(|frame| {
                 frame
                     .inputs

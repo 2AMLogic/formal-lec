@@ -194,13 +194,12 @@ pub enum Error {
         /// The cycle the report names.
         cycle: usize,
     },
-    /// The witness gives no value for `name`: an input of cycle `cycle`, or,
-    /// when `cycle` is `None`, a register that starts free.
+    /// The witness is missing an input port or black box output in cycle
+    /// `cycle`, or an initial value for a register that starts free.
     Missing {
-        /// The cycle of the input, and `None` for the value in cycle 0 of a
-        /// register.
+        /// The cycle, or `None` for a free initial register value.
         cycle: Option<usize>,
-        /// The input port or the register.
+        /// The input port, black box output, or register.
         name: String,
     },
     /// The witness gives `name` the value `value`, which is not a sized
@@ -320,7 +319,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "the witness gives no value for the input `{name}` in cycle {cycle}"
+                    "the witness gives no value for `{name}` in cycle {cycle}"
                 )
             }
             Self::Value { name, value, width } => write!(
@@ -500,6 +499,7 @@ struct Witness {
     solo: [Vec<Vec<Vec<bool>>>; 2],
     /// Per cycle, per black box of the product, in its order: the bits of
     /// its output pins, most significant first over the pins in name order.
+    /// There is one entry per cycle, even when there are no black boxes.
     black_boxes: Vec<Vec<Vec<bool>>>,
 }
 
@@ -539,16 +539,18 @@ impl Witness {
                 starts[side].push(value);
             }
         }
-        // The value of the port `net` of cycle `cycle` under `name`.
-        let port = |cycle: usize, values: &BTreeMap<String, String>, name: String, net: &Net| {
-            let value = values.get(&name).ok_or_else(|| Error::Missing {
-                cycle: Some(cycle),
-                name: name.clone(),
-            })?;
-            bits(value, net.width()).ok_or_else(|| Error::Value {
+        let read_word = |cycle, values: Option<&BTreeMap<String, String>>, name: String, width| {
+            let value =
+                values
+                    .and_then(|values| values.get(&name))
+                    .ok_or_else(|| Error::Missing {
+                        cycle: Some(cycle),
+                        name: name.clone(),
+                    })?;
+            bits(value, width).ok_or_else(|| Error::Value {
                 name,
                 value: value.clone(),
-                width: net.width(),
+                width,
             })
         };
         let inputs = cycles
@@ -558,7 +560,9 @@ impl Witness {
                 product
                     .inputs
                     .iter()
-                    .map(|(net, _)| port(cycle, values, net.name().to_owned(), net))
+                    .map(|(net, _)| {
+                        read_word(cycle, Some(values), net.name().to_owned(), net.width())
+                    })
                     .collect::<Result<Vec<_>, Error>>()
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -569,11 +573,11 @@ impl Witness {
                 .map(|(cycle, values)| {
                     super::solos(&product.solo, side)
                         .map(|solo| {
-                            port(
+                            read_word(
                                 cycle,
-                                values,
+                                Some(values),
                                 lec::solo_name(solo.side, solo.net.name()),
-                                solo.net,
+                                solo.net.width(),
                             )
                         })
                         .collect::<Result<Vec<_>, Error>>()
@@ -583,11 +587,9 @@ impl Witness {
         let solo = match solo {
             [gold, gate] => [gold?, gate?],
         };
-        let black_boxes = black_boxes
-            .iter()
-            .take(cycles.len())
-            .enumerate()
-            .map(|(cycle, values)| {
+        let black_boxes = (0..cycles.len())
+            .map(|cycle| {
+                let values = black_boxes.get(cycle);
                 product
                     .black_boxes
                     .iter()
@@ -595,15 +597,7 @@ impl Witness {
                         let mut word = Vec::new();
                         for &(pin, width) in &black_box.outputs {
                             let name = format!("{}.{pin}", black_box.name);
-                            let value = values.get(&name).ok_or_else(|| Error::Missing {
-                                cycle: Some(cycle),
-                                name: name.clone(),
-                            })?;
-                            word.extend(bits(value, width).ok_or_else(|| Error::Value {
-                                name,
-                                value: value.clone(),
-                                width,
-                            })?);
+                            word.extend(read_word(cycle, values, name, width)?);
                         }
                         Ok(word)
                     })
@@ -799,7 +793,8 @@ impl<'a> Trace<'a> {
             }
         }
         // The outputs of the black boxes, as the witness gives them.
-        for (word, value) in frame.black_boxes.iter().zip(&witness.black_boxes[cycle]) {
+        let black_boxes = &witness.black_boxes[cycle];
+        for (word, value) in frame.black_boxes.iter().zip(black_boxes) {
             for (&lit, &bit) in word.iter().zip(value) {
                 self.assignment[lit.node_id()] = bit != lit.is_complemented();
             }
@@ -815,7 +810,6 @@ impl<'a> Trace<'a> {
             .map_err(Error::Replay)?;
         let frame = &self.product.frames[cycle];
         let held: [Vec<Lit>; 2] = std::array::from_fn(|side| frame.latches[side].clone());
-        let black_boxes: &[Vec<bool>] = &witness.black_boxes[cycle];
         // At the active edge the latch of a clock gate holds the enable of
         // the cycle before, which no witness gives before the first cycle.
         let before: [Vec<Lit>; 2] = match cycle {

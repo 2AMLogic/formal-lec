@@ -766,6 +766,7 @@ fn a_sequential_difference_writes_the_trace_of_its_witness() {
     assert_eq!(json["verdict"], "non_equivalent");
     assert_eq!(json["cycle"], 3);
     assert_eq!(json["truncated"], false);
+    assert!(json.get("black_boxes").is_none());
     assert_eq!(
         json["files"],
         serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
@@ -799,11 +800,11 @@ fn a_sequential_difference_writes_the_trace_of_its_witness() {
     assert_eq!(trace.value(gate, 20), "0001");
     assert_eq!(trace.value(gold, 30), "0010");
     assert_eq!(trace.value(gate, 30), "0110");
-    // It is what the library writes for the same report.
+    // The library can replay the same report read back from JSON.
     let case = Case::read("counter_gold.v", "counter_bug.v", "gate_cells.lib");
     let (gold, gate) = case.netlists();
     let options = from_reset(20, 1);
-    let report = seq::check(&gold, &gate, &options);
+    let report = serde_json::from_value(report_of(&json)).unwrap();
     assert_eq!(text, trace::vcd(&gold, &gate, &options, &report).unwrap());
 }
 
@@ -1550,6 +1551,7 @@ fn an_induction_difference_writes_the_trace_of_its_witness() {
         (json["cycle"].as_u64(), json["truncated"].as_bool()),
         (Some(3), Some(false))
     );
+    assert!(json.get("black_boxes").is_none());
     assert_eq!(
         json["files"],
         serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
