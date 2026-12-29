@@ -10,6 +10,13 @@
 //! every assumption of the file. A violation is reported only with a
 //! witness from reset, as there.
 //!
+//! # Items of the netlist
+//!
+//! An item read from a module of the netlist ([`super::inline`]) binds
+//! through its instance, by the rules of the bounded check, both from reset
+//! and in the step. Its result carries `inline`, the path of that instance
+//! and its line.
+//!
 //! # The proof
 //!
 //! The method is temporal induction, after Sheeran, Singh and Stålmarck,
@@ -144,7 +151,10 @@
 //! };
 //! // One transition proves it: the clear acts within the cycle. The base
 //! // case covers that cycle and the one the reset is held in.
-//! assert_eq!(results[0], Assertion::Proved { property: 0, label: None, k: 1, base_cycles: 2 });
+//! assert_eq!(
+//!     results[0],
+//!     Assertion::Proved { property: 0, label: None, inline: None, k: 1, base_cycles: 2 }
+//! );
 //! let certificate = &summary.proofs[0].certificate;
 //! assert_eq!(rup::check(certificate.base().cnf(), certificate.base().proof()), Ok(()));
 //! assert_eq!(rup::check(certificate.step().cnf(), certificate.step().proof()), Ok(()));
@@ -156,18 +166,18 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::bounded::{
-    bind, bound_diagnostics, expressions, lookback, name_of, sampling_clock, Compiler,
-    Disjunctions, Plan, Sample,
+    bind, bound_diagnostics, declared_clock, expressions, identified, lookback, shared_clock,
+    unbound, Compiler, Disjunctions, Plan, Sample,
 };
-use super::{Directive, Expr, Item, Property};
+use super::{Directive, Expr, Inline, Item, Property};
 use crate::aig::{Aig, Lit};
-use crate::frontend::verilog::Module;
+use crate::frontend::verilog::{Bit, Module};
 use crate::lec::{Diagnostic, DiagnosticKind, Netlist};
 use crate::limit::Budget;
 use crate::rup::Rejection;
 use crate::sat::{self, SolveResult};
 use crate::seq::induction::{refute_unlimited, DistinctStates, Refutation};
-use crate::seq::safety::{Trace, Unrolling};
+use crate::seq::safety::{SamplingClock, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
@@ -266,6 +276,10 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The largest `k` tried for this assertion: 0 when the assertion
         /// could not be bound or no `k` was tried.
         k: usize,
@@ -286,6 +300,10 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The first cycle the assumptions prevent reaching.
         cycle: usize,
     },
@@ -297,6 +315,10 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The depth of the proof.
         k: usize,
         /// The cycles from reset the base case covers.
@@ -310,6 +332,10 @@ pub enum Assertion {
         property: usize,
         /// The label of that property, when it has one.
         label: Option<String>,
+        /// Where the item was read from the netlist, and `None` for an
+        /// item of a properties file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline: Option<Inline>,
         /// The cycle the failing attempt starts at: the first start whose
         /// attempt can fail at `cycle`.
         start: usize,
@@ -340,6 +366,7 @@ impl Assertion {
         Self::Unknown {
             property,
             label: item.label.clone(),
+            inline: item.inline.clone(),
             k,
             base_cycles,
             total,
@@ -560,20 +587,30 @@ fn run(
     refuter: Refuter<'_>,
 ) -> Summary {
     let mut diagnostics = Vec::new();
-    let first_clock = items.first().map(sampling_clock);
+    let items = &*match super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => return unknown(unbound(missing, items), options.limits),
+    };
+    let resolve = |module: &Module| declared_clock(module, items);
+    let sampling: Option<SamplingClock<'_>> = items
+        .first()
+        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
     // Induction takes no limit: its queries always end.
     let budget = Budget::default();
     let Some(unrolling) = Unrolling::build(
         netlist,
         options.reset,
         &[],
-        first_clock,
+        sampling,
         &budget,
         &mut diagnostics,
     ) else {
         return unknown(diagnostics, options.limits);
     };
-    let clock = unrolling.clock().or(first_clock);
+    let (clock, clock_bit) = shared_clock(&unrolling, items);
+    let clock = clock
+        .as_ref()
+        .map(|(name, falling)| (name.as_str(), *falling));
     // The item of each assertion, in item order.
     let asserted: Vec<usize> = items
         .iter()
@@ -595,14 +632,15 @@ fn run(
             unsupported.push(Diagnostic::new(
                 DiagnosticKind::Property,
                 None,
-                name_of(item),
+                item.name(),
                 "use the bounded check for `cover property`",
             ));
             continue;
         }
-        if let Err(found) = base.bind(property, item, clock.expect("each item supplies a clock")) {
+        let clock = clock.expect("an item supplies the sampling clock");
+        if let Err(found) = base.bind(property, item, clock, clock_bit) {
             if item.directive == Directive::Assume {
-                diagnostics.extend(found);
+                diagnostics.extend(identified(found, items, property));
             } else {
                 let index = asserted.binary_search(&property).expect("an assertion");
                 run.outcomes[index] = Outcome::Unknown;
@@ -612,7 +650,7 @@ fn run(
                         item,
                         0,
                         0,
-                        found,
+                        identified(found, items, property),
                         options.limits,
                     ));
                 }
@@ -658,7 +696,7 @@ fn run(
             let diagnostic = Diagnostic::new(
                 DiagnosticKind::InductionWindow,
                 None,
-                name_of(item),
+                item.name(),
                 format!(
                     "induction window exceeds the supported cycle range (history {h}, k {}, reset hold {held})",
                     options.max_k
@@ -749,6 +787,7 @@ fn run(
                 Some(cycle) => Assertion::ContradictoryAssumptions {
                     property,
                     label: items[property].label.clone(),
+                    inline: items[property].inline.clone(),
                     cycle,
                 },
                 None => {
@@ -771,7 +810,7 @@ fn run(
             netlist,
             options.reset,
             &[],
-            first_clock,
+            sampling,
             &budget,
             &mut diagnostics,
         ) else {
@@ -781,7 +820,8 @@ fn run(
         for ((property, item), plan) in items.iter().enumerate().zip(&base.plans) {
             // Bind only assumptions and assertions still awaiting a proof.
             if plan.is_some() {
-                any.bind(property, item, clock.expect("each item supplies a clock"))
+                let clock = clock.expect("an item supplies the sampling clock");
+                any.bind(property, item, clock, clock_bit)
                     .expect("an item that binds from reset binds from any state");
             }
         }
@@ -838,7 +878,7 @@ fn run(
                                 "",
                                 format!(
                                     "the proof checker rejected the {part} for `{}`: {rejection}",
-                                    name_of(item)
+                                    item.name()
                                 ),
                             );
                             *result = Some(Assertion::unknown(
@@ -858,6 +898,7 @@ fn run(
                     *result = Some(Assertion::Proved {
                         property,
                         label: item.label.clone(),
+                        inline: item.inline.clone(),
                         k,
                         base_cycles,
                     });
@@ -950,7 +991,7 @@ fn fixed_window_needed(item: &Item) -> Diagnostic {
     Diagnostic::new(
         DiagnosticKind::Property,
         None,
-        name_of(item),
+        item.name(),
         "the induction step needs a fixed attempt window for each assertion and assumption",
     )
 }
@@ -1003,6 +1044,7 @@ impl<'a, 'p> Lowered<'a, 'p> {
         property: usize,
         item: &'p Item,
         clock: (&str, bool),
+        port: Option<Bit>,
     ) -> Result<(), Vec<Diagnostic>> {
         bind(
             &self.module,
@@ -1010,8 +1052,9 @@ impl<'a, 'p> Lowered<'a, 'p> {
             &mut self.watched,
             item,
             clock,
+            port,
         )?;
-        self.plans[property] = Some(Plan::new(&item.property));
+        self.plans[property] = Some(Plan::new(item));
         Ok(())
     }
 
@@ -1031,6 +1074,7 @@ impl<'a, 'p> Lowered<'a, 'p> {
             aig,
             frames,
             module: &self.module,
+            scope: None,
             watched: &self.watched,
         };
         let mut failures = Vec::with_capacity(self.plans.len());
@@ -1039,6 +1083,7 @@ impl<'a, 'p> Lowered<'a, 'p> {
                 failures.push(Vec::new());
                 continue;
             };
+            compiler.scope = plan.scope;
             let fails = compiler.failures(plan, tick);
             let any = fails
                 .iter()
@@ -1071,6 +1116,7 @@ impl Failure {
             cycle: self.cycle,
             property: self.property,
             label: items[self.property].label.clone(),
+            inline: items[self.property].inline.clone(),
             start: self.start,
             initial,
             initial_truncated,
@@ -1244,6 +1290,7 @@ mod tests {
             Assertion::Proved {
                 property: 0,
                 label: None,
+                inline: None,
                 k: 2,
                 base_cycles: 3
             }

@@ -281,6 +281,8 @@ pub(super) fn expand(
                 disable: expansion.disable,
                 body: expansion.body,
             },
+            inline: None,
+            expansion: None,
         });
     }
     Ok(items)

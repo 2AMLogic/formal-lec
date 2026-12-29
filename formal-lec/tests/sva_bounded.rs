@@ -15,15 +15,18 @@ mod simulator;
 use std::collections::BTreeSet;
 
 use formal_lec::frontend::liberty::Library;
-use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
+use formal_lec::frontend::verilog::{Bit, Design, Module, Net, Signal};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::rup;
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Antecedent, Assertion, Cover, Limits, Options, Report};
+use formal_lec::sva::bounded::{
+    check, trace, Antecedent, Assertion, Cover, Limits, Options, Report,
+};
 use formal_lec::sva::induction;
 use formal_lec::sva::{
-    parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, PropertyExpr,
-    Repetition, RepetitionKind, Select, SequenceExpr, Trace, Verdict,
+    inline, parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Inline,
+    InlineError, Item, PropertyExpr, Repetition, RepetitionKind, Select, SequenceExpr, Trace,
+    Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -41,6 +44,9 @@ const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
 const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
 /// The controller whose state is at most one hot, in the gold cells.
 const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
+/// A hierarchy with the assertions written in its leaf module, instantiated
+/// four times under the top module.
+const INLINE_LEAF: &str = include_str!("../fixtures/lec/inline_leaf.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -394,7 +400,14 @@ impl Case {
     }
 
     fn batch(&self, source: &str, reset: Option<Reset<'_>>, depth: usize) -> Report {
-        let items = items(source);
+        self.batch_items(&items(source), reset, depth)
+    }
+
+    /// The same, on items given as read. A violation of an item that names
+    /// the nets of the top module is replayed on the simulator; one of an
+    /// item below the top module is judged by the trace of
+    /// `tests/sva_trace.rs`.
+    fn batch_items(&self, items: &[Item], reset: Option<Reset<'_>>, depth: usize) -> Report {
         let options = Options {
             max_results: 100,
             depth,
@@ -402,13 +415,15 @@ impl Case {
             limits: limits(),
             budget: None,
         };
-        let report = check(&self.netlist(), &items, &options);
+        let report = check(&self.netlist(), items, &options);
         if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
             &report
         {
             for result in results {
-                if matches!(result, Assertion::Violated { .. }) {
-                    self.replay(result, &items, &options);
+                if let Assertion::Violated { property, .. } = result {
+                    if items[*property].expansion().is_none() {
+                        self.replay(result, items, &options);
+                    }
                 }
             }
         }
@@ -458,6 +473,7 @@ impl Case {
             cycle,
             property,
             label,
+            inline,
             property_name,
             start,
             initial,
@@ -471,6 +487,7 @@ impl Case {
         assert!(!truncated && !initial_truncated, "{report:?}");
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
+        assert_eq!(inline, &items[*property].inline, "{report:?}");
         assert_eq!(property_name, &items[*property].property_name, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
         for (n, inputs) in cycles.iter().enumerate() {
@@ -1396,6 +1413,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: Some("a".to_owned()),
+        inline: None,
         property_name: None,
         depth,
         antecedent,
@@ -1437,6 +1455,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 20,
             antecedent: Antecedent::Matches
@@ -1473,6 +1492,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 15,
             antecedent: Antecedent::None
@@ -1509,6 +1529,7 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 15,
             antecedent: Antecedent::None
@@ -1527,6 +1548,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
@@ -1552,6 +1574,7 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
@@ -1577,6 +1600,7 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
     let vacuous = |depth| Assertion::BoundedPass {
         property: 0,
         label: None,
+        inline: None,
         property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
@@ -1686,6 +1710,7 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: None,
+        inline: None,
         property_name: None,
         depth,
         antecedent,
@@ -2087,6 +2112,7 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
@@ -2202,6 +2228,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
@@ -2271,6 +2298,7 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
@@ -2438,6 +2466,7 @@ fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 12,
             antecedent: Antecedent::None,
@@ -2532,6 +2561,7 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
         Assertion::BoundedPass {
             property: 1,
             label: None,
+            inline: None,
             property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
@@ -2703,6 +2733,7 @@ fn assertions_have_independent_results_in_item_order() {
         Assertion::BoundedPass {
             property: 3,
             label: None,
+            inline: None,
             property_name: None,
             depth: 1,
             antecedent: Antecedent::None
@@ -2751,6 +2782,7 @@ fn assertions_have_independent_results_in_item_order() {
                 Assertion::BoundedPass {
                     property: index + 1,
                     label: None,
+                    inline: None,
                     property_name: None,
                     depth,
                     antecedent
@@ -2773,6 +2805,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
@@ -2787,6 +2820,7 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
@@ -3132,6 +3166,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             Assertion::ContradictoryAssumptions {
                 property: 1,
                 label: Some("due".into()),
+                inline: None,
                 property_name: None,
                 cycle: 1,
             }
@@ -3326,6 +3361,7 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     let Assertion::Unknown {
         property: 0,
         label: Some(label),
+        inline: None,
         property_name: None,
         total: 2,
         truncated: false,
@@ -3799,6 +3835,1026 @@ fn judges_a_property_on_a_hierarchical_netlist_as_on_its_flattened_form() {
     assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
 }
 
+/// A netlist in the gate cells with a hierarchy, which the cycle simulator
+/// of these tests cannot step: the witnesses of its child modules are
+/// judged by the trace of `tests/sva_trace.rs`.
+struct Hier {
+    design: Design,
+    cells: Library,
+}
+
+impl Hier {
+    fn new(source: &str) -> Self {
+        Self {
+            design: Design::parse(source).expect("the netlist parses"),
+            cells: Library::parse(CELLS).expect("the library parses"),
+        }
+    }
+
+    /// The top module, the first of the source.
+    fn module(&self) -> &Module {
+        &self.design.modules()[0]
+    }
+
+    fn netlist(&self) -> Netlist<'_> {
+        Netlist {
+            design: &self.design,
+            library: &self.cells,
+            top: None,
+        }
+    }
+
+    /// A check to `depth`, every result kept.
+    fn batch(&self, items: &[Item], reset: Option<Reset<'_>>, depth: usize) -> Report {
+        check(
+            &self.netlist(),
+            items,
+            &Options {
+                max_results: 100,
+                depth,
+                reset,
+                limits: limits(),
+                budget: None,
+            },
+        )
+    }
+}
+
+/// The gate counter with `statements` written in its module body, before
+/// `endmodule`: the properties file of the README, inline.
+fn counter_with(statements: &str) -> String {
+    COUNTER.replacen("endmodule", &format!("{statements}\nendmodule"), 1)
+}
+
+const COUNTER_STATEMENTS: &str =
+    "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count));
+    assume property (@(posedge clk) ##1 !rst_n |-> count == 4'b0000);
+    cover property (@(posedge clk) count == 4'd1);
+    h: assert property (@(posedge clk) count == 4'd1 |-> !wrap);
+    never: assert property (@(posedge clk) count == 4'd15 |-> wrap);";
+
+/// The leaf fixture with the first `statement` of its text replaced.
+fn leaf_with(statement: &str, replacement: &str) -> String {
+    assert!(INLINE_LEAF.contains(statement), "{statement}");
+    INLINE_LEAF.replacen(statement, replacement, 1)
+}
+
+/// The items read from the modules of `source` under its top module, with
+/// no properties file.
+fn inline_items(source: &str) -> Vec<Item> {
+    let hier = Hier::new(source);
+    inline::read(&hier.netlist(), &[]).expect("the inline assertions read")
+}
+
+/// The JSON of a value without the `inline` field of each result, which is
+/// the one difference between a report on inline items and one on the same
+/// items of a properties file.
+fn json_without_inline(value: &impl serde::Serialize) -> serde_json::Value {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("inline");
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut json = serde_json::to_value(value).expect("the report serializes");
+    strip(&mut json);
+    json
+}
+
+/// The shape of a result: the item, the verdict, and the cycle and start of
+/// a violation.
+fn shape_of(result: &Assertion) -> (usize, &'static str, Option<usize>, Option<usize>) {
+    match result {
+        Assertion::Violated {
+            property,
+            cycle,
+            start,
+            ..
+        } => (*property, "violated", Some(*cycle), Some(*start)),
+        Assertion::BoundedPass {
+            property,
+            antecedent: Antecedent::NeverMatches,
+            ..
+        } => (*property, "vacuous", None, None),
+        Assertion::BoundedPass { property, .. } => (*property, "pass", None, None),
+        Assertion::Unknown { property, .. } => (*property, "unknown", None, None),
+        result => panic!("{result:?}"),
+    }
+}
+
+/// The result of assertion `property`.
+fn by_property(results: &[Assertion], property: usize) -> &Assertion {
+    results
+        .iter()
+        .find(|result| match result {
+            Assertion::BoundedPass { property: p, .. }
+            | Assertion::Violated { property: p, .. }
+            | Assertion::Unknown { property: p, .. }
+            | Assertion::ContradictoryAssumptions { property: p, .. } => *p == property,
+        })
+        .unwrap_or_else(|| panic!("no result for property {property}: {results:?}"))
+}
+
+/// Where each item stands: the directive, the path of its instance, and its
+/// line.
+fn places(items: &[Item]) -> Vec<(&str, &str, usize)> {
+    items
+        .iter()
+        .map(|item| {
+            let directive = match item.directive {
+                Directive::Assert => "assert",
+                Directive::Assume => "assume",
+                Directive::Cover => "cover",
+            };
+            let instance = item
+                .inline
+                .as_ref()
+                .map_or("<file>", |inline| inline.instance.as_str());
+            (directive, instance, item.line)
+        })
+        .collect()
+}
+
+#[test]
+fn inline_and_file_properties_of_the_top_module_give_one_report() {
+    let case = Case::new(&counter_with(COUNTER_STATEMENTS));
+    let file = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let inline = inline::read(&case.netlist(), &[]).unwrap();
+    // The inline items come first, then those of the properties file, each
+    // with its own labels.
+    let extra = items("extra: assert property (@(posedge clk) en |-> count != 4'd7);");
+    let both = inline::read(&case.netlist(), &extra).unwrap();
+    assert_eq!(places(&both).len(), 6);
+    assert!(both[..5].iter().all(|item| item.inline.is_some()));
+    assert!(both[5..].iter().all(|item| item.inline.is_none()));
+    let on_inline = case.batch_items(&inline, options.reset, options.depth);
+    let on_file = file.batch(COUNTER_STATEMENTS, options.reset, options.depth);
+    assert_eq!(
+        json_without_inline(&on_inline),
+        json_without_inline(&on_file),
+        "{on_inline:?}\n{on_file:?}"
+    );
+    // The witnesses agree cycle by cycle, assertion, cover and vacuous pass
+    // alike.
+    let Report::Checked {
+        results: inline_results,
+        covers: Some(inline_covers),
+        ..
+    } = &on_inline
+    else {
+        panic!("{on_inline:?}")
+    };
+    let Report::Checked {
+        results: file_results,
+        covers: Some(file_covers),
+        ..
+    } = &on_file
+    else {
+        panic!("{on_file:?}")
+    };
+    assert_eq!(inline_results.len(), file_results.len());
+    for (inline, file) in inline_results.iter().zip(file_results) {
+        assert_eq!(
+            json_without_inline(inline),
+            json_without_inline(&file),
+            "{inline:?}\n{file:?}"
+        );
+    }
+    assert_eq!(
+        json_without_inline(inline_covers),
+        json_without_inline(file_covers)
+    );
+    // Each result says where its item stands, and the file's says nothing.
+    assert!(inline_results.iter().all(|result| matches!(
+        result,
+        Assertion::BoundedPass {
+            inline: Some(_),
+            ..
+        } | Assertion::Violated {
+            inline: Some(_),
+            ..
+        }
+    )));
+    assert!(inline_results.iter().all(|result| match result {
+        Assertion::BoundedPass { inline, .. } | Assertion::Violated { inline, .. } => {
+            inline
+                .as_ref()
+                .is_some_and(|inline| inline.instance.is_empty())
+        }
+        _ => false,
+    }));
+    let Assertion::Violated {
+        property: 0,
+        cycle: 2,
+        start: 2,
+        inline: Some(Inline { instance, line, .. }),
+        ..
+    } = &inline_results[0]
+    else {
+        panic!("{:?}", inline_results[0])
+    };
+    assert_eq!((instance.as_str(), *line), ("", 31));
+    assert!(matches!(
+        &on_inline,
+        Report::Checked {
+            total: 3,
+            violated: 1,
+            ..
+        }
+    ));
+    // The same items in one check: those of the file follow the inline ones.
+    let Report::Checked {
+        results: both_results,
+        total: 4,
+        ..
+    } = case.batch_items(&both, options.reset, options.depth)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        both_results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            (3, "pass", None, None),
+            (4, "vacuous", None, None),
+            (5, "pass", None, None)
+        ]
+    );
+    assert!(both_results[..3].iter().all(|result| match result {
+        Assertion::BoundedPass { inline, .. } | Assertion::Violated { inline, .. } => {
+            inline.is_some()
+        }
+        _ => false,
+    }));
+    assert!(matches!(
+        &both_results[3],
+        Assertion::BoundedPass { inline: None, .. }
+    ));
+}
+
+#[test]
+fn child_items_come_in_the_order_of_the_expansion_and_bind_through_the_instance() {
+    let items = inline_items(INLINE_LEAF);
+    assert_eq!(
+        places(&items),
+        [
+            ("assert", "", 36),
+            ("assert", "u0", 68),
+            ("assert", "u0", 69),
+            ("assert", "u0", 70),
+            ("cover", "u0", 71),
+            ("assert", "u1", 68),
+            ("assert", "u1", 69),
+            ("assert", "u1", 70),
+            ("cover", "u1", 71),
+            ("assert", "u2", 68),
+            ("assert", "u2", 69),
+            ("assert", "u2", 70),
+            ("cover", "u2", 71),
+            ("assert", "m0", 49),
+            ("assert", "m0.inner", 68),
+            ("assert", "m0.inner", 69),
+            ("assert", "m0.inner", 70),
+            ("cover", "m0.inner", 71),
+        ]
+    );
+    // The lines are those of the netlist, and each item says the same as
+    // its inline identity.
+    assert!(items.iter().all(|item| item
+        .inline
+        .as_ref()
+        .is_some_and(|inline| inline.line == item.line)));
+    // The expansion of each instance binds the nets of the leaf to what the
+    // instance joins them to.
+    let hier = Hier::new(INLINE_LEAF);
+    let expansion_of = |property: usize| {
+        items[property]
+            .expansion
+            .clone()
+            .expect("an item below the top module has an expansion")
+    };
+    assert!(items[0].expansion().is_none());
+    let (u0, u1, u2, inner) = (
+        expansion_of(1),
+        expansion_of(5),
+        expansion_of(9),
+        expansion_of(14),
+    );
+    // The top module, whose bits the flattened netlist keeps.
+    let top = hier.module();
+    assert_eq!(
+        u0.nets.iter().map(|net| net.name()).collect::<Vec<_>>(),
+        ["ck", "rst_n", "a", "b", "y", "n", "d"]
+    );
+    let signal =
+        |expansion: &formal_lec::frontend::verilog::Expansion, name: &str, index: Option<i32>| {
+            let net = expansion.net(name).unwrap();
+            let bit = match index {
+                Some(index) => net.bit(index).unwrap(),
+                None => net.bits().next().unwrap(),
+            };
+            expansion.bits[bit.index() as usize]
+        };
+    let top_bit = |name: &str, index: Option<i32>| {
+        let net = top.net(name).unwrap();
+        Signal::Net(match index {
+            Some(index) => net.bit(index).unwrap(),
+            None => net.bits().next().unwrap(),
+        })
+    };
+    // `a[1]` is `x[1]` in `u0`, `w[7]` in `u1` and the input `c` in `u2`;
+    // `a[0]` of `u2` is the constant of its concatenation; the internal nets
+    // of an instance are its own, so they are no bit of the top module.
+    assert_eq!(signal(&u0, "a", Some(1)), top_bit("x", Some(1)));
+    assert_eq!(signal(&u0, "a", Some(0)), top_bit("x", Some(0)));
+    assert_eq!(signal(&u1, "a", Some(1)), top_bit("w", Some(7)));
+    assert_eq!(signal(&u1, "a", Some(0)), top_bit("w", Some(6)));
+    assert_eq!(signal(&u2, "a", Some(1)), top_bit("c", None));
+    assert_eq!(signal(&u2, "a", Some(0)), Signal::Const(false));
+    assert_eq!(signal(&inner, "a", Some(1)), top_bit("x", Some(1)));
+    assert_eq!(signal(&inner, "b", None), top_bit("b2", None));
+    assert_eq!(signal(&u0, "b", None), top_bit("b0", None));
+    assert_eq!(signal(&u1, "b", None), top_bit("b1", None));
+    assert_eq!(signal(&u0, "y", None), top_bit("y0", None));
+    // The clock of every instance is the clock of the top module, and the
+    // reset its reset.
+    for expansion in [&u0, &u1, &u2, &inner] {
+        assert_eq!(signal(expansion, "ck", None), top_bit("clk", None));
+        assert_eq!(signal(expansion, "rst_n", None), top_bit("rst_n", None));
+        assert!(!matches!(
+            signal(expansion, "n", None),
+            Signal::Net(bit) if top.location(bit).is_some()
+        ));
+    }
+    // Every instance gives its own results, by what its ports are joined to.
+    let report = hier.batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        total: 14,
+        violated: 9,
+        unknown: 0,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            // `u0`: `b0 && x == 2'b11 |=> y0` fails in cycle 1 after the reset.
+            (1, "pass", None, None),
+            (2, "violated", Some(1), Some(0)),
+            (3, "violated", Some(2), Some(2)),
+            // `u1`, its `a` the part select `w[7:6]` with other bounds.
+            (5, "pass", None, None),
+            (6, "violated", Some(1), Some(0)),
+            (7, "violated", Some(2), Some(2)),
+            // `u2`: with `a[0]` a constant 0, `a == 2'b11` never matches.
+            (9, "pass", None, None),
+            (10, "vacuous", None, None),
+            (11, "violated", Some(2), Some(2)),
+            // `m0`, then its own leaf, two levels down.
+            (13, "violated", Some(2), Some(0)),
+            (14, "pass", None, None),
+            (15, "violated", Some(1), Some(0)),
+            (16, "violated", Some(2), Some(2)),
+        ]
+    );
+    for result in results {
+        let (property, inline) = match result {
+            Assertion::BoundedPass {
+                property, inline, ..
+            }
+            | Assertion::Violated {
+                property, inline, ..
+            } => (*property, inline),
+            result => panic!("{result:?}"),
+        };
+        assert_eq!(inline, &items[property].inline, "{result:?}");
+    }
+    assert_eq!(
+        covers
+            .results
+            .iter()
+            .map(|cover| match cover {
+                Cover::Reached {
+                    property,
+                    cycle,
+                    start,
+                    ..
+                } => (*property, "reached", Some(*cycle), Some(*start)),
+                cover => panic!("{cover:?}"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            (4, "reached", Some(2), Some(2)),
+            (8, "reached", Some(2), Some(2)),
+            (12, "reached", Some(2), Some(2)),
+            (17, "reached", Some(2), Some(2))
+        ]
+    );
+}
+
+#[test]
+fn composed_assertions_and_covers_use_each_childs_port_binding() {
+    let hier = Hier::new(
+        "module top (input clk, input d, output y);
+             assign y = d;
+             leaf high (.ck(clk), .a(1'b1));
+             leaf low  (.ck(clk), .a(1'b0));
+         endmodule
+         module leaf (input ck, input a);
+             p: assert property (@(posedge ck) (a intersect 1'b1) |=> !a);
+             c: cover property (@(posedge ck) (a intersect 1'b1) ##1 a);
+         endmodule",
+    );
+    let netlist = hier.netlist();
+    let items = inline::read(&netlist, &[]).unwrap();
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let report = check(&netlist, &items, &options);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(1), Some(0)),
+            (2, "vacuous", None, None)
+        ]
+    );
+    assert!(
+        matches!(
+            covers.results.as_slice(),
+            [
+                Cover::Reached {
+                    start: 0,
+                    cycle: 1,
+                    ..
+                },
+                Cover::NotReached { .. }
+            ]
+        ),
+        "{report:?}"
+    );
+    trace::vcd(&netlist, &items, &options, &results[0]).unwrap();
+    trace::cover_vcd(&netlist, &items, &options, &covers.results[0]).unwrap();
+}
+
+#[test]
+fn an_assumption_of_a_child_module_binds_through_a_constant_and_a_part_select() {
+    // `b |-> a[0]` in the leaf: `b0 |-> x[0]` in `u0`, `b1 |-> w[6]` in
+    // `u1`, `b1 |-> 1'b0` in `u2`, so `b1` can never be set, and
+    // `b2 |-> x[0]` in `m0.inner`.
+    let source = leaf_with(
+        "    seen: cover property (@(posedge ck) y);",
+        "    assume property (@(posedge ck) b |-> a[0]);\n    seen: cover property (@(posedge ck) y);",
+    );
+    let items = inline_items(&source);
+    let hier = Hier::new(&source);
+    let report = hier.batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            (1, "pass", None, None),
+            (2, "violated", Some(1), Some(0)),
+            (3, "violated", Some(2), Some(2)),
+            // `b1` is held low by the assumption of `u2`, so `y1` never
+            // leaves 0 and the request of `u1` never comes. The assumption
+            // takes an item index in each instance.
+            (6, "pass", None, None),
+            (7, "vacuous", None, None),
+            (8, "pass", None, None),
+            // `y` of `u2` is `c & b1`, which stays 0.
+            (11, "pass", None, None),
+            (12, "vacuous", None, None),
+            (13, "pass", None, None),
+            (16, "violated", Some(2), Some(0)),
+            (17, "pass", None, None),
+            (18, "violated", Some(1), Some(0)),
+            (19, "violated", Some(2), Some(2)),
+        ]
+    );
+    assert_eq!(
+        places(&items)[4].1,
+        "u0",
+        "the assumption follows the assertions of its instance"
+    );
+    assert_eq!(
+        covers
+            .results
+            .iter()
+            .map(|cover| (cover_property(cover), cover_verdict(cover)))
+            .collect::<Vec<_>>(),
+        [
+            (5, "reached"),
+            (10, "not_reached"),
+            (15, "not_reached"),
+            (21, "reached")
+        ]
+    );
+    // Without the assumption the same items see `b1` free.
+    let free = Hier::new(INLINE_LEAF).batch(&inline_items(INLINE_LEAF), Some(RESET), 4);
+    let Report::Checked { results, .. } = &free else {
+        panic!()
+    };
+    assert_eq!(
+        shape_of(by_property(results, 6)),
+        (6, "violated", Some(1), Some(0))
+    );
+}
+
+fn cover_property(cover: &Cover) -> usize {
+    match cover {
+        Cover::Reached { property, .. }
+        | Cover::NotReached { property, .. }
+        | Cover::ContradictoryAssumptions { property, .. }
+        | Cover::Unknown { property, .. } => *property,
+    }
+}
+
+fn cover_verdict(cover: &Cover) -> &'static str {
+    match cover {
+        Cover::Reached { .. } => "reached",
+        Cover::NotReached { .. } => "not_reached",
+        Cover::ContradictoryAssumptions { .. } => "contradictory",
+        Cover::Unknown { .. } => "unknown",
+    }
+}
+
+#[test]
+fn a_name_a_child_module_lacks_is_unknown_and_never_a_net_of_its_parent() {
+    // `x` is a net of the top module and of no leaf: the parent's net must
+    // not answer for it.
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) x |-> n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&source);
+    let report = Hier::new(&source).batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        violated: 9,
+        unknown: 4,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let unknown: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            Assertion::Unknown {
+                property,
+                inline,
+                diagnostics,
+                ..
+            } => Some((*property, inline, diagnostics)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unknown
+            .iter()
+            .map(|(property, inline, _)| (
+                *property,
+                inline.as_ref().map(|inline| inline.instance.as_str())
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, Some("u0")),
+            (5, Some("u1")),
+            (9, Some("u2")),
+            (14, Some("m0.inner"))
+        ]
+    );
+    for (property, _, diagnostics) in &unknown {
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.kind,
+                    diagnostic.name.as_str(),
+                    diagnostic.detail.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                DiagnosticKind::Property,
+                items[*property].name().as_str(),
+                "`x` is not a net of the module"
+            )],
+            "one diagnostic, named under the path of the instance"
+        );
+    }
+    let names: Vec<&str> = unknown
+        .iter()
+        .map(|(_, _, diagnostics)| diagnostics[0].name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["u0.p_xor", "u1.p_xor", "u2.p_xor", "m0.inner.p_xor"]
+    );
+    // An assumption that cannot be binds nothing: the batch is unknown, and
+    // the diagnostic says where the statement stands.
+    let source = leaf_with(
+        "    seen: cover property (@(posedge ck) y);",
+        "    assume property (@(posedge ck) x);\n    seen: cover property (@(posedge ck) y);",
+    );
+    let items = inline_items(&source);
+    let options = Options {
+        depth: 2,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let Report::Unknown {
+        total, diagnostics, ..
+    } = check(&Hier::new(&source).netlist(), &items, &options)
+    else {
+        panic!("expected an unknown batch")
+    };
+    assert_eq!(total, 4);
+    // Diagnostics are sorted, so the path of `m0.inner` comes first.
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.name.as_str())
+            .collect::<Vec<_>>(),
+        ["m0.inner.line 71", "u0.line 71", "u1.line 71", "u2.line 71"]
+    );
+}
+
+#[test]
+fn a_child_clock_must_be_the_clock_port_its_instance_is_joined_to() {
+    // The leaf samples `b`, which is not the clock the flip-flops take.
+    let wrong = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge b) n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&wrong);
+    let report = Hier::new(&wrong).batch(&items, Some(RESET), 2);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let clocks: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            Assertion::Unknown {
+                property,
+                diagnostics,
+                ..
+            } => Some((*property, diagnostics)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clocks
+            .iter()
+            .map(|(property, diagnostics)| (
+                *property,
+                diagnostics[0].kind,
+                diagnostics[0].name.as_str(),
+                diagnostics[0].detail.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u0` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (5, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u1` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (9, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u2` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (14, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `m0.inner` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+        ]
+    );
+    // A clock port of a child that the instance joins to another input is
+    // not the clock either, and a name no module holds is an external clock
+    // the flip-flops do not take.
+    let joined = "module top (input wire clk, input wire rst_n, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    gate g (.ck(d), .a(q));
+endmodule
+module gate (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a);
+endmodule";
+    let items = inline_items(joined);
+    let report = Hier::new(joined).batch(&items, Some(RESET), 2);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown {
+        property: 0,
+        inline,
+        diagnostics,
+        ..
+    } = &results[0]
+    else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        inline.as_ref().map(|inline| inline.instance.as_str()),
+        Some("g")
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str(), diagnostic.detail.as_str()))
+            .collect::<Vec<_>>(),
+        [(DiagnosticKind::PropertyClock, "ck", "property at line 6 of instance `g` samples the posedge of `ck`, which is not the posedge of `clk` the netlist is clocked by")]
+    );
+    let external = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(negedge ext) n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&external);
+    let report = Hier::new(&external).batch(&items, Some(RESET), 2);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown { diagnostics, .. } = &results[1] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        (diagnostics[0].name.as_str(), diagnostics[0].detail.as_str()),
+        (
+            "ext",
+            "property at line 68 samples the negedge of `ext`, expected the posedge of `clk`"
+        )
+    );
+}
+
+#[test]
+fn a_child_clock_on_the_wrong_edge_is_unknown() {
+    // The net is the one the flip-flop takes; only the edge differs.
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.ck(clk), .a(q));
+endmodule
+module leaf (input wire ck, input wire a);
+    p: assert property (@(negedge ck) a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 1);
+    let Report::Checked {
+        results,
+        violated: 0,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown { diagnostics, .. } = &results[0] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        (diagnostics[0].kind, diagnostics[0].detail.as_str()),
+        (
+            DiagnosticKind::PropertyClock,
+            "property at line 6 of instance `g` samples the negedge of `ck`, which is not the posedge of `clk` the netlist is clocked by"
+        )
+    );
+}
+
+#[test]
+fn children_on_opposite_edges_of_a_combinational_clock_do_not_mix() {
+    // The first item fixes the edge for the batch.
+    let source = "module top (input wire clk, input wire x, output wire y);
+    assign y = x;
+    rise r (.ck(clk), .a(y));
+    fall f (.ck(clk), .a(y));
+endmodule
+module rise (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a == a);
+endmodule
+module fall (input wire ck, input wire a);
+    p: assert property (@(negedge ck) a == a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 1);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&results[0], Assertion::BoundedPass { .. }),
+        "{results:?}"
+    );
+    let Assertion::Unknown { diagnostics, .. } = &results[1] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+}
+
+#[test]
+fn a_combinational_netlist_samples_on_the_clock_a_child_names() {
+    let source = "module top (input wire clk, input wire [1:0] x, output wire y);
+    leaf c (.ck(clk), .a(x), .b(x[1]), .y(y));
+endmodule
+module leaf (input wire ck, input wire [1:2] a, input wire b, output wire y);
+    assign y = b;
+    assert property (@(posedge ck) a[1] |-> !b);
+    p: assert property (@(posedge ck) y == b);
+endmodule
+module alone (input wire a);
+    assert property (@(posedge a) a);
+endmodule";
+    let hier = Hier::new(source);
+    // Two modules that nothing instantiates: the top module is named.
+    assert!(matches!(
+        inline::read(&Netlist { top: None, ..hier.netlist() }, &[]),
+        Err(InlineError::Hierarchy(diagnostics)) if diagnostics.iter().all(|d| d.kind == DiagnosticKind::TopModule)
+    ));
+    // The assertion of `alone`, which the top module does not instantiate,
+    // gives no item; the first item is the leaf's under `c`, and its `ck`
+    // declares the sampling clock `clk` of the top module.
+    let netlist = Netlist {
+        top: Some("top"),
+        ..hier.netlist()
+    };
+    let items = inline::read(&netlist, &[]).unwrap();
+    assert_eq!(places(&items), [("assert", "c", 6), ("assert", "c", 7)]);
+    let options = Options {
+        depth: 1,
+        limits: limits(),
+        ..Options::default()
+    };
+    let report = check(&netlist, &items, &options);
+    let Report::Checked {
+        results,
+        total: 2,
+        violated: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    // `a[1]` is `x[1]`, and so is `b`: the first assertion fails at once.
+    assert_eq!(shape_of(&results[0]), (0, "violated", Some(0), Some(0)));
+    assert_eq!(shape_of(&results[1]), (1, "pass", None, None));
+    let Assertion::Violated {
+        inline: Some(inline),
+        ..
+    } = &results[0]
+    else {
+        panic!()
+    };
+    assert_eq!((inline.instance.as_str(), inline.line), ("c", 6));
+}
+
+#[test]
+fn a_label_the_top_module_shares_with_the_properties_file_is_an_error() {
+    let hier = Hier::new(INLINE_LEAF);
+    let collision = items("top_hold: assert property (@(posedge clk) a);");
+    assert_eq!(
+        inline::read(&hier.netlist(), &collision),
+        Err(InlineError::Label {
+            name: "top_hold".to_owned(),
+            first: "line 36 of the netlist".to_owned(),
+            second: "line 1 of the properties file".to_owned(),
+        })
+    );
+    // Two statements of one module are read one by one, so a label the top
+    // module uses twice is refused here, as a properties file would be.
+    let twice = counter_with(concat!(
+        "    p: assert property (@(posedge clk) en);\n",
+        "    p: assert property (@(posedge clk) !en);"
+    ));
+    let twice = Hier::new(&twice);
+    assert!(matches!(
+        inline::read(&twice.netlist(), &[]),
+        Err(InlineError::Label { name, first, second })
+            if name == "p" && first == "line 31 of the netlist" && second == "line 32 of the netlist"
+    ));
+    // A label of a child module is under the path of its instance, so the
+    // properties file may use it too.
+    let shared = items("p_hold: assert property (@(posedge clk) a);");
+    let items = inline::read(&hier.netlist(), &shared).unwrap();
+    assert_eq!(items.len(), 19);
+    assert_eq!(items[18].inline, None);
+}
+
+#[test]
+fn a_statement_outside_the_subset_is_an_error_at_its_line_of_the_netlist() {
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) n ##[*] a[0]);",
+    );
+    let hier = Hier::new(&source);
+    assert_eq!(
+        inline::read(&hier.netlist(), &[]),
+        Err(InlineError::Assertion {
+            instance: "u0".to_owned(),
+            error: formal_lec::sva::SvaError {
+                line: 68,
+                kind: ErrorKind::Unsupported(Construct::DelayRange),
+                message: "a delay range without a constant upper bound is not supported: found `*`"
+                    .to_owned(),
+            },
+        })
+    );
+    // A statement of the top module reports no instance, and the line is
+    // the line of the netlist: the first statement outside the subset stops
+    // the read.
+    let top = Hier::new(&counter_with(
+        "    assert property (@(posedge clk) en[*] |-> wrap);",
+    ));
+    assert!(matches!(
+        inline::read(&top.netlist(), &[]),
+        Err(InlineError::Assertion { instance, error })
+            if instance.is_empty() && error.line == 31 && error.kind == ErrorKind::Unsupported(Construct::Repetition)
+    ));
+    // A hierarchy that cannot be expanded is left to the check to report:
+    // the reader gives its diagnostics, and says nothing of the assertions.
+    let recursive = "module top (input wire clk);
+    top u (.clk(clk));
+    assert property (@(posedge clk) clk);
+endmodule";
+    let hier = Hier::new(recursive);
+    let Err(InlineError::Hierarchy(diagnostics)) = inline::read(&hier.netlist(), &[]) else {
+        panic!("expected the hierarchy to be refused")
+    };
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.side.is_none()));
+    let Report::Unknown {
+        diagnostics: checked,
+        ..
+    } = hier.batch(&[], None, 1)
+    else {
+        panic!("expected an unknown check")
+    };
+    assert_eq!(diagnostics, checked);
+}
+
+#[test]
+fn a_bit_a_constant_joins_is_unknown_before_the_first_cycle_like_a_net() {
+    // `!$past(a[0])` fails in cycle 0 for every instance, `u2` included,
+    // whose `a[0]` is `1'b0`: the trace evaluator knows no value of a net
+    // before the first tick, and the compiler reads the bit the same way.
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) !$past(a[0]));",
+    );
+    let items = inline_items(&source);
+    let hier = Hier::new(&source);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let report = hier.batch(&items, options.reset, options.depth);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    for property in [1, 5, 9, 14] {
+        assert_eq!(
+            shape_of(by_property(results, property)),
+            (property, "violated", Some(0), Some(0)),
+            "{results:?}"
+        );
+    }
+    // The trace of the instance whose bit is a constant replays to the result.
+    let violated = by_property(results, 9);
+    let text = trace::vcd(&hier.netlist(), &items, &options, violated).unwrap();
+    assert!(text.contains(" u2.y $end"), "{text}");
+}
+
 /// Every verdict of the compiled comparisons is the evaluator's, on every
 /// value of the inputs at cycle 0, and on every pair of values at cycles 0
 /// and 1.
@@ -3904,6 +4960,196 @@ fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
     }
 }
 
+#[test]
+fn a_clock_a_child_lacks_is_never_a_port_of_its_parent() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.a(q));
+    p: assert property (@(posedge clk) q);
+endmodule
+module leaf (input wire a);
+    allow: assume property (@(posedge clk) a);
+endmodule";
+    let inline = inline_items(source);
+    let report = Hier::new(source).batch(&inline, None, 1);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+
+    // On a combinational netlist, the external clock of a child that comes
+    // first is not the port `clk` a property of the file names.
+    let source = "module top (input wire clk, input wire x, output wire y);
+    assign y = x;
+    leaf g (.a(y));
+endmodule
+module leaf (input wire a);
+    p: assert property (@(posedge clk) a == a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("q: assert property (@(posedge clk) y == x);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 1);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&results[0], Assertion::BoundedPass { .. }));
+    assert!(matches!(&results[1], Assertion::Unknown { .. }));
+}
+
+#[test]
+fn an_empty_batch_needs_no_sampling_clock() {
+    let hier = Hier::new("module top (input wire a, output wire y); assign y = a; endmodule");
+    let report = hier.batch(&[], None, 0);
+    assert!(
+        matches!(report, Report::Checked { total: 0, .. }),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn like_assumptions_keep_a_diagnostic_each() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf left (.ck(d), .a(q));
+    leaf right (.ck(d), .a(q));
+    assume property (@(negedge clk) q);
+endmodule
+module leaf (input wire ck, input wire a);
+    assume property (@(posedge ck) a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("\nassume property (@(negedge clk) q);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 0);
+    let Report::Unknown {
+        total: 4,
+        diagnostics,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+}
+
+#[test]
+fn a_report_on_a_child_item_round_trips() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.ck(clk), .a(q));
+endmodule
+module leaf (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a == a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 0);
+    let parsed: Report = serde_json::from_str(&report.to_json()).expect("the JSON reads back");
+    assert_eq!(parsed, report);
+}
+
+/// Two top modules that join the net of the same leaf instance to different
+/// constants.
+const TWO_TOPS: &str = "module gold (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b1));
+endmodule
+module gate (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b0));
+endmodule
+module other (input clk, input d, output y);
+    assign y = d;
+    spare u (.ck(clk));
+endmodule
+module leaf (input ck, input a);
+    p: assert property (@(posedge ck) a);
+endmodule
+module spare (input ck);
+endmodule";
+
+#[test]
+fn a_child_property_binds_to_the_top_module_the_check_is_given() {
+    let hier = Hier::new(TWO_TOPS);
+    let top = |name: &'static str| Netlist {
+        top: Some(name),
+        ..hier.netlist()
+    };
+    let options = Options {
+        limits: limits(),
+        ..Options::default()
+    };
+    let from_gold = inline::read(&top("gold"), &[]).unwrap();
+    let from_gate = inline::read(&top("gate"), &[]).unwrap();
+    assert_eq!(
+        check(&top("gate"), &from_gold, &options),
+        check(&top("gate"), &from_gate, &options)
+    );
+    let Report::Checked { violated: 1, .. } = check(&top("gate"), &from_gold, &options) else {
+        panic!("the leaf of `gate` reads `1'b0`")
+    };
+    // Replay binds the same way.
+    let Report::Checked { results, .. } = check(&top("gate"), &from_gold, &options) else {
+        unreachable!()
+    };
+    assert_eq!(
+        trace::vcd(&top("gate"), &from_gold, &options, &results[0]).unwrap(),
+        trace::vcd(&top("gate"), &from_gate, &options, &results[0]).unwrap()
+    );
+    assert!(matches!(
+        trace::vcd(&top("other"), &from_gold, &options, &results[0]),
+        Err(trace::Error::Unknown { .. })
+    ));
+    let Report::Checked { violated: 0, .. } = check(&top("gold"), &from_gate, &options) else {
+        panic!("the leaf of `gold` reads `1'b1`")
+    };
+    // `other` holds no such statement under `u`: nothing is judged.
+    let report = check(&top("other"), &from_gold, &options);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&diagnostics[..], [diagnostic] if diagnostic.name == "u.p"
+            && diagnostic.detail.contains("does not hold this statement")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_netlist_diagnostic_of_each_child_assumption_says_where_it_stands() {
+    let source = "module top (input clk, input d, output y);
+    assign y = d;
+    leaf left (.ck(clk));
+    leaf right (.ck(clk));
+endmodule
+module leaf (input ck);
+    must: assume property (@(posedge ck) ck);
+endmodule";
+    let report = Hier::new(source).batch(&inline_items(source), None, 0);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let details: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.kind, DiagnosticKind::ClockAsData);
+            diagnostic.detail.as_str()
+        })
+        .collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    for (property, instance) in ["left", "right"].into_iter().enumerate() {
+        let origin = format!("(property {property} of instance `{instance}`, line 7)");
+        assert!(
+            details.iter().any(|detail| detail.ends_with(&origin)),
+            "{details:?}"
+        );
+    }
+}
 // The proof by `k`-induction, `formal_lec::sva::induction`, on the same
 // simulator and exhaustive search.
 
@@ -3929,6 +5175,7 @@ fn bounded(result: &induction::Assertion) -> Assertion {
         cycle,
         property,
         label,
+        inline,
         start,
         initial,
         initial_truncated,
@@ -3943,6 +5190,7 @@ fn bounded(result: &induction::Assertion) -> Assertion {
         property: *property,
         label: label.clone(),
         property_name: None,
+        inline: inline.clone(),
         start: *start,
         initial: initial.clone(),
         initial_truncated: *initial_truncated,
@@ -4039,6 +5287,7 @@ fn unproved(
     induction::Assertion::Unknown {
         property,
         label: label.map(str::to_owned),
+        inline: None,
         k: max_k,
         base_cycles,
         total: 0,
@@ -4073,6 +5322,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
                 results: vec![induction::Assertion::Proved {
                     property: 0,
                     label: None,
+                    inline: None,
                     k: 2,
                     base_cycles: 3
                 }]
@@ -4091,6 +5341,7 @@ fn a_proof_by_induction_proves_the_hold_counter_with_a_checked_certificate() {
         induction::Assertion::Proved {
             property: 0,
             label: None,
+            inline: None,
             k: 2,
             base_cycles: 2
         }
@@ -4207,6 +5458,7 @@ fn a_pending_attempt_on_a_repeated_state_is_never_proved() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
             property_name: None,
             depth: 2,
             antecedent: Antecedent::Matches
@@ -4342,6 +5594,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
         induction::Assertion::Proved {
             property: 1,
             label: Some("held".into()),
+            inline: None,
             k: 1,
             base_cycles: 4
         }
@@ -4361,6 +5614,7 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
         induction::Assertion::Proved {
             property: 3,
             label: Some("chained".into()),
+            inline: None,
             k: 1,
             base_cycles: 4
         }
@@ -4437,6 +5691,7 @@ fn distinct_states_prove_what_plain_induction_cannot() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                inline: None,
                 k: 3,
                 base_cycles: 4
             }]
@@ -4520,6 +5775,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                inline: None,
                 k: 1,
                 base_cycles: 2
             }]
@@ -4569,6 +5825,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
             results: vec![induction::Assertion::Proved {
                 property: 0,
                 label: None,
+                inline: None,
                 k: 1,
                 base_cycles: 2
             }]
@@ -4590,6 +5847,7 @@ fn the_sampled_history_of_an_assertion_is_in_the_window_of_its_step() {
         induction::Assertion::Proved {
             property: 0,
             label: None,
+            inline: None,
             k: 1,
             base_cycles: 2
         }
@@ -4707,6 +5965,7 @@ fn a_contradiction_in_the_base_case_keeps_the_earlier_violations() {
         induction::Assertion::ContradictoryAssumptions {
             property: 1,
             label: Some("due".into()),
+            inline: None,
             cycle: 1
         }
     );
@@ -4736,6 +5995,7 @@ fn an_assertion_a_proof_cannot_bind_is_unknown_with_its_diagnostics() {
         induction::Assertion::Unknown {
             property: 0,
             label: Some(_),
+            inline: None,
             k: 0,
             base_cycles: 0,
             total: 1,
@@ -4748,6 +6008,7 @@ fn an_assertion_a_proof_cannot_bind_is_unknown_with_its_diagnostics() {
         induction::Assertion::Proved {
             property: 1,
             label: Some("h".into()),
+            inline: None,
             k: 1,
             base_cycles: 2
         }
@@ -4935,4 +6196,39 @@ fn an_early_violation_keeps_the_assumption_window() {
         induction::Assertion::Violated { cycle: 0, .. }
     ));
     replay(&case, &result, &properties, None);
+}
+
+#[test]
+fn induction_binds_a_child_assertion_through_each_instance() {
+    // One `leaf`, wired to a constant in one instance and to a free input in
+    // the other, so one statement of it holds in `u0` and not in `u1`. The
+    // step needs the same binding: `a |=> y` holds through each register.
+    let source = "module top (input wire clk, input wire d, output wire q0, output wire q1);
+    leaf u0 (.ck(clk), .a(1'b1), .y(q0));
+    leaf u1 (.ck(clk), .a(d), .y(q1));
+endmodule
+module leaf (input wire ck, input wire a, output wire y);
+    dfq r (.D(a), .CP(ck), .Q(y));
+    high: assert property (@(posedge ck) a);
+    next: assert property (@(posedge ck) a |=> y);
+endmodule";
+    let hier = Hier::new(source);
+    let items = inline_items(source);
+    let summary =
+        induction::check_with_summary(&hier.netlist(), &items, &proving(4, true, None), false);
+    let results = results_of(&summary.report);
+    let found: Vec<_> = results
+        .iter()
+        .map(|result| match result {
+            induction::Assertion::Proved { inline, .. } => (inline, None),
+            induction::Assertion::Violated { inline, cycle, .. } => (inline, Some(*cycle)),
+            other => panic!("{other:?}"),
+        })
+        .map(|(inline, cycle)| (inline.as_ref().expect("inline").instance.as_str(), cycle))
+        .collect();
+    assert_eq!(
+        found,
+        [("u0", None), ("u0", None), ("u1", Some(0)), ("u1", None)]
+    );
+    assert_eq!(checked(&summary), [0, 1, 3]);
 }

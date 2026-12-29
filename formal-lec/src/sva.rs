@@ -98,6 +98,20 @@
 //! `cover sequence`, `restrict`, strong and liveness operators, `case`,
 //! match items, action blocks and every other system function. Labels must be distinct.
 //!
+//! # Where the items come from
+//!
+//! [`parse`] reads a properties file. The same statements may be written in
+//! the body of a module of the netlist, where the Verilog reader keeps each
+//! as text ([`crate::frontend::verilog::Module::assertions`]), and
+//! [`inline::read`] reads them over this same subset, with the lines of the
+//! netlist: a statement outside it is an error at its line, as it would be
+//! in a properties file. Such an item carries an [`Inline`], the path of the
+//! instance whose module holds it and its line. The names it reads are nets
+//! of that module, and [`bounded`] binds them as the logic of the instance
+//! binds its bits: through what the instance joins the ports to, and to the
+//! nets of the instance under its path. An item of a properties file, or of
+//! the top module, names the nets of the top module.
+//!
 //! # Named sequences and properties
 //!
 //! [`parse`] expands every name, so an [`Item`] holds the property written
@@ -530,14 +544,36 @@ mod ends;
 mod eval;
 mod expand;
 pub mod induction;
+pub mod inline;
 mod parse;
 
 use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::frontend::verilog::Expansion;
 
 pub use composed::{PropertyExpr, SequenceExpr, MAX_COMPOSED_TERMS, MAX_COMPOSITION_DEPTH};
 pub use eval::{Trace, TraceError, Verdict};
 pub use expand::MAX_EXPANDED_SIZE;
+pub use inline::Error as InlineError;
+pub(crate) use parse::parse_at;
 pub use parse::{parse, MAX_CONSTANT_BITS, MAX_DEPTH, MAX_EXPANSION, MAX_TOKENS};
+
+/// An item read from the body of a module of the netlist rather than from a
+/// properties file: where the statement stands, and how its names find the
+/// bits of the flattened netlist. In JSON it is `instance` and `line`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inline {
+    /// The path of the instance whose module holds the statement, joined
+    /// with dots as the flattened netlist names what lies below the top
+    /// module; empty in the top module.
+    pub instance: String,
+    /// The line of the netlist the statement starts on, which is the `line`
+    /// of the item.
+    pub line: usize,
+}
 
 /// Whether an item states a property to check, one to take as given, or one
 /// to reach.
@@ -557,12 +593,14 @@ pub enum Edge {
 
 /// One `assert property`, `assume property` or `cover property` statement.
 ///
-/// Two items are equal when they say the same thing; neither their lines nor
-/// the named properties they were written with are compared. An item prints
-/// with every name expanded, and reading that again gives an equal one.
+/// Two items are equal when they say the same thing; neither where they
+/// were read nor the named properties they were written with are compared. An
+/// item prints with every name expanded, and reading that again gives an equal
+/// one.
 #[derive(Clone, Debug)]
 pub struct Item {
-    /// The one-based line the item starts on.
+    /// The one-based line the item starts on: of the properties file, or
+    /// of the netlist for an inline item.
     pub line: usize,
     pub label: Option<String>,
     pub directive: Directive,
@@ -570,6 +608,15 @@ pub struct Item {
     /// is its expansion.
     pub property_name: Option<String>,
     pub property: Property,
+    /// Where the item was read from the body of a module of the netlist;
+    /// `None` for an item of a properties file.
+    pub inline: Option<Inline>,
+    /// How the names of an inline statement find their bits when it stands
+    /// below the top module: the nets of its module and the signal the
+    /// flattened netlist holds for each of their bits. `None` in the top
+    /// module, whose nets the flattened netlist keeps, and for an item of a
+    /// properties file.
+    pub expansion: Option<Arc<Expansion>>,
 }
 
 impl PartialEq for Item {
@@ -580,6 +627,29 @@ impl PartialEq for Item {
 }
 
 impl Eq for Item {}
+
+impl Item {
+    /// How a diagnostic names the item: its label, or `line N` at its
+    /// line, under the path of its instance when it stands below the top
+    /// module, as `u0.p` and `u0.line 12`.
+    pub fn name(&self) -> String {
+        let name = self
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("line {}", self.line));
+        match &self.inline {
+            Some(inline) if !inline.instance.is_empty() => format!("{}.{}", inline.instance, name),
+            _ => name,
+        }
+    }
+
+    /// The expansion the names of the item bind through, for an item below
+    /// the top module; `None` for an item of the top module or of a
+    /// properties file.
+    pub fn expansion(&self) -> Option<&Expansion> {
+        self.expansion.as_deref()
+    }
+}
 
 /// A clocked property.
 #[derive(Clone, Debug, PartialEq, Eq)]

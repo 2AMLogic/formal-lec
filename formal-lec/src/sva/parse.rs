@@ -144,10 +144,10 @@ fn reserved(word: &str) -> Option<Construct> {
         .map(|&(construct, _)| construct)
 }
 
-fn lex(text: &str) -> Result<Vec<Token<'_>>, SvaError> {
+fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
     let bytes = text.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
-    let (mut pos, mut line) = (0, 1);
+    let (mut pos, mut line) = (0, first_line);
     // A carriage return, a line feed or the two together end a line.
     let line_end = |pos: usize| {
         bytes[pos] == b'\n' || bytes[pos] == b'\r' && bytes.get(pos + 1) != Some(&b'\n')
@@ -243,7 +243,14 @@ fn lex(text: &str) -> Result<Vec<Token<'_>>, SvaError> {
 /// of a declaration or a statement first, in source order, and then what is
 /// wrong with a use of a name.
 pub fn parse(source: &str) -> Result<Vec<Item>, SvaError> {
-    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source))?;
+    parse_at(source, 1)
+}
+
+/// [`parse`] with the first line of `source` numbered `line`: the lines of
+/// the items and of an error are those of the larger text `source` was cut
+/// from.
+pub(crate) fn parse_at(source: &str, line: usize) -> Result<Vec<Item>, SvaError> {
+    let tokens = lex(source.strip_prefix('\u{feff}').unwrap_or(source), line)?;
     // A name may be used before its declaration, so every declared name is
     // found before anything is read.
     let declared = tokens

@@ -53,7 +53,9 @@
 //!
 //! The selected assertion and all assumptions are bound to the netlist and
 //! sampling clock using the same rules as [`super::check`]. The evaluator
-//! checks their sampled nets. The selected attempt must fail at the reported
+//! checks their sampled nets: for an item written in a module below the top
+//! module, the nets of that module as its instance holds them, read from the
+//! file under their paths. The selected attempt must fail at the reported
 //! cycle, with no earlier failure of the assertion and no assumption failure
 //! through that cycle. A discrepancy gives [`Error::Replay`]. Only bits read
 //! by these properties must be known. Other bits may appear as `x` in the file.
@@ -159,11 +161,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bind, sampling_clock, Assertion, Cover, Options};
+use super::{bind, declared_clock, identified, sampling_clock_of, Assertion, Cover, Options};
 use crate::aig::{Aig, Lit};
-use crate::frontend::verilog::Module;
+use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
 use crate::lec::{Diagnostic, Netlist, Side};
-use crate::seq::safety::{Frame, Unrolling};
+use crate::seq::safety::{Frame, SamplingClock, Unrolling};
 use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
 use crate::sva::{Directive, Item, SvaError, Trace, Verdict};
@@ -568,16 +570,27 @@ fn replay(
         });
     }
 
-    let item = items
+    items
         .get(*property)
         .filter(|item| item.directive == directive)
         .ok_or(Error::Item {
             property: *property,
         })?;
     let mut diagnostics = Vec::new();
-    // On a combinational netlist the first item supplies the clock for the batch,
-    // even if a different assertion is being replayed.
-    let first_clock = sampling_clock(&items[0]);
+    let items = &*match super::super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => {
+            return Err(unknown(
+                super::unbound(missing, items),
+                options.limits.diagnostics,
+            ))
+        }
+    };
+    let item = &items[*property];
+    let resolve = |module: &Module| declared_clock(module, items);
+    let sampling: Option<SamplingClock<'_>> = items
+        .first()
+        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
     // Lowering may ask the solver about controls, on the run's budget.
     let budget = options.budget.cloned().unwrap_or_default();
     let stopped = budget.stopped_queries();
@@ -585,7 +598,7 @@ fn replay(
         netlist,
         options.reset,
         &[],
-        Some(first_clock),
+        sampling,
         &budget,
         &mut diagnostics,
     );
@@ -598,12 +611,25 @@ fn replay(
     // The netlist with its hierarchy expanded, whose nets the trace names.
     let module = unrolling.module();
     let module: &Module = &module;
-    let clock = unrolling.clock().unwrap_or(first_clock);
+    // On a combinational netlist the first item supplies the clock for the batch,
+    // even if a different assertion is being replayed.
+    let first_clock = items.first().map(|item| sampling_clock_of(module, item));
+    let clock = unrolling
+        .clock()
+        .or_else(|| {
+            first_clock
+                .as_ref()
+                .map(|clock| (clock.name.as_str(), clock.falling))
+        })
+        .expect("the result names an item, so there is a first item");
+    let port = unrolling
+        .clock_port()
+        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
     let mut watched = vec![None; module.bit_count() as usize];
     for (index, candidate) in items.iter().enumerate() {
         if index == *property || candidate.directive == Directive::Assume {
-            if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock) {
-                diagnostics.extend(found);
+            if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock, port) {
+                diagnostics.extend(identified(found, items, index));
             }
         }
     }
@@ -683,47 +709,109 @@ fn replay(
             .collect();
     }
 
-    let trace = sampled_trace(module, &nets, &watched, &sampled)?;
+    let scope = item.expansion();
     if directive == Directive::Cover {
-        let before = sampled_trace(module, &nets, &watched, &sampled[..cycle])?;
+        let before = sampled_trace(scope, module, &nets, &watched, &sampled[..cycle])?;
+        let trace = sampled_trace(scope, module, &nets, &watched, &sampled)?;
         check_cover(item, start, cycle, &trace, &before)?;
-        check_assumptions(items, cycle, &trace)?;
     } else {
-        check(items, item, start, cycle, &trace)?;
+        let trace = sampled_trace(scope, module, &nets, &watched, &sampled)?;
+        check(item, start, cycle, &trace)?;
+    }
+    // Each assumption on the nets of its own scope, as it names them.
+    for (index, assumption) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.directive == Directive::Assume)
+    {
+        let trace = sampled_trace(assumption.expansion(), module, &nets, &watched, &sampled)?;
+        let verdicts = assumption
+            .property
+            .evaluate(&trace)
+            .map_err(Error::Evaluate)?;
+        if let Some((start, tick)) = first_failure(&verdicts, |tick| tick <= cycle) {
+            return Err(Error::Replay(Replay::Assumption {
+                property: index,
+                start,
+                tick,
+            }));
+        }
     }
     Ok(dump.finish())
 }
 
-/// The nets the bound properties read, over the cycles of `sampled`.
+/// The nets the bound properties of `scope` read, over the cycles of
+/// `sampled`: those of the flattened module, or for an item below the top
+/// module those of the module of its instance, each reading the signal the
+/// flattened module holds for its bits. `lits` gives the literal of each
+/// bit of the flattened module in `nets`, and `watched` says which a bound
+/// property reads.
 fn sampled_trace(
+    scope: Option<&Expansion>,
     module: &Module,
     nets: &Nets,
     watched: &[Option<usize>],
     sampled: &[Vec<Value>],
 ) -> Result<Trace, Error> {
+    // The literal of each bit of the flattened module, by bit.
+    let mut lits: Vec<Option<Lit>> = vec![None; module.bit_count() as usize];
+    for (net, word) in module.nets().iter().zip(&nets.lits) {
+        for (bit, &lit) in net.bits().zip(word) {
+            lits[bit.index() as usize] = Some(lit);
+        }
+    }
+    let nets: Vec<(&Net, Vec<Signal>)> = match scope {
+        None => module
+            .nets()
+            .iter()
+            .map(|net| (net, net.bits().map(Signal::Net).collect()))
+            .collect(),
+        Some(expansion) => expansion
+            .nets
+            .iter()
+            .map(|net| {
+                (
+                    net,
+                    net.bits()
+                        .map(|bit| expansion.bits[bit.index() as usize])
+                        .collect(),
+                )
+            })
+            .collect(),
+    };
+    let read = |bit: Bit| watched[bit.index() as usize].is_some();
     let mut trace = Trace::new(sampled.len());
-    for (net, lits) in module.nets().iter().zip(&nets.lits) {
-        if !net
-            .bits()
-            .any(|bit| watched[bit.index() as usize].is_some())
-        {
+    for (net, signals) in nets {
+        // A net some bound property reads a bit of. A bit joined to a
+        // constant has no bit to watch, and is known at every tick.
+        if !signals.iter().any(|&signal| match signal {
+            Signal::Const(_) => true,
+            Signal::Net(bit) => read(bit),
+        }) {
             continue;
         }
         let mut column = Vec::with_capacity(sampled.len());
         for (cycle, sample) in sampled.iter().enumerate() {
-            let mut word = Vec::with_capacity(lits.len());
-            for (bit, &lit) in net.bits().zip(lits) {
-                word.push(match value(lit, sample) {
-                    Value::One => true,
-                    Value::Zero => false,
-                    // Preserve the declared range of a partially read bus.
-                    Value::Unknown if watched[bit.index() as usize].is_none() => false,
-                    Value::Unknown => {
-                        return Err(Error::Replay(Replay::UnknownSample {
-                            net: net.name().to_owned(),
-                            cycle,
-                        }))
-                    }
+            let mut word = Vec::with_capacity(signals.len());
+            for &signal in &signals {
+                word.push(match signal {
+                    Signal::Const(value) => value,
+                    Signal::Net(bit) => match value(
+                        lits[bit.index() as usize]
+                            .expect("every net of the flattened module is sampled"),
+                        sample,
+                    ) {
+                        Value::One => true,
+                        Value::Zero => false,
+                        // Preserve the declared range of a partially read bus.
+                        Value::Unknown if !read(bit) => false,
+                        Value::Unknown => {
+                            return Err(Error::Replay(Replay::UnknownSample {
+                                net: net.name().to_owned(),
+                                cycle,
+                            }))
+                        }
+                    },
                 });
             }
             column.push(word);
@@ -800,14 +888,9 @@ fn lower<'u>(
 
 /// Whether the replayed trace is one the result describes: the attempt that
 /// starts at `start` of the selected assertion fails at `cycle` and no
-/// attempt of it earlier, and no assumption fails through `cycle`.
-fn check(
-    items: &[Item],
-    item: &Item,
-    start: usize,
-    cycle: usize,
-    trace: &Trace,
-) -> Result<(), Error> {
+/// attempt of it earlier. The assumptions are judged apart, each on the
+/// trace of its own scope.
+fn check(item: &Item, start: usize, cycle: usize, trace: &Trace) -> Result<(), Error> {
     let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
     if !matches!(
         verdicts.get(start),
@@ -817,24 +900,6 @@ fn check(
     }
     if let Some((start, tick)) = first_failure(&verdicts, |tick| tick < cycle) {
         return Err(Error::Replay(Replay::Earlier { start, tick }));
-    }
-    check_assumptions(items, cycle, trace)
-}
-
-/// No assumption fails through `cycle`.
-fn check_assumptions(items: &[Item], cycle: usize, trace: &Trace) -> Result<(), Error> {
-    for (index, item) in items.iter().enumerate() {
-        if item.directive != Directive::Assume {
-            continue;
-        }
-        let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
-        if let Some((start, tick)) = first_failure(&verdicts, |tick| tick <= cycle) {
-            return Err(Error::Replay(Replay::Assumption {
-                property: index,
-                start,
-                tick,
-            }));
-        }
     }
     Ok(())
 }

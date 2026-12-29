@@ -42,100 +42,25 @@
 //! checker. The results on Yosys 0.67+post and the reproducing command are
 //! in `formal-lec-harness/fixtures/README.md`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{DiagnosticKind, Netlist, Side};
 use formal_lec::seq::induction::{self, Options, Report};
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec_harness::oracle::{
-    clocked_induction_script, parse_induction_outcome, parse_version, Discovery, Edge,
-    InductionOutcome, YosysOracle,
+    clocked_induction_script, parse_induction_outcome, parse_version, Edge, InductionOutcome,
 };
 
+#[path = "support/clock_gate.rs"]
+mod clock_gate;
 #[path = "support/run_dir.rs"]
 mod run_dir;
 #[path = "support/yosys_run.rs"]
 mod yosys_run;
 
-const GOLD_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gold_cells.lib");
-const GATE_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/gate_cells.lib");
-const CLOCK_GATE_CELLS: &str = include_str!("../../formal-lec/fixtures/lec/clock_gate_cells.lib");
-const ENABLE_GOLD: &str = include_str!("../../formal-lec/fixtures/lec/enable_gold.v");
-const ENABLE_GATE: &str = include_str!("../../formal-lec/fixtures/lec/enable_gate.v");
-const ENABLE_ICG: &str = include_str!("../../formal-lec/fixtures/lec/enable_icg.v");
-const ENABLE_BUG: &str = include_str!("../../formal-lec/fixtures/lec/enable_bug.v");
-const ENABLE_FALL_GOLD: &str = include_str!("../../formal-lec/fixtures/lec/enable_fall_gold.v");
-const ENABLE_FALL_GATE: &str = include_str!("../../formal-lec/fixtures/lec/enable_fall_gate.v");
-const ENABLE_FALL_ICG: &str = include_str!("../../formal-lec/fixtures/lec/enable_fall_icg.v");
-
-/// The three libraries of the fixtures, read on each side: the clock-gated
-/// netlists use cells from all of them.
-const LIBRARIES: [&str; 3] = ["gold_cells.lib", "gate_cells.lib", "clock_gate_cells.lib"];
-
 /// The longest induction Yosys tries, as for the other induction oracle.
 const MAX_STEPS: usize = 40;
-
-/// A fixture pair: its name, each netlist, and the edge of `clk` that its
-/// flip-flops take.
-struct Pair {
-    name: &'static str,
-    gold: &'static str,
-    gate: &'static str,
-    edge: Edge,
-}
-
-const PAIRS: [Pair; 5] = [
-    Pair {
-        name: "enable_gold / enable_gate",
-        gold: ENABLE_GOLD,
-        gate: ENABLE_GATE,
-        edge: Edge::Rising,
-    },
-    Pair {
-        name: "enable_gold / enable_icg",
-        gold: ENABLE_GOLD,
-        gate: ENABLE_ICG,
-        edge: Edge::Rising,
-    },
-    Pair {
-        name: "enable_gold / enable_bug",
-        gold: ENABLE_GOLD,
-        gate: ENABLE_BUG,
-        edge: Edge::Rising,
-    },
-    Pair {
-        name: "enable_fall_gold / enable_fall_gate",
-        gold: ENABLE_FALL_GOLD,
-        gate: ENABLE_FALL_GATE,
-        edge: Edge::Falling,
-    },
-    Pair {
-        name: "enable_fall_gold / enable_fall_icg",
-        gold: ENABLE_FALL_GOLD,
-        gate: ENABLE_FALL_ICG,
-        edge: Edge::Falling,
-    },
-];
-
-/// The three libraries as one group, for each side of a clock-gated pair:
-/// the checker reads one library on a side.
-fn merged_cells() -> Library {
-    let body = |text: &str| {
-        text.split_once('{')
-            .and_then(|(_, body)| body.trim_end().strip_suffix('}'))
-            .expect("a library group")
-            .to_owned()
-    };
-    Library::parse(&format!(
-        "library ( all ) {{{}\n{}\n{}}}",
-        body(GOLD_CELLS),
-        body(GATE_CELLS),
-        body(CLOCK_GATE_CELLS)
-    ))
-    .expect("the merged library parses")
-}
 
 /// The induction report of the netlists from one cycle of reset: each with
 /// the three libraries, as the falling-edge flip-flops of the reference
@@ -145,7 +70,7 @@ fn checker(gold: &str, gate: &str) -> Report {
         Design::parse(gold).expect("the fixture parses"),
         Design::parse(gate).expect("the fixture parses"),
     );
-    let cells = merged_cells();
+    let cells = clock_gate::merged_cells();
     induction::check(
         &Netlist {
             design: &gold,
@@ -168,42 +93,6 @@ fn checker(gold: &str, gate: &str) -> Report {
     )
 }
 
-/// `enable_gate.v` with each latch enabled by the clock itself, so that it
-/// is transparent while the clock is high: the wrong phase for a gate that
-/// ANDs the clock with the latch output.
-fn wrong_phase() -> String {
-    let gate = ENABLE_GATE.replace(".E(nclk)", ".E(clk)");
-    assert_eq!(gate.matches(".E(clk)").count(), 2);
-    gate
-}
-
-/// `enable_gate.v` with each latch replaced by a wire: the enable reaches
-/// the gate, and nothing holds it while the clock is active.
-fn no_latch() -> String {
-    let gate = ENABLE_GATE
-        .replace(
-            "latq u_en (.D(en), .E(nclk), .Q(en_q));",
-            "assign en_q = en;",
-        )
-        .replace(
-            "latq u_hold (.D(load), .E(nclk), .Q(load_q));",
-            "assign load_q = load;",
-        );
-    assert!(!gate.contains("latq"));
-    gate
-}
-
-/// The files of a run: the two netlists and the three libraries.
-fn files<'a>(gold: &'a str, gate: &'a str) -> [(&'static str, &'a str); 5] {
-    [
-        ("gold.v", gold),
-        ("gate.v", gate),
-        ("gold_cells.lib", GOLD_CELLS),
-        ("gate_cells.lib", GATE_CELLS),
-        ("clock_gate_cells.lib", CLOCK_GATE_CELLS),
-    ]
-}
-
 /// The oracle's answer for the netlists by induction, with the version line
 /// of its log. The clock is `clk`, on the edge `edge`, and the reset is held
 /// for one cycle.
@@ -222,8 +111,8 @@ fn yosys(
     let script = clocked_induction_script(
         &design(gold),
         &design(gate),
-        &LIBRARIES,
-        &LIBRARIES,
+        &clock_gate::LIBRARIES,
+        &clock_gate::LIBRARIES,
         MAX_STEPS,
         ("clk", edge),
         Some(("rst_n", false, 1)),
@@ -232,7 +121,7 @@ fn yosys(
     let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
-        &files(gold, gate),
+        &clock_gate::files(gold, gate),
         &script,
         format_args!("{name} by induction"),
     );
@@ -241,22 +130,11 @@ fn yosys(
     (outcome, parse_version(&log))
 }
 
-/// The Yosys executable, or `None` when there is none, with a message.
-fn program() -> Option<PathBuf> {
-    match YosysOracle::discover() {
-        Discovery::Found(oracle) => Some(oracle.program().to_path_buf()),
-        Discovery::Unavailable { reason } => {
-            eprintln!("skipping: {reason}");
-            None
-        }
-    }
-}
-
 #[test]
 fn the_checker_alone_proves_four_pairs_and_parts_the_fifth_at_cycle_2() {
     // The oracle tests have these fixed targets: the first, second, fourth
     // and fifth pairs are proved at `k = 1`, and the third parts at cycle 2.
-    let found: Vec<&str> = PAIRS
+    let found: Vec<&str> = clock_gate::PAIRS
         .iter()
         .map(|pair| match checker(pair.gold, pair.gate) {
             Report::Equivalent { k, .. } => {
@@ -280,11 +158,11 @@ fn the_checker_alone_proves_four_pairs_and_parts_the_fifth_at_cycle_2() {
 
 #[test]
 fn with_yosys_present_induction_verdicts_agree_on_the_clock_gated_pairs() {
-    let Some(program) = program() else {
+    let Some(program) = clock_gate::program() else {
         return;
     };
     let mut version = None;
-    for pair in &PAIRS {
+    for pair in &clock_gate::PAIRS {
         let ours = checker(pair.gold, pair.gate);
         let (oracle, seen) = yosys(&program, pair.gold, pair.gate, pair.edge, pair.name);
         version = seen.or(version);
@@ -318,7 +196,7 @@ fn with_yosys_present_induction_verdicts_agree_on_the_clock_gated_pairs() {
 
 #[test]
 fn with_yosys_present_a_gate_the_checker_refuses_is_refuted_by_induction() {
-    let Some(program) = program() else {
+    let Some(program) = clock_gate::program() else {
         return;
     };
     // The checker gives no verdict for either gate, so the two results are
@@ -329,18 +207,18 @@ fn with_yosys_present_a_gate_the_checker_refuses_is_refuted_by_induction() {
     for (name, gate, kind, refused) in [
         (
             "latch on the wrong phase",
-            wrong_phase(),
+            clock_gate::wrong_phase(),
             DiagnosticKind::ClockGate,
             &["u_en", "u_hold"][..],
         ),
         (
             "no latch",
-            no_latch(),
+            clock_gate::no_latch(),
             DiagnosticKind::GatedClock,
             &registers[..],
         ),
     ] {
-        let Report::Unknown { diagnostics, .. } = checker(ENABLE_GOLD, &gate) else {
+        let Report::Unknown { diagnostics, .. } = checker(clock_gate::ENABLE_GOLD, &gate) else {
             panic!("{name}: the checker compares the gate")
         };
         let on_gate: Vec<(DiagnosticKind, &str)> = diagnostics
@@ -353,7 +231,7 @@ fn with_yosys_present_a_gate_the_checker_refuses_is_refuted_by_induction() {
             refused.iter().map(|&name| (kind, name)).collect::<Vec<_>>(),
             "{name}"
         );
-        let (oracle, _) = yosys(&program, ENABLE_GOLD, &gate, Edge::Rising, name);
+        let (oracle, _) = yosys(&program, clock_gate::ENABLE_GOLD, &gate, Edge::Rising, name);
         assert_eq!(
             oracle,
             InductionOutcome::BaseCaseFailed,

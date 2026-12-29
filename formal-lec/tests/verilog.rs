@@ -2952,3 +2952,268 @@ fn bounds_how_deep_an_expression_nests() {
         "an expression is more than 1024 operators deep"
     );
 }
+
+/// The concurrent assertions of a module body, as the reader keeps them:
+/// `(text, line)`.
+fn assertions(module: &Module) -> Vec<(&str, usize)> {
+    module
+        .assertions()
+        .iter()
+        .map(|assertion| (assertion.text.as_str(), assertion.line))
+        .collect()
+}
+
+#[test]
+fn concurrent_assertions_are_read_as_text_under_their_line() {
+    let design = Design::parse(&source(&[
+        "module t (input clk, input a, output y);",
+        "  // The request is acknowledged, in a comment with a ) and a ;.",
+        "  p_hold: assert property (@(posedge clk) /* ( ) */ a |-> y);",
+        "  assume property (@(posedge clk)",
+        "      disable iff (a)",
+        "      ##[1:2] a);",
+        "  cover property (@(posedge negedge_ck) y);",
+        "  assign y = a;",
+        "  assert property (@(posedge clk) (a until y) || ##[*] a);",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert_eq!(
+        assertions(module),
+        [
+            (
+                "p_hold: assert property (@(posedge clk) /* ( ) */ a |-> y);",
+                3
+            ),
+            (
+                "assume property (@(posedge clk)\n      disable iff (a)\n      ##[1:2] a);",
+                4
+            ),
+            ("cover property (@(posedge negedge_ck) y);", 7),
+            (
+                "assert property (@(posedge clk) (a until y) || ##[*] a);",
+                9
+            ),
+        ]
+    );
+    // A statement read in its module is its own: no instance, no expansion.
+    for assertion in module.assertions() {
+        assert_eq!(
+            (assertion.instance.as_deref(), assertion.expansion),
+            (None, None)
+        );
+    }
+    // The nets and connections are read as if the statements were comments,
+    // and the statement after the assertion is read in its turn.
+    assert_eq!(names(module.nets().iter()), ["clk", "a", "y"]);
+    assert_eq!(module.assertions()[1].text.lines().count(), 3);
+}
+
+#[test]
+fn a_line_ending_inside_an_assertion_counts_once_whatever_it_is() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = format!(
+            "module t (input clk, input a, output y);{ending}  /* a comment{ending}     over two lines */{ending}  \
+             assert property (@(posedge clk){ending}     a{ending}     |-> y);{ending}  assign y = a;{ending}endmodule{ending}"
+        );
+        let design = Design::parse(&text).unwrap();
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 1, "{ending:?}");
+        assert_eq!(module.assertions()[0].line, 4, "{ending:?}");
+        assert_eq!(module.connections().len(), 1, "{ending:?}");
+    }
+}
+
+#[test]
+fn a_delimited_assertion_outside_the_property_subset_is_read_too() {
+    // What a comparison reads is the netlist: a delimited statement is cut
+    // out of it whatever its property says, and the property checker alone
+    // judges the text.
+    let design = Design::parse(&source(&[
+        "module t (input clk, input [1:0] a, output y);",
+        "  assert property (@(posedge clk) a[->2] within ##[+] a);",
+        "  assert property (@(posedge clk) $onehot(a) and (a intersect ##[*] a));",
+        "  assign y = a[0];",
+        "endmodule",
+    ]))
+    .unwrap();
+    assert_eq!(design.module("t").unwrap().assertions().len(), 2);
+}
+
+#[test]
+fn an_assertion_that_is_not_delimited_is_an_error_at_its_line() {
+    let parse = |statement: &str| {
+        Design::parse(&source(&[
+            "module t (input clk, input a, output y);",
+            "  assign y = a;",
+            statement,
+            "endmodule",
+        ]))
+    };
+    for (statement, line, message) in [
+        (
+            "  assert property (@(posedge clk) a",
+            3,
+            "expected `)` to close the property",
+        ),
+        // The error stands at what is there instead of the `;`.
+        (
+            "  assert property (@(posedge clk) a) /* ; */",
+            4,
+            "expected `;` after the property",
+        ),
+        (
+            "  p: assert property (@(posedge clk) a) else y = 1'b0;",
+            3,
+            "expected `;` after the property",
+        ),
+        (
+            "  assert property (@(posedge clk) a));",
+            3,
+            "expected `;` after the property",
+        ),
+        (
+            "  assert property (@(posedge clk) a /* not closed",
+            3,
+            "unterminated comment",
+        ),
+        (
+            "  assert property named_property;",
+            3,
+            "expected `(` after `property`",
+        ),
+        (
+            "  begin: assert property (@(posedge clk) a);",
+            3,
+            "the reserved word `begin` cannot be used as a name",
+        ),
+    ] {
+        let error = parse(statement).unwrap_err();
+        assert_eq!(
+            (error.line, error.message.as_str()),
+            (line, message),
+            "{statement}"
+        );
+    }
+}
+
+#[test]
+fn cells_and_instances_named_like_the_words_of_an_assertion_are_read_as_before() {
+    let design = Design::parse(&source(&[
+        "module t (input property, input a, output y);",
+        "  assert u (.property(property), .a(a), .y(y));",
+        "  cover w (.a(a), .y(y));",
+        "  assume v (.a(a), .y(y));",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert!(module.assertions().is_empty());
+    let cells: Vec<_> = module
+        .connections()
+        .iter()
+        .map(|connection| match connection {
+            Connection::Instance { name, cell, .. } => (name.as_str(), cell.as_str()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(cells, [("u", "assert"), ("w", "cover"), ("v", "assume")]);
+}
+
+#[test]
+fn an_escaped_label_is_kept_as_written_for_the_property_reader_to_refuse() {
+    let design = Design::parse(&source(&[
+        "module t (input clk, input a, output y);",
+        "  \\p : assert property (@(posedge clk) a |-> y);",
+        "  assign y = a;",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert_eq!(
+        assertions(module),
+        [("\\p : assert property (@(posedge clk) a |-> y);", 2)]
+    );
+}
+
+#[test]
+fn an_instance_named_property_of_a_cell_named_like_an_assertion_is_an_instance() {
+    for pins in [
+        "(.a(a), .y(y))",
+        "(a, y)",
+        "({a, 1'b0}, y[0:0], , 2'b01)",
+        "({2{a, 1'b0}}, y)",
+        "({a, {2{{1{a}}}}}, y)",
+        "()",
+    ] {
+        for cell in ["assert", "assume", "cover"] {
+            let design = Design::parse(&source(&[
+                "module t (input a, output [0:0] y);",
+                &format!("  {cell} property {pins};"),
+                "endmodule",
+            ]))
+            .unwrap();
+            let module = design.module("t").unwrap();
+            assert!(module.assertions().is_empty(), "{cell} {pins}");
+            assert!(
+                matches!(
+                    module.connections(),
+                    [Connection::Instance { name, .. } | Connection::Positional { name, .. }]
+                        if name == "property"
+                ),
+                "{cell} {pins}"
+            );
+        }
+    }
+    // A property that is no pin list is still an assertion.
+    for property in ["(a |-> y)", "((a))", "(a == y)", "(@(posedge a) y)", "(!a)"] {
+        let design = Design::parse(&source(&[
+            "module t (input a, output y);",
+            &format!("  assert property {property};"),
+            "endmodule",
+        ]))
+        .unwrap();
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 1, "{property}");
+    }
+}
+
+#[test]
+fn a_parenthesis_of_a_string_or_an_escaped_identifier_does_not_delimit_an_assertion() {
+    // Counted, each opening one would take what follows into the property up
+    // to the closing one, and the netlist would lose the statements between.
+    for (open, close) in [
+        (r#"$test$plusargs("mode(")"#, r#"$test$plusargs("mode)")"#),
+        (r#"$test$plusargs("\"(")"#, r#"$test$plusargs("\\", ")")"#),
+        ("$test$plusargs(\"a\\\n(\")", "$test$plusargs(\")\")"),
+        (r"\n( ", r"\n) "),
+        (r#"\n" "#, r#"\"n "#),
+        (r"\n//( ", r"\n/*) "),
+    ] {
+        let text = source(&[
+            "module t (input clk, input a, output y);",
+            &format!("  assert property (@(posedge clk) {open});"),
+            "  assign y = a;",
+            &format!("  assert property (@(posedge clk) {close});"),
+            "endmodule",
+        ]);
+        let design = Design::parse(&text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 2, "{text}");
+        assert_eq!(module.connections().len(), 1, "{text}");
+    }
+    for (property, message) in [
+        ("\"a)", "unterminated string"),
+        (r#""""a)""""#, "a triple-quoted string is not supported"),
+        ("`A", "a compiler directive is not supported"),
+    ] {
+        let text = source(&[
+            "module t (input clk);",
+            &format!("  assert property ({property});"),
+            "endmodule",
+        ]);
+        let error = Design::parse(&text).unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (2, message), "{text}");
+    }
+}

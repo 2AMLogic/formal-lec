@@ -252,6 +252,16 @@ impl Vcd {
     }
 }
 
+/// The digit a bit of the simulator gives: `x` when it does not settle.
+#[allow(dead_code)]
+pub(super) fn digit(bit: Option<bool>) -> char {
+    match bit {
+        Some(true) => '1',
+        Some(false) => '0',
+        None => 'x',
+    }
+}
+
 /// The words of a block, to its `$end`, joined by one space.
 fn block<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> String {
     let mut words = Vec::new();
