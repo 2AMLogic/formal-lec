@@ -4,11 +4,11 @@
 //! With a Yosys executable (`YOSYS_BIN`, or `yosys` on `PATH`), the pairs of
 //! `formal-lec/fixtures/lec/` whose flip-flops are clocked through a clock
 //! gate are compared by an unbounded method. Each side is read with the
-//! three libraries of the fixtures and passed through `clk2fflogic`, which
+//! four libraries of the fixtures and passed through `clk2fflogic`, which
 //! makes the clock an ordinary input, and `sat -tempinduct -seq 1 -maxsteps
 //! 40` proves the miter by induction or fails its base case. Yosys proves
-//! the four pairs the checker proves, and fails the base case on
-//! `enable_bug.v`, which the checker reports `NonEquivalent`. Two gates the
+//! the five pairs the checker proves, and fails the base case on
+//! `enable_bug.v` and `enable_statetable_bug.v`, which the checker reports `NonEquivalent`. Two gates the
 //! checker refuses, one with its latch on the wrong phase and one with no
 //! latch, fail the base case as well: the test asserts the checker's
 //! refusal and the refutation as such, not as two equal verdicts. A limit
@@ -63,7 +63,7 @@ mod yosys_run;
 const MAX_STEPS: usize = 40;
 
 /// The induction report of the netlists from one cycle of reset: each with
-/// the three libraries, as the falling-edge flip-flops of the reference
+/// the four libraries, as the falling-edge flip-flops of the reference
 /// `enable_fall_gold.v` are cells of `clock_gate_cells.lib`.
 fn checker(gold: &str, gate: &str) -> Report {
     let (gold, gate) = (
@@ -135,9 +135,9 @@ fn yosys(
 }
 
 #[test]
-fn the_checker_alone_proves_four_pairs_and_parts_the_fifth_at_cycle_2() {
-    // The oracle tests have these fixed targets: the first, second, fourth
-    // and fifth pairs are proved at `k = 1`, and the third parts at cycle 2.
+fn the_checker_alone_proves_five_pairs_and_parts_two_at_cycle_2() {
+    // The oracle tests have these fixed targets: the third and seventh pairs
+    // part at cycle 2, and the others are proved at `k = 1`.
     let found: Vec<&str> = clock_gate::PAIRS
         .iter()
         .map(|pair| match checker(pair.gold, pair.gate) {
@@ -157,7 +157,10 @@ fn the_checker_alone_proves_four_pairs_and_parts_the_fifth_at_cycle_2() {
             report @ Report::Unknown { .. } => panic!("{}: {report:?}", pair.name),
         })
         .collect();
-    assert_eq!(found, ["proved", "proved", "parts", "proved", "proved"]);
+    assert_eq!(
+        found,
+        ["proved", "proved", "parts", "proved", "proved", "proved", "parts"]
+    );
 }
 
 #[test]

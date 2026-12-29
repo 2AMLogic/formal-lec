@@ -2,7 +2,8 @@
 //!
 //! Written from the published Liberty syntax (Si2, *Liberty Reference Manual*:
 //! the group and attribute file syntax; the `library`, `cell`, `pin`, `ff`,
-//! and `latch` groups; the Boolean operators of the `function` attribute).
+//! `latch` and `statetable` groups; the Boolean operators of the `function`
+//! and `state_function` attributes).
 //! Operator precedence, tightest first: NOT (`!` prefix or `'` postfix), XOR
 //! (`^`), AND (`*`, `&`, or a blank between operands), OR (`+`, `|`);
 //! parentheses group.
@@ -13,6 +14,16 @@
 //! unknown, respectively. Each `ff` or `latch` group retains its state symbols
 //! and the `next_state`, `clocked_on`, `clocked_on_also`, `data_in`, `enable`,
 //! `clear` and `preset` expressions that are present.
+//!
+//! A `statetable` group of one internal node is read into the same model: a
+//! latch when no input has edge values, and a flip-flop when one, its clock,
+//! does. The state symbols are the node and, for its complement, the node
+//! after `!`, a name no expression can read. Every combination of the inputs
+//! and the node needs a row, and matching rows must agree. A pin's
+//! `state_function` is its function. An output pin with an `internal_node`
+//! and no function of its own is the node, complemented under
+//! `inverted_output`. A table that is neither model, a second state
+//! description beside it and an `input_map` are diagnostics.
 //! Timing, power, and every other non-functional group or attribute are
 //! skipped without a diagnostic.
 //!
@@ -49,6 +60,8 @@
 use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::{fmt, mem, str};
+
+mod statetable;
 
 /// A Boolean function over the pin and state names of a cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,7 +478,8 @@ impl Cell {
         self.pins.get(name)
     }
 
-    /// The `ff` and `latch` groups in declaration order.
+    /// The `ff` and `latch` groups in declaration order, or the one element
+    /// a `statetable` group describes.
     pub fn sequential(&self) -> &[Sequential] {
         &self.sequential
     }
@@ -494,7 +508,8 @@ impl Pin {
         self.direction
     }
 
-    /// The `function` attribute, present on output and internal pins.
+    /// The `function` or `state_function` attribute, or the state the pin's
+    /// `internal_node` names; present on output and internal pins.
     pub fn function(&self) -> Option<&Expr> {
         self.function.as_ref()
     }
@@ -743,6 +758,18 @@ struct PinBuilder {
     function: Option<Located>,
     three_state: Option<Located>,
     x_function: Option<Located>,
+    state_function: Option<Located>,
+    internal_node: Option<(usize, String)>,
+    inverted_output: Option<bool>,
+    input_map: Option<usize>,
+}
+
+struct TableBuilder {
+    line: usize,
+    inputs: Vec<String>,
+    nodes: Vec<String>,
+    /// The `table` attribute and its line.
+    table: Option<(usize, String)>,
 }
 
 struct SequentialBuilder {
@@ -757,6 +784,7 @@ struct CellBuilder {
     pins: BTreeMap<String, PinBuilder>,
     state_symbols: BTreeSet<String>,
     sequential: Vec<SequentialBuilder>,
+    tables: Vec<TableBuilder>,
     diagnostics: Vec<LibertyError>,
 }
 
@@ -824,7 +852,165 @@ fn check_references(
     }
 }
 
+/// `expr` with each name `from` read as `to`.
+fn rename(expr: &mut Expr, from: &str, to: &str) {
+    match expr {
+        Expr::Const(_) => {}
+        Expr::Ref(name) => {
+            if name == from {
+                to.clone_into(name);
+            }
+        }
+        Expr::Not(operand) => rename(operand, from, to),
+        Expr::And(left, right) | Expr::Or(left, right) | Expr::Xor(left, right) => {
+            rename(left, from, to);
+            rename(right, from, to);
+        }
+    }
+}
+
 impl CellBuilder {
+    fn report(&mut self, line: usize, message: String) {
+        self.diagnostics.push(LibertyError { line, message });
+    }
+
+    /// Makes each `state_function` the function of its pin, and reads the
+    /// `statetable` group into a state element.
+    fn lower_tables(&mut self, cell: &str) {
+        let mut twice = Vec::new();
+        for (name, pin) in &mut self.pins {
+            if let Some(state_function) = pin.state_function.take() {
+                if pin.function.is_some() {
+                    twice.push((state_function.line, name.clone()));
+                } else {
+                    pin.function = Some(state_function);
+                }
+            }
+        }
+        for (line, pin) in twice {
+            let message =
+                format!("pin {pin:?} in cell {cell:?} has both function and state_function");
+            self.report(line, message);
+        }
+        let tables = mem::take(&mut self.tables);
+        let Some(table) = tables.first() else {
+            return;
+        };
+        if let Some(second) = tables.get(1) {
+            let message = format!("cell {cell:?} has a second statetable group");
+            return self.report(second.line, message);
+        }
+        if !self.sequential.is_empty() {
+            let message = format!("cell {cell:?} has a statetable beside an ff or latch group");
+            return self.report(table.line, message);
+        }
+        let context = format!("the statetable of cell {cell:?}");
+        let [node] = &table.nodes[..] else {
+            let message = format!("{context} needs exactly one internal node");
+            return self.report(table.line, message);
+        };
+        let Some((line, text)) = &table.table else {
+            return self.report(table.line, format!("{context} has no table"));
+        };
+        if let Some(input) = table
+            .inputs
+            .iter()
+            .find(|input| *input == node || !self.pins.contains_key(*input))
+        {
+            let message = format!("{context} reads {input:?}, which is not an input pin");
+            return self.report(table.line, message);
+        }
+        let model = match statetable::model(&table.inputs, node, text) {
+            Ok(model) => model,
+            Err(why) => {
+                let message = format!("{context} is neither a latch nor a flip-flop: {why}");
+                return self.report(*line, message);
+            }
+        };
+        let (kind, exprs) = match model {
+            statetable::Model::Latch { data_in, enable } => (
+                "latch",
+                vec![("data_in", Some(data_in)), ("enable", Some(enable))],
+            ),
+            statetable::Model::FlipFlop {
+                next_state,
+                clocked_on,
+                clear,
+                preset,
+            } => (
+                "ff",
+                vec![
+                    ("next_state", Some(next_state)),
+                    ("clocked_on", Some(clocked_on)),
+                    ("clear", clear),
+                    ("preset", preset),
+                ],
+            ),
+        };
+        let attributes = exprs
+            .into_iter()
+            .filter_map(|(name, expr)| {
+                Some((
+                    name,
+                    Located {
+                        line: *line,
+                        expr: expr?,
+                    },
+                ))
+            })
+            .collect();
+        self.state_symbols.insert(node.clone());
+        self.sequential.push(SequentialBuilder {
+            kind,
+            states: [node.clone(), format!("!{node}")],
+            attributes,
+        });
+        self.bind_internal_nodes(cell, node);
+    }
+
+    /// Ties the pins of a cell with a `statetable` to its node.
+    fn bind_internal_nodes(&mut self, cell: &str, node: &str) {
+        let mut aliases = Vec::new();
+        let mut faults = Vec::new();
+        for (name, pin) in &mut self.pins {
+            if let Some(line) = pin.input_map {
+                faults.push((line, format!("input_map on pin {name:?} in cell {cell:?}")));
+            }
+            let Some((line, internal)) = &pin.internal_node else {
+                continue;
+            };
+            if internal != node {
+                faults.push((
+                    *line,
+                    format!("unknown internal_node {internal:?} on pin {name:?} in cell {cell:?}"),
+                ));
+            } else if pin.direction == Some(Direction::Internal) {
+                if name != node {
+                    aliases.push(name.clone());
+                }
+            } else if pin.function.is_none() {
+                let state = Expr::Ref(node.to_owned());
+                let expr = if pin.inverted_output == Some(true) {
+                    Expr::Not(Box::new(state))
+                } else {
+                    state
+                };
+                pin.function = Some(Located { line: *line, expr });
+            }
+        }
+        for (line, fault) in faults {
+            self.report(line, format!("unsupported {fault}"));
+        }
+        // An internal pin under another name stands for the node.
+        for alias in aliases {
+            for pin in self.pins.values_mut() {
+                if let Some(function) = &mut pin.function {
+                    rename(&mut function.expr, &alias, node);
+                }
+            }
+        }
+    }
+
     /// Reports each unresolved pin or state reference at its attribute.
     fn validate(&mut self, cell: &str) {
         let resolves =
@@ -1114,6 +1300,7 @@ impl<'a> Parser<'a> {
         if let Err(err) = self.cell_body(name, &mut builder) {
             builder.diagnostics.push(err);
         } else {
+            builder.lower_tables(name);
             builder.validate(name);
         }
         builder
@@ -1127,7 +1314,9 @@ impl<'a> Parser<'a> {
 
     fn cell_body(&mut self, cell: &str, builder: &mut CellBuilder) -> Result<(), LibertyError> {
         while !self.body_done()? {
-            let Some((keyword, line, head)) = self.statement(&["pin", "ff", "latch"])? else {
+            let Some((keyword, line, head)) =
+                self.statement(&["pin", "ff", "latch", "statetable"])?
+            else {
                 continue;
             };
             let Head::Group(arguments) = head else {
@@ -1145,6 +1334,10 @@ impl<'a> Parser<'a> {
                             entry.insert(pin);
                         }
                     }
+                }
+                "statetable" => {
+                    let table = self.statetable(line, cell, &arguments, builder)?;
+                    builder.tables.push(table);
                 }
                 kind => {
                     let element = self.sequential(kind, line, cell, &arguments, builder)?;
@@ -1166,7 +1359,16 @@ impl<'a> Parser<'a> {
         let context = format!("pin {name:?} in cell {cell:?}");
         let mut pin = PinBuilder::default();
         while !self.body_done()? {
-            let keywords = ["direction", "function", "three_state", "x_function"];
+            let keywords = [
+                "direction",
+                "function",
+                "three_state",
+                "x_function",
+                "state_function",
+                "internal_node",
+                "inverted_output",
+                "input_map",
+            ];
             let Some((attribute, line, head)) = self.statement(&keywords)? else {
                 continue;
             };
@@ -1177,6 +1379,14 @@ impl<'a> Parser<'a> {
                 continue;
             };
             match attribute {
+                "internal_node" if pin.internal_node.is_some() => builder
+                    .diagnostics
+                    .push(duplicate(line, attribute, &context)),
+                "internal_node" => pin.internal_node = Some((line, value.text.to_string())),
+                "inverted_output" => {
+                    pin.inverted_output = Some(value.text.eq_ignore_ascii_case("true"));
+                }
+                "input_map" => pin.input_map = Some(line),
                 "direction" if pin.direction.is_some() => builder
                     .diagnostics
                     .push(duplicate(line, attribute, &context)),
@@ -1197,6 +1407,7 @@ impl<'a> Parser<'a> {
                         "function" => &mut pin.function,
                         "three_state" => &mut pin.three_state,
                         "x_function" => &mut pin.x_function,
+                        "state_function" => &mut pin.state_function,
                         _ => continue,
                     };
                     if slot.is_some() {
@@ -1211,6 +1422,54 @@ impl<'a> Parser<'a> {
             }
         }
         Ok((name, pin))
+    }
+
+    fn statetable(
+        &mut self,
+        line: usize,
+        cell: &str,
+        arguments: &[Token<'a>],
+        builder: &mut CellBuilder,
+    ) -> Result<TableBuilder, LibertyError> {
+        let [inputs, nodes] = arguments else {
+            return Err(LibertyError {
+                line,
+                message: "the statetable group needs a list of inputs and one of nodes".to_owned(),
+            });
+        };
+        let names = |list: &Token<'_>| -> Vec<String> {
+            list.text
+                .split(|c: char| c.is_whitespace() || c == '\\')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut table = TableBuilder {
+            line,
+            inputs: names(inputs),
+            nodes: names(nodes),
+            table: None,
+        };
+        while !self.body_done()? {
+            let Some((attribute, line, head)) = self.statement(&["table"])? else {
+                continue;
+            };
+            let Head::Attribute(value) = head else {
+                if let Head::Group(_) = head {
+                    self.skip_group_body()?;
+                }
+                continue;
+            };
+            if table.table.is_some() {
+                let context = format!("the statetable of cell {cell:?}");
+                builder
+                    .diagnostics
+                    .push(duplicate(line, attribute, &context));
+            } else {
+                table.table = Some((line, value.text.into_owned()));
+            }
+        }
+        Ok(table)
     }
 
     fn sequential(

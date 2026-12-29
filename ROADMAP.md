@@ -237,6 +237,12 @@ halves.
   read as data or one through which no flip-flop is clocked is `ClockGate`
   on the latch; a gated clock read as data is `ClockAsData` on its reader;
   and a latch enabled by an input no flip-flop is clocked by is `Latch`.
+  A cell described by a `statetable` and a `state_function` (#179), as the
+  gating cells of SKY130 HD are, is read into the same latch model, so the
+  same rule recognises it; `enable_gold.v` against `enable_statetable.v` is
+  proved and against `enable_statetable_bug.v` refuted. Yosys reads no such
+  cell, so its oracle is given a hand-written `latch` model of it, and the
+  reading of the tables has its own tests.
   The fixtures are `enable_gold.v` against `enable_gate.v` and
   `enable_icg.v`, and `enable_fall_gold.v` against `enable_fall_gate.v` and
   `enable_fall_icg.v`, each proved `Equivalent` by induction at `k = 1` with
@@ -252,7 +258,7 @@ halves.
   `formal-lec-harness/tests/clock_gate_oracle.rs` compares them with
   `clk2fflogic`, which makes the clock an ordinary input, fixed at every
   step so that two steps of `sat -seq` are one cycle of the checker. On
-  Yosys 0.67+post (git b8e7da6f) the verdicts agree on these five pairs (no
+  Yosys 0.67+post (git b8e7da6f) the verdicts agree on these seven pairs (no
   agreement is claimed for every pair) at
   each depth from 0 to 8 and at 20, `enable_bug.v` first differs at the even
   step of the cycle the checker names, and a gate with its latch on the wrong

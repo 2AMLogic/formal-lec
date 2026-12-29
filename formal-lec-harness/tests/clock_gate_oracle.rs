@@ -4,11 +4,14 @@
 //! With a Yosys executable (`YOSYS_BIN`, or `yosys` on `PATH`), the pairs of
 //! `formal-lec/fixtures/lec/` whose flip-flops are clocked through a clock
 //! gate are compared at each depth from 0 to [`SHALLOW`] and at [`DEPTH`].
-//! Each side is read with the three libraries of the fixtures and passed
+//! Each side is read with the four libraries of the fixtures and passed
 //! through `clk2fflogic`, which makes the clock an ordinary input, and the
 //! script fixes the clock at every step: idle at each odd step, at its edge
 //! at each even one. Two steps are one cycle of the checker, so a check to
-//! depth `d` is `2d + 1` steps. On these pairs the oracle finds no
+//! depth `d` is `2d + 1` steps. For the cells of `clock_gate_statetable.lib`, which
+//! Yosys does not read, it is given the hand-written `latch` model of them, so
+//! it judges those netlists and not the reading of the tables. On these pairs
+//! the oracle finds no
 //! difference over `2d + 1` steps when the checker reports the pair bounded
 //! equivalent to depth `d`, and one over `2N + 1` steps but not over
 //! `2N - 1` when the checker reports a difference at cycle `N`. That is not
@@ -57,7 +60,7 @@ fn steps(depth: usize) -> usize {
 }
 
 /// The bounded report of the netlists to `depth`, from one cycle of reset:
-/// each with the three libraries, as the falling-edge flip-flops of the
+/// each with the four libraries, as the falling-edge flip-flops of the
 /// reference `enable_fall_gold.v` are cells of `clock_gate_cells.lib`.
 fn checker(gold: &str, gate: &str, depth: usize) -> Report {
     let (gold, gate) = (
@@ -143,9 +146,9 @@ fn oracle(
 }
 
 #[test]
-fn the_checker_alone_holds_four_pairs_and_parts_the_fifth_at_cycle_2() {
-    // The oracle tests have these fixed targets: the first, second, fourth
-    // and fifth pairs hold to the depth, and the third parts at cycle 2.
+fn the_checker_alone_holds_five_pairs_and_parts_two_at_cycle_2() {
+    // The oracle tests have these fixed targets: the third and seventh pairs
+    // part at cycle 2, and the others hold to the depth.
     let expected: Vec<Option<usize>> = clock_gate::PAIRS
         .iter()
         .map(|pair| match checker(pair.gold, pair.gate, DEPTH) {
@@ -154,7 +157,7 @@ fn the_checker_alone_holds_four_pairs_and_parts_the_fifth_at_cycle_2() {
             report @ Report::Unknown { .. } => panic!("{}: {report:?}", pair.name),
         })
         .collect();
-    assert_eq!(expected, [None, None, Some(2), None, None]);
+    assert_eq!(expected, [None, None, Some(2), None, None, None, Some(2)]);
     // Below the cycle of the difference the pair holds.
     assert_eq!(
         checker(clock_gate::ENABLE_GOLD, clock_gate::ENABLE_BUG, 1),
