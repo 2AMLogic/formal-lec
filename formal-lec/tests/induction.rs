@@ -1702,6 +1702,7 @@ fn a_scan_inserted_bank_is_proved_with_the_scan_enable_held_off() {
                 })
                 .collect(),
             ignored: ignored.iter().map(|name| name.to_string()).collect(),
+            black_boxes: Vec::new(),
         }
     );
     assert_eq!(certificate.constraints(), constraints);

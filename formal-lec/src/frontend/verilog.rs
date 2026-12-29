@@ -572,8 +572,19 @@ impl Design {
     /// past a [`FlattenLimits`] bound are errors, and nothing is returned:
     /// all of them, or those found up to the bound. The names of gate primitives are not part of the rule:
     /// nothing reads them.
-    pub(crate) fn flattened<'d>(&'d self, top: &'d Module) -> Result<Module, Vec<FlattenError>> {
-        self.flattened_within(top, FlattenLimits::default())
+    ///
+    /// A module named in `black_boxes` is not expanded: each of its
+    /// instances is kept as an instance of that name, under its path, with
+    /// its connections by name, like an instance of a library cell. A
+    /// connection by position is resolved against the module's ports first,
+    /// and a connection to a port the module lacks or of another width is
+    /// an error as for an expanded module.
+    pub(crate) fn flattened<'d>(
+        &'d self,
+        top: &'d Module,
+        black_boxes: &[&str],
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), black_boxes)
     }
 
     /// [`Design::flattened`] under the bounds `limits`.
@@ -581,11 +592,12 @@ impl Design {
         &'d self,
         top: &'d Module,
         limits: FlattenLimits,
+        black_boxes: &[&str],
     ) -> Result<Module, Vec<FlattenError>> {
         let identity: Vec<Signal> = (0..top.bit_count())
             .map(|index| Signal::Net(Bit(index)))
             .collect();
-        let mut flattener = Flattener::new(self, top, limits);
+        let mut flattener = Flattener::new(self, top, limits, black_boxes);
         flattener.expand(top, "", &identity);
         match flattener.errors.is_empty() {
             true => Ok(Module {
@@ -692,6 +704,8 @@ enum Pins<'p> {
 /// expanded so far, the names they took, and the errors found.
 struct Flattener<'d> {
     design: &'d Design,
+    /// The modules whose instances are kept, not expanded.
+    black_boxes: &'d [&'d str],
     nets: Vec<Net>,
     connections: Vec<Connection>,
     /// The replicated pins of the library cells kept, under their paths.
@@ -724,7 +738,12 @@ fn under(path: &str, name: &str) -> String {
 }
 
 impl<'d> Flattener<'d> {
-    fn new(design: &'d Design, top: &'d Module, limits: FlattenLimits) -> Self {
+    fn new(
+        design: &'d Design,
+        top: &'d Module,
+        limits: FlattenLimits,
+        black_boxes: &'d [&'d str],
+    ) -> Self {
         // The reader already gives the nets and instances of a module one
         // name space, so the names of the compared module are taken.
         let mut names = BTreeMap::new();
@@ -740,6 +759,7 @@ impl<'d> Flattener<'d> {
         }
         Self {
             design,
+            black_boxes,
             nets: top.nets.to_vec(),
             connections: Vec::new(),
             replicated: Replicated::new(),
@@ -962,6 +982,27 @@ impl<'d> Flattener<'d> {
             });
             return;
         };
+        if self.black_boxes.contains(&cell) {
+            // A black box: kept as an instance of the module's name, its
+            // connections by name against the module's ports.
+            let ports = self.ports(module, &full, map, pins);
+            let pins = module
+                .ports()
+                .zip(ports)
+                .filter_map(|(port, bits)| {
+                    bits.map(|bits| PinConnection {
+                        pin: port.name().to_owned(),
+                        bits,
+                    })
+                })
+                .collect();
+            self.connections.push(Connection::Instance {
+                name: full,
+                cell: cell.to_owned(),
+                pins,
+            });
+            return;
+        }
         if self.stack.contains(&module.name()) {
             self.error(
                 FlattenErrorKind::Recursive,
@@ -3499,7 +3540,7 @@ mod tests {
     fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
         let design = Design::parse(source).unwrap();
         let top = design.module("top").unwrap();
-        match design.flattened_within(top, limits) {
+        match design.flattened_within(top, limits, &[]) {
             Ok(_) => Vec::new(),
             Err(errors) => errors
                 .into_iter()

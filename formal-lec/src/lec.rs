@@ -382,6 +382,7 @@
 //! assert_eq!(same.drat(), "-1 0\n0\n");
 //! ```
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
@@ -459,11 +460,16 @@ pub struct Options<'a> {
     /// registers](self#matching-registers)). `false` pairs by instance name
     /// alone.
     pub match_nets: bool,
+    /// The cells or modules whose instances are black boxes
+    /// ([Black boxes](#black-boxes)), by name. Empty, the default, gives
+    /// every instance its library model.
+    pub black_boxes: &'a [&'a str],
 }
 
 impl Default for Options<'_> {
     /// The options of [`check`]: the default [`Limits`], sweeping under
-    /// seed 0, nothing held, nothing ignored, no budget and nets matched.
+    /// seed 0, nothing held, nothing ignored, no budget, nets matched and
+    /// no black box.
     fn default() -> Self {
         Self {
             limits: Limits::default(),
@@ -472,6 +478,7 @@ impl Default for Options<'_> {
             ignored: &[],
             budget: None,
             match_nets: true,
+            black_boxes: &[],
         }
     }
 }
@@ -504,9 +511,10 @@ impl<S> Held<S> {
     }
 }
 
-/// What a verdict was made under: the inputs held at a constant and the
-/// ports left out of the comparison, as they were given. Both lists are
-/// empty for an unconstrained comparison, and then neither is in the JSON.
+/// What a verdict was made under: the inputs held at a constant, the
+/// ports left out of the comparison and the black boxes, as they were
+/// given. All three lists are empty for an unconstrained comparison, and
+/// then none is in the JSON.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Constraints {
     /// The inputs held, in the order given.
@@ -515,16 +523,19 @@ pub struct Constraints {
     /// The ports ignored, in the order given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// The cells and modules taken as black boxes, in the order given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub black_boxes: Vec<String>,
 }
 
 impl Constraints {
-    /// Whether nothing is held and nothing is ignored.
+    /// Whether nothing is held, nothing is ignored and nothing is a black box.
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.ignored.is_empty()
+        self.held.is_empty() && self.ignored.is_empty() && self.black_boxes.is_empty()
     }
 
-    /// The holds and ignores as they were given.
-    pub(crate) fn given(held: &[Held<&str>], ignored: &[&str]) -> Self {
+    /// The holds, ignores and black boxes as they were given.
+    pub(crate) fn given(held: &[Held<&str>], ignored: &[&str], black_boxes: &[&str]) -> Self {
         Self {
             held: held
                 .iter()
@@ -535,6 +546,7 @@ impl Constraints {
                 })
                 .collect(),
             ignored: ignored.iter().map(|name| (*name).to_owned()).collect(),
+            black_boxes: black_boxes.iter().map(|name| (*name).to_owned()).collect(),
         }
     }
 }
@@ -603,6 +615,7 @@ pub(crate) fn sized(value: &str) -> Option<(usize, Vec<bool>)> {
 pub(crate) fn resolve<'a>(
     held: &[Held<&str>],
     ignored: &[&str],
+    black_boxes: &[&str],
     gold: &'a Module,
     gate: &'a Module,
     reserved: Option<&str>,
@@ -743,7 +756,7 @@ pub(crate) fn resolve<'a>(
     (diagnostics.len() == before).then_some(Resolved {
         ignored: ignored_ports,
         held: taken,
-        given: Constraints::given(held, ignored),
+        given: Constraints::given(held, ignored, black_boxes),
     })
 }
 
@@ -791,6 +804,9 @@ pub enum EndpointKind {
     Clear,
     /// The `preset` of a flip-flop or a latch.
     Preset,
+    /// An input pin of a black box instance. `name` is the instance and
+    /// the pin, joined with a dot: `u.A`.
+    BlackBoxInput,
 }
 
 /// A compared function: a primary output, or one expression of a state
@@ -826,6 +842,12 @@ pub struct Witness {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_endpoint: Option<GateEndpoint>,
+    /// A value for every output pin of every black box instance, by
+    /// `instance.pin`: what the black boxes must give for the two sides to
+    /// take these values. Empty, and left out of the JSON, without black
+    /// boxes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub black_boxes: BTreeMap<String, String>,
     /// The value of the endpoint in the reference netlist.
     pub gold: String,
     /// The value of the endpoint in the netlist under test.
@@ -924,6 +946,12 @@ pub enum DiagnosticKind {
     /// is held as well. `name` is the port. Reported by [`crate::lec`] and
     /// [`crate::seq`].
     IgnoredPort,
+    /// A black box the comparison cannot make: a declared cell or module no
+    /// netlist instantiates, one declared twice, an instance the other
+    /// netlist lacks, an instance of another cell under the same name, or
+    /// pins that differ in name, direction or width. `name` is the cell,
+    /// module or instance. Reported by [`crate::lec`] and [`crate::seq`].
+    BlackBox,
     /// A flip-flop whose clear and preset can be active together. `name` is
     /// the state element. Only [`crate::seq`] reports it.
     ClearAndPreset,
@@ -1205,7 +1233,7 @@ pub fn check_with(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options) -> 
 fn compare(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options, budget: &Budget) -> Report {
     let limits = &options.limits;
     let mut diagnostics = Vec::new();
-    let given = Constraints::given(options.held, options.ignored);
+    let given = Constraints::given(options.held, options.ignored, options.black_boxes);
     let publish = |limit| {
         budget.publish(Snapshot::Comb(Report::stopped(limit, given.clone())));
     };
@@ -1281,7 +1309,7 @@ pub fn certify(
     let mut proof = Proof::new();
     // The verdict is known and not yet certified.
     let endpoints = product.probes.len();
-    let given = Constraints::given(options.held, options.ignored);
+    let given = Constraints::given(options.held, options.ignored, options.black_boxes);
     budget.publish(Snapshot::Comb(Report::stopped(
         Stopped {
             hit: Limit::Conflicts,
@@ -1442,7 +1470,11 @@ impl Certificate {
     /// endpoints in the order they were compared, each with the literal of
     /// the last clause that says its bit differs, by bit from the least
     /// significant end; a bit whose two sides are one literal has none.
-    /// `constraints` names the inputs held and the ports ignored, and is
+    /// `black_boxes` lists the black boxes by instance, in name order,
+    /// each with the cell it instantiates and, per output pin, the
+    /// variables of its bits: free variables that the two sides share, in
+    /// the order of the pins and of their bits. `constraints` names the
+    /// inputs held, the ports ignored and the black boxes declared, and is
     /// left out when there are none.
     pub fn to_json(&self) -> String {
         serde_json::to_string(&self.map).expect("a certificate always serializes")
@@ -1533,6 +1565,30 @@ impl Certificate {
                         .collect(),
                 })
                 .collect(),
+            black_boxes: miter
+                .black_boxes
+                .iter()
+                .map(|(pins, word)| {
+                    let mut word: &[Lit] = word;
+                    let outputs = pins
+                        .outputs
+                        .iter()
+                        .map(|&(pin, width)| {
+                            let (bits, rest) = word.split_at(width);
+                            word = rest;
+                            PinMap {
+                                pin: pin.to_owned(),
+                                variables: bits.iter().map(|&lit| variable(lit)).collect(),
+                            }
+                        })
+                        .collect();
+                    BlackBoxMap {
+                        name: pins.name.clone(),
+                        cell: pins.cell.to_owned(),
+                        outputs,
+                    }
+                })
+                .collect(),
             constraints: miter.constraints.given,
         };
         Self {
@@ -1584,7 +1640,11 @@ struct Map {
     inputs: Vec<Port>,
     states: Vec<Element>,
     compared: Vec<Compared>,
-    /// The inputs held and the ports ignored, left out when there are none.
+    /// The black boxes, left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    black_boxes: Vec<BlackBoxMap>,
+    /// The inputs held, the ports ignored and the black boxes declared,
+    /// left out when there are none.
     #[serde(skip_serializing_if = "Constraints::is_empty")]
     constraints: Constraints,
 }
@@ -1593,6 +1653,21 @@ struct Map {
 struct Port {
     name: String,
     // Most significant bit first, as the port declares its bits.
+    variables: Vec<Option<usize>>,
+}
+
+/// A black box of the map: its instance, its cell, and per output pin the
+/// variables of its bits, most significant bit first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct BlackBoxMap {
+    name: String,
+    cell: String,
+    outputs: Vec<PinMap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct PinMap {
+    pin: String,
     variables: Vec<Option<usize>>,
 }
 
@@ -1711,13 +1786,17 @@ struct Product<'a> {
     pairs: Vec<RegisterPair>,
     probes: Vec<Probe>,
     constraints: Resolved<'a>,
+    /// The black boxes, by instance in name order, and the word of shared
+    /// output literals of each, over its output pins in name order.
+    black_boxes: Vec<(BlackBoxPins<'a>, Vec<Lit>)>,
 }
 
-/// The input and state values of one satisfying assignment.
+/// The input, state and black box values of one satisfying assignment.
 struct Assignment {
     inputs: BTreeMap<String, String>,
     state: BTreeMap<String, String>,
     gate_state: BTreeMap<String, String>,
+    black_boxes: BTreeMap<String, String>,
 }
 
 /// A difference found at one endpoint.
@@ -1738,18 +1817,27 @@ impl<'a> Product<'a> {
         options: &Options,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let (held, ignored) = (options.held, options.ignored);
+        let (held, ignored, black_boxes) = (options.held, options.ignored, options.black_boxes);
         // Read both sides before giving up, so that one report names the
         // problems of either.
-        let gold = Lowering::new(gold, Side::Gold, diagnostics);
-        let gate = Lowering::new(gate, Side::Gate, diagnostics);
+        let gold = Lowering::new(gold, Side::Gold, black_boxes, diagnostics);
+        let gate = Lowering::new(gate, Side::Gate, black_boxes, diagnostics);
         let (mut gold, mut gate) = (gold?, gate?);
         let (gold_module, gate_module) = (gold.module, gate.module);
 
         // A hold or an ignore that cannot be applied is the whole report:
         // the ports it names are then not matched, and to report them
         // would hide the reason.
-        let constraints = resolve(held, ignored, gold_module, gate_module, None, diagnostics)?;
+        let constraints = resolve(
+            held,
+            ignored,
+            black_boxes,
+            gold_module,
+            gate_module,
+            None,
+            diagnostics,
+        )?;
+        match_black_boxes(black_boxes, &gold, &gate, diagnostics)?;
         let mut solo = Vec::new();
         let inputs = match_ports(
             DiagnosticKind::UnmatchedInput,
@@ -1827,7 +1915,53 @@ impl<'a> Product<'a> {
             });
         }
 
+        // One variable per output bit of each black box, shared by the two
+        // sides, and one endpoint per input pin: what the two sides put on
+        // it is compared like an output.
+        let mut black_box_words = Vec::new();
+        for (index, gold_box) in gold.black_boxes.iter().enumerate() {
+            let word: Vec<Lit> = (0..gold_box.outputs).map(|_| aig.new_input()).collect();
+            gold.black_box_lits[index] = word.clone();
+            gate.black_box_lits[index] = word.clone();
+            black_box_words.push(word);
+        }
         let mut probes = Vec::new();
+        // The input pins of each black box, with what each side ties them
+        // to: the matching found the pins the same on both sides.
+        let inputs: Vec<(String, Vec<Signal>, Vec<Signal>)> = gold
+            .black_boxes
+            .iter()
+            .zip(&gate.black_boxes)
+            .flat_map(|(gold_box, gate_box)| {
+                gold_box
+                    .inputs
+                    .iter()
+                    .zip(&gate_box.inputs)
+                    .map(move |((pin, gold_bits), (_, gate_bits))| {
+                        (
+                            BlackBoxInstance::endpoint(&gold_box.name, pin),
+                            gold_bits.clone(),
+                            gate_bits.clone(),
+                        )
+                    })
+            })
+            .collect();
+        for (name, gold_bits, gate_bits) in inputs {
+            probes.push(Probe {
+                endpoint: Endpoint {
+                    kind: EndpointKind::BlackBoxInput,
+                    name,
+                },
+                gold: gold_bits
+                    .into_iter()
+                    .map(|signal| gold.lower_signal(&mut aig, diagnostics, signal))
+                    .collect(),
+                gate: gate_bits
+                    .into_iter()
+                    .map(|signal| gate.lower_signal(&mut aig, diagnostics, signal))
+                    .collect(),
+            });
+        }
         for (gold_net, gate_net) in &outputs {
             probes.push(Probe {
                 endpoint: Endpoint {
@@ -1864,6 +1998,8 @@ impl<'a> Product<'a> {
                 }
             }
         }
+        let pins = gold.black_box_pins();
+        debug_assert_eq!(pins.len(), black_box_words.len());
         diagnostics.is_empty().then_some(Self {
             aig,
             inputs: input_words,
@@ -1872,6 +2008,7 @@ impl<'a> Product<'a> {
             pairs,
             probes,
             constraints,
+            black_boxes: pins.into_iter().zip(black_box_words).collect(),
         })
     }
 
@@ -1920,6 +2057,7 @@ impl<'a> Product<'a> {
             pairs,
             probes,
             constraints,
+            black_boxes,
         } = self;
 
         // A certificate proves the merges of the graph as it was lowered,
@@ -2044,6 +2182,10 @@ impl<'a> Product<'a> {
                             })
                             .collect()
                     },
+                    black_boxes: black_boxes
+                        .iter()
+                        .flat_map(|(pins, word)| black_box_values(pins, word, &values))
+                        .collect(),
                 });
                 // One assignment may separate several endpoints: it is a witness
                 // for each of them, and none of those needs a query of its own.
@@ -2091,6 +2233,7 @@ impl<'a> Product<'a> {
                         inputs: difference.assignment.inputs.clone(),
                         state: difference.assignment.state.clone(),
                         gate_state: difference.assignment.gate_state.clone(),
+                        black_boxes: difference.assignment.black_boxes.clone(),
                         gate_endpoint: gate_endpoint(&pairs, &probe.endpoint),
                         gold: difference.gold,
                         gate: difference.gate,
@@ -2121,6 +2264,7 @@ impl<'a> Product<'a> {
                 probes,
                 stats: solver.stats(),
                 constraints,
+                black_boxes,
             },
         ))
     }
@@ -2145,6 +2289,25 @@ struct Formula<'a> {
     stats: sat::Stats,
     /// The constraints the comparison was made under.
     constraints: Resolved<'a>,
+    /// The black boxes and their shared output literals, as the product
+    /// holds them.
+    black_boxes: Vec<(BlackBoxPins<'a>, Vec<Lit>)>,
+}
+
+/// The value of each output pin of a black box under `values`, by
+/// `instance.pin`. `word` is the literal of each of its output bits, over
+/// the output pins in name order.
+fn black_box_values<'p>(
+    pins: &'p BlackBoxPins<'_>,
+    word: &'p [Lit],
+    values: &'p [bool],
+) -> impl Iterator<Item = (String, String)> + 'p {
+    let mut at = 0;
+    pins.outputs.iter().map(move |&(pin, width)| {
+        let value = constant(&word[at..at + width], values);
+        at += width;
+        (BlackBoxInstance::endpoint(&pins.name, pin), value)
+    })
 }
 
 pub(crate) fn literal(value: bool) -> Lit {
@@ -2394,7 +2557,10 @@ struct OutputNets {
 /// What `gate` is read at for `endpoint`, when it is not `endpoint` itself.
 /// `pairs` is in the order of the `gold` names.
 fn gate_endpoint(pairs: &[RegisterPair], endpoint: &Endpoint) -> Option<GateEndpoint> {
-    if endpoint.kind == EndpointKind::Output {
+    if matches!(
+        endpoint.kind,
+        EndpointKind::Output | EndpointKind::BlackBoxInput
+    ) {
         return None;
     }
     let pair = &pairs[pairs
@@ -2623,6 +2789,229 @@ pub(crate) struct StateElement<'a> {
     pub(crate) model: &'a Sequential,
 }
 
+/// One pin of a black box: its name, its direction and its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pin<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) direction: Direction,
+    pub(crate) width: usize,
+}
+
+/// The pins of the black box `cell`: a module of the design of `netlist`
+/// whose instance the flattening kept, or else a cell of its library, in
+/// name order, with the name the library or the module gives the cell.
+/// `Err` with the reason when a pin is neither an input nor an output.
+fn black_box_pins<'a>(
+    netlist: &Netlist<'a>,
+    cell: &str,
+) -> Result<(&'a str, Vec<Pin<'a>>), String> {
+    if let Some(module) = netlist.design.module(cell) {
+        let mut pins: Vec<Pin<'a>> = module
+            .ports()
+            .map(|port| Pin {
+                name: port.name(),
+                direction: match port.direction() {
+                    Some(Direction::Input) => Direction::Input,
+                    Some(Direction::Output) | None => Direction::Output,
+                },
+                width: port.width(),
+            })
+            .collect();
+        pins.sort_by(|a, b| a.name.cmp(b.name));
+        return Ok((module.name(), pins));
+    }
+    let Some((name, library_cell)) = netlist.library.cell_entry(cell) else {
+        return Err(format!(
+            "`{cell}` is not a module of the design and not a cell of library `{}`",
+            netlist.library.name()
+        ));
+    };
+    let mut pins = Vec::new();
+    for (pin_name, pin) in library_cell.pins() {
+        let direction = match pin.direction() {
+            Some(liberty::Direction::Input) => Direction::Input,
+            Some(liberty::Direction::Output) => Direction::Output,
+            _ => {
+                return Err(format!(
+                    "pin `{pin_name}` of cell `{name}`, taken as a black box, is neither an input \
+                     nor an output, and a black box has input and output pins alone"
+                ))
+            }
+        };
+        pins.push(Pin {
+            name: pin_name,
+            direction,
+            width: 1,
+        });
+    }
+    pins.sort_by(|a, b| a.name.cmp(b.name));
+    Ok((name, pins))
+}
+
+/// How a diagnostic lists the pins of a black box: `` `A` (input, 8 bits),
+/// `Q` (output) ``.
+fn describe_pins(pins: &[Pin<'_>]) -> String {
+    pins.iter()
+        .map(|pin| {
+            let direction = match pin.direction {
+                Direction::Input => "input",
+                Direction::Output => "output",
+            };
+            if pin.width == 1 {
+                format!("`{}` ({direction})", pin.name)
+            } else {
+                format!("`{}` ({direction}, {} bits)", pin.name, pin.width)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Checks the black boxes of the two sides against the declared `names`:
+/// each name is instantiated by a netlist and declared once, every
+/// instance has one of the other side under its name, and the two
+/// instantiate the same cell with the same pins. The instances are in name
+/// order on both sides, so instance `i` of one pairs with instance `i` of
+/// the other. `Some` with their number, and `None` leaving at least one
+/// diagnostic.
+pub(crate) fn match_black_boxes<'a>(
+    names: &[&str],
+    gold: &Lowering<'a>,
+    gate: &Lowering<'a>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<usize> {
+    let before = diagnostics.len();
+    let mut declared: Vec<&str> = Vec::new();
+    for &name in names {
+        if declared.contains(&name) {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::BlackBox,
+                None,
+                name,
+                "the cell or module is declared a black box twice",
+            ));
+            continue;
+        }
+        declared.push(name);
+        let instantiated =
+            |lowering: &Lowering<'_>| lowering.black_boxes.iter().any(|bb| bb.cell_name == name);
+        if !instantiated(gold) && !instantiated(gate) {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::BlackBox,
+                None,
+                name,
+                "no netlist has an instance of this cell or module",
+            ));
+        }
+    }
+    fn alone(diagnostics: &mut Vec<Diagnostic>, side: Side, name: &str) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::BlackBox,
+            Some(side),
+            name,
+            match side {
+                Side::Gold => "the gate netlist has no black box instance of this name",
+                Side::Gate => "the gold netlist has no black box instance of this name",
+            },
+        ));
+    }
+    let (mut gold_at, mut gate_at) = (0, 0);
+    loop {
+        let compared = match (gold.black_boxes.get(gold_at), gate.black_boxes.get(gate_at)) {
+            (None, None) => break,
+            (Some(gold_box), None) => {
+                alone(diagnostics, Side::Gold, &gold_box.name);
+                break;
+            }
+            (None, Some(gate_box)) => {
+                alone(diagnostics, Side::Gate, &gate_box.name);
+                break;
+            }
+            (Some(gold_box), Some(gate_box)) => (gold_box, gate_box),
+        };
+        let (gold_box, gate_box) = compared;
+        match gold_box.name.cmp(&gate_box.name) {
+            Ordering::Less => {
+                alone(diagnostics, Side::Gold, &gold_box.name);
+                gold_at += 1;
+            }
+            Ordering::Greater => {
+                alone(diagnostics, Side::Gate, &gate_box.name);
+                gate_at += 1;
+            }
+            Ordering::Equal => {
+                if gold_box.cell_name != gate_box.cell_name {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::BlackBox,
+                        None,
+                        &gold_box.name,
+                        format!(
+                            "gold instantiates `{}` and gate `{}`",
+                            gold_box.cell_name, gate_box.cell_name
+                        ),
+                    ));
+                } else if gold_box.pins != gate_box.pins {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::BlackBox,
+                        None,
+                        &gold_box.name,
+                        format!(
+                            "the black box `{}` declares pins {} in gold and {} in gate",
+                            gold_box.cell_name,
+                            describe_pins(&gold_box.pins),
+                            describe_pins(&gate_box.pins)
+                        ),
+                    ));
+                }
+                gold_at += 1;
+                gate_at += 1;
+            }
+        }
+    }
+    (diagnostics.len() == before).then_some(gold.black_boxes.len())
+}
+
+/// An instance of a black box of the flattened module: a cell or module
+/// that [`Options::black_boxes`] names, of which the comparison reads the
+/// pins alone.
+#[derive(Clone)]
+pub(crate) struct BlackBoxInstance<'a> {
+    /// The instance as the flattened module names it: its path, joined
+    /// with a dot. The instances of the two sides are paired by it.
+    pub(crate) name: String,
+    /// The cell or module it instantiates.
+    pub(crate) cell_name: &'a str,
+    /// Every pin it declares, in name order.
+    pub(crate) pins: Vec<Pin<'a>>,
+    /// The input pins that are connected, in name order, each with the bits
+    /// it reads, most significant first.
+    pub(crate) inputs: Vec<(&'a str, Vec<Signal>)>,
+    /// The number of bits its output pins declare, over the pins in name
+    /// order: what the two sides share as free variables.
+    pub(crate) outputs: usize,
+}
+
+impl<'a> BlackBoxInstance<'a> {
+    /// The name of the endpoint that compares the input pin `pin`: the
+    /// instance and the pin, joined with a dot.
+    pub(crate) fn endpoint(name: &str, pin: &str) -> String {
+        format!("{name}.{pin}")
+    }
+}
+
+/// What a comparison reads of the black boxes of a lowering, kept once the
+/// lowering is gone: by instance, in name order.
+#[derive(Clone, Debug)]
+pub(crate) struct BlackBoxPins<'a> {
+    /// The instance, by its path.
+    pub(crate) name: String,
+    /// The cell or module it instantiates.
+    pub(crate) cell: &'a str,
+    /// The output pins, in name order, each with its width. The bits of
+    /// these pins, in this order, are the variables the two sides share.
+    pub(crate) outputs: Vec<(&'a str, usize)>,
+}
+
 /// What binds the instances of a flattened module to their cells, on the
 /// way into a [`Lowering`]: what drives each bit, the instances and their
 /// state elements. The flattened module is borrowed apart from them, so
@@ -2635,6 +3024,7 @@ struct Bound<'a, 'm> {
     drivers: Vec<Option<Driver<'a>>>,
     instances: Vec<Instance<'a>>,
     states: Vec<StateElement<'a>>,
+    black_boxes: Vec<BlackBoxInstance<'a>>,
 }
 
 impl<'a, 'm> Bound<'a, 'm> {
@@ -2645,7 +3035,89 @@ impl<'a, 'm> Bound<'a, 'm> {
             drivers: vec![None; flat.bit_count() as usize],
             instances: Vec::new(),
             states: Vec::new(),
+            black_boxes: Vec::new(),
         }
+    }
+
+    /// Binds the instance `name` of the black box `cell_name`, whose pins
+    /// `pins` declares, in name order. Every input pin reads the bits it is
+    /// connected to, and every output pin drives them with a free variable
+    /// of its own, which [`Lowering::black_box_lits`] holds. A pin that
+    /// cannot be read or driven is a diagnostic on the instance.
+    fn black_box(
+        &mut self,
+        name: &str,
+        cell_name: &'a str,
+        pins: &[Pin<'a>],
+        connections: &[PinConnection],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let instance = self.black_boxes.len();
+        let mut unsupported = |detail: String| {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnsupportedCell,
+                Some(self.side),
+                name,
+                detail,
+            ));
+        };
+        let mut inputs = Vec::new();
+        let mut outputs = 0;
+        let mut driven = Vec::new();
+        for pin in pins {
+            let connected = connections
+                .iter()
+                .find(|connection| connection.pin == pin.name)
+                .map(|connection| connection.bits.as_slice())
+                .filter(|bits| !bits.is_empty());
+            if let Some(bits) = connected {
+                if bits.len() != pin.width {
+                    unsupported(format!(
+                        "pin `{}` of black box `{cell_name}` is {} bits wide and is connected to {}",
+                        pin.name,
+                        pin.width,
+                        bits.len()
+                    ));
+                    if pin.direction == Direction::Output {
+                        outputs += pin.width;
+                    }
+                    continue;
+                }
+            }
+            match pin.direction {
+                Direction::Input => match connected {
+                    Some(bits) => inputs.push((pin.name, bits.to_vec())),
+                    None => unsupported(format!(
+                        "input pin `{}` of black box `{cell_name}` is not connected",
+                        pin.name
+                    )),
+                },
+                Direction::Output => {
+                    for (offset, &signal) in connected.into_iter().flatten().enumerate() {
+                        match signal {
+                            Signal::Net(bit) => {
+                                driven.push((bit, Driver::BlackBox(instance, outputs + offset)))
+                            }
+                            Signal::Const(_) => unsupported(format!(
+                                "pin `{}` of black box `{cell_name}` drives a constant",
+                                pin.name
+                            )),
+                        }
+                    }
+                    outputs += pin.width;
+                }
+            }
+        }
+        for (bit, driver) in driven {
+            self.drive(bit, driver, diagnostics);
+        }
+        self.black_boxes.push(BlackBoxInstance {
+            name: name.to_owned(),
+            cell_name,
+            pins: pins.to_vec(),
+            inputs,
+            outputs,
+        });
     }
 
     /// Records what drives `bit`, or that a second thing does.
@@ -2784,6 +3256,10 @@ enum Driver<'a> {
     Assign(usize, usize),
     /// A pin of the instance at this position of [`Lowering::instances`].
     Pin(usize, &'a str),
+    /// The output bit `1` of the black box at this position of
+    /// [`Lowering::black_boxes`], counted over its output pins in name
+    /// order.
+    BlackBox(usize, usize),
 }
 
 /// One walk over what drives a bit or what an expression reads. A walk that
@@ -2846,6 +3322,13 @@ pub(crate) struct Lowering<'a> {
     /// The literal of each state element, as [`Lowering::controls`] and every
     /// pin function read it.
     pub(crate) state_lits: Vec<Lit>,
+    /// The black box instances of the flattened module, in name order, so
+    /// that the two sides pair by position.
+    pub(crate) black_boxes: Vec<BlackBoxInstance<'a>>,
+    /// The literal of each output bit of each black box instance, as
+    /// [`Lowering::driven`] reads it: one word per instance, over its
+    /// output pins in name order.
+    pub(crate) black_box_lits: Vec<Vec<Lit>>,
     side: Side,
     /// Indexed by [`Bit::index`], as are `values` and `visiting`.
     drivers: Vec<Option<Driver<'a>>>,
@@ -2866,16 +3349,19 @@ pub(crate) struct Lowering<'a> {
 
 impl<'a> Lowering<'a> {
     /// Binds every instance of the compared module to its cell and records
-    /// what drives each bit.
+    /// what drives each bit. An instance of a cell or module that
+    /// `black_boxes` names is bound as a black box.
     pub(crate) fn new(
         netlist: &Netlist<'a>,
         side: Side,
+        black_boxes: &[&str],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let module = top_module(netlist, side, diagnostics)?;
         // The hierarchy is expanded first, so that an instance of a module
-        // of the design is never bound to a library cell of that name.
-        let flat = match netlist.design.flattened(module) {
+        // of the design is never bound to a library cell of that name. A
+        // module declared a black box is kept as an instance.
+        let flat = match netlist.design.flattened(module, black_boxes) {
             Ok(flat) => flat,
             Err(errors) => {
                 for error in errors {
@@ -2912,6 +3398,24 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 Connection::Instance { name, cell, pins } => {
+                    if black_boxes.contains(&cell.as_str()) {
+                        match black_box_pins(netlist, cell) {
+                            Ok((cell_name, interface)) => bound.black_box(
+                                name,
+                                cell_name,
+                                &interface,
+                                pins,
+                                diagnostics,
+                            ),
+                            Err(detail) => diagnostics.push(Diagnostic::new(
+                                DiagnosticKind::UnsupportedCell,
+                                Some(side),
+                                name,
+                                detail,
+                            )),
+                        }
+                        continue;
+                    }
                     bound.bind(netlist, side, name, cell, pins, diagnostics);
                     for pin in pins.iter().filter(|pin| flat.replicates(name, &pin.pin)) {
                         let drives = netlist
@@ -2951,11 +3455,31 @@ impl<'a> Lowering<'a> {
         }
         let bits = flat.bit_count() as usize;
         let Bound {
-            drivers,
+            mut drivers,
             instances,
             states,
+            mut black_boxes,
             ..
         } = bound;
+        // The black boxes by name, so that the two sides pair by position;
+        // what they drive follows its instance.
+        let mut order: Vec<usize> = (0..black_boxes.len()).collect();
+        order.sort_by(|&a, &b| black_boxes[a].name.cmp(&black_boxes[b].name));
+        if order.iter().enumerate().any(|(at, &from)| at != from) {
+            let mut at = vec![0; order.len()];
+            for (to, &from) in order.iter().enumerate() {
+                at[from] = to;
+            }
+            for driver in drivers.iter_mut().flatten() {
+                if let Driver::BlackBox(instance, _) = driver {
+                    *instance = at[*instance];
+                }
+            }
+            black_boxes = order
+                .iter()
+                .map(|&from| black_boxes[from].clone())
+                .collect();
+        }
         // A register is matched, and its witness value kept, by its name,
         // so no two may share one: a cell with two state symbols names
         // them `r.IQ` and `r.IQ2`, which another instance or a net can be
@@ -2988,6 +3512,10 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let state_lits = vec![Lit::ZERO; states.len()];
+        let black_box_lits = black_boxes
+            .iter()
+            .map(|black_box| vec![Lit::ZERO; black_box.outputs])
+            .collect();
         Some(Self {
             side,
             module,
@@ -2995,6 +3523,8 @@ impl<'a> Lowering<'a> {
             instances,
             states,
             state_lits,
+            black_boxes,
+            black_box_lits,
             drivers,
             values: vec![None; bits],
             reads_state: vec![false; bits],
@@ -3011,6 +3541,37 @@ impl<'a> Lowering<'a> {
             .enumerate()
             .map(|(index, state)| (state.name.as_str(), index))
             .collect()
+    }
+
+    /// What a comparison reads of the black boxes, by instance in name
+    /// order: the output pins whose bits are the shared variables.
+    pub(crate) fn black_box_pins(&self) -> Vec<BlackBoxPins<'a>> {
+        self.black_boxes
+            .iter()
+            .map(|black_box| BlackBoxPins {
+                name: black_box.name.clone(),
+                cell: black_box.cell_name,
+                outputs: black_box
+                    .pins
+                    .iter()
+                    .filter(|pin| pin.direction == Direction::Output)
+                    .map(|pin| (pin.name, pin.width))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The function of what a pin of a black box is tied to.
+    pub(crate) fn lower_signal(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        signal: Signal,
+    ) -> Lit {
+        match signal {
+            Signal::Const(value) => literal(value),
+            Signal::Net(bit) => self.lower_bit(aig, diagnostics, bit),
+        }
     }
 
     /// For each state element, the nets that identify it: the nets on its
@@ -3447,6 +4008,9 @@ impl<'a> Lowering<'a> {
                 };
                 self.bit_expr(pass, &assignments[position].source)
             }
+            // The output of a black box is a variable of its own, which the
+            // two sides share.
+            Some(Driver::BlackBox(instance, output)) => self.black_box_lits[instance][output],
             Some(Driver::Pin(instance, pin_name)) => {
                 let Instance {
                     cell, cell_name, ..
@@ -3649,7 +4213,7 @@ mod tests {
             top: None,
         };
         let mut diagnostics = Vec::new();
-        let mut lowering = Lowering::new(&netlist, Side::Gold, &mut diagnostics).unwrap();
+        let mut lowering = Lowering::new(&netlist, Side::Gold, &[], &mut diagnostics).unwrap();
         let cdn = lowering.module.net("cdn").unwrap().bits().next().unwrap();
         let either = lowering
             .module

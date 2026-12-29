@@ -3089,6 +3089,7 @@ fn a_scan_inserted_bank_is_uncomparable_until_its_scan_pins_are_held_and_its_sca
                     })
                     .collect(),
                 ignored: ignored.iter().map(|name| name.to_string()).collect(),
+                black_boxes: Vec::new(),
             },
         }
     );
@@ -3128,6 +3129,7 @@ fn a_certificate_states_the_constraints_it_was_made_under() {
                 })
                 .collect(),
             ignored: ignored.iter().map(|name| name.to_string()).collect(),
+            black_boxes: Vec::new(),
         }
     );
     // The held inputs are constants: the formula holds no variable for
@@ -3235,6 +3237,7 @@ fn an_ignored_input_is_free_on_each_side_and_an_ignored_output_is_not_compared()
             constraints: Constraints {
                 held: Vec::new(),
                 ignored: vec!["bypass".to_owned(), "mode".to_owned()],
+                black_boxes: Vec::new(),
             },
         }
     );

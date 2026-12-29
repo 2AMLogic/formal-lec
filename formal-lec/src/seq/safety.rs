@@ -346,7 +346,7 @@ impl<'a> Unrolling<'a> {
         budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let lowering = Lowering::new(netlist, Side::Gold, diagnostics)?;
+        let lowering = Lowering::new(netlist, Side::Gold, &[], diagnostics)?;
         // A net below the compared module is watched by its path.
         let watched: Vec<(String, Bit)> = watch
             .iter()
@@ -536,7 +536,7 @@ impl<'a> Unrolling<'a> {
             self.frames.len(),
         );
         self.system.begin_cycle(
-            self.inputs.iter().copied().zip(&inputs),
+            self.inputs.iter().copied().zip(inputs.iter().map(Vec::as_slice)),
             self.frames.last().map(|last| last.next.as_slice()),
             &self.initial,
             Start::FromReset,
