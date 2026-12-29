@@ -423,6 +423,14 @@ below.
   failure is at the tick the attempt is decided false, and vacuity passes
   through the property operators (16.14.8). The `formal_lec::sva` module
   documentation states each rule.
+- Containment and conditions (#173): sequence `throughout`, `within` and
+  `first_match` (without match items), property `if`-`else`, `implies` and
+  `iff`, and followed-by `#-#` and `#=#` (IEEE Std 1800-2017, 16.9 and
+  16.12, with the precedence of Table 16-3). The left operand of
+  `throughout` and the condition of `if` are Boolean expressions. The
+  consequent of an implication or a followed-by holds neither. The
+  `formal_lec::sva` module documentation states the finite-trace verdicts,
+  match ends and vacuity.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
   by `##[m:n]` with constant bounds, which may begin with either. A
   Boolean term carries an optional repetition with constant bounds: a
@@ -453,12 +461,12 @@ property file is read, so the checker sees only the written-out property. The
 without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
 `[*m:$]`, `[->m:$]`, `[=m:$]`), a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset), a repetition inside an
-expression or on a parenthesized sequence, a nested implication, a named sequence that can begin
+expression or on a parenthesized sequence, a nested implication or
+followed-by, a named sequence that can begin
 with an empty match where writing it out would change its meaning, local
 variables, typed or defaulted formal arguments, recursive sequences and
-properties, `cover sequence`, `restrict`, strong and liveness operators, the
-other sequence and property operators (`first_match`, `throughout`, `within`,
-`implies`, `iff`, `if`, `case`), action blocks and other system functions.
+properties, `cover sequence`, `restrict`, strong and liveness operators,
+`case`, match items, action blocks and other system functions.
 The product of the widths of every `##[m:n]`, `[*m:n]`, `[->m:n]` and
 `[=m:n]` of a property is at most 1024; in a composed property the
 alternatives of `or` operands are added. VCD output and reading properties

@@ -50,14 +50,32 @@ impl Samples {
                     self.add_sequence(part, trace)?;
                 }
             }
+            SequenceExpr::Throughout(a, b) | SequenceExpr::Within(a, b) => {
+                self.add_sequence(a, trace)?;
+                self.add_sequence(b, trace)?;
+            }
+            SequenceExpr::FirstMatch(inner) => self.add_sequence(inner, trace)?,
         }
         Ok(())
+    }
+
+    /// The truth of a condition at a tick that has been read.
+    fn condition(&self, condition: &SequenceExpr, tick: u64) -> Option<bool> {
+        let SequenceExpr::Chain(chain) = condition else {
+            unreachable!("validated: a Boolean")
+        };
+        self.columns[&(chain as *const Sequence)][0][tick as usize]
     }
 
     fn add(&mut self, property: &PropertyExpr, trace: &Trace) -> Result<(), SvaError> {
         match property {
             PropertyExpr::Sequence(sequence) => self.add_sequence(sequence, trace)?,
             PropertyExpr::Implication {
+                antecedent,
+                consequent,
+                ..
+            }
+            | PropertyExpr::FollowedBy {
                 antecedent,
                 consequent,
                 ..
@@ -70,6 +88,21 @@ impl Samples {
                 for part in of {
                     self.add(part, trace)?;
                 }
+            }
+            PropertyExpr::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.add_sequence(condition, trace)?;
+                self.add(then, trace)?;
+                if let Some(otherwise) = otherwise {
+                    self.add(otherwise, trace)?;
+                }
+            }
+            PropertyExpr::Implies(a, b) | PropertyExpr::Iff(a, b) => {
+                self.add(a, trace)?;
+                self.add(b, trace)?;
             }
         }
         Ok(())
@@ -135,6 +168,32 @@ fn operator_ends(samples: &Samples, sequence: &SequenceExpr, start: u64, horizon
                 _ => Ends::default(),
             })
             .unwrap_or_default(),
+        // The ends up to the first tick at which the condition is not true.
+        SequenceExpr::Throughout(condition, body) => {
+            let held = (start..horizon)
+                .find(|&tick| samples.condition(condition, tick) != Some(true))
+                .unwrap_or(UNBOUNDED);
+            of(body).intersection(&Ends::range(start, held))
+        }
+        // An end of `outer` no earlier than some end of `inner`, started at
+        // this tick or later. A start past the horizon only ends later than
+        // one at it.
+        SequenceExpr::Within(inner, outer) => {
+            let earliest = (start..=horizon.max(start))
+                .filter_map(|from| ends(samples, inner, from, horizon).first())
+                .min();
+            earliest.map_or_else(Ends::default, |earliest| of(outer).at_least(earliest))
+        }
+        // Once a match has happened, the earliest is the only one; until
+        // then any end still possible may turn out to be it. An empty match
+        // needs nothing read.
+        SequenceExpr::FirstMatch(inner) => {
+            let all = of(inner);
+            match all.first() {
+                Some(first) if first <= horizon || first == start => Ends::one(first),
+                _ => all,
+            }
+        }
     }
 }
 
@@ -286,89 +345,174 @@ impl Judge<'_> {
                 antecedent,
                 overlapping,
                 consequent,
+            } => self.implication(antecedent, *overlapping, start, horizon, |from| {
+                self.decide(consequent, from, horizon)
+            }),
+            // `r #-# p` is `not (r |-> not p)` (16.12.9).
+            PropertyExpr::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
+            } => negated(
+                self.implication(antecedent, *overlapping, start, horizon, |from| {
+                    negated(self.decide(consequent, from, horizon))
+                }),
+            ),
+            PropertyExpr::Not(inner) => negated(self.decide(inner, start, horizon)),
+            PropertyExpr::And(parts) => combine(self.decisions(parts, start, horizon), false),
+            PropertyExpr::Or(parts) => combine(self.decisions(parts, start, horizon), true),
+            PropertyExpr::If {
+                condition,
+                then,
+                otherwise,
             } => {
-                let all = ends(&self.samples, antecedent, start, horizon);
-                let mut pending = all.last().is_some_and(|last| last > horizon);
-                let mut failed: Option<u64> = None;
-                let mut held = start;
-                for after in all.through(horizon) {
-                    // An empty match starts nothing under `|->`.
-                    if *overlapping && after == start {
-                        continue;
-                    }
-                    let from = after - u64::from(*overlapping);
-                    match self.decide(consequent, from, horizon) {
-                        Some((true, at)) => held = held.max(at),
-                        Some((false, at)) => failed = Some(failed.map_or(at, |f| f.min(at))),
-                        None => pending = true,
-                    }
+                if start >= horizon {
+                    return None;
                 }
-                match failed {
-                    Some(at) => Some((false, at)),
-                    None if pending => None,
-                    None => {
-                        // When no further match could come.
-                        let settled = Self::first_horizon(start, horizon, |h| {
-                            ends(&self.samples, antecedent, start, h)
-                                .last()
-                                .is_none_or(|last| last <= h)
-                        });
-                        Some((true, held.max(tick(settled))))
+                if self.samples.condition(condition, start) == Some(true) {
+                    self.decide(then, start, horizon)
+                } else {
+                    match otherwise {
+                        Some(otherwise) => self.decide(otherwise, start, horizon),
+                        None => Some((true, start)),
                     }
                 }
             }
-            PropertyExpr::Not(inner) => self
-                .decide(inner, start, horizon)
-                .map(|(value, at)| (!value, at)),
-            PropertyExpr::And(parts) => self.combine(parts, start, horizon, false),
-            PropertyExpr::Or(parts) => self.combine(parts, start, horizon, true),
+            // `p implies q` is `(not p) or q` (16.12.8).
+            PropertyExpr::Implies(left, right) => {
+                let left = negated(self.decide(left, start, horizon));
+                combine(vec![left, self.decide(right, start, horizon)], true)
+            }
+            PropertyExpr::Iff(left, right) => {
+                let (a, at) = self.decide(left, start, horizon)?;
+                let (b, bt) = self.decide(right, start, horizon)?;
+                Some((a == b, at.max(bt)))
+            }
         }
     }
 
-    /// `or` when `decisive` is true and `and` when it is false: an operand
-    /// with that value decides at once, and otherwise all have to be decided.
-    fn combine(
+    /// `antecedent |-> consequent` or `|=>`, where `consequent` decides the
+    /// consequent started at a tick.
+    fn implication(
         &self,
-        parts: &[PropertyExpr],
+        antecedent: &SequenceExpr,
+        overlapping: bool,
         start: u64,
         horizon: u64,
-        decisive: bool,
+        consequent: impl Fn(u64) -> Decision,
     ) -> Decision {
-        let decisions: Vec<Decision> = parts
-            .iter()
-            .map(|part| self.decide(part, start, horizon))
-            .collect();
-        let deciding = decisions
-            .iter()
-            .filter_map(|&decision| decision.filter(|&(value, _)| value == decisive))
-            .map(|(_, at)| at)
-            .min();
-        if let Some(at) = deciding {
-            return Some((decisive, at));
+        // The last tick read under a horizon.
+        let tick = |horizon: u64| horizon.saturating_sub(1).max(start);
+        let all = ends(&self.samples, antecedent, start, horizon);
+        let mut pending = all.last().is_some_and(|last| last > horizon);
+        let mut failed: Option<u64> = None;
+        let mut held = start;
+        for after in all.through(horizon) {
+            // An empty match starts nothing under `|->`.
+            if overlapping && after == start {
+                continue;
+            }
+            let from = after - u64::from(overlapping);
+            match consequent(from) {
+                Some((true, at)) => held = held.max(at),
+                Some((false, at)) => failed = Some(failed.map_or(at, |f| f.min(at))),
+                None => pending = true,
+            }
         }
-        let all = decisions.into_iter().collect::<Option<Vec<_>>>()?;
-        Some((!decisive, all.iter().map(|&(_, at)| at).max()?))
+        match failed {
+            Some(at) => Some((false, at)),
+            None if pending => None,
+            None => {
+                // When no further match could come.
+                let settled = Self::first_horizon(start, horizon, |h| {
+                    ends(&self.samples, antecedent, start, h)
+                        .last()
+                        .is_none_or(|last| last <= h)
+                });
+                Some((true, held.max(tick(settled))))
+            }
+        }
     }
 
-    /// Whether the evaluation is nonvacuous (16.14.8): a sequence always is,
-    /// an implication when a match of its antecedent has started the
-    /// consequent, and `not`, `and` and `or` when an operand is.
+    fn decisions(&self, parts: &[PropertyExpr], start: u64, horizon: u64) -> Vec<Decision> {
+        parts
+            .iter()
+            .map(|part| self.decide(part, start, horizon))
+            .collect()
+    }
+
+    /// Whether the evaluation is nonvacuous (16.14.8): a sequence always is;
+    /// an implication or a followed-by when a match of its antecedent has
+    /// started a nonvacuous consequent; `not`, `and`, `or` and `iff` when an
+    /// operand is; `if` when the branch taken is; and `implies` when its left
+    /// side is true and both sides are nonvacuous.
     fn nonvacuous(&self, property: &PropertyExpr, start: u64, horizon: u64) -> bool {
+        let of = |part: &PropertyExpr| self.nonvacuous(part, start, horizon);
         match property {
             PropertyExpr::Sequence(_) => true,
             PropertyExpr::Implication {
                 antecedent,
                 overlapping,
-                ..
+                consequent,
+            }
+            | PropertyExpr::FollowedBy {
+                antecedent,
+                overlapping,
+                consequent,
             } => ends(&self.samples, antecedent, start, horizon)
                 .through(horizon)
-                .any(|after| !*overlapping || after > start),
-            PropertyExpr::Not(inner) => self.nonvacuous(inner, start, horizon),
-            PropertyExpr::And(parts) | PropertyExpr::Or(parts) => parts
-                .iter()
-                .any(|part| self.nonvacuous(part, start, horizon)),
+                .filter(|&after| !*overlapping || after > start)
+                .any(|after| {
+                    let from = after - u64::from(*overlapping);
+                    // A consequent that starts past the ticks read.
+                    if from >= horizon {
+                        consequent.always_nonvacuous()
+                    } else {
+                        self.nonvacuous(consequent, from, horizon)
+                    }
+                }),
+            PropertyExpr::Not(inner) => of(inner),
+            PropertyExpr::And(parts) | PropertyExpr::Or(parts) => parts.iter().any(of),
+            PropertyExpr::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                if start >= horizon {
+                    false
+                } else if self.samples.condition(condition, start) == Some(true) {
+                    of(then)
+                } else {
+                    otherwise.as_ref().is_some_and(|otherwise| of(otherwise))
+                }
+            }
+            PropertyExpr::Implies(left, right) => {
+                matches!(self.decide(left, start, horizon), Some((true, _)))
+                    && of(left)
+                    && of(right)
+            }
+            PropertyExpr::Iff(left, right) => of(left) || of(right),
         }
     }
+}
+
+fn negated(decision: Decision) -> Decision {
+    decision.map(|(value, at)| (!value, at))
+}
+
+/// `or` when `decisive` is true and `and` when it is false: an operand with
+/// that value decides at once, and otherwise all have to be decided.
+fn combine(decisions: Vec<Decision>, decisive: bool) -> Decision {
+    let deciding = decisions
+        .iter()
+        .filter_map(|&decision| decision.filter(|&(value, _)| value == decisive))
+        .map(|(_, at)| at)
+        .min();
+    if let Some(at) = deciding {
+        return Some((decisive, at));
+    }
+    let all = decisions.into_iter().collect::<Option<Vec<_>>>()?;
+    Some((!decisive, all.iter().map(|&(_, at)| at).max()?))
 }
 
 /// The judge of one attempt: from its start and the number of ticks it may
