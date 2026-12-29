@@ -169,7 +169,9 @@
 //! A bounded pass is no proof: a longer trace may still fail an attempt, or
 //! show that the assumptions cannot be met. The witness lists at most
 //! [`Limits::cycles`] cycles and [`Limits::registers`] free registers, and
-//! the report says when it was cut.
+//! the report says when it was cut. The proof for all time is
+//! [`super::induction`], which runs this check as its base case and compiles
+//! the step with the same plans and compiler.
 //!
 //! # Covers
 //!
@@ -303,7 +305,6 @@ use crate::seq::safety::{Frame, Trace, Unrolling};
 use crate::seq::{InitialState, Reset};
 
 pub use crate::seq::safety::Limits;
-use crate::seq::safety::SamplingClock;
 
 /// How [`check`] runs a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -856,10 +857,8 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         Ok(items) => items,
         Err(missing) => return unknown(unbound(missing, items), options.limits),
     };
-    let resolve = |module: &Module| declared_clock(module, items);
-    let sampling: Option<SamplingClock<'_>> = items
-        .first()
-        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
+    let first = items.first();
+    let resolve = |module: &Module| declared_clock(module, first);
     // What a check stopped before it judged any item reports.
     let unbuilt = || Report::Unknown {
         total: 0,
@@ -875,7 +874,7 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
         netlist,
         options.reset,
         &[],
-        sampling,
+        Some(&resolve),
         &budget,
         &mut diagnostics,
     );
@@ -898,17 +897,10 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     // the expansion of the instance.
     let module = unrolling.module();
     let module: &Module = &module;
-    // On a combinational netlist the first item supplies the clock.
-    let first_clock = items.first().map(|item| sampling_clock_of(module, item));
-    // An empty batch has no sampling clock and binds nothing.
-    let clock = unrolling.clock().or_else(|| {
-        first_clock
-            .as_ref()
-            .map(|clock| (clock.name.as_str(), clock.falling))
-    });
-    let clock_bit = unrolling
-        .clock_port()
-        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
+    let (clock, clock_bit) = shared_clock(&unrolling, first);
+    let clock = clock
+        .as_ref()
+        .map(|(name, falling)| (name.as_str(), *falling));
     let total = items
         .iter()
         .filter(|item| item.directive == Directive::Assert)
@@ -928,12 +920,8 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
     let mut index = 0;
     for (property, item) in items.iter().enumerate() {
         let clock = clock.expect("an item supplies the sampling clock");
-        let plan =
-            bind(module, &mut unrolling, &mut watched, item, clock, clock_bit).map(|()| Plan {
-                scope: item.expansion(),
-                open: item.property.body.has_open_range(),
-                form: Form::new(&item.property, options.open_range_steps),
-            });
+        let plan = bind(module, &mut unrolling, &mut watched, item, clock, clock_bit)
+            .map(|()| Plan::new(item, options.open_range_steps));
         let inline = item.inline.clone();
         match (item.directive, plan) {
             (Directive::Assume, Ok(plan)) => {
@@ -1081,10 +1069,10 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             }
         }
         if let Some(by) = exceeded {
-            let found = over_limit(items, by, cycle, options);
+            let found = over_limit(items, by, cycle, options.open_range_steps, options.limits);
             // With no assertion or cover, no result can carry it.
             if total + cover_total == 0 {
-                return self::unknown(found.2, options.limits);
+                return unknown_bounded(found);
             }
             limited += assertions.len();
             limited_covers += covers.len();
@@ -1160,7 +1148,13 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             if assertion.plan.form.exceeded() {
                 limited += 1;
                 if let Some(result) = results.get_mut(assertion.index) {
-                    let found = over_limit(items, assertion.property, cycle, options);
+                    let found = over_limit(
+                        items,
+                        assertion.property,
+                        cycle,
+                        options.open_range_steps,
+                        options.limits,
+                    );
                     let unjudged = limited_assertion(items, assertion.property, found);
                     *result = Some(unjudged.clone());
                     budget.amend(|snapshot| {
@@ -1221,7 +1215,13 @@ fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Det
             if cover.plan.form.exceeded() {
                 limited_covers += 1;
                 if let Some(result) = cover_results.get_mut(cover.index) {
-                    let found = over_limit(items, cover.property, cycle, options);
+                    let found = over_limit(
+                        items,
+                        cover.property,
+                        cycle,
+                        options.open_range_steps,
+                        options.limits,
+                    );
                     let unsearched = limited_cover(items, cover.property, found);
                     *result = Some(unsearched.clone());
                     budget.amend(|snapshot| {
@@ -1625,10 +1625,16 @@ impl Pending<'_> {
 /// The report of a check that could not be run.
 fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     let total = bound_diagnostics(&mut diagnostics, limits);
+    let truncated = total > diagnostics.len();
+    unknown_bounded((total, truncated, diagnostics))
+}
+
+/// [`unknown`] for diagnostics the limit has already been applied to.
+fn unknown_bounded((total, truncated, diagnostics): (usize, bool, Vec<Diagnostic>)) -> Summary {
     Summary {
         report: Report::Unknown {
             total,
-            truncated: total > diagnostics.len(),
+            truncated,
             diagnostics,
             limit: None,
         },
@@ -1638,7 +1644,7 @@ fn unknown(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Summary {
     }
 }
 
-fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize {
+pub(super) fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize {
     // There is one netlist, so no diagnostic is about a side.
     for diagnostic in diagnostics.iter_mut() {
         diagnostic.side = None;
@@ -1648,16 +1654,16 @@ fn bound_diagnostics(diagnostics: &mut Vec<Diagnostic>, limits: Limits) -> usize
 
 /// The result fields of an item that ran out of [`Options::open_range_steps`]
 /// at `cycle`: its own, or those of the assumption `by`.
-fn over_limit(
+pub(super) fn over_limit(
     items: &[Item],
     by: usize,
     cycle: usize,
-    options: &Options<'_>,
+    steps: usize,
+    limits: Limits,
 ) -> (usize, bool, Vec<Diagnostic>) {
     let detail = format!(
-        "open-range matching takes more than {} steps at cycle {cycle}, so what depends on it is \
-         not judged from that cycle on: check to a smaller depth",
-        options.open_range_steps
+        "open-range matching takes more than {steps} steps at cycle {cycle}, so what depends on it \
+         is not judged from that cycle on: check to a smaller depth"
     );
     let found = vec![Diagnostic::new(
         DiagnosticKind::OpenRangeLimit,
@@ -1666,7 +1672,7 @@ fn over_limit(
         detail,
     )];
     let mut diagnostics = identified(found, items, by);
-    let total = bound_diagnostics(&mut diagnostics, options.limits);
+    let total = bound_diagnostics(&mut diagnostics, limits);
     (total, total > diagnostics.len(), diagnostics)
 }
 
@@ -1707,13 +1713,33 @@ fn limited_cover(
 }
 
 /// A property laid out for the compiler.
-struct Plan<'p> {
+pub(super) struct Plan<'p> {
     /// How the names of the item find their bits below the top module, and
     /// `None` for the nets of the flattened module itself.
-    scope: Option<&'p Expansion>,
+    pub(super) scope: Option<&'p Expansion>,
     /// Whether a range of the property has no upper bound.
     open: bool,
     form: Form<'p>,
+}
+
+impl<'p> Plan<'p> {
+    pub(super) fn new(item: &'p Item, open_range_steps: usize) -> Self {
+        Self {
+            scope: item.expansion(),
+            open: item.property.body.has_open_range(),
+            form: Form::new(&item.property, open_range_steps),
+        }
+    }
+
+    /// Whether the property has run out of its open-range steps.
+    pub(super) fn exceeded(&self) -> bool {
+        self.form.exceeded()
+    }
+
+    /// The span of the attempts, when the property has a fixed window.
+    pub(super) fn span(&self) -> Option<usize> {
+        self.form.span()
+    }
 }
 
 /// Composition uses sequence derivatives. For an uncomposed body, columns of
@@ -1766,6 +1792,16 @@ impl<'p> Form<'p> {
         }
     }
 
+    /// The latest cycle, counted from the start of an attempt, at which the
+    /// attempt can fail, or `None` for a property compiled by state
+    /// machines or derivatives, for which no fixed window is computed.
+    pub(super) fn span(&self) -> Option<usize> {
+        match self {
+            Self::Columns(plan) => Some(plan.span()),
+            Self::Automata(_) | Self::Composed(_) => None,
+        }
+    }
+
     fn has_antecedent(&self) -> bool {
         match self {
             Self::Columns(plan) => plan.antecedent.is_some(),
@@ -1777,13 +1813,13 @@ impl<'p> Form<'p> {
 
 /// Its disable condition, and its sequences with the cycles their terms can
 /// be read at.
-struct Columns<'p> {
+pub(super) struct Columns<'p> {
     /// The condition of `disable iff`.
-    disable: Option<&'p Expr>,
+    pub(super) disable: Option<&'p Expr>,
     /// The antecedent and whether its match starts the consequent in the same tick.
-    antecedent: Option<(Seq<'p>, bool)>,
+    pub(super) antecedent: Option<(Seq<'p>, bool)>,
     /// The consequent, or the whole of a sequence property.
-    consequent: Seq<'p>,
+    pub(super) consequent: Seq<'p>,
 }
 
 impl<'p> Columns<'p> {
@@ -1818,13 +1854,49 @@ impl<'p> Columns<'p> {
     }
 }
 
+impl Columns<'_> {
+    /// The latest cycle, counted from the start of an attempt, at which the
+    /// attempt can fail: the longest match of the antecedent, one cycle for
+    /// `|=>`, and the longest match of the consequent. An attempt that fails
+    /// does so by then, and one that is undecided there never fails.
+    fn span(&self) -> usize {
+        let (antecedent, overlapping) = self
+            .antecedent
+            .as_ref()
+            .map_or((0, true), |(seq, over)| (seq.last_term().last, *over));
+        let consequent = self.consequent.last_term().last;
+        // A saturated span cannot fit a positive induction window.
+        let span = antecedent
+            .saturating_add(i64::from(!overlapping))
+            .saturating_add(consequent);
+        usize::try_from(span).unwrap_or(usize::MAX)
+    }
+}
+
+/// The furthest cycle before the one an expression is read at that a
+/// sampled-value function of it can read: `$past(e, n)` reads `n` cycles
+/// back, `$rose` and `$fell` one, through every nesting.
+pub(super) fn lookback(expr: &Expr) -> usize {
+    match expr.kind() {
+        ExprKind::Net { .. } | ExprKind::Const(_) => 0,
+        ExprKind::LogicalNot(a) | ExprKind::BitNot(a) => lookback(a),
+        ExprKind::Past(a, back) => lookback(a)
+            .saturating_add(usize::try_from(back.unwrap_or(1)).expect("a delay is below 2^32")),
+        ExprKind::Rose(a) | ExprKind::Fell(a) | ExprKind::Stable(a) | ExprKind::Changed(a) => {
+            lookback(a).saturating_add(1)
+        }
+        ExprKind::OneHot(a) | ExprKind::OneHot0(a) | ExprKind::CountOnes(a) => lookback(a),
+        ExprKind::Binary(_, a, b) => lookback(a).max(lookback(b)),
+    }
+}
+
 /// The upper bound of a range in the columns, which hold only finite ones.
 fn finite(max: Option<u32>) -> i64 {
     i64::from(max.expect("an open range is compiled by state machines"))
 }
 
 /// The term columns in dependency order.
-struct Seq<'p> {
+pub(super) struct Seq<'p> {
     terms: Vec<TermColumn<'p>>,
 }
 
@@ -1863,7 +1935,7 @@ impl<'p> Seq<'p> {
         Self { terms }
     }
 
-    fn last_term(&self) -> &TermColumn<'p> {
+    pub(super) fn last_term(&self) -> &TermColumn<'p> {
         self.terms
             .last()
             .expect("every compiled sequence has a column")
@@ -1875,7 +1947,7 @@ impl<'p> Seq<'p> {
     }
 }
 
-struct TermColumn<'p> {
+pub(super) struct TermColumn<'p> {
     delay: Delay,
     repetition: Repetition,
     /// An empty sequence has a single unconditional column.
@@ -1885,7 +1957,7 @@ struct TermColumn<'p> {
     /// Inclusive offsets from the start at which this term can end: the
     /// delays and counts before it, each with its own.
     first: i64,
-    last: i64,
+    pub(super) last: i64,
     prefixes: Prefixes,
     /// For a repeated term, per start: a path that read the term at the last
     /// tick it was due and held, after a holding prefix.
@@ -2042,7 +2114,7 @@ impl TermColumn<'_> {
 }
 
 /// The disable condition and the terms of the sequences of a property.
-fn expressions(property: &Property) -> Vec<&Expr> {
+pub(super) fn expressions(property: &Property) -> Vec<&Expr> {
     property
         .disable
         .iter()
@@ -2057,7 +2129,7 @@ fn expressions(property: &Property) -> Vec<&Expr> {
 /// holds for its bits. `clock` is the clock every item must sample on, as a
 /// name of the flattened module, and `port` the bit of that clock port, when
 /// the netlist has one.
-fn bind(
+pub(super) fn bind(
     module: &Module,
     unrolling: &mut Unrolling<'_>,
     watched: &mut [Option<usize>],
@@ -2186,17 +2258,40 @@ fn sampling_clock_of(module: &Module, item: &Item) -> ItemClock {
     }
 }
 
-/// The clock the first item declares to a netlist, as a net of the flattened
-/// `module` or a name it lacks. `None` for an empty batch, and for an
+/// The clock the first participating item declares to a netlist, as a net
+/// of the flattened `module` or a name it lacks. `None` for an empty batch, and for an
 /// external clock of an item below the top module.
-fn declared_clock(module: &Module, items: &[Item]) -> Option<(String, bool)> {
-    let clock = sampling_clock_of(module, items.first()?);
+pub(super) fn declared_clock(module: &Module, first: Option<&Item>) -> Option<(String, bool)> {
+    let clock = sampling_clock_of(module, first?);
     clock.local.then_some((clock.name, clock.falling))
+}
+
+/// The clock every item of a batch must sample on, as a name of the flattened
+/// module, and the bit of the clock port, when the netlist has one. A
+/// sequential netlist gives its own clock; on a combinational one the first
+/// item supplies it. `None` as a clock for an empty batch, which binds
+/// nothing.
+pub(super) fn shared_clock(
+    unrolling: &Unrolling<'_>,
+    first: Option<&Item>,
+) -> (Option<(String, bool)>, Option<Bit>) {
+    let module = unrolling.module();
+    let clock = unrolling
+        .clock()
+        .map(|(name, falling)| (name.to_owned(), falling))
+        .or_else(|| {
+            let first = sampling_clock_of(&module, first?);
+            Some((first.name, first.falling))
+        });
+    let port = unrolling
+        .clock_port()
+        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
+    (clock, port)
 }
 
 /// The diagnostics of a batch whose items below the top module cannot be
 /// bound to the netlist, as [`super::inline::rebind`] says.
-fn unbound(missing: Vec<super::inline::Unbound>, items: &[Item]) -> Vec<Diagnostic> {
+pub(super) fn unbound(missing: Vec<super::inline::Unbound>, items: &[Item]) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for (property, detail) in missing {
         let name = property.map_or_else(String::new, |index| items[index].name());
@@ -2218,7 +2313,7 @@ fn unbound(missing: Vec<super::inline::Unbound>, items: &[Item]) -> Vec<Diagnost
 /// batch that is, and where it stands, so that those of two items never merge
 /// into one in its list, whatever they are about. The one item of a batch
 /// needs no telling apart, unless it stands somewhere in the netlist.
-fn identified(
+pub(super) fn identified(
     mut diagnostics: Vec<Diagnostic>,
     items: &[Item],
     property: usize,
@@ -2407,7 +2502,7 @@ fn signals(
 /// of their disjunctions: entry `t` of level `k` is the disjunction of the
 /// `2^k` entries from `t`, of those so far.
 #[derive(Default)]
-struct Disjunctions {
+pub(super) struct Disjunctions {
     levels: Vec<Vec<Lit>>,
 }
 
@@ -2450,20 +2545,20 @@ impl Disjunctions {
 }
 
 /// Compiles the terms of the properties over the cycles lowered so far.
-struct Compiler<'a> {
-    cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
+pub(super) struct Compiler<'a> {
+    pub(super) cache: &'a mut BTreeMap<(*const Expr, i64), Rc<[Sample]>>,
     /// Disjunctions of each disable condition over windows of lowered ticks.
-    disables: &'a mut BTreeMap<*const Expr, Disjunctions>,
-    aig: &'a mut Aig,
-    frames: &'a [Frame],
-    module: &'a Module,
+    pub(super) disables: &'a mut BTreeMap<*const Expr, Disjunctions>,
+    pub(super) aig: &'a mut Aig,
+    pub(super) frames: &'a [Frame],
+    pub(super) module: &'a Module,
     /// How the names of the property being compiled find their bits below
     /// the top module; `None` for one that names the nets of the flattened
     /// module itself. Set before the expressions of an item are compiled.
-    scope: Option<&'a Expansion>,
+    pub(super) scope: Option<&'a Expansion>,
     /// Where each bit of the module that a property reads is in
     /// [`Frame::watched`]: the `index` of [`Watched`].
-    watched: &'a [Option<usize>],
+    pub(super) watched: &'a [Option<usize>],
 }
 
 impl Compiler<'_> {
@@ -2553,7 +2648,7 @@ impl Compiler<'_> {
     }
 
     /// The failing attempts due at this tick, in start order.
-    fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
+    pub(super) fn failures(&mut self, plan: &mut Plan<'_>, tick: i64) -> Vec<(usize, Lit)> {
         match &mut plan.form {
             Form::Columns(plan) => self.column_failures(plan, tick),
             Form::Automata(plan) => plan.failures(self, tick),
@@ -3189,7 +3284,7 @@ impl Compiler<'_> {
 /// value when it is. The value of an unknown bit is arbitrary, and nothing
 /// may read it without its `known`.
 #[derive(Clone, Copy)]
-struct Sample {
+pub(super) struct Sample {
     known: Lit,
     value: Lit,
 }

@@ -117,16 +117,12 @@ fn yosys(
         Some(("rst_n", false, 1)),
     )
     .expect("the fixture modules are plain identifiers");
-    let (status, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &clock_gate::files(gold, gate),
         &script,
         format_args!("{name} over {steps} steps"),
-    );
-    assert!(
-        status.success(),
-        "{name} over {steps} steps: Yosys exited with {status}\n{script}{log}"
     );
     let outcome = parse_sequence_outcome(&log)
         .unwrap_or_else(|| panic!("{name} over {steps} steps: no sat result in the log:\n{log}"));

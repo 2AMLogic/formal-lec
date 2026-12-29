@@ -849,7 +849,7 @@ impl Tree {
 }
 
 /// A composed property under compilation.
-pub(super) struct Composed<'p> {
+pub(in crate::sva) struct Composed<'p> {
     disable: Option<&'p Expr>,
     pool: Pool<'p>,
     tree: Tree,

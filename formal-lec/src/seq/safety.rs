@@ -44,6 +44,10 @@
 //! register that starts free and the inputs of every cycle up to the reported
 //! one. Both lists are cut at [`Limits`], and the report says when they were.
 //!
+//! [`check`] unrolls from reset. The unrolling can also start from any
+//! state, for the step of a proof by induction, as
+//! [`crate::sva::induction`] builds it; no witness is read from that one.
+//!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
@@ -315,8 +319,14 @@ pub(crate) struct Unrolling<'a> {
     watched: Vec<Bit>,
     /// The free literal of each register, in cycle 0.
     initial: Vec<Option<Lit>>,
+    /// The literals of `initial` from any state, where every register has
+    /// one; empty from reset.
+    arbitrary: Vec<Lit>,
     frames: Vec<Frame>,
     formula: Formula,
+    /// Where the first cycle starts: from the initial state, or from any
+    /// state, as [`Unrolling::from_any_state`] builds it.
+    start: Start,
 }
 
 /// The values of a trace of cycles `0` to `cycle` under one model, as the
@@ -343,17 +353,60 @@ pub(crate) type SamplingClock<'a> = &'a dyn Fn(&Module) -> Option<(String, bool)
 
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
-    /// unrolled with the net bits of `watch` read in every cycle, each given
-    /// as in a [`Condition`]. A combinational netlist may be sampled on
-    /// an input clock or on a clock external to the module: `sampling_clock`
-    /// resolves that clock against the expanded netlist, or is `None` for
-    /// no declared clock.
+    /// unrolled from reset with the net bits of `watch` read in every
+    /// cycle, each given as in a [`Condition`]. A combinational netlist may
+    /// be sampled on an input clock or on a clock external to the module:
+    /// `sampling_clock` resolves that clock against the expanded netlist, or
+    /// is `None` for no declared clock.
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
         watch: &[(&str, Option<i32>)],
         sampling_clock: Option<SamplingClock<'_>>,
         budget: &Budget,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Self> {
+        Self::build_from(
+            netlist,
+            reset,
+            watch,
+            sampling_clock,
+            budget,
+            Start::FromReset,
+            diagnostics,
+        )
+    }
+
+    /// The same unrolling, with every cycle after the first as
+    /// [`Unrolling::build`] lowers it, but starting from any state: every
+    /// register starts free, whether or not the reset would set it, and the
+    /// reset port is a free input in every cycle. No witness is read from it.
+    pub(crate) fn from_any_state(
+        netlist: &Netlist<'a>,
+        reset: Option<Reset<'_>>,
+        watch: &[(&str, Option<i32>)],
+        sampling_clock: Option<SamplingClock<'_>>,
+        budget: &Budget,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Self> {
+        Self::build_from(
+            netlist,
+            reset,
+            watch,
+            sampling_clock,
+            budget,
+            Start::AnyState,
+            diagnostics,
+        )
+    }
+
+    fn build_from(
+        netlist: &Netlist<'a>,
+        reset: Option<Reset<'_>>,
+        watch: &[(&str, Option<i32>)],
+        sampling_clock: Option<SamplingClock<'_>>,
+        budget: &Budget,
+        start: Start,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let lowering = Lowering::new(netlist, Side::Gold, &[], diagnostics)?;
@@ -435,7 +488,20 @@ impl<'a> Unrolling<'a> {
                 (port - usize::from(index < port), polarity, cycles)
             });
         }
-        let initial = system.free_values(&mut aig);
+        // An unrolling from any state gives every register a free value in
+        // cycle 0, whether or not the reset would set it.
+        let initial = match start {
+            Start::FromReset => system.free_values(&mut aig),
+            Start::AnyState => system
+                .registers
+                .iter()
+                .map(|_| Some(aig.new_input()))
+                .collect(),
+        };
+        let arbitrary = match start {
+            Start::FromReset => Vec::new(),
+            Start::AnyState => initial.iter().copied().flatten().collect(),
+        };
         let mut unrolling = Self {
             aig,
             system,
@@ -443,8 +509,10 @@ impl<'a> Unrolling<'a> {
             reset,
             watched: Vec::new(),
             initial,
+            arbitrary,
             frames: Vec::new(),
             formula: Formula::on(budget),
+            start,
         };
         unrolling.watch(&watched, diagnostics)?;
         diagnostics.is_empty().then_some(unrolling)
@@ -544,10 +612,15 @@ impl<'a> Unrolling<'a> {
 
     /// Lowers the cycle after those in `frames`.
     pub(crate) fn advance(&mut self) -> (&mut Aig, &[Frame]) {
+        // From any state the reset port is no special input.
+        let reset = match self.start {
+            Start::FromReset => self.reset,
+            Start::AnyState => None,
+        };
         let inputs = cycle_inputs(
             &mut self.aig,
             self.inputs.iter().copied(),
-            self.reset,
+            reset,
             &Resolved::default(),
             self.frames.len(),
         );
@@ -558,7 +631,7 @@ impl<'a> Unrolling<'a> {
                 .zip(inputs.iter().map(Vec::as_slice)),
             self.frames.last().map(|last| last.next.as_slice()),
             &self.initial,
-            Start::FromReset,
+            self.start,
         );
         let mut diagnostics = Vec::new();
         let cycle = self
@@ -586,7 +659,57 @@ impl<'a> Unrolling<'a> {
             latches: cycle.latches,
             next: cycle.next,
         });
+        self.graph_and_frames()
+    }
+
+    /// The graph and the cycles already lowered into it.
+    pub(crate) fn graph_and_frames(&mut self) -> (&mut Aig, &[Frame]) {
         (&mut self.aig, &self.frames)
+    }
+
+    /// The graph the cycles are lowered into.
+    pub(crate) fn aig(&self) -> &Aig {
+        &self.aig
+    }
+
+    /// The graph the cycles are lowered into, to add nodes to.
+    pub(crate) fn aig_mut(&mut self) -> &mut Aig {
+        &mut self.aig
+    }
+
+    /// Defines the literals in the formula and asks whether any assignment
+    /// sets them all and `target`. Nothing is kept for later queries.
+    pub(crate) fn query(&mut self, assumptions: &[Lit], target: Lit) -> SolveResult {
+        self.formula
+            .query(&self.aig, assumptions, target)
+            .expect(ENDS)
+    }
+
+    /// Strengthen a history-free step with the raw register comparisons
+    /// needed to rule out repeated states.
+    pub(crate) fn distinct_query(
+        &mut self,
+        apart: &mut super::induction::DistinctStates,
+        k: usize,
+        assumptions: &mut Vec<Lit>,
+        target: Lit,
+    ) -> SolveResult {
+        apart
+            .query(
+                &mut self.formula,
+                &mut self.aig,
+                // What each register holds at the start of the cycle, before
+                // its controls act: free in cycle 0, and then what the cycle
+                // before gave it.
+                |cycle| match cycle.checked_sub(1) {
+                    Some(previous) => &self.frames[previous].next,
+                    None => &self.arbitrary,
+                },
+                k,
+                assumptions,
+                target,
+            )
+            .expect(ENDS)
     }
 
     /// Add this cycle's assumptions permanently. Without a new assumption

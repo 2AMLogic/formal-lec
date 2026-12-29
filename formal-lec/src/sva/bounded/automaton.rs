@@ -195,7 +195,7 @@ impl<'p> Machine<'p> {
 }
 
 /// A property compiled by state machines.
-pub(super) struct Automata<'p> {
+pub(in crate::sva) struct Automata<'p> {
     pub(super) disable: Option<&'p Expr>,
     /// The antecedent and whether its match starts the consequent in the
     /// same cycle.

@@ -102,9 +102,7 @@ fn bounded_and_inductive_latch_verdicts_agree_with_yosys() {
         let dir = run_dir::RunDir::default();
         let run = |options: &str| {
             let script = format!("{PREPARE}sat {options} -prove mismatch 0 m\n");
-            let (status, log) = yosys_run::run(&program, dir.dir(), &files, &script, name);
-            assert!(status.success(), "{name}: {script}\n{log}");
-            log
+            yosys_run::run(&program, dir.dir(), &files, &script, name)
         };
         let gold = Design::parse(reference).unwrap();
         let gate = Design::parse(implementation).unwrap();

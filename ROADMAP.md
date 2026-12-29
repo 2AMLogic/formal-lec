@@ -178,6 +178,18 @@ bound through what the instance joins the ports to (#161).
   replay is checked against the report before the file is returned; a
   witness cut at its limit, or one that does not replay to the reported
   difference, is refused with a typed error (#84).
+- [`formal-lec/src/sva/induction.rs`](formal-lec/src/sva/induction.rs): the
+  proof of each assertion for all time by `k`-induction,
+  `formal_lec::sva::induction::check` (#120). The base case is the bounded
+  check; the step starts from any state in a window that holds a history of
+  as many cycles as the assertion and the assumptions read back, so that a
+  pending attempt, a sampled value and a `disable iff` across the window
+  boundary are judged as from reset, and assumes distinct states only where
+  every item is decided within one cycle. A `proved` result names `k` and
+  carries a certificate of two RUP-checked refutations; a `violated` result
+  is the witness of the bounded check; an `unknown` result names the limit.
+  `formal-lec sva --induction <k>` runs it from the command line, and
+  writes its certificate with `--drat` and `--dimacs`.
 - [`formal-lec/src/sva/bounded/trace.rs`](formal-lec/src/sva/bounded/trace.rs)
   and the `sva` command of the program
   ([`formal-lec/src/bin/formal-lec.rs`](formal-lec/src/bin/formal-lec.rs)):
@@ -445,6 +457,63 @@ below.
   `Unknown` result for that assertion. An invalid assumption or an error
   in the shared netlist, sampling clock or reset gives `Unknown` for the batch.
 
+**Proof of a property by induction** (#120, landed as
+`formal_lec::sva::induction`).
+
+- **The proof.** Each assertion is proved on its own, under every
+  assumption of the file. The base case is the bounded check from reset to
+  depth `b - 1`. The step starts from any state and asks whether, in a
+  window of `h + k + 1` cycles, an attempt can fail in the last cycle when
+  none fails in the `k` cycles before it and every assumption holds from
+  `h` on. `k` runs from 1 to a limit, 16 by default, and the first `k` at
+  which both halves hold is reported.
+- **History.** An assertion is not a function of the register state alone:
+  `$past`, `$rose` and `$fell` read earlier cycles, an attempt that started
+  earlier may be pending, and `disable iff` is judged from the start of the
+  attempt. Each item has a history: the span of its attempts added to the
+  furthest cycle its sampled-value functions read back. The window holds
+  the greatest history `h` of the assertion and of every assumption before
+  its last `k + 1` cycles, and the step constrains each item from its own
+  history on. Every attempt that can fail in a constrained cycle started
+  within the window and reads no cycle before it. The base case covers
+  `h + k` cycles, since no window ends before cycle `h + k`.
+- **Distinct states.** Where the assertion and every assumption are decided
+  within one cycle, the failure is a condition on the values of a cycle,
+  and the step also assumes that its `k + 1` states are distinct, by the
+  argument of the sequential proof; the base case then covers `k + r`
+  cycles for a reset held for `r`. With a delay or a sampled value the same
+  register state can carry a different pending obligation or history, so
+  there the step assumes nothing of the kind. A constant register with an
+  unconstrained request input and `req |-> ##3 !req` is the fixture for
+  that: a proof there is never reached, and the violation of cycle 3 is
+  reported.
+- **Verdicts.** `proved` names `k` and the cycles of the base case;
+  `violated` is the witness of the bounded check; `unknown` names the limit
+  and the cycles the base case covered, or the diagnostics of an assertion
+  that could not be bound. Contradictory assumptions report
+  `contradictory_assumptions` as for the bounded check. A proof says
+  nothing about vacuity. The initialized prefix includes bound properties
+  even when the compiler has no fixed span for the induction step. Such
+  assumptions still constrain witnesses and can yield a contradiction.
+  The report lists unsupported assumptions and covers alongside the
+  assertion results.
+- **Certificate.** Every proof carries a base formula, whose one unit
+  clause says that the assertion fails in some cycle of the base case on a
+  trace that meets the assumptions through that cycle, and a step formula,
+  whose unit clauses are what the step assumes and whose last clause says
+  that the assertion fails in the last cycle of the window. Each has a DRAT
+  refutation that `formal_lec::rup` checked before the result was
+  returned; a rejected refutation is an `unknown` result, never a proof.
+- **Oracle.** `formal-lec-harness/tests/sva_oracle.rs` compares eight proof
+  cases with Yosys `sat -tempinduct -seq 1 -maxsteps 40` through
+  hand-written observers, an assumption being an observer output that
+  turns `fail` off from its first failure on, and skips when Yosys is
+  absent. On Yosys 0.67+post the two tools agree on all eight: five proofs,
+  among them the island of states that plain induction cannot rule out and
+  assertions under a temporal assumption, and three reachable failures
+  with the same first cycle (3, 1 and 16). The two tools prove at
+  lengths that are not comparable.
+
 **Accepted.**
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
@@ -560,8 +629,10 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   modules of the netlist (#161), and ranges without an upper bound (#182).
   Not started, and with neither an issue nor
   a scope: the counterexample traces being read by
-  [wavequery](https://github.com/2AMLogic/wavequery), strong and liveness
-  operators, and a proof of a property by induction.
+   [wavequery](https://github.com/2AMLogic/wavequery), strong and liveness
+   operators, vacuity of a proved assertion, and a proof by induction of a
+   property with no fixed attempt window. A proof of each assertion by
+   induction, `formal_lec::sva::induction`, landed with #120.
 
 ## Blocked and waiting
 

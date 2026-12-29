@@ -225,7 +225,7 @@ fn yosys(program: &Path, gate: &Gate, pass: &str) -> (String, Option<String>) {
     let script = format!(
         "read_liberty cells.lib\nread_verilog miter.v\nhierarchy -top miter\nflatten\nasync2sync\n{pass}\n"
     );
-    let (_, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         run_dir::RunDir::default().dir(),
         &[("cells.lib", GOLD_CELLS), ("miter.v", &miter(gate))],

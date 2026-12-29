@@ -173,7 +173,7 @@ fn violable(program: &Path, dir: &Path, net: &str, observer: &str, steps: usize)
          hierarchy -top observer\nproc\nflatten\nasync2sync\n\
          sat -seq {steps} -prove fail 0 observer\n"
     );
-    let (status, log) = yosys_run::run(
+    let log = yosys_run::run(
         program,
         dir,
         &[
@@ -183,10 +183,6 @@ fn violable(program: &Path, dir: &Path, net: &str, observer: &str, steps: usize)
         ],
         &script,
         format_args!("over {steps} cycles"),
-    );
-    assert!(
-        status.success(),
-        "Yosys exited with {status}\n{script}{log}"
     );
     if log.contains("SAT proof finished - model found: FAIL!") {
         true

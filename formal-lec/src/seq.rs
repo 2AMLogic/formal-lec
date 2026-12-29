@@ -709,7 +709,7 @@ struct BlackBox<'a> {
 
 /// Where the first cycle of an unrolling starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Start {
+pub(crate) enum Start {
     /// From the initial state: the reset sets some registers and the others
     /// start free.
     FromReset,
@@ -773,6 +773,12 @@ impl Default for Formula {
 }
 
 impl Formula {
+    fn query(&mut self, aig: &Aig, assumptions: &[Lit], target: Lit) -> Option<SolveResult> {
+        let mut lits: Vec<sat::Lit> = assumptions.iter().map(|&lit| self.push(aig, lit)).collect();
+        lits.push(self.push(aig, target));
+        self.solve(&lits)
+    }
+
     /// Define every node in the cone of `root` that the formula lacks, give
     /// the solver what was added, and return the literal equal to `root`.
     fn push(&mut self, aig: &Aig, root: Lit) -> sat::Lit {

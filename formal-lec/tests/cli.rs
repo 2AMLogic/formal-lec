@@ -1544,6 +1544,39 @@ fn induction_certificate_names_that_share_a_file_write_nothing() {
 }
 
 #[test]
+fn a_regular_file_as_parent_fails_only_its_certificate_family() {
+    let dir = fresh("induction-file-parent");
+    let file = dir.join("ordinary-file");
+    fs::write(&file, "keep").unwrap();
+    let drat = file.join("proof.drat");
+    let dimacs = dir.join("good.cnf");
+    let run = proving_run(
+        &comparison("seq", "counter_gold.v", "counter_gate.v", "gate_cells.lib"),
+        2,
+        1,
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(json["files"]["drat"]["written"], false);
+    assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    let good = &json["files"]["dimacs"];
+    assert_eq!(good["written"], true);
+    let parts = good["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 10);
+    for part in parts {
+        assert_eq!(part["written"], true);
+        assert!(fs::metadata(part["path"].as_str().unwrap()).unwrap().len() > 0);
+    }
+}
+
+#[test]
 fn an_induction_certificate_file_that_cannot_be_written_is_an_error() {
     let dir = scratch("induction-unwritable");
     let drat = dir.join("no-such-directory").join("proof.drat");
@@ -2564,8 +2597,50 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
     let words = |list: &[&str]| list.iter().map(|word| (*word).to_owned()).collect();
     let cases: Vec<(Vec<String>, &str)> = vec![
         (
-            words(&["sva", "--induction", "2"]),
-            "unknown option `--induction` for `sva`",
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--induction",
+                "many",
+            ]),
+            "`--induction` needs a whole number, not `many`",
+        ),
+        (
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--depth",
+                "3",
+                "--induction",
+                "2",
+            ]),
+            "`--depth <n>` bounds a check and `--induction <k>` proves the properties",
+        ),
+        (
+            words(&[
+                "sva",
+                "--netlist",
+                "a.v",
+                "--lib",
+                "c.lib",
+                "--properties",
+                "p",
+                "--depth",
+                "3",
+                "--drat",
+                "proof.drat",
+            ]),
+            "`--drat` writes the certificate of a proof, and needs `--induction <k>`",
         ),
         (
             words(&["sva", "--hold", "en=1'b0"]),
@@ -4239,6 +4314,1333 @@ fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
 }
 
 #[test]
+fn an_assertion_on_an_unmodeled_cell_output_is_unknown_in_both_sva_modes() {
+    let files = black_box_files("sva_unmodeled_cell", "n");
+    let source = properties("unmodeled_cell", "assert property (@(posedge clk) y);");
+    let arguments = [
+        "sva",
+        "--netlist",
+        &files.gold,
+        "--lib",
+        &files.library,
+        "--properties",
+        &source,
+    ]
+    .map(str::to_owned);
+    for mode in ["--depth", "--induction"] {
+        let run = launch(&arguments, &[mode, "1"]);
+        assert_eq!(run.code, 2, "{mode}: {}", run.stdout);
+        let report = run.json();
+        assert_eq!(report["verdict"], "unknown");
+        assert_eq!(report["diagnostics"][0]["kind"], "unsupported_cell");
+        assert_eq!(report["diagnostics"][0]["name"], "u");
+        if mode == "--induction" {
+            assert_eq!(report["certificate"], serde_json::json!([]));
+        }
+    }
+}
+
+/// The options of a property proof by induction with `k` up to `max_k`,
+/// `rst_n` low for `held` cycles.
+fn proving_properties(max_k: usize, held: usize) -> sva::induction::Options<'static> {
+    sva::induction::Options {
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: held,
+        }),
+        max_k,
+        ..sva::induction::Options::default()
+    }
+}
+
+/// The arguments of a proof of `source` on the netlist `netlist`, in the
+/// gate cells, with `k` up to `max_k`, `rst_n` low for `held` cycles when
+/// `reset`, and `more` after them.
+fn proof(
+    netlist: &str,
+    name: &str,
+    source: &str,
+    max_k: &str,
+    reset: bool,
+    held: &str,
+    more: &[&str],
+) -> Vec<String> {
+    let arguments = checking(netlist, "gate_cells.lib", &properties(name, source));
+    let mut options = vec!["--induction", max_k];
+    let reset_options;
+    if reset {
+        reset_options = [
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--reset-cycles",
+            held,
+        ];
+        options.extend(reset_options);
+    }
+    joined(&joined(&arguments, &options), more)
+}
+
+/// The JSON of an `sva --induction` run without the keys the program adds
+/// around the report of the library.
+fn proved_report_of(json: &Value) -> Value {
+    let mut report = json.clone();
+    for key in [
+        "max_k",
+        "checked",
+        "files",
+        "certificate",
+        "trace",
+        "assumptions",
+        "assumptions_total",
+        "assumptions_truncated",
+    ] {
+        report.as_object_mut().unwrap().remove(key);
+    }
+    report
+}
+
+/// The JSON of the sizes of a refutation, as the program prints them.
+fn sizes(refutation: &Refutation) -> Value {
+    serde_json::json!({
+        "variables": refutation.cnf().num_vars(),
+        "clauses": refutation.cnf().clauses().len(),
+        "steps": refutation.proof().steps().len(),
+    })
+}
+
+#[test]
+fn a_property_proof_prints_proved_with_its_certificate_and_writes_one_file_per_formula() {
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    let dir = fresh("sva-proof");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-holds",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    assert!(run.stderr.is_empty());
+    let json = run.json();
+    // Every assertion is proved: the result names `k` and the cycles of its
+    // base case, and the report is the one the library gives.
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["violated"], 0);
+    assert_eq!(json["unknown"], 0);
+    assert_eq!(json["truncated"], false);
+    assert_eq!(
+        json["results"],
+        serde_json::json!([{"verdict": "proved", "property": 0, "label": "h", "k": 2, "base_cycles": 3}])
+    );
+    assert_eq!(json["max_k"], 4);
+    assert!(json.get("depth").is_none());
+    let (design, library) = read_side("hold_gate.v", "gate_cells.lib");
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let summary =
+        sva::induction::check_with_summary(&netlist, &items, &proving_properties(4, 1), false);
+    let library = serde_json::from_str::<Value>(&summary.report.to_json()).unwrap();
+    assert_eq!(proved_report_of(&json), library);
+    // The command adds the assumptions, what was checked, and the sizes of
+    // the two formulas and refutations of each proved assertion it lists.
+    assert_eq!(json["assumptions"], serde_json::json!([]));
+    assert_eq!(json["assumptions_total"], 0);
+    assert_eq!(json["assumptions_truncated"], false);
+    assert!(json.get("never_triggered").is_none());
+    assert_eq!(
+        json["checked"],
+        serde_json::json!({
+            "netlist": fixture("hold_gate.v"),
+            "library": fixture("gate_cells.lib"),
+            "properties": properties("proof-holds", source),
+            "top": null,
+        })
+    );
+    assert!(json.get("trace").is_none());
+    let certificate = &summary.proofs[0].certificate;
+    assert_eq!(
+        json["certificate"],
+        serde_json::json!([{
+            "property": 0,
+            "base": sizes(certificate.base()),
+            "step": sizes(certificate.step()),
+        }])
+    );
+    // The certificate is written as one file per formula, named for the
+    // property and its part, and the library's checker accepts each pair.
+    let family = |path: &str| {
+        let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+        serde_json::json!({
+            "path": path,
+            "written": true,
+            "total": 2,
+            "parts": [
+                {"part": "property-0.base", "path": format!("{stem}.property-0.base.drat"), "written": true},
+                {"part": "property-0.step", "path": format!("{stem}.property-0.step.drat"), "written": true},
+            ],
+        })
+    };
+    let (drat, dimacs) = (drat.to_str().unwrap(), dimacs.to_str().unwrap());
+    let (drat_family, mut cnf_family) = (family(drat), family(dimacs));
+    for part in cnf_family["parts"].as_array_mut().unwrap() {
+        part["path"] = Value::String(part["path"].as_str().unwrap().replace(".drat", ".cnf"));
+    }
+    assert_eq!(json["files"]["drat"], drat_family);
+    assert_eq!(json["files"]["dimacs"], cnf_family);
+    assert!(json.get("files").unwrap().get("vcd").is_none());
+    let (cnf_stem, drat_stem) = (
+        dimacs.trim_end_matches(".cnf"),
+        drat.trim_end_matches(".drat"),
+    );
+    for part in ["property-0.base", "property-0.step"] {
+        let cnf = fs::read_to_string(format!("{cnf_stem}.{part}.cnf")).unwrap();
+        let proof = fs::read_to_string(format!("{drat_stem}.{part}.drat")).unwrap();
+        assert_eq!(
+            rup::check(
+                &Cnf::parse_dimacs(&cnf).unwrap(),
+                &Proof::parse_drat(&proof).unwrap()
+            ),
+            Ok(())
+        );
+    }
+    // The DIMACS files end with the negation of what their DRAT file
+    // refutes, and the units of the step are what it assumes.
+    let step = fs::read_to_string(format!("{cnf_stem}.property-0.step.cnf")).unwrap();
+    let lines: Vec<&str> = step.lines().collect();
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    assert_eq!(header[..2], ["p", "cnf"]);
+    assert_eq!(header[3].parse::<usize>().unwrap(), lines.len() - 1);
+    // A unit clause is a literal and the clause end.
+    let units = |line: &str| line.split_whitespace().count() == 2;
+    assert!(lines[1..].iter().any(|line| units(line)));
+    assert!(units(lines.last().unwrap()));
+    // A larger limit stops at the first depth that proves it, and without
+    // the reset the registers start free: the count can be 3 in cycle 0.
+    let run = launch(
+        &proof("hold_gate.v", "proof-holds", source, "16", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["results"][0]["k"], 2);
+    let run = launch(
+        &proof("hold_gate.v", "proof-holds", source, "4", false, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["results"][0]["verdict"], "violated");
+    assert_eq!(json["results"][0]["cycle"], 0);
+    assert_eq!(json["results"][0]["initial"].as_object().unwrap().len(), 2);
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 0);
+    assert!(json.get("files").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn long_temporal_windows_only_allocate_requested_state_comparisons() {
+    // An all-pairs table over 16,384 cycles would require over 500 MiB
+    // even at four bytes per pair. The single-cycle step compares one pair.
+    let delayed = "assert property (@(posedge clk) ##16384 1'b1);";
+    for extra in ["", "assert property (@(posedge clk) 1'b1);"] {
+        let args = proof(
+            "request_gate.v",
+            "proof-long-history",
+            &format!("{delayed} {extra}"),
+            "1",
+            false,
+            "0",
+            &[],
+        );
+        let output = Command::new("prlimit")
+            .args(["--as=268435456", "--", PROGRAM])
+            .args(args)
+            .output();
+        let output = match output {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping memory regression: prlimit unavailable");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settled_assertion_leaves_no_frames_to_unroll_beside_an_assumption() {
+    // The first assertion fails in cycle 0, so nothing needs the million
+    // cycles of its window, with or without another assertion pending.
+    let failing = "assert property (@(posedge clk) 1'b0 ##1048576 1'b1);\n\
+                   assume property (@(posedge clk) 1'b1);";
+    for extra in ["", "assert property (@(posedge clk) 1'b1);"] {
+        let args = proof(
+            "request_gate.v",
+            "proof-settled-window",
+            &format!("{failing}\n{extra}"),
+            "1",
+            false,
+            "1",
+            &[],
+        );
+        let output = Command::new("prlimit")
+            .args(["--as=268435456", "--", PROGRAM])
+            .args(args)
+            .output();
+        let output = match output {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping memory regression: prlimit unavailable");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["results"][0]["verdict"], "violated");
+        assert_eq!(json["results"][0]["cycle"], 0);
+        if !extra.is_empty() {
+            assert_eq!(json["results"][1]["verdict"], "proved");
+            assert_eq!(json["results"][1]["base_cycles"], 1);
+        }
+    }
+}
+
+#[test]
+fn an_unrepresentable_induction_window_cannot_certify_a_false_assertion() {
+    let max = usize::MAX.to_string();
+    for (max_k, held, body) in [
+        ("1", max.as_str(), "1'b0"),     // base: k + reset hold
+        (max.as_str(), "0", "1'b0"),     // step: k + 1
+        (max.as_str(), "0", "##1 1'b0"), // step: history + k
+    ] {
+        let source = format!("assert property (@(posedge clk) {body});");
+        let run = launch(
+            &proof(
+                "hold_gate.v",
+                "proof-window",
+                &source,
+                max_k,
+                true,
+                held,
+                &[],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 2);
+        let json = run.json();
+        assert_eq!(json["verdict"], "unknown");
+        assert_eq!(json["diagnostics"][0]["kind"], "induction_window");
+        assert_eq!(json["certificate"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn a_property_proof_reports_unknown_at_its_limit() {
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    // One transition does not do: `unknown` names the limit and the cycles
+    // the base case covered, and no certificate is written.
+    let dir = fresh("sva-proof-unknown");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-limit",
+            source,
+            "1",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["unknown"], 1);
+    assert_eq!(
+        json["results"],
+        serde_json::json!([{
+            "verdict": "unknown",
+            "property": 0,
+            "label": "h",
+            "k": 1,
+            "base_cycles": 2,
+            "total": 0,
+            "truncated": false,
+            "diagnostics": [],
+        }])
+    );
+    assert_eq!(json["certificate"], serde_json::json!([]));
+    for family in ["drat", "dimacs"] {
+        let file = &json["files"][family];
+        assert_eq!(file["written"], false);
+        assert_eq!(
+            file["reason"],
+            "only an `equivalent` verdict has a certificate"
+        );
+    }
+    assert!(!drat.with_extension("property-0.base.drat").exists());
+    // A limit of 0 tries no depth.
+    let run = launch(
+        &proof("hold_gate.v", "proof-limit", source, "0", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["results"][0]["k"], 0);
+    assert_eq!(run.json()["results"][0]["base_cycles"], 0);
+    // An assertion that cannot be bound keeps its diagnostics.
+    let source = "u: assert property (@(posedge clk) absent);\n";
+    let run = launch(
+        &proof("hold_gate.v", "proof-unbound", source, "4", true, "1", &[]),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["unknown"], 1);
+    assert_eq!(json["results"][0]["diagnostics"][0]["kind"], "property");
+    // An assumption that cannot be bound gives no result at all.
+    let source = "assume property (@(posedge clk) absent);\n\
+                  h: assert property (@(posedge clk) count != 2'b11);\n";
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-unbound-assumption",
+            source,
+            "4",
+            true,
+            "1",
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "unknown");
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["diagnostics"][0]["kind"], "property");
+}
+
+#[test]
+fn a_property_proof_keeps_a_violation_with_its_witness_and_trace() {
+    let source = "assume property (@(posedge clk) req |-> ##3 !req);\n\
+                  held: assert property (@(posedge clk) req |-> ##3 !req);\n\
+                  soon: assert property (@(posedge clk) req |-> ##1 !req);\n";
+    let dir = fresh("sva-proof-violated");
+    let path = dir.join("request.vcd");
+    let run = launch(
+        &proof(
+            "request_gate.v",
+            "proof-requests",
+            source,
+            "4",
+            false,
+            "1",
+            &["--vcd", path.to_str().unwrap()],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    // The assumption excludes the failure of the first assertion, which is
+    // proved with its certificate; the second keeps its violation.
+    assert_eq!(json["verdict"], "checked");
+    assert_eq!(json["total"], 2);
+    assert_eq!(json["violated"], 1);
+    assert_eq!(json["unknown"], 0);
+    assert_eq!(
+        json["results"][0],
+        serde_json::json!({"verdict": "proved", "property": 1, "label": "held", "k": 1, "base_cycles": 4})
+    );
+    assert_eq!(json["results"][1]["verdict"], "violated");
+    assert_eq!(json["results"][1]["cycle"], 1);
+    assert_eq!(json["results"][1]["start"], 0);
+    assert_eq!(json["results"][1]["label"], "soon");
+    assert_eq!(
+        json["results"][1]["cycles"],
+        serde_json::json!([{"req": "1'b1"}, {"req": "1'b1"}])
+    );
+    assert_eq!(json["results"][1]["initial"]["constant"], "1'b0");
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 1);
+    assert_eq!(json["certificate"][0]["property"], 1);
+    assert_eq!(
+        json["assumptions"],
+        serde_json::json!([{
+            "property": 0,
+            "line": 1,
+            "label": null,
+            "source": "assume property (@(posedge clk) req |-> ##3 !req);",
+        }])
+    );
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 2, "label": "soon", "cycle": 1, "start": 0})
+    );
+    assert_eq!(
+        json["files"]["vcd"],
+        serde_json::json!({"path": path.to_str().unwrap(), "written": true})
+    );
+    // The report is the one the library gives, and the trace replays.
+    let (design, library) = read_side("request_gate.v", "gate_cells.lib");
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let mut settings = proving_properties(4, 1);
+    settings.reset = None;
+    let summary = sva::induction::check_with_summary(&netlist, &items, &settings, true);
+    let library = serde_json::from_str::<Value>(&summary.report.to_json()).unwrap();
+    assert_eq!(proved_report_of(&json), library);
+    replays(
+        &fs::read_to_string(&path).unwrap(),
+        &design,
+        source,
+        &json["trace"],
+    );
+}
+
+#[test]
+fn a_property_proof_cuts_the_file_list_but_writes_every_file_and_never_one_file_twice() {
+    let source = "a: assert property (@(posedge clk) count != 2'b11);\n\
+                  b: assert property (@(posedge clk) 1'b1);\n\
+                  c: assert property (@(posedge clk) count != 2'b00 |-> count != 2'b11);\n";
+    let dir = fresh("sva-proof-cut");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-three",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--max-results",
+                "1",
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["results"].as_array().unwrap().len(), 1);
+    assert_eq!(json["results"][0]["k"], 2);
+    assert_eq!(json["certificate"].as_array().unwrap().len(), 1);
+    assert_eq!(json["certificate"][0]["property"], 0);
+    for family in ["drat", "dimacs"] {
+        let file = &json["files"][family];
+        assert_eq!(file["total"], 6);
+        assert_eq!(file["truncated"], true);
+        assert_eq!(file["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(file["parts"][0]["part"], "property-0.base");
+        assert_eq!(file["parts"][1]["part"], "property-0.step");
+        assert!(file["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|part| part["written"] == true));
+    }
+    // Every proved assertion has its two files.
+    for property in 0..3 {
+        for part in ["base", "step"] {
+            assert!(dir
+                .join(format!("proof.property-{property}.{part}.drat"))
+                .is_file());
+            assert!(dir
+                .join(format!("proof.property-{property}.{part}.cnf"))
+                .is_file());
+        }
+    }
+    // Two families that would name one file write nothing.
+    let dir = fresh("sva-proof-clash");
+    let same = dir.join("proof");
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-three",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                same.to_str().unwrap(),
+                "--dimacs",
+                same.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    for family in ["drat", "dimacs"] {
+        assert_eq!(json["files"][family]["written"], false);
+        assert!(json["files"][family]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("would be written twice"));
+    }
+    assert!(!dir.join("proof.property-0.base").exists());
+}
+
+/// Runs where the directory folds case: the scratch directory on the default
+/// volume of macOS, or one named by `FORMAL_LEC_CASE_INSENSITIVE_DIR`.
+#[test]
+fn certificate_files_that_differ_only_in_case_are_one_file_where_names_fold_case() {
+    let root = env::var_os("FORMAL_LEC_CASE_INSENSITIVE_DIR")
+        .map_or_else(|| scratch("sva-output-case"), PathBuf::from);
+    let owned = OwnedDir::create(&root, "sva-output-case");
+    let dir = owned.0.clone();
+    fs::write(dir.join("probe"), "").unwrap();
+    if !dir.join("PROBE").exists() {
+        eprintln!("skipped: {} does not fold case", dir.display());
+        return;
+    }
+    let drat = dir.join("proof.out");
+    let dimacs = dir.join("PROOF.out");
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-case",
+        "assert property (@(posedge clk) 1'b1);",
+        "1",
+        true,
+        "1",
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let assert_clash = || {
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let run = launch(&args, &[]);
+        assert_eq!(run.code, 3);
+        let json = run.json();
+        for family in ["drat", "dimacs"] {
+            assert_eq!(json["files"][family]["written"], false);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
+    };
+    assert_clash();
+    let existing = dir.join("proof.property-0.base.out");
+    fs::write(&existing, "previous certificate").unwrap();
+    assert_clash();
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        "previous certificate"
+    );
+}
+
+/// A directory this invocation made, and removes with its content. The root
+/// it is made in may belong to the caller, so nothing else there is touched.
+struct OwnedDir(PathBuf);
+
+impl OwnedDir {
+    fn create(root: &Path, kind: &str) -> Self {
+        let id = std::process::id();
+        for run in 0.. {
+            let dir = root.join(format!("formal-lec-{kind}-{id}-{run}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create {}: {error}", dir.display()),
+            }
+        }
+        unreachable!("every run number is taken")
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `command` under a Linux Landlock rule that denies the removal of
+/// files and nothing else. `None` where the kernel has no Landlock.
+#[cfg(target_os = "linux")]
+fn run_without_removal(command: &mut Command) -> Option<Run> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::raw::{c_int, c_long};
+    use std::os::unix::process::CommandExt;
+
+    extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+    // The numbers are the same on every architecture.
+    const CREATE_RULESET: c_long = 444;
+    const RESTRICT_SELF: c_long = 446;
+    const REMOVE_FILE: u64 = 1 << 5;
+    const SET_NO_NEW_PRIVS: c_int = 38;
+
+    let handled = REMOVE_FILE;
+    // SAFETY: the attribute is one `u64` that lives through the call, and
+    // its size is passed with it.
+    let ruleset = unsafe { syscall(CREATE_RULESET, &handled, size_of::<u64>(), 0 as c_long) };
+    if ruleset < 0 {
+        return None;
+    }
+    // SAFETY: the call returned a new descriptor that nothing else owns.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(c_int::try_from(ruleset).unwrap()) };
+    let fd = ruleset.as_raw_fd();
+    // SAFETY: between fork and exec the closure makes only system calls.
+    unsafe {
+        command.pre_exec(move || {
+            let (one, zero): (c_long, c_long) = (1, 0);
+            if prctl(SET_NO_NEW_PRIVS, one, zero, zero, zero) != 0
+                || syscall(RESTRICT_SELF, c_long::from(fd), zero) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Some(run(command))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn new_traces_and_certificates_are_written_without_permission_to_remove_files() {
+    let dir = fresh("sva-output-no-removal");
+    let (vcd, dimacs, drat) = (
+        dir.join("trace.vcd"),
+        dir.join("proof.cnf"),
+        dir.join("proof.drat"),
+    );
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-no-removal",
+        "assert property (@(posedge clk) 1'b1);\nassert property (@(posedge clk) 1'b0);",
+        "1",
+        true,
+        "1",
+        &[
+            "--vcd",
+            vcd.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+            "--drat",
+            drat.to_str().unwrap(),
+        ],
+    );
+    let mut command = Command::new(PROGRAM);
+    command.args(&args);
+    let Some(run) = run_without_removal(&mut command) else {
+        eprintln!("skipped: no Landlock");
+        return;
+    };
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    for family in ["vcd", "dimacs", "drat"] {
+        assert_eq!(json["files"][family]["written"], true);
+    }
+    for path in [
+        vcd,
+        dir.join("proof.property-0.base.cnf"),
+        dir.join("proof.property-0.step.cnf"),
+    ] {
+        assert!(fs::metadata(&path).unwrap().len() > 0, "{}", path.display());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn certificate_identity_allows_existing_files_open_only_for_writing() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = fresh("proof-write-only");
+    let base = dir.join("proof.property-0.base.cnf");
+    fs::write(&base, "old certificate").unwrap();
+    // While this handle is live, another writer can open the file but a
+    // data reader cannot. The identity check only needs metadata.
+    const FILE_SHARE_WRITE: u32 = 2;
+    let guard = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_WRITE)
+        .open(&base)
+        .unwrap();
+    assert!(fs::File::open(&base).is_err());
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-write-only",
+            "assert property (@(posedge clk) 1'b1);",
+            "1",
+            true,
+            "1",
+            &["--dimacs", dir.join("proof.cnf").to_str().unwrap()],
+        ),
+        &[],
+    );
+    drop(guard);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(run.json()["files"]["dimacs"]["written"], true);
+    assert!(fs::read_to_string(base).unwrap().starts_with("p cnf "));
+}
+
+#[test]
+fn property_trace_and_certificate_aliases_are_rejected_before_any_write() {
+    let dir = fresh("sva-output-aliases");
+    let dimacs = dir.join("proof.cnf");
+    let base = dir.join("proof.property-0.base.cnf");
+    fs::write(&base, "previous certificate").unwrap();
+    let drat = dir.join("proof.drat");
+    let vcd = dir.join("trace.vcd");
+    let args = proof(
+        "hold_gate.v",
+        "proof-output-aliases",
+        "assert property (@(posedge clk) 1'b1);\nassert property (@(posedge clk) 1'b0);",
+        "1",
+        true,
+        "1",
+        &[
+            "--max-results",
+            "0",
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let assert_clash = |trace: &Path| {
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let run = launch(&args, &["--vcd", trace.to_str().unwrap()]);
+        assert_eq!(run.code, 3);
+        let json = run.json();
+        for key in ["vcd", "dimacs", "drat"] {
+            assert_eq!(json["files"][key]["written"], false);
+            assert!(json["files"][key]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("would be written twice"));
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
+        assert_eq!(fs::read_to_string(&base).unwrap(), "previous certificate");
+    };
+    assert_clash(&base);
+    fs::hard_link(&base, dir.join("proof.property-0.base.drat")).unwrap();
+    assert_clash(&vcd);
+
+    // The same VCD name is harmless when there is no violation to trace.
+    let args = proof(
+        "hold_gate.v",
+        "proof-unused-vcd",
+        "assert property (@(posedge clk) 1'b1);",
+        "1",
+        true,
+        "1",
+        &[],
+    );
+    let run = launch(
+        &args,
+        &[
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+            "--vcd",
+            base.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["files"]["dimacs"]["written"], true);
+    assert_eq!(json["files"]["vcd"]["written"], false);
+    assert!(fs::read_to_string(&base).unwrap().starts_with("p cnf "));
+}
+
+#[test]
+fn an_external_drat_checker_accepts_the_written_property_certificates() {
+    let Some(checker) = drat_checker() else {
+        return;
+    };
+    let dir = scratch("sva-induction-oracle");
+    let (drat, dimacs) = (dir.join("proof.drat"), dir.join("proof.cnf"));
+    let source = "h: assert property (@(posedge clk) count != 2'b11);\n";
+    let run = launch(
+        &proof(
+            "hold_gate.v",
+            "proof-oracle",
+            source,
+            "4",
+            true,
+            "1",
+            &[
+                "--drat",
+                drat.to_str().unwrap(),
+                "--dimacs",
+                dimacs.to_str().unwrap(),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    let parts = json["files"]["drat"]["parts"].as_array().unwrap();
+    let formulas = json["files"]["dimacs"]["parts"].as_array().unwrap();
+    for (part, formula) in parts.iter().zip(formulas) {
+        assert_eq!(part["part"], formula["part"]);
+        assert!(verified(
+            &checker,
+            Path::new(formula["path"].as_str().unwrap()),
+            Path::new(part["path"].as_str().unwrap()),
+        ));
+    }
+    // The step formula minus its claim has a model, so the checker does
+    // not verify the proof of the claim against it.
+    let formula = fs::read_to_string(formulas[1]["path"].as_str().unwrap()).unwrap();
+    let lines: Vec<&str> = formula.lines().collect();
+    let header: Vec<&str> = lines[0].split_whitespace().collect();
+    let without_claim = dir.join("step.without-claim.cnf");
+    fs::write(
+        &without_claim,
+        format!(
+            "p cnf {} {}\n{}\n",
+            header[2],
+            header[3].parse::<usize>().unwrap() - 1,
+            lines[1..lines.len() - 1].join("\n")
+        ),
+    )
+    .unwrap();
+    assert!(!verified(
+        &checker,
+        &without_claim,
+        Path::new(parts[1]["path"].as_str().unwrap())
+    ));
+}
+
+#[test]
+fn two_property_proofs_give_the_same_bytes() {
+    let source = "assume property (@(posedge clk) req |-> ##3 !req);\n\
+                  held: assert property (@(posedge clk) req |-> ##3 !req);\n\
+                  soon: assert property (@(posedge clk) req |-> ##1 !req);\n";
+    let mut outputs = Vec::new();
+    for round in ["first", "second"] {
+        let dir = scratch(&format!("sva-proof-determinism-{round}"));
+        let (drat, dimacs, vcd) = (
+            dir.join("proof.drat"),
+            dir.join("proof.cnf"),
+            dir.join("request.vcd"),
+        );
+        let run = launch(
+            &proof(
+                "request_gate.v",
+                "proof-determinism",
+                source,
+                "4",
+                false,
+                "1",
+                &[
+                    "--vcd",
+                    vcd.to_str().unwrap(),
+                    "--drat",
+                    drat.to_str().unwrap(),
+                    "--dimacs",
+                    dimacs.to_str().unwrap(),
+                ],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 1);
+        let dir = dir.to_str().unwrap();
+        outputs.push((
+            run.stdout.replace(dir, "<dir>"),
+            fs::read_to_string(&vcd).unwrap(),
+            fs::read_to_string(dir.to_owned() + "/proof.property-1.base.drat").unwrap(),
+            fs::read_to_string(dir.to_owned() + "/proof.property-1.step.cnf").unwrap(),
+        ));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+/// Under a umask that removes the owner's write bit a new file is read-only
+/// once created: only the handle that created it can fill it.
+#[cfg(unix)]
+#[test]
+fn outputs_that_are_read_only_once_created_are_still_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let masked = |arguments: &[String]| {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "umask 0222; exec \"$0\" \"$@\"", PROGRAM])
+            .args(arguments);
+        run(&mut command)
+    };
+    let check = |dir: &Path, expected: usize| {
+        let entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        assert_eq!(entries.len(), expected, "{entries:?}");
+        for entry in entries {
+            let metadata = entry.metadata().unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o222, 0, "{entry:?}");
+            assert!(metadata.len() > 0, "{entry:?}");
+        }
+    };
+
+    let dir = fresh("seq-output-read-only");
+    let dimacs = dir.join("seq.cnf");
+    let arguments = joined(
+        &comparison("seq", "counter_gold.v", "counter_gate.v", "gate_cells.lib"),
+        &[
+            "--induction",
+            "3",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let result = masked(&arguments);
+    assert_eq!(result.code, 0, "{}", result.stdout);
+    let json = result.json();
+    assert_eq!(json["files"]["dimacs"]["written"], true);
+    let total = json["files"]["dimacs"]["total"].as_u64().unwrap();
+    check(&dir, usize::try_from(total).unwrap());
+
+    let dir = fresh("sva-output-read-only");
+    let (vcd, dimacs) = (dir.join("trace.vcd"), dir.join("proof.cnf"));
+    let arguments = proof(
+        "hold_gate.v",
+        "proof-output-read-only",
+        "assert property (@(posedge clk) 1'b1);\nassert property (@(posedge clk) 1'b0);",
+        "1",
+        true,
+        "1",
+        &[
+            "--vcd",
+            vcd.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    let result = masked(&arguments);
+    assert_eq!(result.code, 1, "{}", result.stdout);
+    let json = result.json();
+    for family in ["vcd", "dimacs"] {
+        assert_eq!(json["files"][family]["written"], true);
+    }
+    // The trace, and the base and step of the one proved assertion.
+    check(&dir, 3);
+}
+
+#[test]
+fn a_property_proof_refuses_what_it_cannot_do() {
+    let arguments = |source: &str, more: &[&str]| {
+        proof(
+            "hold_gate.v",
+            "proof-refusals",
+            source,
+            "2",
+            true,
+            "1",
+            more,
+        )
+    };
+    // A run limit would be ignored, so it is a usage error.
+    for flag in ["--max-conflicts", "--timeout"] {
+        let run = launch(
+            &arguments("assert property (@(posedge clk) 1'b1);", &[flag, "1"]),
+            &[],
+        );
+        assert_eq!(run.code, 3, "{flag}");
+        assert_eq!(run.json()["error"], "usage", "{flag}");
+    }
+    // Neither is a proof: a cover, and attempts with no fixed window, as an
+    // assertion or as an assumption.
+    for source in [
+        "cover property (@(posedge clk) count == 2'd1);",
+        "assert property (@(posedge clk) rst_n |-> count == 2'd1 [->1]);",
+        "assume property (@(posedge clk) rst_n |-> count == 2'd1 [->1]);\n\
+         assert property (@(posedge clk) 1'b1);",
+    ] {
+        let run = launch(&arguments(source, &[]), &[]);
+        assert_eq!(run.code, 2, "{source}: {}", run.stdout);
+        let json = run.json();
+        assert!(
+            json["certificate"].as_array().unwrap().is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn induction_keeps_base_witnesses_with_an_unsupported_step_or_cover() {
+    let dir = fresh("proof-mixed-prefix");
+    for (item, index) in [
+        ("later: cover property (@(posedge clk) req);", 0),
+        ("env: assume property (@(posedge clk) req or !req);", 1),
+    ] {
+        let fails = "now: assert property (@(posedge clk) 1'b0);";
+        let source = if index == 0 {
+            format!("{fails}\n{item}")
+        } else {
+            format!("{item}\n{fails}")
+        };
+        let vcd = dir.join(format!("prefix-{index}.vcd"));
+        let run = launch(
+            &proof(
+                "request_gate.v",
+                "mixed-prefix",
+                &source,
+                "1",
+                false,
+                "0",
+                &["--vcd", vcd.to_str().unwrap()],
+            ),
+            &[],
+        );
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        let json = run.json();
+        assert_eq!(json["results"][0]["verdict"], "violated");
+        assert_eq!(json["results"][0]["cycle"], 0);
+        assert_eq!(json["results"][0]["property"], index);
+        assert_eq!(json["unsupported"]["total"], 1);
+        assert_eq!(json["trace"]["property"], index);
+        assert_eq!(json["files"]["vcd"]["written"], true);
+        assert!(vcd.metadata().unwrap().len() > 0);
+    }
+}
+
+#[test]
+fn an_unsupported_cover_cannot_choose_the_induction_or_replay_clock() {
+    let dir = fresh("proof-cover-clock");
+    let netlist = dir.join("comb.v");
+    let module = "module comb(input clk, input d, output q); assign q = d; endmodule";
+    fs::write(&netlist, module).unwrap();
+    let design = Design::parse(module).unwrap();
+    let cover = "unused: cover property (@(negedge clk) q);";
+    let assertion = "fails: assert property (@(posedge clk) q);";
+    for (property, source) in [
+        (1, format!("{cover}\n{assertion}")),
+        (0, format!("{assertion}\n{cover}")),
+    ] {
+        let vcd = dir.join(format!("failure-{property}.vcd"));
+        let run = launch(
+            &[],
+            &[
+                "sva",
+                "--netlist",
+                netlist.to_str().unwrap(),
+                "--lib",
+                &fixture("gate_cells.lib"),
+                "--properties",
+                &properties("proof-cover-clock", &source),
+                "--induction",
+                "1",
+                "--vcd",
+                vcd.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        let json = run.json();
+        let failure = &json["results"][0];
+        assert_eq!(failure["verdict"], "violated");
+        assert_eq!(failure["property"], property);
+        assert_eq!(failure["cycle"], 0);
+        assert_eq!(json["unsupported"]["total"], 1);
+        let diagnostic = &json["unsupported"]["diagnostics"][0];
+        assert_eq!(diagnostic["name"], "unused");
+        assert!(diagnostic["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cover property"));
+        assert_eq!(json["trace"]["property"], property);
+        assert_eq!(json["files"]["vcd"]["written"], true);
+        let text = fs::read_to_string(vcd).unwrap();
+        replays(&text, &design, &source, &json["trace"]);
+        let trace = vcd::Vcd::parse(&text);
+        assert_eq!(trace.value(trace.find("comb.clk"), 0), "1");
+        assert_eq!(trace.value(trace.find("comb.clk"), 5), "0");
+    }
+}
+
+#[test]
+fn an_unsupported_cover_keeps_the_other_assertions_certificate() {
+    let run = launch(
+        &proof(
+            "request_gate.v",
+            "proof-with-cover",
+            "seen: cover property (@(posedge clk) req);\nassert property (@(posedge clk) 1'b1);",
+            "1",
+            false,
+            "0",
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    let json = run.json();
+    assert_eq!(json["unsupported"]["diagnostics"][0]["name"], "seen");
+    assert_eq!(json["results"][0]["verdict"], "proved");
+    assert_eq!(json["certificate"][0]["property"], 1);
+}
+
+#[test]
+fn a_proof_with_repetitions_or_stability_agrees_with_the_bounded_check() {
+    let (mut proved, mut violated) = (0, 0);
+    for body in [
+        "(count == 2'd3)[*2] |=> count == 2'd3",
+        "(count == 2'd3)[*1:3] |=> $stable(count)",
+        "count == 2'd3 |=> !$changed(count)",
+        "rst_n |=> $stable(count)",
+        "rst_n [*2] |=> $changed(count)",
+        "(count != 2'd3)[*2:3] |=> count != 2'd3",
+        "$onehot(count) |=> $onehot0(count)",
+    ] {
+        let source = format!("assert property (@(posedge clk) {body});");
+        let arguments = proof(
+            "hold_gate.v",
+            "proof-repetition",
+            &source,
+            "8",
+            true,
+            "1",
+            &[],
+        );
+        let proof = launch(&arguments, &[]);
+        let bounded: Vec<_> = arguments
+            .iter()
+            .map(|word| match word.as_str() {
+                "--induction" => "--depth".to_owned(),
+                "8" => "16".to_owned(),
+                _ => word.clone(),
+            })
+            .collect();
+        let bounded = launch(&bounded, &[]);
+        // A step may be inconclusive; a settled result must agree.
+        match proof.code {
+            0 => {
+                assert_ne!(bounded.code, 1, "{body}: {}", bounded.stdout);
+                proved += 1;
+            }
+            1 => {
+                assert_eq!(bounded.code, 1, "{body}: {}", bounded.stdout);
+                violated += 1;
+            }
+            2 => {}
+            code => panic!("{body}: exit {code}: {}", proof.stdout),
+        }
+    }
+    assert!(proved > 0 && violated > 0, "{proved} {violated}");
+}
+
+#[test]
+fn sva_induction_reads_the_inline_properties_of_each_instance() {
+    let args = [
+        "sva".to_owned(),
+        "--netlist".to_owned(),
+        fixture("inline_leaf.v"),
+        "--lib".to_owned(),
+        fixture("gate_cells.lib"),
+        "--top".to_owned(),
+        "top".to_owned(),
+        "--induction".to_owned(),
+        "3".to_owned(),
+    ];
+    let run = launch(&args, &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(report["checked"]["properties"], serde_json::Value::Null);
+    // `b && a == 2'b11 |=> y` can never match in `u2`, whose `a[0]` is 0.
+    let verdicts: Vec<_> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|result| result["inline"]["line"] == 69)
+        .map(|result| {
+            (
+                result["inline"]["instance"].as_str().unwrap(),
+                result["verdict"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            ("u0", "violated"),
+            ("u1", "violated"),
+            ("u2", "proved"),
+            ("m0.inner", "violated"),
+        ]
+    );
+}
+
+#[test]
+fn sva_induction_models_an_ordinary_latch_through_both_phases() {
+    let dir = fresh("sva-induction-latch");
+    let properties = dir.join("delay.sv");
+    fs::write(
+        &properties,
+        "assert property (@(posedge clk) disable iff (!rst_n) \
+         1'b1 |-> ##2 (q == $past(d, 2)));\n",
+    )
+    .unwrap();
+    // The lock-up latch passes the first stage on within the cycle. The
+    // inverted one in the faulty netlist loses a cycle.
+    for (netlist, code, verdict) in [
+        ("lockup_gate.v", 0, "proved"),
+        ("lockup_bug.v", 1, "violated"),
+    ] {
+        let args = [
+            "sva".to_owned(),
+            "--netlist".to_owned(),
+            fixture(netlist),
+            "--lib".to_owned(),
+            fixture("gold_cells.lib"),
+            "--properties".to_owned(),
+            properties.to_str().unwrap().to_owned(),
+        ];
+        let run = proving_run(&args, 4, 1, &[]);
+        assert_eq!(run.code, code, "{netlist}: {}", run.stdout);
+        assert_eq!(run.json()["results"][0]["verdict"], verdict, "{netlist}");
+    }
+}
+
+#[test]
 fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
     let check = |name: &str, body: &str| {
         let source = format!("assert property (@(posedge clk) {body});\n");
@@ -4262,4 +5664,29 @@ fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
     assert_eq!(settled["pending"], false);
     let finite = check("open-finite", "en |-> ##[0:2] (en || !en)");
     assert!(finite.get("pending").is_none());
+}
+
+#[test]
+fn a_trace_path_that_names_a_missing_directory_creates_no_file() {
+    for (mode, limit) in [("--depth", "0"), ("--induction", "1")] {
+        let dir = fresh(&format!("trace-directory{mode}"));
+        let properties = dir.join("p.sva");
+        fs::write(&properties, "assert property (@(posedge clk) 1'b0);\n").unwrap();
+        for suffix in ["traces/", "traces/."] {
+            let path = format!("{}/{suffix}", dir.display());
+            let run = launch(
+                &["sva", mode, limit, "--vcd", &path].map(str::to_owned),
+                &[
+                    "--netlist",
+                    &fixture("request_gate.v"),
+                    "--lib",
+                    &fixture("gate_cells.lib"),
+                    "--properties",
+                    properties.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(run.code, 3, "{mode} {suffix}: {}", run.stderr);
+            assert!(!dir.join("traces").exists(), "{mode} {suffix}");
+        }
+    }
 }

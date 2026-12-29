@@ -52,6 +52,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
       - run: cargo test --workspace
+      - name: Check induction window overflow in an optimized build
+        run: >-
+          cargo test --release -p formal-lec --test cli
+          an_unrepresentable_induction_window_cannot_certify_a_false_assertion -- --exact
 
   licence:
     name: licence

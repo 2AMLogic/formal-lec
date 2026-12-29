@@ -3,14 +3,14 @@
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The longest one run may take.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Writes the inputs and script in the caller's private directory. Returns
-/// the exit status and the combined log (stdout followed by stderr).
+/// the combined log (stdout followed by stderr) after a successful exit.
 /// A timeout kills and reaps the child before reporting the failing case.
 pub fn run(
     program: &Path,
@@ -18,7 +18,7 @@ pub fn run(
     inputs: &[(&str, &str)],
     script: &str,
     context: impl Display,
-) -> (ExitStatus, String) {
+) -> String {
     for (name, contents) in inputs {
         fs::write(dir.join(name), contents).expect("run file");
     }
@@ -60,5 +60,9 @@ pub fn run(
         String::from_utf8_lossy(&read("run.log")),
         String::from_utf8_lossy(&read("run.err"))
     );
-    (status, log)
+    assert!(
+        status.success(),
+        "{context}: Yosys exited with {status}\n{script}{log}"
+    );
+    log
 }
