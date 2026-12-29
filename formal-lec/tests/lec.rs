@@ -4104,3 +4104,21 @@ fn reports_a_replication_on_an_output_pin_of_a_library_cell() {
         "{found:?}"
     );
 }
+
+#[test]
+fn an_assertion_holding_a_parenthesis_in_a_string_hides_no_flip_flop() {
+    let netlist = |data: &str| {
+        format!(
+            "module top (input clk, input d, output y);
+                 wire q;
+                 assign y = d;
+                 assert property (@(posedge clk) $test$plusargs(\"mode(\"));
+                 dfq r (.D({data}), .CP(clk), .Q(q));
+                 assert property (@(posedge clk) $test$plusargs(\"mode)\"));
+             endmodule"
+        )
+    };
+    let case = Case::new(&netlist("1'b0"), GATE_CELLS, &netlist("1'b1"), GATE_CELLS);
+    let report = case.check_tops(None, None, &Limits::default());
+    assert!(matches!(report, Report::NonEquivalent { .. }), "{report:?}");
+}

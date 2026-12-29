@@ -773,6 +773,10 @@ enum Detail {
 fn run(netlist: &Netlist<'_>, items: &[Item], options: &Options<'_>, detail: Detail) -> Summary {
     let budget = options.budget.cloned().unwrap_or_default();
     let mut diagnostics = Vec::new();
+    let items = &*match super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => return unknown(unbound(missing, items), options.limits),
+    };
     let resolve = |module: &Module| declared_clock(module, items);
     let sampling: Option<SamplingClock<'_>> = items
         .first()
@@ -1909,15 +1913,36 @@ fn declared_clock(module: &Module, items: &[Item]) -> Option<(String, bool)> {
     clock.local.then_some((clock.name, clock.falling))
 }
 
-/// Says in each diagnostic about an item itself which item of the batch
-/// that is, so that those of two items never merge into one in its list. The
-/// one item of a batch needs no telling apart.
+/// The diagnostics of a batch whose items below the top module cannot be
+/// bound to the netlist, as [`super::inline::rebind`] says.
+fn unbound(missing: Vec<super::inline::Unbound>, items: &[Item]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (property, detail) in missing {
+        let name = property.map_or_else(String::new, |index| items[index].name());
+        let found = vec![Diagnostic::new(
+            DiagnosticKind::Property,
+            None,
+            name,
+            detail,
+        )];
+        match property {
+            Some(index) => diagnostics.extend(identified(found, items, index)),
+            None => diagnostics.extend(found),
+        }
+    }
+    diagnostics
+}
+
+/// Says in each diagnostic returned while binding an item which item of the
+/// batch that is, and where it stands, so that those of two items never merge
+/// into one in its list, whatever they are about. The one item of a batch
+/// needs no telling apart, unless it stands somewhere in the netlist.
 fn identified(
     mut diagnostics: Vec<Diagnostic>,
     items: &[Item],
     property: usize,
 ) -> Vec<Diagnostic> {
-    if items.len() == 1 {
+    if items.len() == 1 && items[property].inline.is_none() {
         return diagnostics;
     }
     let source = match &items[property].inline {
@@ -1927,13 +1952,12 @@ fn identified(
         Some(_) => "the top module".to_owned(),
         None => "the properties file".to_owned(),
     };
+    let line = items[property].line;
     for diagnostic in &mut diagnostics {
-        if matches!(
-            diagnostic.kind,
-            DiagnosticKind::Property | DiagnosticKind::PropertyClock
-        ) {
-            diagnostic.detail = format!("{} (property {property} of {source})", diagnostic.detail);
-        }
+        diagnostic.detail = format!(
+            "{} (property {property} of {source}, line {line})",
+            diagnostic.detail
+        );
     }
     diagnostics
 }

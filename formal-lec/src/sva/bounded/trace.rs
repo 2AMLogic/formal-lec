@@ -570,13 +570,23 @@ fn replay(
         });
     }
 
-    let item = items
+    items
         .get(*property)
         .filter(|item| item.directive == directive)
         .ok_or(Error::Item {
             property: *property,
         })?;
     let mut diagnostics = Vec::new();
+    let items = &*match super::super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => {
+            return Err(unknown(
+                super::unbound(missing, items),
+                options.limits.diagnostics,
+            ))
+        }
+    };
+    let item = &items[*property];
     let resolve = |module: &Module| declared_clock(module, items);
     let sampling: Option<SamplingClock<'_>> = items
         .first()

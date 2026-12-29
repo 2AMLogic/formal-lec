@@ -12,6 +12,13 @@
 //! port reads what the instance joins it to, and an internal net its own
 //! net under the path of the instance.
 //!
+//! # Binding
+//!
+//! A check, and a replay, binds the items below the top module to the
+//! netlist and the top module it is given, not to those they were read
+//! from. When an instance there does not state an item on the same line, no
+//! item is judged.
+//!
 //! # Order
 //!
 //! The items come in the order of the expansion: the assertions of the top
@@ -33,6 +40,7 @@
 //! one label in two instances of one module is not: it names two items
 //! under two paths.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -164,6 +172,91 @@ pub fn read(netlist: &Netlist<'_>, file: &[Item]) -> Result<Vec<Item>, Error> {
     }
     items.extend(file.iter().cloned());
     Ok(items)
+}
+
+/// Why an item, by its index, cannot be bound to a netlist, or under no
+/// index why none can.
+pub(super) type Unbound = (Option<usize>, String);
+
+/// `items` with every item of an instance below the top module bound to the
+/// hierarchy of `netlist` under its top module, whatever netlist it was read
+/// from: the bits an [`Expansion`] holds mean something only in the
+/// flattened netlist it came from. Such an item is one `netlist` holds when
+/// the module of its instance states the same item on the same line. The
+/// error gives each index that is not, or why no binding can be had, under
+/// no index. A netlist that does not expand at all leaves the items as they
+/// are, for the check to report.
+pub(super) fn rebind<'i>(
+    netlist: &Netlist<'_>,
+    items: &'i [Item],
+) -> Result<Cow<'i, [Item]>, Vec<Unbound>> {
+    let below = |item: &Item| {
+        item.expansion.is_some()
+            || item
+                .inline
+                .as_ref()
+                .is_some_and(|inline| !inline.instance.is_empty())
+    };
+    if !items.iter().any(below) {
+        return Ok(Cow::Borrowed(items));
+    }
+    let Some(top) = lec::top_module(netlist, Side::Gold, &mut Vec::new()) else {
+        return Ok(Cow::Borrowed(items));
+    };
+    let flat = match netlist.design.flattened_with_assertions(top) {
+        Ok(flat) => flat,
+        Err(errors) => {
+            return match hierarchy(netlist, top, errors) {
+                Error::Hierarchy(_) => Ok(Cow::Borrowed(items)),
+                error => Err(vec![(None, error.to_string())]),
+            }
+        }
+    };
+    let mut statements: BTreeMap<(&str, usize), Vec<_>> = BTreeMap::new();
+    for assertion in flat.assertions() {
+        if let Some(instance) = &assertion.instance {
+            statements
+                .entry((instance, assertion.line))
+                .or_default()
+                .push(assertion);
+        }
+    }
+    let expansions: Vec<Arc<Expansion>> = flat
+        .expansions()
+        .iter()
+        .map(|expansion| Arc::new(expansion.clone()))
+        .collect();
+    let mut bound = items.to_vec();
+    let mut missing = Vec::new();
+    for (index, item) in bound.iter_mut().enumerate() {
+        if !below(item) {
+            continue;
+        }
+        let found = item.inline.as_ref().and_then(|inline| {
+            statements
+                .get(&(inline.instance.as_str(), inline.line))?
+                .iter()
+                .find(|assertion| {
+                    parse_at(&assertion.text, assertion.line)
+                        .is_ok_and(|read| read.first() == Some(&*item))
+                })?
+                .expansion
+        });
+        match found {
+            Some(expansion) => item.expansion = Some(Arc::clone(&expansions[expansion])),
+            None => missing.push((
+                Some(index),
+                "the netlist being checked does not hold this statement in this instance \
+                 under its top module; read the inline items from that netlist"
+                    .to_owned(),
+            )),
+        }
+    }
+    if missing.is_empty() {
+        Ok(Cow::Owned(bound))
+    } else {
+        Err(missing)
+    }
 }
 
 /// Why the expansion with its assertions failed: the hierarchy itself, when

@@ -1923,6 +1923,40 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Skips a string literal from its opening quote. A backslash takes the
+    /// character after it, a line end included, into the string; a line end
+    /// with none ends no string, and is an error. A triple-quoted string is
+    /// refused rather than read as three strings.
+    fn string_literal(&mut self) -> Result<(), VerilogError> {
+        let line = self.line;
+        if self.bytes[self.pos..].starts_with(br#"""""#) {
+            return Err(error(line, "a triple-quoted string is not supported"));
+        }
+        self.pos += 1;
+        loop {
+            match self.bytes.get(self.pos) {
+                None | Some(b'\n' | b'\r') => return Err(error(line, "unterminated string")),
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    if self.bytes.get(self.pos) == Some(&b'\r')
+                        && self.bytes.get(self.pos + 1) == Some(&b'\n')
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos < self.bytes.len() {
+                        self.line += usize::from(self.at_line_end());
+                        self.pos += 1;
+                    }
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+    }
+
     /// Whether the byte at `pos` is the last of a line end: a line feed, or a
     /// carriage return that no line feed follows. LF, CR and CRLF so each end
     /// one line.
@@ -2022,12 +2056,12 @@ impl<'a> Lexer<'a> {
 
     /// Reads to the `;` that ends a concurrent assertion whose `(` was the
     /// last token read, and tells where that `;` ends: the bytes from the
-    /// `(` to it are the property. Its parentheses must balance, a comment
-    /// stands in it as elsewhere, and nothing else in it is read here, so
-    /// the characters a property holds that no structural token does are
-    /// no error. String literals are not recognised, so a parenthesis in one
-    /// is counted: nothing in the accepted subset holds a string. `line` is
-    /// the line the statement starts on.
+    /// `(` to it are the property. Its parentheses must balance, where those
+    /// of a comment, of a string literal or of an escaped identifier do not
+    /// count. A compiler directive is an error, as elsewhere, since what it
+    /// stands for is unknown. Nothing else in it is read here, so the
+    /// characters a property holds that no structural token does are no
+    /// error. `line` is the line the statement starts on.
     fn assertion_end(&mut self, line: usize) -> Result<usize, VerilogError> {
         let mut depth = 1usize;
         loop {
@@ -2048,6 +2082,13 @@ impl<'a> Lexer<'a> {
                 Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
                     let start = self.line;
                     self.block_comment(start)?;
+                }
+                Some(b'"') => self.string_literal()?,
+                Some(b'\\') => {
+                    self.escaped()?;
+                }
+                Some(b'`') => {
+                    return Err(error(self.line, "a compiler directive is not supported"))
                 }
                 Some(byte) if byte.is_ascii_whitespace() => {
                     self.line += usize::from(self.at_line_end());

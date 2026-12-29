@@ -5050,3 +5050,101 @@ endmodule";
     let parsed: Report = serde_json::from_str(&report.to_json()).expect("the JSON reads back");
     assert_eq!(parsed, report);
 }
+
+/// Two top modules that join the net of the same leaf instance to different
+/// constants.
+const TWO_TOPS: &str = "module gold (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b1));
+endmodule
+module gate (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b0));
+endmodule
+module other (input clk, input d, output y);
+    assign y = d;
+    spare u (.ck(clk));
+endmodule
+module leaf (input ck, input a);
+    p: assert property (@(posedge ck) a);
+endmodule
+module spare (input ck);
+endmodule";
+
+#[test]
+fn a_child_property_binds_to_the_top_module_the_check_is_given() {
+    let hier = Hier::new(TWO_TOPS);
+    let top = |name: &'static str| Netlist {
+        top: Some(name),
+        ..hier.netlist()
+    };
+    let options = Options {
+        limits: limits(),
+        ..Options::default()
+    };
+    let from_gold = inline::read(&top("gold"), &[]).unwrap();
+    let from_gate = inline::read(&top("gate"), &[]).unwrap();
+    assert_eq!(
+        check(&top("gate"), &from_gold, &options),
+        check(&top("gate"), &from_gate, &options)
+    );
+    let Report::Checked { violated: 1, .. } = check(&top("gate"), &from_gold, &options) else {
+        panic!("the leaf of `gate` reads `1'b0`")
+    };
+    // Replay binds the same way.
+    let Report::Checked { results, .. } = check(&top("gate"), &from_gold, &options) else {
+        unreachable!()
+    };
+    assert_eq!(
+        trace::vcd(&top("gate"), &from_gold, &options, &results[0]).unwrap(),
+        trace::vcd(&top("gate"), &from_gate, &options, &results[0]).unwrap()
+    );
+    assert!(matches!(
+        trace::vcd(&top("other"), &from_gold, &options, &results[0]),
+        Err(trace::Error::Unknown { .. })
+    ));
+    let Report::Checked { violated: 0, .. } = check(&top("gold"), &from_gate, &options) else {
+        panic!("the leaf of `gold` reads `1'b1`")
+    };
+    // `other` holds no such statement under `u`: nothing is judged.
+    let report = check(&top("other"), &from_gold, &options);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&diagnostics[..], [diagnostic] if diagnostic.name == "u.p"
+            && diagnostic.detail.contains("does not hold this statement")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_netlist_diagnostic_of_each_child_assumption_says_where_it_stands() {
+    let source = "module top (input clk, input d, output y);
+    assign y = d;
+    leaf left (.ck(clk));
+    leaf right (.ck(clk));
+endmodule
+module leaf (input ck);
+    must: assume property (@(posedge ck) ck);
+endmodule";
+    let report = Hier::new(source).batch(&inline_items(source), None, 0);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let details: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.kind, DiagnosticKind::ClockAsData);
+            diagnostic.detail.as_str()
+        })
+        .collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    for (property, instance) in ["left", "right"].into_iter().enumerate() {
+        let origin = format!("(property {property} of instance `{instance}`, line 7)");
+        assert!(
+            details.iter().any(|detail| detail.ends_with(&origin)),
+            "{details:?}"
+        );
+    }
+}

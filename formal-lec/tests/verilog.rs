@@ -3178,3 +3178,42 @@ fn an_instance_named_property_of_a_cell_named_like_an_assertion_is_an_instance()
         assert_eq!(module.assertions().len(), 1, "{property}");
     }
 }
+
+#[test]
+fn a_parenthesis_of_a_string_or_an_escaped_identifier_does_not_delimit_an_assertion() {
+    // Counted, each opening one would take what follows into the property up
+    // to the closing one, and the netlist would lose the statements between.
+    for (open, close) in [
+        (r#"$test$plusargs("mode(")"#, r#"$test$plusargs("mode)")"#),
+        (r#"$test$plusargs("\"(")"#, r#"$test$plusargs("\\", ")")"#),
+        ("$test$plusargs(\"a\\\n(\")", "$test$plusargs(\")\")"),
+        (r"\n( ", r"\n) "),
+        (r#"\n" "#, r#"\"n "#),
+        (r"\n//( ", r"\n/*) "),
+    ] {
+        let text = source(&[
+            "module t (input clk, input a, output y);",
+            &format!("  assert property (@(posedge clk) {open});"),
+            "  assign y = a;",
+            &format!("  assert property (@(posedge clk) {close});"),
+            "endmodule",
+        ]);
+        let design = Design::parse(&text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 2, "{text}");
+        assert_eq!(module.connections().len(), 1, "{text}");
+    }
+    for (property, message) in [
+        ("\"a)", "unterminated string"),
+        (r#""""a)""""#, "a triple-quoted string is not supported"),
+        ("`A", "a compiler directive is not supported"),
+    ] {
+        let text = source(&[
+            "module t (input clk);",
+            &format!("  assert property ({property});"),
+            "endmodule",
+        ]);
+        let error = Design::parse(&text).unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (2, message), "{text}");
+    }
+}
