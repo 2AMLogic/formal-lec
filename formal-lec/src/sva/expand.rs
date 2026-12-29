@@ -582,11 +582,11 @@ impl Expander<'_, '_> {
                         let bits = selected(bits, select, line)?;
                         self.charge(1, line)?;
                         self.charge_bits(bits.len(), line)?;
-                        return Ok(Expr {
-                            kind: ExprKind::Const(bits.to_vec()),
-                            line: expr.line,
-                            height: expr.height,
-                        });
+                        return Ok(Expr::new(
+                            ExprKind::Const(bits.to_vec()),
+                            expr.line,
+                            expr.height,
+                        ));
                     }
                     _ => {
                         return Err(error(
@@ -633,11 +633,7 @@ impl Expander<'_, '_> {
         if !matches!(expr.kind, ExprKind::Net { .. } | ExprKind::Const(_)) {
             self.charge(1, line)?;
         }
-        Ok(Expr {
-            kind,
-            line: expr.line,
-            height: expr.height,
-        })
+        Ok(Expr::new(kind, expr.line, expr.height))
     }
 }
 

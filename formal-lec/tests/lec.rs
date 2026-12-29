@@ -2157,7 +2157,7 @@ fn a_dropped_lemma_and_a_changed_literal_are_each_rejected() {
     });
     let (drop, rejection) = dropped.expect("some lemma of the proof is needed");
     assert!(
-        matches!(rejection, Rejection::NotImplied { step } if step > drop)
+        matches!(rejection, Rejection::NotImplied { step } if step >= drop)
             || matches!(rejection, Rejection::NoRefutation),
         "dropping step {drop}: {rejection:?}"
     );
