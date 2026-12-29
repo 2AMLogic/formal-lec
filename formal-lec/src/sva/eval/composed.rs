@@ -7,6 +7,7 @@
 //! still can, and an empty set says the attempt has failed. Each operator of
 //! 16.9 is a plain operation on these sets.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::super::ends::{Ends, UNBOUNDED};
@@ -18,7 +19,12 @@ use super::{column, truth, Trace};
 /// The truth of the expression of each term of a composed property at each
 /// tick, by the address of the chain that holds it.
 #[derive(Default)]
-struct Samples(BTreeMap<*const Sequence, Vec<Vec<Option<bool>>>>);
+struct Samples {
+    columns: BTreeMap<*const Sequence, Vec<Vec<Option<bool>>>>,
+    /// The ends of each operand by start and horizon, so that operands nested
+    /// in concatenations are not judged once per way of reaching them.
+    ends: RefCell<BTreeMap<(*const SequenceExpr, u64, u64), Ends>>,
+}
 
 impl Samples {
     fn add_sequence(&mut self, sequence: &SequenceExpr, trace: &Trace) -> Result<(), SvaError> {
@@ -32,7 +38,7 @@ impl Samples {
                         Ok(column.ticks.iter().map(|value| truth(value)).collect())
                     })
                     .collect::<Result<_, SvaError>>()?;
-                self.0.insert(chain, columns);
+                self.columns.insert(chain, columns);
             }
             SequenceExpr::Concat(parts) => {
                 for (_, part) in parts {
@@ -79,10 +85,20 @@ pub(in super::super) fn lengths(sequence: &SequenceExpr) -> Ends {
 /// The ticks after the matches of `sequence` from `start`, with the ticks
 /// before `horizon` read. An empty match ends at `start`.
 fn ends(samples: &Samples, sequence: &SequenceExpr, start: u64, horizon: u64) -> Ends {
+    let key = (sequence as *const SequenceExpr, start, horizon);
+    if let Some(found) = samples.ends.borrow().get(&key) {
+        return found.clone();
+    }
+    let found = operator_ends(samples, sequence, start, horizon);
+    samples.ends.borrow_mut().insert(key, found.clone());
+    found
+}
+
+fn operator_ends(samples: &Samples, sequence: &SequenceExpr, start: u64, horizon: u64) -> Ends {
     let of = |part: &SequenceExpr| ends(samples, part, start, horizon);
     match sequence {
         SequenceExpr::Chain(chain) => {
-            let columns = samples.0.get(&(chain as *const Sequence));
+            let columns = samples.columns.get(&(chain as *const Sequence));
             let mut all = Ends::one(start);
             for (index, term) in chain.terms.iter().enumerate() {
                 // With no tick read, no column is looked at.

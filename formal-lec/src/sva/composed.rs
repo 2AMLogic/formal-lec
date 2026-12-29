@@ -369,7 +369,7 @@ impl SequenceExpr {
     }
 }
 
-/// How tightly the operators bind (16.12.1, Table 16-3): `##` the tightest,
+/// How tightly the operators bind (16.9.1, 16.12.1): `##` the tightest,
 /// then `intersect`, `not`, `and` and `or`, and the implications last.
 const OR: u8 = 1;
 const AND: u8 = 2;

@@ -414,8 +414,15 @@ below.
 
 - `[label :] assert property (@(posedge clk) body);`, the same with `assume`,
   `cover` (#146) and `negedge`, with an optional `disable iff (boolean)` after the clock.
-- A body that is a sequence, `sequence |-> sequence` or
-  `sequence |=> sequence`.
+- A body that is a sequence, `sequence |-> property` or
+  `sequence |=> property`, where the consequent holds no implication.
+- Sequence and property composition (#168): parenthesized sequences and
+  properties, sequence `intersect`, `and` and `or` (IEEE Std 1800-2017,
+  16.9.5 to 16.9.7), and property `not`, `and` and `or` (16.12). `##` binds
+  tightest, then `intersect`, `not`, `and`, `or`, and the implications. A
+  failure is at the tick the attempt is decided false, and vacuity passes
+  through the property operators (16.14.8). The `formal_lec::sva` module
+  documentation states each rule.
 - A sequence of Boolean expressions joined by `##N` with a constant `N` or
   by `##[m:n]` with constant bounds, which may begin with either. A
   Boolean term carries an optional repetition with constant bounds: a
@@ -446,13 +453,15 @@ property file is read, so the checker sees only the written-out property. The
 without constant bounds (`##[*]`, `##[+]`, `##[m:$]`, `[*]`, `[+]`,
 `[*m:$]`, `[->m:$]`, `[=m:$]`), a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset), a repetition inside an
-expression or on a parenthesized sequence, a named sequence that can begin
+expression or on a parenthesized sequence, a nested implication, a named sequence that can begin
 with an empty match where writing it out would change its meaning, local
 variables, typed or defaulted formal arguments, recursive sequences and
-properties, `cover sequence`, `restrict`, liveness operators, the other
-sequence and property operators, action blocks and other system functions.
+properties, `cover sequence`, `restrict`, strong and liveness operators, the
+other sequence and property operators (`first_match`, `throughout`, `within`,
+`implies`, `iff`, `if`, `case`), action blocks and other system functions.
 The product of the widths of every `##[m:n]`, `[*m:n]`, `[->m:n]` and
-`[=m:n]` of a property is at most 1024. VCD output and reading properties
+`[=m:n]` of a property is at most 1024; in a composed property the
+alternatives of `or` operands are added. VCD output and reading properties
 from inside a Verilog module are not part of #81 or of #83; VCD output
 landed separately (#114).
 

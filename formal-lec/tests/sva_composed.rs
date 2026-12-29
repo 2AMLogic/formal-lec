@@ -616,11 +616,12 @@ fn against_every_trace(assumed: &str, body: &str, max: usize) {
     }
 }
 
-/// Every body alone and under `disable iff`, on all traces of 1 to 3 cycles.
+/// Every body alone and under `disable iff`, at each depth through 4: all
+/// traces of 1 to 5 cycles.
 fn exhaustive(bodies: &[&str]) {
     for body in bodies {
         for disable in ["", "disable iff (r) "] {
-            against_every_trace("", &format!("{disable}{body}"), 2);
+            against_every_trace("", &format!("{disable}{body}"), 4);
         }
     }
 }
@@ -689,14 +690,13 @@ fn composed_assumptions_match_an_exhaustive_search() {
             "a ##1 b",
             "disable iff (r) a |-> b and not a",
         ] {
-            against_every_trace(assumed, body, 2);
+            against_every_trace(assumed, body, 4);
         }
     }
 }
 
-/// All traces of 1 to 5 cycles, so through depth 4.
 #[test]
-fn composed_properties_agree_through_depth_four() {
+fn composed_disable_conditions_and_long_branches_match_an_exhaustive_search() {
     for body in [
         "disable iff (r) (a ##1 b) and (b ##[1:2] $past(a))",
         "disable iff (r) (a[->1] intersect b[=1]) |=> not (a[*0:1] ##1 b)",
@@ -812,4 +812,45 @@ fn rust_built_properties_are_held_to_the_limits() {
         };
         assert!(matches!(results[0], Assertion::Unknown { .. }));
     }
+}
+
+/// Operands nested in concatenations are judged once per start, and a long
+/// chain inside a composed property does not overflow.
+#[test]
+fn nested_concatenations_and_long_chains_stay_cheap() {
+    let mut nested = "(b or c)".to_string();
+    for _ in 0..20 {
+        nested = format!("(a[->1] ##1 {nested})");
+    }
+    let long = vec!["a"; 1000].join(" ##1 ");
+    let mut trace = Trace::new(40);
+    for name in ["a", "b", "c"] {
+        trace.add_bit(name, &[true; 40]).unwrap();
+    }
+    for (body, first) in [(nested, Holds), (format!("({long}) or b ##50 c"), Pending)] {
+        let item = item(&body);
+        assert_eq!(item.property.evaluate(&trace).unwrap()[0], first);
+        let (design, library) = wires_abc();
+        let netlist = Netlist {
+            design: &design,
+            library: &library,
+            top: None,
+        };
+        let options = Options {
+            depth: 39,
+            ..Options::default()
+        };
+        let report = check(&netlist, &[item], &options);
+        assert!(matches!(report, Report::Checked { .. }), "{report:?}");
+    }
+}
+
+fn wires_abc() -> (Design, Library) {
+    let design = Design::parse(
+        "module m(input wire a, input wire b, input wire c, output wire q); \
+         assign q = a; endmodule",
+    )
+    .unwrap();
+    let library = Library::parse("library (empty) { }").unwrap();
+    (design, library)
 }

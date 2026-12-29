@@ -80,6 +80,16 @@
 //! `$countones($past(a))` is 0, `$onehot0($past(a))` is true and
 //! `$onehot($past(a))` false.
 //!
+//! A composed property ([`super::Body::Composed`]: parentheses, `and`,
+//! `intersect`, `or` or `not`) is compiled a third way, repetitions of every
+//! kind included. Each sequence becomes a regular expression over cycles, by
+//! the definitions of 16.9, and an attempt holds a literal for each of its
+//! derivatives that some length of match is left to. Per attempt and cycle,
+//! `not`, `and`, `or` and the implications then combine a literal for "true
+//! by now" with one for "false by now", and an assertion fails in the cycle
+//! the latter first holds. The number of derivatives of `intersect` and
+//! `and` can grow with the product of those of their operands.
+//!
 //! # Verdicts
 //!
 //! An attempt starts at every cycle (16.14). At cycle `n`:
@@ -98,6 +108,12 @@
 //!   attempt is disabled, or whether a trace satisfying the assumptions
 //!   through the full depth matches the antecedent within that depth, from
 //!   an attempt that is not disabled before the match.
+//! - For a composed property the [`Antecedent`] follows 16.14.8. One with a
+//!   sequence outside its antecedents, as in `not s` or `(a |-> b) and c`,
+//!   is nonvacuous in every enabled attempt and reports [`Antecedent::None`].
+//!   One made of implications alone reports [`Antecedent::Matches`] when
+//!   some antecedent of it can match, and [`Antecedent::NeverMatches`] when
+//!   none can.
 //!
 //! All assertions are checked. The report includes the first
 //! [`Options::max_results`] results in item order. The counts of violated and

@@ -591,7 +591,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// An implication, or anything that binds tighter (16.12.1, Table 16-3).
+    /// An implication, or anything that binds tighter (16.9.1, 16.12.1).
     /// `depth` counts the parentheses, `not`s and arrows around it.
     fn property(&mut self, depth: usize) -> Result<Node, SvaError> {
         let antecedent = self.operands(Operator::Or, depth)?;
