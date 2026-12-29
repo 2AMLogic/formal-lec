@@ -626,6 +626,7 @@ fn replay(
         Side::Gold,
         unrolling.inputs().iter().copied(),
         unrolling.clock_port(),
+        &[],
         &mut diagnostics,
     );
     let nets = match (nets, diagnostics.is_empty()) {
@@ -652,7 +653,7 @@ fn replay(
         let (aig, frame) = lower(&mut unrolling, at, &free, &witness, &mut assignment);
         let values = aig.evaluate(|lit| assignment[lit.node_id()]);
         let states = frame.state.iter().map(|lit| lit.eval(&values));
-        let sample = nets.evaluate(inputs, clock, states, &before);
+        let sample = nets.evaluate(inputs, clock, states, &before, &[]);
         let begin = CYCLE * at as u64;
         dump.time(begin)?;
         if at == 0 {
@@ -672,7 +673,7 @@ fn replay(
                 .iter()
                 .map(|lit| Value::from(lit.eval(&values)))
                 .collect();
-            let idle = nets.evaluate(inputs, Some(!active), states, &held);
+            let idle = nets.evaluate(inputs, Some(!active), states, &held, &[]);
             variables.write(&mut dump, &nets, &idle)?;
         }
         before = frame

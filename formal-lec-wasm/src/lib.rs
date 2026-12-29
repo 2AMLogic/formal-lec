@@ -336,6 +336,7 @@ pub fn solve(req: &SolveRequest) -> SolveResponse {
         ignored: &[],
         budget: None,
         match_nets: true,
+        black_boxes: &[],
     };
     // `certify` returns `Equivalent` only with a certificate that
     // `rup::check` accepted; without `verify_rup` the checker alone decides.
@@ -1389,6 +1390,7 @@ endmodule
             ignored: &[],
             budget: None,
             match_nets: true,
+            black_boxes: &[],
         };
         let expected = certify(&side(&gold), &side(&gate), &options).unwrap();
         assert_eq!(

@@ -194,13 +194,12 @@ pub enum Error {
         /// The cycle the report names.
         cycle: usize,
     },
-    /// The witness gives no value for `name`: an input of cycle `cycle`, or,
-    /// when `cycle` is `None`, a register that starts free.
+    /// The witness is missing an input port or black box output in cycle
+    /// `cycle`, or an initial value for a register that starts free.
     Missing {
-        /// The cycle of the input, and `None` for the value in cycle 0 of a
-        /// register.
+        /// The cycle, or `None` for a free initial register value.
         cycle: Option<usize>,
-        /// The input port or the register.
+        /// The input port, black box output, or register.
         name: String,
     },
     /// The witness gives `name` the value `value`, which is not a sized
@@ -320,7 +319,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "the witness gives no value for the input `{name}` in cycle {cycle}"
+                    "the witness gives no value for `{name}` in cycle {cycle}"
                 )
             }
             Self::Value { name, value, width } => write!(
@@ -387,6 +386,7 @@ pub fn vcd(
         initial_gold,
         initial_gate,
         cycles,
+        black_boxes: reported_boxes,
         truncated,
         ..
     } = report
@@ -434,14 +434,12 @@ pub fn vcd(
     let Some(product) = product else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
-    let index = product
-        .outputs
-        .iter()
-        .position(|(net, _)| net.name() == output)
+    let index = (0..product.compared_len())
+        .find(|&index| product.compared(index).0 == *output)
         .ok_or_else(|| Error::Output {
             name: output.to_owned(),
         })?;
-    let width = product.outputs[index].0.width();
+    let width = product.compared(index).1;
     for value in [gold_value, gate_value] {
         if bits(value, width).is_none() {
             return Err(Error::Value {
@@ -451,8 +449,19 @@ pub fn vcd(
             });
         }
     }
-    let witness = Witness::read(&product, [initial_gold, initial_gate], cycles)?;
-    let mut trace = Trace::new(product, [gold, gate], &witness, options.limits.diagnostics)?;
+    let witness = Witness::read(
+        &product,
+        [initial_gold, initial_gate],
+        cycles,
+        reported_boxes,
+    )?;
+    let mut trace = Trace::new(
+        product,
+        [gold, gate],
+        options.black_boxes,
+        &witness,
+        options.limits.diagnostics,
+    )?;
     let expected = Expected {
         cycle,
         index,
@@ -488,16 +497,22 @@ struct Witness {
     /// significant first: the ports the product lists for that side, in
     /// its order.
     solo: [Vec<Vec<Vec<bool>>>; 2],
+    /// Per cycle, per black box of the product, in its order: the bits of
+    /// its output pins, most significant first over the pins in name order.
+    /// There is one entry per cycle, even when there are no black boxes.
+    black_boxes: Vec<Vec<Vec<bool>>>,
 }
 
 impl Witness {
     /// Reads the initial states and the cycles of the witness of a report
-    /// that was found on `product`. The reset port has its asserted level in
-    /// every cycle the options hold it.
+    /// that was found on `product`, with the black box outputs `black_boxes`
+    /// gives per cycle. The reset port has its asserted level in every cycle
+    /// the options hold it.
     fn read(
         product: &Product<'_>,
         initial: [&InitialState; 2],
         cycles: &[BTreeMap<String, String>],
+        black_boxes: &[BTreeMap<String, String>],
     ) -> Result<Self, Error> {
         let mut starts = [Vec::new(), Vec::new()];
         for side in 0..2 {
@@ -524,16 +539,18 @@ impl Witness {
                 starts[side].push(value);
             }
         }
-        // The value of the port `net` of cycle `cycle` under `name`.
-        let port = |cycle: usize, values: &BTreeMap<String, String>, name: String, net: &Net| {
-            let value = values.get(&name).ok_or_else(|| Error::Missing {
-                cycle: Some(cycle),
-                name: name.clone(),
-            })?;
-            bits(value, net.width()).ok_or_else(|| Error::Value {
+        let read_word = |cycle, values: Option<&BTreeMap<String, String>>, name: String, width| {
+            let value =
+                values
+                    .and_then(|values| values.get(&name))
+                    .ok_or_else(|| Error::Missing {
+                        cycle: Some(cycle),
+                        name: name.clone(),
+                    })?;
+            bits(value, width).ok_or_else(|| Error::Value {
                 name,
                 value: value.clone(),
-                width: net.width(),
+                width,
             })
         };
         let inputs = cycles
@@ -543,7 +560,9 @@ impl Witness {
                 product
                     .inputs
                     .iter()
-                    .map(|(net, _)| port(cycle, values, net.name().to_owned(), net))
+                    .map(|(net, _)| {
+                        read_word(cycle, Some(values), net.name().to_owned(), net.width())
+                    })
                     .collect::<Result<Vec<_>, Error>>()
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -554,11 +573,11 @@ impl Witness {
                 .map(|(cycle, values)| {
                     super::solos(&product.solo, side)
                         .map(|solo| {
-                            port(
+                            read_word(
                                 cycle,
-                                values,
+                                Some(values),
                                 lec::solo_name(solo.side, solo.net.name()),
-                                solo.net,
+                                solo.net.width(),
                             )
                         })
                         .collect::<Result<Vec<_>, Error>>()
@@ -568,6 +587,23 @@ impl Witness {
         let solo = match solo {
             [gold, gate] => [gold?, gate?],
         };
+        let black_boxes = (0..cycles.len())
+            .map(|cycle| {
+                let values = black_boxes.get(cycle);
+                product
+                    .black_boxes
+                    .iter()
+                    .map(|black_box| {
+                        let mut word = Vec::new();
+                        for &(pin, width) in &black_box.outputs {
+                            let name = format!("{}.{pin}", black_box.name);
+                            word.extend(read_word(cycle, values, name, width)?);
+                        }
+                        Ok(word)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         if let Some((port, polarity, held)) = product.reset {
             let asserted = polarity == Polarity::ActiveHigh;
             for (cycle, values) in inputs.iter().enumerate().take(held) {
@@ -583,6 +619,7 @@ impl Witness {
             initial: starts,
             inputs,
             solo,
+            black_boxes,
         })
     }
 }
@@ -669,6 +706,7 @@ impl<'a> Trace<'a> {
     fn new(
         product: Product<'a>,
         netlists: [&Netlist<'a>; 2],
+        black_boxes: &[&str],
         witness: &Witness,
         diagnostics_limit: usize,
     ) -> Result<Self, Error> {
@@ -682,6 +720,7 @@ impl<'a> Trace<'a> {
                 product
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
+                black_boxes,
                 &mut diagnostics,
             )
         };
@@ -753,6 +792,13 @@ impl<'a> Trace<'a> {
                 }
             }
         }
+        // The outputs of the black boxes, as the witness gives them.
+        let black_boxes = &witness.black_boxes[cycle];
+        for (word, value) in frame.black_boxes.iter().zip(black_boxes) {
+            for (&lit, &bit) in word.iter().zip(value) {
+                self.assignment[lit.node_id()] = bit != lit.is_complemented();
+            }
+        }
         // The clock port of the product, which no function reads as data.
         let clock = self.product.clock.map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
@@ -789,6 +835,7 @@ impl<'a> Trace<'a> {
             clock,
             &values,
             [&before[0], &before[1]],
+            black_boxes,
         )?;
         if let Some(active) = clock {
             self.dump.time(start + CYCLE / 2)?;
@@ -799,6 +846,7 @@ impl<'a> Trace<'a> {
                 Some(!active),
                 &values,
                 [&held[0], &held[1]],
+                black_boxes,
             )?;
         }
         Ok(())
@@ -813,6 +861,7 @@ impl<'a> Trace<'a> {
         clock: Option<bool>,
         values: &[bool],
         held: [&[Lit]; 2],
+        black_boxes: &[Vec<bool>],
     ) -> Result<(), Error> {
         for (side, enables) in held.into_iter().enumerate() {
             let nets = &self.nets[side];
@@ -823,8 +872,13 @@ impl<'a> Trace<'a> {
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
                 .collect();
-            let sample =
-                nets.evaluate_slice(inputs[side].iter().copied(), clock, registers, &latches);
+            let sample = nets.evaluate_slice(
+                inputs[side].iter().copied(),
+                clock,
+                registers,
+                &latches,
+                black_boxes,
+            );
             variables.write(&mut self.dump, nets, &sample)?;
         }
         Ok(())
@@ -833,22 +887,25 @@ impl<'a> Trace<'a> {
     /// Whether the outputs of the cycle last lowered agree with `expected`
     /// under `values`.
     fn check(&self, cycle: usize, values: &[bool], expected: &Expected<'_>) -> Result<(), Replay> {
-        let frame = self.product.frames.last().expect("the cycle was lowered");
-        let value = |side: usize, index: usize| lec::constant(&frame.outputs[side][index], values);
-        // Before the reported cycle every output is compared; in it, the
-        // reported output and those before it in port order.
+        // Before the reported cycle every compared function is compared; in
+        // it, the reported one and those before it in the order of the
+        // product: the outputs in port order, then the black box inputs.
         let last = if cycle == expected.cycle {
             expected.index
         } else {
-            frame.outputs[0].len() - 1
+            self.product.compared_len() - 1
         };
-        for (index, (net, _)) in self.product.outputs.iter().enumerate().take(last + 1) {
-            let (gold, gate) = (value(0, index), value(1, index));
+        for index in 0..last + 1 {
+            let name = self.product.compared(index).0;
+            let (gold, gate) = (
+                self.product.compared_value(cycle, 0, index, values),
+                self.product.compared_value(cycle, 1, index, values),
+            );
             if cycle < expected.cycle || index < expected.index {
                 if gold != gate {
                     return Err(Replay::Differs {
                         cycle,
-                        output: net.name().to_owned(),
+                        output: name,
                         gold,
                         gate,
                     });
@@ -878,20 +935,25 @@ pub(crate) struct Nets {
     pub(crate) latches: Vec<Lit>,
     /// One word per named net in declaration order, most significant bit first.
     pub(crate) lits: Vec<Vec<Lit>>,
+    /// Per black box instance, in name order: the placeholder of each of
+    /// its output bits, over its output pins in name order.
+    pub(crate) black_boxes: Vec<Vec<Lit>>,
 }
 
 impl Nets {
     /// Lowers `netlist` over placeholders for the bits of `ports`, in order,
     /// the clock bit `clock` names, a `port` name and the bit's offset from
-    /// the port's left bound, and each state element.
+    /// the port's left bound, each state element and each output bit of the
+    /// black boxes `black_boxes` names.
     pub(crate) fn new<'a>(
         netlist: &Netlist<'a>,
         side: Side,
         ports: impl Iterator<Item = &'a Net>,
         clock: Option<(&str, usize)>,
+        black_boxes: &[&str],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let mut lowering = Lowering::new(netlist, side, diagnostics)?;
+        let mut lowering = Lowering::new(netlist, side, black_boxes, diagnostics)?;
         let mut aig = Aig::for_ternary_simulation();
         let placeholders = super::placeholders(&mut lowering, &mut aig);
         let port_bit =
@@ -916,6 +978,18 @@ impl Nets {
                 Sequential::Latch { .. } => latches.push(lit),
             }
         }
+        let black_boxes = lowering
+            .black_box_lits
+            .iter_mut()
+            .map(|word| {
+                word.iter_mut()
+                    .map(|lit| {
+                        *lit = aig.new_input();
+                        *lit
+                    })
+                    .collect()
+            })
+            .collect();
         // Every net of the flattened module, those below the compared
         // module included, named by their path.
         let lits = lowering.lower_nets(&mut aig, diagnostics);
@@ -926,6 +1000,7 @@ impl Nets {
             registers,
             latches,
             lits,
+            black_boxes,
         })
     }
 
@@ -937,18 +1012,28 @@ impl Nets {
         clock: Option<bool>,
         registers: impl Iterator<Item = bool>,
         latches: &[Value],
+        black_boxes: &[Vec<bool>],
     ) -> Vec<Value> {
-        self.evaluate_slice(inputs.iter().flatten().copied(), clock, registers, latches)
+        self.evaluate_slice(
+            inputs.iter().flatten().copied(),
+            clock,
+            registers,
+            latches,
+            black_boxes,
+        )
     }
 
     /// As [`Nets::evaluate`], over the flat sequence of input bits
-    /// `inputs`: those of the witness ports, in order.
+    /// `inputs`: those of the witness ports, in order. `black_boxes` gives
+    /// the bits of the output pins of each black box, in the order the
+    /// placeholders were made.
     pub(crate) fn evaluate_slice(
         &self,
         inputs: impl IntoIterator<Item = bool>,
         clock: Option<bool>,
         registers: impl Iterator<Item = bool>,
         latches: &[Value],
+        black_boxes: &[Vec<bool>],
     ) -> Vec<Value> {
         let mut values = vec![Value::Unknown; self.aig.nodes().len()];
         for (lit, bit) in self.inputs.iter().zip(inputs) {
@@ -962,6 +1047,11 @@ impl Nets {
         }
         for (lit, value) in self.latches.iter().zip(latches) {
             values[lit.node_id()] = *value;
+        }
+        for (word, bits) in self.black_boxes.iter().zip(black_boxes) {
+            for (lit, &bit) in word.iter().zip(bits) {
+                values[lit.node_id()] = Value::from(bit);
+            }
         }
         for (id, &node) in self.aig.nodes().iter().enumerate() {
             values[id] = match node {

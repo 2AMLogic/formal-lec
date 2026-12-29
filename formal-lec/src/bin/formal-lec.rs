@@ -474,6 +474,11 @@ impl<'a> Options<'a> {
         self.all("--ignore")
     }
 
+    /// The cells and modules to take as black boxes, each a `--blackbox`.
+    fn black_boxes(&self) -> Vec<&'a str> {
+        self.all("--blackbox")
+    }
+
     /// The inputs to hold, each a `--hold <input>=<value>` or a
     /// `--hold <input>[<bit>]=<value>`.
     fn held(&self) -> Result<Vec<Held<&'a str>>, Error> {
@@ -543,6 +548,7 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
         "--match-registers",
         "--hold",
         "--ignore",
+        "--blackbox",
         "--drat",
         "--dimacs",
         "--max-conflicts",
@@ -554,6 +560,7 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
     let defaults = lec::Limits::default();
     let held = options.held()?;
     let ignored = options.ignored();
+    let black_boxes = options.black_boxes();
     let match_nets = match options.get("--match-registers") {
         None | Some("net") => true,
         Some("name") => false,
@@ -612,6 +619,7 @@ fn comb(arguments: &'static [String]) -> Result<Job, Error> {
             match_nets,
             held: &held,
             ignored: &ignored,
+            black_boxes: &black_boxes,
             budget: Some(&watch.budget),
             ..lec::Options::default()
         };
@@ -713,6 +721,7 @@ fn sequence(arguments: &'static [String]) -> Result<Job, Error> {
         "--max-diagnostics",
         "--hold",
         "--ignore",
+        "--blackbox",
         "--vcd",
         "--drat",
         "--dimacs",
@@ -727,6 +736,7 @@ fn sequence(arguments: &'static [String]) -> Result<Job, Error> {
     let constraints = Constraints {
         held,
         ignored: options.ignored(),
+        black_boxes: options.black_boxes(),
     };
     match mode {
         None => bounded(options, compared, constraints),
@@ -735,13 +745,14 @@ fn sequence(arguments: &'static [String]) -> Result<Job, Error> {
 }
 
 /// The options of `comb` and `seq` that may be given more than once.
-const REPEATED: &[&str] = &["--hold", "--ignore"];
+const REPEATED: &[&str] = &["--hold", "--ignore", "--blackbox"];
 
-/// The holds and ignores of a `seq` run, read once for its check and for
-/// the trace of its witness.
+/// The holds, ignores and black boxes of a `seq` run, read once for its
+/// check and for the trace of its witness.
 struct Constraints<'a> {
     held: Vec<Held<&'a str>>,
     ignored: Vec<&'a str>,
+    black_boxes: Vec<&'a str>,
 }
 
 /// Which sequential check the options of `seq` ask for: `None` for the
@@ -821,6 +832,7 @@ fn bounded(
             reset,
             held: &constraints.held,
             ignored: &constraints.ignored,
+            black_boxes: &constraints.black_boxes,
             budget: Some(&watch.budget),
         };
         check_bounded(watch, compared, settings, path)
@@ -968,6 +980,7 @@ fn induction(
             limits: bounds,
             held: &constraints.held,
             ignored: &constraints.ignored,
+            black_boxes: &constraints.black_boxes,
             budget: Some(&watch.budget),
             ..induction::Options::default()
         };
@@ -1105,6 +1118,7 @@ fn witness_trace(
         reset: settings.reset,
         held: settings.held,
         ignored: settings.ignored,
+        black_boxes: settings.black_boxes,
         budget: settings.budget,
     };
     trace::vcd(gold, gate, &bounded, &witness.report())
@@ -2349,6 +2363,7 @@ assertions on one, and prints one JSON object.
 Usage:
   formal-lec comb --gold <file> --gate <file> --gold-lib <file> --gate-lib <file>
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
+                  [--blackbox <cell_or_module>]...
                   [--top <module>] [--max-witnesses <n>] [--max-diagnostics <n>]
                   [--max-registers <n>] [--match-registers net|name]
                   [--drat <file>] [--dimacs <file>]
@@ -2357,6 +2372,7 @@ Usage:
                   (--depth <n> | --induction <k>)
                   [--reset <port> [--reset-polarity <level>] [--reset-cycles <n>]]
                   [--hold <input>[<bit>]=<value>]... [--ignore <port>]...
+                  [--blackbox <cell_or_module>]...
                   [--top <module>] [--max-cycles <n>] [--max-diagnostics <n>]
                   [--vcd <file>] [--drat <file>] [--dimacs <file>]
                   [--max-conflicts <n>] [--timeout <seconds>]
@@ -2420,6 +2436,11 @@ Options:
                             output is not compared, and an input is read by each
                             netlist that has it as a free input of its own. For a
                             port one netlist has alone, as `scan_out`. Repeatable.
+  --blackbox <name>         (comb, seq) Take every instance of the cell or module
+                            `name` as a black box: its outputs are free variables
+                            the two netlists share, and its inputs are compared
+                            like outputs, instance by instance of the same name.
+                            Repeatable. The report's `constraints` name them.
   --max-witnesses <n>       (comb) The most witnesses printed. The default is {}.
   --max-cycles <n>          (seq, sva) The most cycles of input values a printed
                             witness lists. The default is {}.
@@ -2471,8 +2492,8 @@ Stopped runs:
                     with `limit`: `checked_through` is the last cycle searched
                     for it. Results found before the limit are kept, and a
                     violation among them still exits 1.
-  With --hold or --ignore, a `comb` or `seq` report of a stopped run lists
-  them under `constraints`: its progress was made under them.
+  With --hold, --ignore or --blackbox, a `comb` or `seq` report of a stopped
+  run lists them under `constraints`: its progress was made under them.
 
 Exit codes:
   0  No difference: equivalent, or bounded_equivalent up to the depth; for sva,
