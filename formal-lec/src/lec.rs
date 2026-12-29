@@ -2879,6 +2879,27 @@ impl<'a> Lowering<'a> {
                 }
                 Connection::Instance { name, cell, pins } => {
                     bound.bind(netlist, side, name, cell, pins, diagnostics);
+                    for pin in pins.iter().filter(|pin| flat.replicates(name, &pin.pin)) {
+                        let drives = netlist
+                            .library
+                            .cell_entry(cell)
+                            .and_then(|(_, cell)| cell.pin_entry(&pin.pin))
+                            .is_some_and(|(_, pin)| {
+                                pin.function().is_some()
+                                    || pin.direction() != Some(liberty::Direction::Input)
+                            });
+                        if drives {
+                            diagnostics.push(Diagnostic::new(
+                                DiagnosticKind::UnsupportedCell,
+                                Some(side),
+                                name,
+                                format!(
+                                    "pin `{}` of cell `{cell}` is not a plain input and is connected to a replication",
+                                    pin.pin
+                                ),
+                            ));
+                        }
+                    }
                 }
                 // A connection by position names a module of the design,
                 // which the flattening expanded and resolved. What is left
@@ -3423,6 +3444,13 @@ impl<'a> Lowering<'a> {
             BitExpr::Xor(lhs, rhs) => {
                 let (lhs, rhs) = (self.bit_expr(pass, lhs), self.bit_expr(pass, rhs));
                 pass.xor(lhs, rhs)
+            }
+            BitExpr::Mux(select, then, otherwise) => {
+                let select = self.bit_expr(pass, select);
+                let then = self.bit_expr(pass, then);
+                let otherwise = self.bit_expr(pass, otherwise);
+                let (then, otherwise) = (pass.and(select, then), pass.and(!select, otherwise));
+                pass.or(then, otherwise)
             }
         }
     }

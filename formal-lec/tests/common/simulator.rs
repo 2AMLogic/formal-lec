@@ -636,6 +636,11 @@ fn bit_expr(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
         BitExpr::And(a, b) => and(operand(a), operand(b)),
         BitExpr::Or(a, b) => or(operand(a), operand(b)),
         BitExpr::Xor(a, b) => xor(operand(a), operand(b)),
+        BitExpr::Mux(select, then, otherwise) => match operand(select) {
+            Some(true) => operand(then),
+            Some(false) => operand(otherwise),
+            None => operand(then).filter(|&then| operand(otherwise) == Some(then)),
+        },
     }
 }
 

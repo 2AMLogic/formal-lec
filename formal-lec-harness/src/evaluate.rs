@@ -435,6 +435,14 @@ fn bit_expr_value(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
         BitExpr::And(lhs, rhs) => bit_expr_value(bits, lhs)? & bit_expr_value(bits, rhs)?,
         BitExpr::Or(lhs, rhs) => bit_expr_value(bits, lhs)? | bit_expr_value(bits, rhs)?,
         BitExpr::Xor(lhs, rhs) => bit_expr_value(bits, lhs)? ^ bit_expr_value(bits, rhs)?,
+        BitExpr::Mux(select, then, otherwise) => {
+            let chosen = if bit_expr_value(bits, select)? {
+                then
+            } else {
+                otherwise
+            };
+            bit_expr_value(bits, chosen)?
+        }
     })
 }
 
