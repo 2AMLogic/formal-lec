@@ -29,8 +29,9 @@
 //!
 //! # What is compared
 //!
-//! Every primary output, in every cycle from the first. The clock port is not
-//! an input of the trace: it is the time reference, and it toggles once in
+//! Every primary output, in every cycle from the first, and every input pin
+//! of every [black box](#black-boxes) instance. The clock port is not an
+//! input of the trace: it is the time reference, and it toggles once in
 //! each cycle by definition.
 //!
 //! # Reset and the initial state
@@ -180,6 +181,34 @@
 //! );
 //! ```
 //!
+//! # Black boxes
+//!
+//! [`Options::black_boxes`] names cells or modules whose instances are
+//! compared by their pins alone, with the matching, the pins and the
+//! diagnostics of [`crate::lec`] ([Black
+//! boxes](crate::lec#black-boxes)). Each output bit of an instance is a
+//! free variable the two sides share, fresh in every cycle, since nothing
+//! says a macro holds its value; each input pin is compared in every
+//! cycle like an output, and a difference at one is reported with
+//! `output` as `instance.pin`. The witness of such a difference carries,
+//! per cycle, the value of every output pin of every instance under
+//! `black_boxes`, by `instance.pin`, which replaying it on the netlists
+//! needs; the VCD trace of [`trace::vcd`] shows the nets they drive.
+//!
+//! A black box input may read the clock port, which no output or
+//! register control may: a macro has a clock pin. The two sides read the
+//! clock port alike there, so a clock pin driven alike compares equal,
+//! and one driven by another port or through an inverter differs in the
+//! first cycle and never lets the pair be `equivalent`.
+//!
+//! The proof by [`induction`] takes the input pins of the black boxes
+//! into the property with the outputs: it proves that the outputs and
+//! those inputs agree in every cycle from reset, assuming in its step
+//! only that they agreed in the cycles before, which the base case
+//! checks from reset. A pair whose inputs agree in the cycles of reset
+//! and part later is found at that cycle by the base case and is never
+//! proved.
+//!
 //! # Supported designs
 //!
 //! One clock and one active edge: every flip-flop of both sides is clocked
@@ -271,7 +300,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
-use crate::frontend::verilog::{Bit, Net, Signal};
+use crate::frontend::verilog::{Bit, Direction, Net, Signal};
 use crate::lec::{
     self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
     Side, Solo, StateElement,
@@ -331,6 +360,10 @@ pub struct Options<'a> {
     /// The ports left out of the comparison, by name: an output that is not
     /// compared, and an input that each side reads as its own.
     pub ignored: &'a [&'a str],
+    /// The cells or modules whose instances are black boxes
+    /// ([Black boxes](#black-boxes)), by name, as for [`crate::lec`]. Empty,
+    /// the default, gives every instance its library model.
+    pub black_boxes: &'a [&'a str],
     /// The conflicts the whole run may spend. `None` for no limit. A budget
     /// is one run's: what it has spent stays spent.
     pub budget: Option<&'a Budget>,
@@ -338,7 +371,7 @@ pub struct Options<'a> {
 
 impl Default for Options<'_> {
     /// The options of [`check`]: depth 0, the default [`Limits`], no
-    /// reset, nothing held and nothing ignored.
+    /// reset, nothing held, nothing ignored and no black box.
     fn default() -> Self {
         Self {
             depth: 0,
@@ -346,6 +379,7 @@ impl Default for Options<'_> {
             reset: None,
             held: &[],
             ignored: &[],
+            black_boxes: &[],
             budget: None,
         }
     }
@@ -374,7 +408,8 @@ pub enum Report {
         /// The first cycle in which an output differs.
         cycle: usize,
         /// The first output, in the reference netlist's port order, that
-        /// differs in that cycle.
+        /// differs in that cycle; or, when the outputs agree and a black
+        /// box input does not, that input pin, as `instance.pin`.
         output: String,
         /// The value of that output in the reference netlist.
         gold: String,
@@ -392,6 +427,12 @@ pub enum Report {
         /// constant, then a port one netlist has alone as `gold.x` or
         /// `gate.x`. The list is cut at [`Limits::cycles`].
         cycles: Vec<BTreeMap<String, String>>,
+        /// For each of those cycles, the value of every output pin of every
+        /// black box instance, by `instance.pin`: what the black boxes must
+        /// give for the two sides to take the values of the witness. Empty,
+        /// and left out of the JSON, without black boxes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        black_boxes: Vec<BTreeMap<String, String>>,
         /// Whether `cycles` leaves out some cycles.
         truncated: bool,
         /// The inputs held and the ports ignored. Empty, and left out of
@@ -462,7 +503,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         depth: options.depth,
         equivalent_through: None,
     };
-    let given = Constraints::given(options.held, options.ignored);
+    let given = Constraints::given(options.held, options.ignored, options.black_boxes);
     budget.publish(Snapshot::Seq(Report::stopped(stopped, given.clone())));
     let mut diagnostics = Vec::new();
     let product = Product::build(
@@ -555,8 +596,10 @@ struct System<'a> {
     /// order.
     gates: Vec<usize>,
     clock: Option<Clock<'a>>,
-    /// The literal the clock port's bits are given in every cycle. A
-    /// compared function that reads the port is a diagnostic.
+    /// The literal a bit of the clock port takes in a cycle when the cycle
+    /// does not give it one: [`crate::seq::safety`], where no black box
+    /// reads the clock. A compared function that reads the port is a
+    /// diagnostic.
     idle_clock: Lit,
     /// The placeholder the analysis gave each input port bit of its first
     /// cycle, by bit index.
@@ -585,6 +628,9 @@ struct Cycle {
     /// The enable each clock gate's latch holds at the active edge, one per
     /// latch of [`System::gates`].
     latches: Vec<Lit>,
+    /// The input pins of the black boxes, in the order of [`Product::pins`]:
+    /// what this side puts on each.
+    pins: Vec<Vec<Lit>>,
 }
 
 /// The literals of one cycle.
@@ -604,6 +650,25 @@ struct Frame {
     /// Per side: the enable each clock gate's latch holds at the edge that
     /// ends the cycle.
     latches: Vec<Vec<Lit>>,
+    /// Per black box, in the order of [`Product::black_boxes`]: the free
+    /// variables of its output bits, which the two sides share.
+    black_boxes: Vec<Vec<Lit>>,
+    /// Per side: what the side puts on each black box input pin, in the
+    /// order of [`Product::pins`].
+    pins: [Vec<Vec<Lit>>; 2],
+}
+
+/// A black box instance of both sides, matched by name
+/// ([Black boxes](#black-boxes)): what the cycles read of it.
+struct BlackBox<'a> {
+    /// The instance, by its path.
+    name: String,
+    /// The output pins, in name order, each with its width: their bits, in
+    /// this order, are free variables the two sides share.
+    outputs: Vec<(&'a str, usize)>,
+    /// The input pins, in name order, each with its width: compared in
+    /// every cycle, after the matched outputs.
+    inputs: Vec<(&'a str, usize)>,
 }
 
 /// Where the first cycle of an unrolling starts.
@@ -627,6 +692,11 @@ struct Product<'a> {
     outputs: Vec<Port<'a>>,
     reset: Option<(usize, Polarity, usize)>,
     clock: Option<Clock<'a>>,
+    /// The literal of each bit of the clock port in every cycle, shared by
+    /// the two sides: no compared function reads it as data, but a black
+    /// box input may, and then the two sides read one clock. Empty without
+    /// a black box, when each side keeps its own idle literal.
+    idle: Vec<Lit>,
     systems: [System<'a>; 2],
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
@@ -634,6 +704,8 @@ struct Product<'a> {
     /// The inputs held and the ports ignored, as resolved against the
     /// modules.
     constraints: Resolved<'a>,
+    /// The black boxes, by instance in name order.
+    black_boxes: Vec<BlackBox<'a>>,
     frames: Vec<Frame>,
 }
 
@@ -713,8 +785,8 @@ impl<'a> Product<'a> {
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
         // problems of either.
-        let gold = Lowering::new(gold, Side::Gold, diagnostics);
-        let gate = Lowering::new(gate, Side::Gate, diagnostics);
+        let gold = Lowering::new(gold, Side::Gold, options.black_boxes, diagnostics);
+        let gate = Lowering::new(gate, Side::Gate, options.black_boxes, diagnostics);
         let (gold, gate) = (gold?, gate?);
         // A hold or an ignore that cannot be applied is the whole report:
         // the ports it names are then not matched, and to report them
@@ -722,11 +794,13 @@ impl<'a> Product<'a> {
         let constraints = lec::resolve(
             options.held,
             options.ignored,
+            options.black_boxes,
             gold.module,
             gate.module,
             options.reset.map(|reset| reset.input),
             diagnostics,
         )?;
+        lec::match_black_boxes(options.black_boxes, &gold, &gate, diagnostics)?;
         let mut solo = Vec::new();
         let mut inputs = lec::match_ports(
             DiagnosticKind::UnmatchedInput,
@@ -864,6 +938,15 @@ impl<'a> Product<'a> {
         if !diagnostics.is_empty() {
             return None;
         }
+        let idle: Vec<Lit> = if systems[0].lowering.black_boxes.is_empty() {
+            Vec::new()
+        } else {
+            clock
+                .into_iter()
+                .flat_map(|clock| clock.port.bits())
+                .map(|_| aig.new_input())
+                .collect()
+        };
         let initial: Vec<Vec<Option<Lit>>> = systems
             .iter()
             .map(|system| system.free_values(&mut aig))
@@ -883,6 +966,24 @@ impl<'a> Product<'a> {
                 })
                 .collect(),
         };
+        // The black boxes pair by position, both in name order; the pins
+        // are the reference's, which the matching found the same on both.
+        let black_boxes = systems[0]
+            .lowering
+            .black_box_pins()
+            .into_iter()
+            .zip(&systems[0].lowering.black_boxes)
+            .map(|(pins, black_box)| BlackBox {
+                name: pins.name,
+                outputs: pins.outputs,
+                inputs: black_box
+                    .pins
+                    .iter()
+                    .filter(|pin| pin.direction == Direction::Input)
+                    .map(|pin| (pin.name, pin.width))
+                    .collect(),
+            })
+            .collect();
         Some(Self {
             aig,
             inputs,
@@ -890,12 +991,54 @@ impl<'a> Product<'a> {
             outputs,
             reset,
             clock,
+            idle,
             systems,
             initial,
             start,
             constraints,
+            black_boxes,
             frames: Vec::new(),
         })
+    }
+
+    /// The compared functions of a cycle, in the order [`Product::difference`]
+    /// lists them: the matched outputs, then the input pins of the black
+    /// boxes, over the black boxes in name order and their input pins in
+    /// name order. Each is a name and a width.
+    fn compared(&self, index: usize) -> (String, usize) {
+        match self.outputs.get(index) {
+            Some((net, _)) => (net.name().to_owned(), net.width()),
+            None => self
+                .black_boxes
+                .iter()
+                .flat_map(|black_box| {
+                    std::iter::repeat_n(black_box.name.as_str(), black_box.inputs.len())
+                        .zip(black_box.inputs.iter())
+                })
+                .nth(index - self.outputs.len())
+                .map(|(instance, &(pin, width))| (format!("{instance}.{pin}"), width))
+                .expect("a compared function is counted"),
+        }
+    }
+
+    /// How many compared functions a cycle has.
+    fn compared_len(&self) -> usize {
+        self.outputs.len()
+            + self
+                .black_boxes
+                .iter()
+                .map(|black_box| black_box.inputs.len())
+                .sum::<usize>()
+    }
+
+    /// The compared function number `index` of `side` in the cycle `cycle`,
+    /// as a sized binary constant under `values`.
+    fn compared_value(&self, cycle: usize, side: usize, index: usize, values: &[bool]) -> String {
+        let frame = &self.frames[cycle];
+        match frame.outputs[side].get(index) {
+            Some(lits) => lec::constant(lits, values),
+            None => lec::constant(&frame.pins[side][index - frame.outputs[side].len()], values),
+        }
     }
 
     /// Lowers the cycle after those in `frames`.
@@ -906,10 +1049,13 @@ impl<'a> Product<'a> {
             solo,
             outputs,
             reset,
+            clock,
+            idle,
             systems,
             initial,
             start,
             constraints,
+            black_boxes,
             frames,
             ..
         } = self;
@@ -947,20 +1093,46 @@ impl<'a> Product<'a> {
                 })
                 .collect()
         };
+        let frame_solo = [frame_solo(0), frame_solo(1)];
+        // The outputs of each black box are free variables of the cycle,
+        // which the two sides share: fresh in every cycle, since nothing
+        // says a black box holds its value.
+        let mut frame_black_boxes = Vec::with_capacity(black_boxes.len());
+        for (index, black_box) in black_boxes.iter().enumerate() {
+            let count: usize = black_box.outputs.iter().map(|&(_, width)| width).sum();
+            let word: Vec<Lit> = (0..count).map(|_| aig.new_input()).collect();
+            for system in systems.iter_mut() {
+                system.lowering.black_box_lits[index] = word.clone();
+            }
+            frame_black_boxes.push(word);
+        }
         let mut frame = Frame {
             inputs: frame_inputs,
-            solo: [frame_solo(0), frame_solo(1)],
+            solo: frame_solo,
             outputs: vec![Vec::new(); 2],
             state: vec![Vec::new(); 2],
             next: vec![Vec::new(); 2],
             latches: vec![Vec::new(); 2],
+            black_boxes: frame_black_boxes,
+            pins: [Vec::new(), Vec::new()],
         };
         for (side, system) in systems.iter_mut().enumerate() {
             let alone = solos(solo, side).map(|solo| solo.net);
+            // The clock port of this side, at the shared idle literals, when
+            // a black box may read the clock.
+            let clock = clock.filter(|_| !idle.is_empty()).map(|clock| {
+                let port = system
+                    .lowering
+                    .module
+                    .net(clock.port.name())
+                    .expect("the clock port is a matched input");
+                (port, idle.as_slice())
+            });
             system.begin_cycle(
                 nets(inputs, side)
-                    .zip(&frame.inputs)
-                    .chain(alone.zip(&frame.solo[side])),
+                    .zip(frame.inputs.iter().map(Vec::as_slice))
+                    .chain(alone.zip(frame.solo[side].iter().map(Vec::as_slice)))
+                    .chain(clock),
                 frames.last().map(|last| last.next[side].as_slice()),
                 &initial[side],
                 *start,
@@ -971,6 +1143,7 @@ impl<'a> Product<'a> {
             frame.state[side] = cycle.state;
             frame.next[side] = cycle.next;
             frame.latches[side] = cycle.latches;
+            frame.pins[side] = cycle.pins;
         }
         frames.push(frame);
     }
@@ -1025,16 +1198,18 @@ impl<'a> Product<'a> {
         }
     }
 
-    /// For the last cycle lowered: per matched output, the literal that is 1
-    /// when that output differs between the sides, and the literal that is 1
-    /// when any does.
+    /// For the last cycle lowered: per compared function, the literal that
+    /// is 1 when it differs between the sides, and the literal that is 1
+    /// when any does. The matched outputs come first, then the input pins
+    /// of the black boxes.
     fn difference(&mut self) -> (Vec<Lit>, Lit) {
         let frame = self.frames.last().expect("a cycle was lowered");
         let differs: Vec<Lit> = frame.outputs[0]
             .iter()
-            .zip(&frame.outputs[1])
+            .chain(&frame.pins[0])
+            .zip(frame.outputs[1].iter().chain(&frame.pins[1]))
             .map(|(gold, gate)| {
-                debug_assert_eq!(gold.len(), gate.len(), "matched ports are as wide");
+                debug_assert_eq!(gold.len(), gate.len(), "compared pins are as wide");
                 gold.iter()
                     .zip(gate)
                     .fold(Lit::ZERO, |any, (&gold, &gate)| {
@@ -1102,9 +1277,32 @@ impl<'a> Product<'a> {
                 .collect()
         };
         let span = cycle + 1;
-        let cycles: Vec<BTreeMap<String, String>> = self.frames[..span]
+        let frames = &self.frames[..span.min(limits.cycles)];
+        let values = values.as_slice();
+        let black_boxes = if self.black_boxes.is_empty() {
+            Vec::new()
+        } else {
+            frames
+                .iter()
+                .map(|frame| {
+                    frame
+                        .black_boxes
+                        .iter()
+                        .zip(&self.black_boxes)
+                        .flat_map(|(word, black_box)| {
+                            let mut at = 0;
+                            black_box.outputs.iter().map(move |&(pin, width)| {
+                                let value = lec::constant(&word[at..at + width], values);
+                                at += width;
+                                (format!("{}.{pin}", black_box.name), value)
+                            })
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let cycles = frames
             .iter()
-            .take(limits.cycles)
             .map(|frame| {
                 frame
                     .inputs
@@ -1123,12 +1321,13 @@ impl<'a> Product<'a> {
             .collect();
         Report::NonEquivalent {
             cycle,
-            output: self.outputs[output].0.name().to_owned(),
-            gold: word(&self.frames[cycle].outputs[0][output]),
-            gate: word(&self.frames[cycle].outputs[1][output]),
+            output: self.compared(output).0,
+            gold: self.compared_value(cycle, 0, output, values),
+            gate: self.compared_value(cycle, 1, output, values),
             initial_gold: initial(0),
             initial_gate: initial(1),
             cycles,
+            black_boxes,
             truncated: span > limits.cycles,
             constraints: self.constraints.given.clone(),
         }
@@ -1246,7 +1445,9 @@ impl<'a> System<'a> {
     }
 
     /// Restarts the lowering on one cycle. `inputs` gives the literals of the
-    /// input ports; the clock port's bits are left at the idle literal.
+    /// input ports; the clock port's bits are given too when a black box
+    /// may read them, at the idle literals the two sides share, and
+    /// otherwise are left at `idle_clock`.
     /// Each register holds at its start its value in
     /// `previous`, what the cycle before gave it, or, in the first cycle,
     /// its value in the initial state: with `free` for those that are free
@@ -1255,7 +1456,7 @@ impl<'a> System<'a> {
     /// holds nothing until [`System::lower_cycle`] gives it its enable.
     fn begin_cycle<'n>(
         &mut self,
-        inputs: impl Iterator<Item = (&'n Net, &'n Vec<Lit>)>,
+        inputs: impl Iterator<Item = (&'n Net, &'n [Lit])>,
         previous: Option<&[Lit]>,
         free: &[Option<Lit>],
         start: Start,
@@ -1448,12 +1649,26 @@ impl<'a> System<'a> {
                 mux(aig, control.clear, control.preset, next)
             })
             .collect();
+        // What this side puts on each black box input pin, over the black
+        // boxes in name order and their input pins in name order.
+        let mut pins = Vec::new();
+        for black_box in 0..self.lowering.black_boxes.len() {
+            for input in 0..self.lowering.black_boxes[black_box].inputs.len() {
+                let bits = self.lowering.black_boxes[black_box].inputs[input].1.clone();
+                pins.push(
+                    bits.into_iter()
+                        .map(|signal| self.lowering.lower_signal(aig, diagnostics, signal))
+                        .collect(),
+                );
+            }
+        }
         Cycle {
             state: raw,
             controls,
             outputs,
             next,
             latches,
+            pins,
         }
     }
 
@@ -2242,7 +2457,10 @@ fn controls_of(
             EndpointKind::NextState => controls.next = lit.unwrap_or(Lit::ZERO),
             EndpointKind::Clear => controls.clear = lit,
             EndpointKind::Preset => controls.preset = lit,
-            EndpointKind::Output | EndpointKind::DataIn | EndpointKind::Enable => {}
+            EndpointKind::Output
+            | EndpointKind::DataIn
+            | EndpointKind::Enable
+            | EndpointKind::BlackBoxInput => {}
         }
     }
     controls

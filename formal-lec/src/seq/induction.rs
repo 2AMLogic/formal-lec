@@ -312,6 +312,9 @@ pub struct Options<'a> {
     /// The ports left out of the comparison, by name, as for
     /// [`crate::seq::check`].
     pub ignored: &'a [&'a str],
+    /// The cells or modules whose instances are black boxes, by name, as
+    /// for [`crate::seq::check`]. Empty, the default.
+    pub black_boxes: &'a [&'a str],
     /// The conflicts the whole run may spend. `None` for no limit. A budget
     /// is one run's: what it has spent stays spent.
     pub budget: Option<&'a Budget>,
@@ -319,7 +322,8 @@ pub struct Options<'a> {
 
 impl Default for Options<'_> {
     /// The options of [`check`]: no reset, `k` up to 16, strengthening on,
-    /// the default [`Limits`], nothing held and nothing ignored.
+    /// the default [`Limits`], nothing held, nothing ignored and no black
+    /// box.
     fn default() -> Self {
         Self {
             reset: None,
@@ -328,6 +332,7 @@ impl Default for Options<'_> {
             limits: Limits::default(),
             held: &[],
             ignored: &[],
+            black_boxes: &[],
             budget: None,
         }
     }
@@ -396,10 +401,15 @@ pub struct Witness {
     /// The inputs of every cycle from the first to the one that differs.
     /// The list is cut at [`Limits::cycles`].
     pub cycles: Vec<BTreeMap<String, String>>,
+    /// For each of those cycles, the value of every output pin of every
+    /// black box instance, by `instance.pin`, as the bounded check reports
+    /// it. Empty, and left out of the JSON, without black boxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub black_boxes: Vec<BTreeMap<String, String>>,
     /// Whether `cycles` leaves out some cycles.
     pub truncated: bool,
-    /// The inputs held and the ports ignored. Empty, and left out of
-    /// the JSON, when there are none.
+    /// The inputs held, the ports ignored and the black boxes. Empty, and
+    /// left out of the JSON, when there are none.
     #[serde(default, skip_serializing_if = "Constraints::is_empty")]
     pub constraints: Constraints,
     /// Whether [`Limits::candidates`] left candidates out of the search.
@@ -420,6 +430,7 @@ impl Witness {
             initial_gold: self.initial_gold.clone(),
             initial_gate: self.initial_gate.clone(),
             cycles: self.cycles.clone(),
+            black_boxes: self.black_boxes.clone(),
             truncated: self.truncated,
             constraints: self.constraints.clone(),
         }
@@ -727,6 +738,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         reset: options.reset,
         held: options.held,
         ignored: options.ignored,
+        black_boxes: options.black_boxes,
         budget: options.budget,
     };
     let budget = options.budget.cloned().unwrap_or_default();
@@ -741,7 +753,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
-        constraints: Constraints::given(options.held, options.ignored),
+        constraints: Constraints::given(options.held, options.ignored, options.black_boxes),
         limit: Some(Stopped {
             hit: Limit::Conflicts,
             phase,
@@ -772,7 +784,7 @@ pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> R
             total,
             truncated: total > diagnostics.len(),
             diagnostics,
-            constraints: Constraints::given(options.held, options.ignored),
+            constraints: Constraints::given(options.held, options.ignored, options.black_boxes),
             limit: None,
         };
     };
@@ -965,6 +977,7 @@ fn difference(
         initial_gold,
         initial_gate,
         cycles,
+        black_boxes,
         truncated,
         constraints,
     } = base.product.witness(
@@ -988,6 +1001,7 @@ fn difference(
         initial_gold,
         initial_gate,
         cycles,
+        black_boxes,
         truncated,
         constraints,
         candidates_cut,
@@ -1231,6 +1245,11 @@ fn candidate_nets(product: &mut Product<'_>) -> [Vec<Net>; 2] {
         lowering.state_lits = (0..lowering.states.len())
             .map(|_| aig.new_input())
             .collect();
+        for word in &mut lowering.black_box_lits {
+            for lit in word.iter_mut() {
+                *lit = aig.new_input();
+            }
+        }
         let mut diagnostics = Vec::new();
         let mut lowered = Vec::new();
         for net in flat
