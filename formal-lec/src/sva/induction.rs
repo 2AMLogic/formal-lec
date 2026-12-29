@@ -72,6 +72,10 @@
 //! step assumes nothing of the kind and the base case covers `h + k`
 //! cycles.
 //!
+//! As in sequential induction, the search starts without comparisons and
+//! adds only pairs of cycles whose states coincide in a step model. The
+//! step certificate includes the comparisons assumed at the final query.
+//!
 //! # Reset after release
 //!
 //! As for the bounded check, the reset port is a free input once the cycles
@@ -629,11 +633,15 @@ fn run(
     let mut unsupported = Vec::new();
     for (property, item) in items.iter().enumerate() {
         if item.directive == Directive::Cover {
-            unsupported.push(Diagnostic::new(
-                DiagnosticKind::Property,
-                None,
-                item.name(),
-                "use the bounded check for `cover property`",
+            unsupported.extend(identified(
+                vec![Diagnostic::new(
+                    DiagnosticKind::Property,
+                    None,
+                    item.name(),
+                    "use the bounded check for `cover property`",
+                )],
+                items,
+                property,
             ));
             continue;
         }
@@ -672,7 +680,11 @@ fn run(
     let assumptions_can_step = assumptions.iter().all(|&p| history[p].is_some());
     for &property in &assumptions {
         if history[property].is_none() {
-            unsupported.push(fixed_window_needed(&items[property]));
+            unsupported.extend(identified(
+                vec![fixed_window_needed(&items[property])],
+                items,
+                property,
+            ));
         }
     }
     let assumed = assumptions
@@ -793,7 +805,7 @@ fn run(
                 None => {
                     let item = &items[property];
                     let diagnostics = if history[property].is_none() {
-                        vec![fixed_window_needed(item)]
+                        identified(vec![fixed_window_needed(item)], items, property)
                     } else {
                         Vec::new()
                     };
@@ -849,12 +861,14 @@ fn run(
                     let from = history[assumed].expect("a bound assumption");
                     premises.extend((from..=last).map(|cycle| !fails[assumed][cycle]));
                 }
-                if window.distinct {
-                    let (aig, frames) = any.unrolling.graph_and_frames();
-                    apart.extend_premises(&mut premises, k, aig, |cycle| &frames[cycle].raw);
-                }
                 let target = any.fails[property][last];
-                if let SolveResult::Sat(_) = any.unrolling.query(&premises, target) {
+                let result = if window.distinct {
+                    any.unrolling
+                        .distinct_query(&mut apart, k, &mut premises, target)
+                } else {
+                    any.unrolling.query(&premises, target)
+                };
+                if let SolveResult::Sat(_) = result {
                     continue;
                 }
                 let base_cycles = window.base;

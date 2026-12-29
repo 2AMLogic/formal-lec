@@ -676,12 +676,30 @@ impl<'a> Unrolling<'a> {
     /// Defines the literals in the formula and asks whether any assignment
     /// sets them all and `target`. Nothing is kept for later queries.
     pub(crate) fn query(&mut self, assumptions: &[Lit], target: Lit) -> SolveResult {
-        let mut lits: Vec<sat::Lit> = assumptions
-            .iter()
-            .map(|&lit| self.formula.push(&self.aig, lit))
-            .collect();
-        lits.push(self.formula.push(&self.aig, target));
-        self.formula.solve(&lits).expect(ENDS)
+        self.formula
+            .query(&self.aig, assumptions, target)
+            .expect(ENDS)
+    }
+
+    /// Strengthen a history-free step with the raw register comparisons
+    /// needed to rule out repeated states.
+    pub(crate) fn distinct_query(
+        &mut self,
+        apart: &mut super::induction::DistinctStates,
+        k: usize,
+        assumptions: &mut Vec<Lit>,
+        target: Lit,
+    ) -> SolveResult {
+        apart
+            .query(
+                &mut self.formula,
+                &mut self.aig,
+                |cycle| &self.frames[cycle].raw,
+                k,
+                assumptions,
+                target,
+            )
+            .expect(ENDS)
     }
 
     /// Add this cycle's assumptions permanently. Without a new assumption

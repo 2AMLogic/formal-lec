@@ -2207,6 +2207,8 @@ struct Destinations {
     created: BTreeMap<PathBuf, Option<fs::File>>,
     /// Why one of the destinations cannot be written beside the others.
     clash: Option<String>,
+    /// Targets that cannot safely be opened, independent of other outputs.
+    failures: BTreeMap<String, io::Error>,
 }
 
 impl Destinations {
@@ -2223,7 +2225,8 @@ impl Destinations {
             .flat_map(|path| parts.iter().map(move |(part, _)| named(path, part)))
             .chain(trace.map(str::to_owned));
         let mut created = BTreeMap::new();
-        let clash = repeated(targets, &mut created);
+        let mut failures = BTreeMap::new();
+        let clash = repeated(targets, &mut created, &mut failures);
         if clash.is_some() {
             for path in std::mem::take(&mut created).into_keys() {
                 // The run fails for the clash whether or not this succeeds;
@@ -2231,11 +2234,18 @@ impl Destinations {
                 let _ = fs::remove_file(path);
             }
         }
-        Self { created, clash }
+        Self {
+            created,
+            clash,
+            failures,
+        }
     }
 
     /// Writes `content` to `path`, through the handle kept for it if any.
     fn write(&mut self, path: &str, content: &str) -> io::Result<()> {
+        if let Some(error) = self.failures.remove(path) {
+            return Err(error);
+        }
         let kept = self
             .created
             .get_mut(&resolved_name(Path::new(path)))
@@ -2267,11 +2277,12 @@ impl Destinations {
     }
 }
 
-/// Why one of `targets` cannot be written beside those before it. Each one
-/// that does not exist yet is created and listed in `created`.
+/// Find a collision among writable targets. Record individual identity
+/// failures separately and reserve new files in `created`.
 fn repeated(
     targets: impl Iterator<Item = String>,
     created: &mut BTreeMap<PathBuf, Option<fs::File>>,
+    failures: &mut BTreeMap<String, io::Error>,
 ) -> Option<String> {
     let mut seen = HashSet::new();
     for target in targets {
@@ -2286,7 +2297,12 @@ fn repeated(
         }
         let key = match identity(Path::new(&target)) {
             Ok(key) => key,
-            Err(error) => return Some(format!("cannot identify output file `{target}`: {error}")),
+            Err(error) => {
+                // Never open an unidentified target. Continue checking the
+                // other destinations for aliases before writing any of them.
+                failures.insert(target, error);
+                continue;
+            }
         };
         if !seen.insert(key) {
             return Some(format!(

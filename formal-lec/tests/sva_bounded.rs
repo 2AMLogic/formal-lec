@@ -5665,6 +5665,47 @@ fn a_temporal_assumption_excludes_a_failure_and_keeps_the_verdict_of_the_next_as
 }
 
 #[test]
+fn a_shift_chain_needs_no_state_comparisons() {
+    let mut source = String::from("module chain(input clk, input rst_n, output [31:0] q);");
+    for bit in 0..32 {
+        let d = if bit == 0 {
+            "1'b0".to_owned()
+        } else {
+            format!("q[{}]", bit - 1)
+        };
+        source.push_str(&format!(
+            "dfqr f{bit} (.D({d}), .CP(clk), .CDN(rst_n), .Q(q[{bit}]));"
+        ));
+    }
+    source.push_str("endmodule");
+    // The replay simulator enumerates every initial state to find the
+    // reset values. This proof only needs the netlist.
+    let netlist = Netlist {
+        design: &Design::parse(&source).unwrap(),
+        library: &Library::parse(CELLS).unwrap(),
+        top: None,
+    };
+    let properties = one("!q[31]");
+    // A repeated state before the first failure could loop, but after
+    // 32 shifts every register is zero, even from an arbitrary state.
+    let prove = |distinct| {
+        let summary = induction::check_with_summary(
+            &netlist,
+            &properties,
+            &proving(32, distinct, Some(RESET)),
+            false,
+        );
+        assert_eq!(checked(&summary), [0]);
+        assert!(matches!(
+            the_result(&summary.report),
+            induction::Assertion::Proved { k: 32, .. }
+        ));
+        summary.proofs[0].certificate.step().cnf().clauses().len()
+    };
+    assert_eq!(prove(true), prove(false));
+}
+
+#[test]
 fn distinct_states_prove_what_plain_induction_cannot() {
     let case = Case::new(ISLAND);
     let items = one("count != 2'b11");
@@ -6071,6 +6112,36 @@ fn induction_checks_gated_registers_against_their_enables() {
         induction::Assertion::Violated { cycle: 2, .. }
     ));
     replay(&case, &results[2], &properties, Some(RESET));
+}
+
+#[test]
+fn unsupported_assumptions_on_one_line_keep_their_identity() {
+    let case = Case::new(HOLD);
+    let properties = items(
+        "assume property (@(posedge clk) count[0] or !count[0]); \
+         assume property (@(posedge clk) rst_n or !rst_n); \
+         assert property (@(posedge clk) 1'b1);",
+    );
+    let report = induction::check(&case.netlist(), &properties, &proving(1, true, Some(RESET)));
+    let induction::Report::Checked {
+        unsupported: Some(unsupported),
+        ..
+    } = report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(unsupported.total, 2);
+    assert!(!unsupported.truncated);
+    for property in 0..2 {
+        let source = format!("property {property} of the properties file, line 1");
+        assert!(
+            unsupported
+                .diagnostics
+                .iter()
+                .any(|d| d.detail.contains(&source)),
+            "{unsupported:?}"
+        );
+    }
 }
 
 #[test]

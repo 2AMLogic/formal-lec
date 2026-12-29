@@ -1544,6 +1544,39 @@ fn induction_certificate_names_that_share_a_file_write_nothing() {
 }
 
 #[test]
+fn a_regular_file_as_parent_fails_only_its_certificate_family() {
+    let dir = fresh("induction-file-parent");
+    let file = dir.join("ordinary-file");
+    fs::write(&file, "keep").unwrap();
+    let drat = file.join("proof.drat");
+    let dimacs = dir.join("good.cnf");
+    let run = proving_run(
+        &comparison("seq", "counter_gold.v", "counter_gate.v", "gate_cells.lib"),
+        2,
+        1,
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(json["files"]["drat"]["written"], false);
+    assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    let good = &json["files"]["dimacs"];
+    assert_eq!(good["written"], true);
+    let parts = good["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 10);
+    for part in parts {
+        assert_eq!(part["written"], true);
+        assert!(fs::metadata(part["path"].as_str().unwrap()).unwrap().len() > 0);
+    }
+}
+
+#[test]
 fn an_induction_certificate_file_that_cannot_be_written_is_an_error() {
     let dir = scratch("induction-unwritable");
     let drat = dir.join("no-such-directory").join("proof.drat");

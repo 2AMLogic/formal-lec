@@ -1084,11 +1084,12 @@ fn certificate(
     let mut assumptions = step.assumptions(k, proved);
     // The search refuted every part under these pairs or some of them.
     let state_pairs: Vec<(usize, usize)> = step
+        .distinct_states
         .apart
         .keys()
         .map(|&(later, earlier)| (earlier, later))
         .collect();
-    assumptions.extend(step.apart.values().copied());
+    assumptions.extend(step.distinct_states.apart.values().copied());
     let constraints = step.product.constraints.given.clone();
     // What a base refutation rules out, over the cycles of the base case.
     let disjunction = |unrolling: &mut Unrolling<'_>, lits: &[Lit]| {
@@ -1232,39 +1233,93 @@ pub(crate) fn refute_unlimited(
     })
 }
 
-/// State comparisons shared by all strengthened steps on an unrolling, as
-/// the step of [`crate::sva::induction`] assumes them.
-/// Row n compares cycle n + 1 with each earlier cycle. Only a step that
-/// actually assumes distinct states adds rows, regardless of unrolling depth.
+/// Comparisons learned from repeated states, shared across strengthened
+/// queries on one unrolling in increasing order of depth.
 #[derive(Default)]
 pub(crate) struct DistinctStates {
-    rows: Vec<Vec<Lit>>,
+    /// The pairs of cycles the step assumes distinct, keyed by the later
+    /// cycle, then the earlier: the literal that is 1 when their states
+    /// differ.
+    apart: BTreeMap<(usize, usize), Lit>,
+    /// Per cycle, as far as a step has asked: the variables of the formula
+    /// that hold its state.
+    state_vars: Vec<Vec<sat::Lit>>,
 }
 
 impl DistinctStates {
-    pub(crate) fn extend_premises<'s>(
+    /// Add only pairs repeated by a model. Leave the final assumptions in
+    /// place so the caller can refute exactly the strengthened query.
+    pub(super) fn query<'s>(
         &mut self,
-        premises: &mut Vec<Lit>,
-        k: usize,
+        formula: &mut Formula,
         aig: &mut Aig,
         state: impl Fn(usize) -> &'s [Lit],
-    ) {
-        for later in self.rows.len() + 1..=k {
-            let b = state(later);
-            let row = (0..later)
-                .map(|earlier| {
-                    state(earlier)
-                        .iter()
-                        .zip(b)
-                        .fold(Lit::ZERO, |any, (&a, &b)| {
-                            let differs = aig.xor(a, b);
-                            aig.or(any, differs)
-                        })
-                })
+        k: usize,
+        assumptions: &mut Vec<Lit>,
+        target: Lit,
+    ) -> Option<SolveResult> {
+        while self.state_vars.len() <= k {
+            let vars = state(self.state_vars.len())
+                .iter()
+                .map(|&lit| formula.push(aig, lit))
                 .collect();
-            self.rows.push(row);
+            self.state_vars.push(vars);
         }
-        premises.extend(self.rows[..k].iter().flatten().copied());
+        let original = assumptions.len();
+        loop {
+            assumptions.truncate(original);
+            assumptions.extend(self.apart.values().copied());
+            match formula.query(aig, assumptions, target) {
+                Some(SolveResult::Sat(model)) if self.separate(aig, &state, k, &model) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// The literal that is 1 when the states of cycles `earlier` and
+    /// `later` differ. With no register on either side it is the constant
+    /// 0, and no two cycles have distinct states.
+    fn differ<'s>(
+        aig: &mut Aig,
+        state: impl Fn(usize) -> &'s [Lit],
+        earlier: usize,
+        later: usize,
+    ) -> Lit {
+        state(earlier)
+            .iter()
+            .zip(state(later))
+            .fold(Lit::ZERO, |any, (&a, &b)| {
+                let differs = aig.xor(a, b);
+                aig.or(any, differs)
+            })
+    }
+
+    /// Assumes distinct every pair of cycles up to `k` whose states `model`
+    /// gives the same value, and says whether there was such a pair. The
+    /// state variables of those cycles must be in `state_vars`.
+    fn separate<'s>(
+        &mut self,
+        aig: &mut Aig,
+        state: impl Fn(usize) -> &'s [Lit],
+        k: usize,
+        model: &sat::Model,
+    ) -> bool {
+        let mut seen: BTreeMap<Vec<bool>, Vec<usize>> = BTreeMap::new();
+        let mut repeated = BTreeSet::new();
+        for (later, state) in self.state_vars[..=k].iter().enumerate() {
+            let value = state.iter().map(|&var| model.value(var)).collect();
+            let cycles = seen.entry(value).or_default();
+            repeated.extend(cycles.iter().map(|&earlier| (later, earlier)));
+            cycles.push(later);
+        }
+        for &(later, earlier) in &repeated {
+            let lit = Self::differ(aig, &state, earlier, later);
+            let known = self.apart.insert((later, earlier), lit);
+            // A model of the formula keeps every pair it assumes, so each
+            // retry adds a pair and the retries end.
+            assert!(known.is_none(), "a model repeats a pair assumed distinct");
+        }
+        !repeated.is_empty()
     }
 }
 
@@ -1386,13 +1441,7 @@ struct Unrolling<'a> {
     shown: Vec<Vec<Lit>>,
     /// Per candidate, per cycle: the literal that is 1 when it holds.
     holds: Vec<Vec<Lit>>,
-    /// The pairs of cycles the step assumes distinct, keyed by the later
-    /// cycle, then the earlier: the literal that is 1 when their states
-    /// differ.
-    apart: BTreeMap<(usize, usize), Lit>,
-    /// Per cycle, as far as a step has asked: the variables of the formula
-    /// that hold its state.
-    state_vars: Vec<Vec<sat::Lit>>,
+    distinct_states: DistinctStates,
 }
 
 impl<'a> Unrolling<'a> {
@@ -1410,8 +1459,7 @@ impl<'a> Unrolling<'a> {
             states: Vec::new(),
             shown: Vec::new(),
             holds: Vec::new(),
-            apart: BTreeMap::new(),
-            state_vars: Vec::new(),
+            distinct_states: DistinctStates::default(),
         }
     }
 
@@ -1621,41 +1669,6 @@ impl<'a> Unrolling<'a> {
         (candidates, cut)
     }
 
-    /// The literal that is 1 when the states of cycles `earlier` and
-    /// `later` differ. With no register on either side it is the constant
-    /// 0, and no two cycles have distinct states.
-    fn differ(&mut self, earlier: usize, later: usize) -> Lit {
-        self.states[earlier]
-            .iter()
-            .zip(&self.states[later])
-            .fold(Lit::ZERO, |any, (&a, &b)| {
-                let differs = self.product.aig.xor(a, b);
-                self.product.aig.or(any, differs)
-            })
-    }
-
-    /// Assumes distinct every pair of cycles up to `k` whose states `model`
-    /// gives the same value, and says whether there was such a pair. The
-    /// state variables of those cycles must be in `state_vars`.
-    fn separate(&mut self, k: usize, model: &sat::Model) -> bool {
-        let mut seen: BTreeMap<Vec<bool>, Vec<usize>> = BTreeMap::new();
-        let mut repeated = BTreeSet::new();
-        for (later, state) in self.state_vars[..=k].iter().enumerate() {
-            let value = state.iter().map(|&var| model.value(var)).collect();
-            let cycles = seen.entry(value).or_default();
-            repeated.extend(cycles.iter().map(|&earlier| (later, earlier)));
-            cycles.push(later);
-        }
-        for &(later, earlier) in &repeated {
-            let lit = self.differ(earlier, later);
-            let known = self.apart.insert((later, earlier), lit);
-            // A model of the formula keeps every pair it assumes, so each
-            // retry adds a pair and the retries end.
-            assert!(known.is_none(), "a model repeats a pair assumed distinct");
-        }
-        !repeated.is_empty()
-    }
-
     /// Whether the step of depth `k` has a model that sets `assumptions` and
     /// `target` and, when the step is strengthened, has `k + 1` pairwise
     /// distinct states. The pairs are assumed only as models repeat them.
@@ -1663,22 +1676,14 @@ impl<'a> Unrolling<'a> {
         if !self.distinct {
             return self.query(assumptions, target);
         }
-        while self.state_vars.len() <= k {
-            let cycle = self.state_vars.len();
-            let vars = self.states[cycle]
-                .iter()
-                .map(|&lit| self.formula.push(&self.product.aig, lit))
-                .collect();
-            self.state_vars.push(vars);
-        }
-        loop {
-            let mut assumed = assumptions.to_vec();
-            assumed.extend(self.apart.values().copied());
-            match self.query(&assumed, target) {
-                Some(SolveResult::Sat(model)) if self.separate(k, &model) => {}
-                result => return result,
-            }
-        }
+        self.distinct_states.query(
+            &mut self.formula,
+            &mut self.product.aig,
+            |cycle| &self.states[cycle],
+            k,
+            &mut assumptions.to_vec(),
+            target,
+        )
     }
 
     /// What every query of the step of depth `k` assumes with the equalities
@@ -1723,12 +1728,7 @@ impl<'a> Unrolling<'a> {
     /// Defines the literals in the formula and asks whether any
     /// assignment sets them all and `target`.
     fn query(&mut self, assumptions: &[Lit], target: Lit) -> Option<SolveResult> {
-        let mut lits: Vec<sat::Lit> = assumptions
-            .iter()
-            .map(|&lit| self.formula.push(&self.product.aig, lit))
-            .collect();
-        lits.push(self.formula.push(&self.product.aig, target));
-        self.formula.solve(&lits)
+        self.formula.query(&self.product.aig, assumptions, target)
     }
 
     /// Adds `lit` to the formula as a fact that every later query holds.
