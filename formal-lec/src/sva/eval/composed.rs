@@ -54,7 +54,9 @@ impl Samples {
                 self.add_sequence(a, trace)?;
                 self.add_sequence(b, trace)?;
             }
-            SequenceExpr::FirstMatch(inner) => self.add_sequence(inner, trace)?,
+            SequenceExpr::FirstMatch(inner) | SequenceExpr::Repeat(inner, _) => {
+                self.add_sequence(inner, trace)?;
+            }
         }
         Ok(())
     }
@@ -194,7 +196,46 @@ fn operator_ends(samples: &Samples, sequence: &SequenceExpr, start: u64, horizon
                 _ => all,
             }
         }
+        SequenceExpr::Repeat(inner, repetition) => {
+            repeated_ends(samples, inner, *repetition, start, horizon)
+        }
     }
+}
+
+/// The ends of `operand[*min:max]`: those of each count of copies, every copy
+/// one tick after the one before (16.9.2). The counts are few, and without an
+/// upper bound no copy is empty, so the copies soon start past the horizon,
+/// where only their lengths are left to add.
+fn repeated_ends(
+    samples: &Samples,
+    operand: &SequenceExpr,
+    repetition: Repetition,
+    start: u64,
+    horizon: u64,
+) -> Ends {
+    let min = u64::from(repetition.min);
+    let mut all = Ends::one(start);
+    let mut found = Vec::new();
+    if min == 0 {
+        found.push(all.clone());
+    }
+    for count in 1..=repetition.most() {
+        all = joined(&all, Delay::fixed(1), false, start, horizon, |from, h| {
+            ends(samples, operand, from, h)
+        });
+        let Some(first) = all.first() else {
+            break;
+        };
+        if count >= min {
+            found.push(all.clone());
+            if repetition.max.is_none() && first > horizon {
+                let more = ends(samples, operand, 0, 0).repeated(0, UNBOUNDED);
+                found.push(all.sum(&more));
+                break;
+            }
+        }
+    }
+    Ends::union(found)
 }
 
 /// The ends of `prefix ##delay operand`, where `operand` gives the ends of

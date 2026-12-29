@@ -876,32 +876,36 @@ impl Expander<'_, '_> {
             unreachable!("a sequence declaration holds a sequence");
         };
         if let Some(repetition) = repeat {
-            // A repetition of anything but one Boolean would apply to a
-            // sequence.
-            let term = match &mut used {
-                SequenceExpr::Chain(sequence) => match sequence.terms.as_mut_slice() {
-                    [term]
-                        if term.delay == Delay::fixed(0) && term.repetition == Repetition::ONCE =>
-                    {
-                        Some(term)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(term) = term else {
-                return Err(error(
-                    line,
-                    ErrorKind::Unsupported(Construct::Repetition),
-                    format!(
-                        "a repetition of a sequence is not supported: {} is more than one Boolean",
-                        instance.name
-                    ),
-                ));
-            };
-            term.repetition = repetition;
+            used = self.repetition_of(used, repetition, line)?;
         }
         Ok(used)
+    }
+
+    /// `used` repeated, with `line` that of the repeated name or group: the
+    /// repetition of the term when it is one Boolean, and otherwise of the
+    /// whole sequence.
+    fn repetition_of(
+        &self,
+        mut used: SequenceExpr,
+        repetition: Repetition,
+        line: usize,
+    ) -> Result<SequenceExpr, SvaError> {
+        if let SequenceExpr::Chain(sequence) = &mut used {
+            if let [term] = sequence.terms.as_mut_slice() {
+                if term.delay == Delay::fixed(0) && term.repetition == Repetition::ONCE {
+                    term.repetition = repetition;
+                    return Ok(used);
+                }
+            }
+        }
+        let found = PropertyExpr::Sequence(SequenceExpr::Repeat(Box::new(used), repetition));
+        found
+            .validate_expansion()
+            .map_err(|found| SvaError { line, ..found })?;
+        let PropertyExpr::Sequence(found) = found else {
+            unreachable!("made above")
+        };
+        Ok(found)
     }
 
     /// The terms of `chain`, with every sequence it names or groups spliced
@@ -915,7 +919,13 @@ impl Expander<'_, '_> {
             operands.push(match &step.unit {
                 Unit::Expr(_) => None,
                 Unit::Instance(instance) => Some(self.used_sequence(instance, repeat)?),
-                Unit::Group(node, _) => Some(self.sequence(node)?),
+                Unit::Group(node, line) => {
+                    let found = self.sequence(node)?;
+                    Some(match repeat {
+                        Some(repetition) => self.repetition_of(found, repetition, *line)?,
+                        None => found,
+                    })
+                }
                 Unit::FirstMatch(node, _) => {
                     Some(SequenceExpr::FirstMatch(Box::new(self.sequence(node)?)))
                 }

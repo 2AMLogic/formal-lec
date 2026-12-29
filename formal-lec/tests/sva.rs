@@ -472,8 +472,8 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a[*2] && b", Repetition),
         ("$past(a[*2])", Repetition),
         ("disable iff (a[*2]) b", Repetition),
-        // A repetition of a parenthesized sequence.
-        ("(a ##1 b)[*2]", Repetition),
+        // A parenthesized sequence takes a consecutive repetition alone.
+        ("(a ##1 b)[=2]", Repetition),
         ("(a ##1 b) && c", Other),
         ("disable iff (r) disable iff (q) a", DisableIff),
         ("a |-> disable iff (r) b", DisableIff),

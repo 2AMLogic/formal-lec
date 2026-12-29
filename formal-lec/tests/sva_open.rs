@@ -163,7 +163,7 @@ fn open_ranges_read_print_and_read_again() {
     for body in [
         "a[->0:$] |-> b",
         "a[=0:$] |-> b",
-        "(a ##1 b)[+]",
+        "(a ##1 b)[->1:$]",
         "a[+] && b",
     ] {
         let error = parse(&source(body)).expect_err(body);

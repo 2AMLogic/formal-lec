@@ -52,7 +52,8 @@ enum Node {
     Either(Id, Id),
     /// Both, over the same ticks.
     Both(Id, Id),
-    /// From `min` to `max` in a row, of an expression with no empty match.
+    /// From `min` to `max` in a row. `min` is 0 when the expression has an
+    /// empty match.
     Repeat(Id, u64, u64),
     /// `first_match` with this number, of an expression with no empty match,
     /// before its first cycle.
@@ -96,22 +97,7 @@ impl<'p> Pool<'p> {
             Node::Either(a, b) => Ends::union([of(a).clone(), of(b).clone()]),
             Node::Both(a, b) => of(a).intersection(of(b)),
             Node::First(_, a) | Node::Inside(_, _, a) => of(a).clone(),
-            // The operand is one tick, or any number up to one, so the
-            // lengths of `n` in a row are those from `n` times the shortest.
-            Node::Repeat(a, min, max) => {
-                let (short, long) = (of(a).first().unwrap_or(0), of(a).last().unwrap_or(0));
-                let most = if long == UNBOUNDED && max > 0 {
-                    UNBOUNDED
-                } else {
-                    long.saturating_mul(max)
-                };
-                let some = Ends::range(short.saturating_mul(min.max(1)), most);
-                if min == 0 {
-                    Ends::union([Ends::one(0), some])
-                } else {
-                    some
-                }
-            }
+            Node::Repeat(a, min, max) => of(a).repeated(min, max),
         };
         let id = self.nodes.len();
         self.nodes.push(node);
@@ -279,6 +265,17 @@ impl<'p> Pool<'p> {
                 let number = self.firsts.len();
                 self.firsts.push(operand);
                 self.simplest(Node::First(number, operand))
+            }
+            SequenceExpr::Repeat(inner, repetition) => {
+                let operand = self.sequence(inner);
+                // A copy that matches empty drops out, so any may be left
+                // out.
+                let min = if self.lengths[operand].contains(0) {
+                    0
+                } else {
+                    u64::from(repetition.min)
+                };
+                self.simplest(Node::Repeat(operand, min, repetition.most()))
             }
         }
     }
