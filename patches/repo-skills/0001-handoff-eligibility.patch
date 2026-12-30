@@ -1,0 +1,481 @@
+From 4f8689c2343d77b870a44c9cb2dc743c787172f9 Mon Sep 17 00:00:00 2001
+From: "loom-fleet-dispatch[bot]"
+ <313063438+loom-fleet-dispatch[bot]@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:39:51 +0000
+Subject: [PATCH] Require Git to confirm a handoff note is ignored before
+ announcing it
+
+Use the note's own checkout for local, main-checkout and sibling lookups. Read sibling metadata through the same pointer-only path as Antigravity. Remove the non-Git fallback and cover both startup entry points.
+
+diff --git a/changelog.d/127-handoff-eligibility.md b/changelog.d/127-handoff-eligibility.md
+new file mode 100644
+index 0000000..ed1c204
+--- /dev/null
++++ b/changelog.d/127-handoff-eligibility.md
+@@ -0,0 +1 @@
++- Session startup announces a handoff only when Git confirms the note is ignored and untracked in the checkout that holds it. This also applies to main-checkout and sibling notes.
+diff --git a/hooks/repo/session-start-handoff.sh b/hooks/repo/session-start-handoff.sh
+index 8378128..62da46b 100755
+--- a/hooks/repo/session-start-handoff.sh
++++ b/hooks/repo/session-start-handoff.sh
+@@ -54,10 +54,9 @@
+ #         the /repo:handoff one-shot contract's job, not this hook's. The only
+ #         file it may ever write is its own diagnostic error log.
+ #
+-# WHOSE NOTE (issue #1606): only the operator's own untracked file is a
+-#         pending note. The hook reads no other, because its body is inlined
+-#         on the Claude Code path and a repository can ship a file at that path. Not
+-#         announced, on any path:
++# WHOSE NOTE (issue #1606): Git must confirm the note is ignored in the
++#         checkout that holds it before the hook reads or announces it.
++#         The hook skips:
+ #           - a note git tracks. The index decides, whatever the ignore rules
+ #             say: `git add -f` tracks, `git rm --cached` releases. In a
+ #             repository whose index git cannot read, the note is not
+@@ -99,10 +98,9 @@
+ #         in repo A left no trace readable from repo B.
+ #         The scan is deliberately bounded and inert: a single level
+ #         ("$ROOT"/*/.claude/handoff.md), at most MAX_SIBLING_DIRS entries
+-#         examined, no recursion, no `cd` into a sibling repo, no git
+-#         invocation, and no write of any kind. A root that is missing,
+-#         unreadable, or empty of notes resolves to silence, like every other
+-#         failure path here.
++#         examined. Only candidate notes need Git checks. Their contents are
++#         never opened. A missing or unreadable root, or one without eligible
++#         notes, resolves to silence.
+ #
+ # BOUND READ (issue #1606): the note is read from one open descriptor, and the
+ #         checks above are made against the file on that descriptor. A note or
+@@ -279,25 +277,6 @@ log_hook_error() {
+     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [session-start-handoff] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
+ }
+
+-# note_age_hours <file> -> echoes whole hours since mtime, or returns 1.
+-#
+-# Portable mtime: BSD/macOS `stat -f %m` vs GNU `stat -c %Y`. GNU's `-f` means
+-# "filesystem status" (not "-f FORMAT"), so it does not fail cleanly - it can
+-# print a filesystem report. Validate against ^[0-9]+$ before trusting either
+-# form rather than relying on exit status alone.
+-note_age_hours() {  # <file>
+-    local f="$1" mtime now age
+-    mtime=$(stat -f %m "$f" 2>/dev/null) || mtime=""
+-    [[ "$mtime" =~ ^[0-9]+$ ]] || { mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=""; }
+-    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+-    now=$(date +%s 2>/dev/null) || now=""
+-    [[ "$now" =~ ^[0-9]+$ ]] || return 1
+-    age=$(( (now - mtime) / 3600 ))
+-    # Clock skew / a future mtime would otherwise produce a negative age.
+-    if (( age < 0 )); then age=0; fi
+-    printf '%s' "$age"
+-}
+-
+ # age_label <hours> -> "just now" | "Nh old" | "Nd old"
+ age_label() {  # <hours>
+     local h="$1"
+@@ -310,8 +289,11 @@ age_label() {  # <hours>
+ # Bind the eligibility checks, age, size and content to one directory and
+ # file identity. Bash redirections cannot request O_NOFOLLOW or O_NONBLOCK.
+ # Pointer mode uses only metadata and never opens the note.
+-local_note() {  # <checkout-root> <in-git>
+-    python3 -I -S - "$1" "$2" "${REPO_HANDOFF_POINTER_ONLY:-}" \
++local_note() {  # <checkout-root> <pointer-only>
++    local note="$1/.claude/handoff.md"
++    [[ ! -L "$1/.claude" && ! -L "$note" && -f "$note" ]] || return 0
++    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; return 0; }
++    python3 -I -S - "$1" "$2" \
+         "$MAX_BODY_BYTES" "$MAX_HEADERS" <<'PYTHON'
+ import json
+ import os
+@@ -320,7 +302,7 @@ import subprocess
+ import sys
+ import time
+
+-root, in_git, pointer_only, body_cap, max_headers = sys.argv[1:]
++root, pointer_only, body_cap, max_headers = sys.argv[1:]
+ directory = os.path.join(root, ".claude")
+ name = "handoff.md"
+
+@@ -359,20 +341,26 @@ def pending_note():
+
+     if not same_local_note():
+         return
+-    if in_git == "true":
+-        # Git may record either component with different case on a folding
+-        # volume. Compare each indexed spelling to the original file identity.
+-        tracked = subprocess.check_output(
+-            ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
+-        for path in tracked.split(b"\0")[:-1]:
+-            if path == b".claude/handoff.md":
+-                return
+-            try:
+-                indexed = os.stat(os.path.join(os.fsencode(root), path))
+-            except FileNotFoundError:
+-                continue
+-            if os.path.samestat(info, indexed):
+-                return
++    # A sibling scan can encounter a directory beneath another checkout.
++    # Only the checkout root is a handoff destination.
++    toplevel = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root)
++    if not os.path.samefile(root, toplevel[:-1]):
++        return
++    subprocess.run(["git", "check-ignore", "-q", "--", ".claude/handoff.md"], cwd=root, check=True)
++
++    # Git may record either component with different case on a folding
++    # volume. Compare each indexed spelling to the original file identity.
++    tracked = subprocess.check_output(
++        ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
++    for path in tracked.split(b"\0")[:-1]:
++        if path == b".claude/handoff.md":
++            return
++        try:
++            indexed = os.stat(os.path.join(os.fsencode(root), path))
++        except FileNotFoundError:
++            continue
++        if os.path.samestat(info, indexed):
++            return
+
+     result = {"ageHours": max(0, (int(time.time()) - int(info.st_mtime)) // 3600)}
+     if pointer_only == "1":
+@@ -463,8 +451,7 @@ main_checkout_note() {  # <repo-root>
+ # contract (see the READ-ONLY header note above).
+ #
+ # Bounded by construction: one glob level, at most MAX_SIBLING_DIRS entries
+-# examined, no recursion, no `cd`, no git invocation. Any failure resolves to
+-# silence rather than noise.
++# examined. Only regular-file candidates go through the pointer-only check.
+ sibling_context() {
+     local root="${REPO_HANDOFF_SIBLING_ROOT:-}"
+     [[ -n "$root" ]] || return 0
+@@ -493,7 +480,7 @@ sibling_context() {
+         note="${dir}.claude/handoff.md"
+         [[ -f "$note" && -r "$note" ]] || continue
+
+-        hours=$(note_age_hours "$note") || hours=""
++        hours=$(local_note "${dir%/}" 1 2>/dev/null | jq -er '.ageHours') || continue
+         [[ "$hours" =~ ^[0-9]+$ ]] || continue
+         label=$(age_label "$hours")
+         if (( hours >= STALE_HOURS )); then
+@@ -589,47 +576,21 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
+     exit 0
+ fi
+
+-# Git uses the same exit status for an ordinary non-repository directory and
+-# discovery errors such as refused ownership. Only fall back to cwd when Git
+-# reports no repository and there is no inaccessible or damaged checkout.
++# The writer needs Git to verify the ignore rule in the checkout it writes to.
+ [[ -n "$CWD" && -d "$CWD" ]] || exit 0
+-NOTE_IN_GIT_REPO=true
+-if ! REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null); then
+-    # Both the normal and mount-boundary forms start with this diagnostic.
+-    diagnostic=$(LC_ALL=C git -C "$CWD" rev-parse --git-dir 2>&1) && exit 0
+-    [[ "$diagnostic" == 'fatal: not a git repository (or any '* ]] || exit 0
+-    # A missing HEAD can make Git skip a .git directory during discovery.
+-    REPO_ROOT=$(CDPATH='' cd -- "$CWD" && pwd -P) || exit 0
+-    ancestor="$REPO_ROOT"
+-    while :; do
+-        [[ -x "$ancestor" && ! -e "$ancestor/.git" && ! -L "$ancestor/.git" ]] || exit 0
+-        [[ "$ancestor" != / ]] || break
+-        ancestor=${ancestor%/*}
+-        ancestor=${ancestor:-/}
+-    done
+-    NOTE_IN_GIT_REPO=false
+-fi
++REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || exit 0
+
+-# This checkout's own note first: a note in the main checkout, or one left in
+-# this worktree by an older /repo:handoff, is read exactly as before.
++# Prefer an eligible note in this checkout, including one left in a linked
++# worktree by an older /repo:handoff.
+ NOTE="$REPO_ROOT/.claude/handoff.md"
+ NOTE_HOME=""
+-LOCAL_NOTE=""
+-# pending_at <checkout-root> <in-git> -> sets LOCAL_NOTE when that checkout holds
+-# an eligible note. An ineligible note reads as no note at all.
+-pending_at() {
+-    local n="$1/.claude/handoff.md"
+-    [[ ! -L "$1/.claude" && ! -L "$n" && -f "$n" ]] || return 0
+-    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; exit 0; }
+-    LOCAL_NOTE=$(local_note "$1" "$2" 2>/dev/null) || exit 0
+-}
+-pending_at "$REPO_ROOT" "$NOTE_IN_GIT_REPO"
++LOCAL_NOTE=$(local_note "$REPO_ROOT" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
+ if [[ -z "$LOCAL_NOTE" ]]; then
+     # No note HERE. A linked worktree's note is written to the main checkout
+     # (issue #1618, see the header), so look there before concluding anything.
+     MAIN_NOTE=$(main_checkout_note "$REPO_ROOT") || MAIN_NOTE=""
+     if [[ -n "$MAIN_NOTE" ]]; then
+-        pending_at "${MAIN_NOTE%/.claude/handoff.md}" true
++        LOCAL_NOTE=$(local_note "${MAIN_NOTE%/.claude/handoff.md}" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
+         if [[ -n "$LOCAL_NOTE" ]]; then
+             NOTE="$MAIN_NOTE"
+             NOTE_HOME="the main checkout"
+diff --git a/hooks/repo/tests/test-guard-agy-bridge.sh b/hooks/repo/tests/test-guard-agy-bridge.sh
+index ee22062..3961bda 100755
+--- a/hooks/repo/tests/test-guard-agy-bridge.sh
++++ b/hooks/repo/tests/test-guard-agy-bridge.sh
+@@ -171,6 +171,8 @@ if [[ -x "$BRIDGE" ]]; then
+     }
+     mkdir -p "$WT_REPO/.claude"
+     printf '# Heading-marker-small-1606\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
++    assert_eq "SessionStart with an unignored note emits {}" "{}" "$(agy_session_message)"
++    printf '/.claude/handoff.md\n' > "$WT_REPO/.gitignore"
+     OUT_SS_NOTE="$(jq -nc --arg w "$WT_REPO" '{
+         cwd: $w,
+         conversationId: "conv-7",
+@@ -217,6 +219,8 @@ if [[ -x "$BRIDGE" ]]; then
+     assert_contains "a sibling pointer is announced" "$MIXED_OUT" "/s/.claude/handoff.md (3h old)"
+     SIB_ROOT="$SCRATCH/bridge-siblings"
+     git_fixture_init "$SIB_ROOT/here" 2>/dev/null || git init -q "$SIB_ROOT/here"
++    git_fixture_init "$SIB_ROOT/there" || exit 1
++    printf '/.claude/handoff.md\n' > "$SIB_ROOT/there/.gitignore"
+     mkdir -p "$SIB_ROOT/there/.claude"
+     printf 'sibling-note-body\n' > "$SIB_ROOT/there/.claude/handoff.md"
+     MIXED_OUT="$(jq -nc --arg w "$SIB_ROOT/here" '{cwd:$w, hookEventName:"SessionStart"}' \
+@@ -277,7 +281,6 @@ FLIPPING
+     assert_not_contains "SessionStart oversize note carries no body line" "$SS_MSG" "body-line-1-marker-1606"
+
+     # A note git tracks is not pending, ignore rule or no (#1606): {}.
+-    printf '.claude/handoff.md\n' > "$WT_REPO/.gitignore"
+     git -C "$WT_REPO" add -f .claude/handoff.md
+     assert_eq "SessionStart with a tracked note emits {}" "{}" "$(agy_session_message)"
+     git -C "$WT_REPO" rm -q --cached .claude/handoff.md
+@@ -1125,6 +1128,17 @@ COPY_OUT="$(cd "$T_FRESH/.agents" && jq -cn --arg cwd "$PWD" '{cwd:$cwd,hookEven
+     | "${HANDOFF_ENV[@]}" sh -c "$START_CMD_COPY")"
+ assert_contains "the preflighted copy emits a pointer for a local note" \
+     "$(jq -r '.injectSteps[0].systemMessage.systemMessage' <<<"$COPY_OUT")" "$T_FRESH/.claude/handoff.md"
++# Run the same installed entry point with ineligible inputs.
++PLAIN="$SCRATCH/outside-checkout"
++mkdir -p "$PLAIN/.claude"
++printf '# Handoff\n' > "$PLAIN/.claude/handoff.md"
++printf '!/.claude/handoff.md\n' >> "$T_FRESH/.gitignore"
++for cwd in "$PLAIN" "$T_FRESH"; do
++    COPY_OUT="$(cd "$T_FRESH/.agents" && jq -cn --arg cwd "$cwd" '{cwd:$cwd,hookEventName:"SessionStart"}' \
++        | "${HANDOFF_ENV[@]}" sh -c "$START_CMD_COPY")"
++    assert_eq "installed hook skips the ineligible note in $cwd" '{}' "$COPY_OUT"
++done
++printf '/.claude/handoff.md\n' >> "$T_FRESH/.gitignore"
+ git -C "$T_FRESH" add -f .claude/handoff.md
+ FRESH_OUT="$(pf_run "$T_FRESH")"
+ assert_eq "a tracked note does not block the reader check" "0" "$?"
+diff --git a/hooks/repo/tests/test-install-sessionstart-abs-spelling.sh b/hooks/repo/tests/test-install-sessionstart-abs-spelling.sh
+index 4a680fb..24b360a 100755
+--- a/hooks/repo/tests/test-install-sessionstart-abs-spelling.sh
++++ b/hooks/repo/tests/test-install-sessionstart-abs-spelling.sh
+@@ -69,6 +69,7 @@ new_target() {  # <name> -> prints the target path
+ }
+
+ note() {  # <target> — a pending handoff note the wired hook should surface
++    printf '/.claude/handoff.md\n' >> "$1/.git/info/exclude"
+     printf '# Handoff\n\nRun the test suite.\n' >"$1/.claude/handoff.md"
+ }
+
+diff --git a/hooks/repo/tests/test-session-start-handoff.sh b/hooks/repo/tests/test-session-start-handoff.sh
+index bf57ea3..8aa957d 100755
+--- a/hooks/repo/tests/test-session-start-handoff.sh
++++ b/hooks/repo/tests/test-session-start-handoff.sh
+@@ -16,8 +16,8 @@
+ #     additionalContext describing .claude/handoff.md (path, age, staleness) and
+ #     the note payload: the full body inlined at/under the size cap, a
+ #     headers-only outline plus an oversize warning above it (issue #33)
+-#   - announces only the operator's own untracked, regular-file note: one git
+-#     tracks, or one reached through a symlink, is not pending (issue #1606)
++#   - announces only an ignored, untracked regular note in its checkout
++#     and skips symlinks at the file and directory (issue #1606)
+ #   - with REPO_HANDOFF_POINTER_ONLY=1 (the Antigravity bridge, issue #1606)
+ #     announces the path and age and carries no byte of the note
+ #   - never exits non-zero, never emits malformed JSON, never writes the note
+@@ -142,6 +142,7 @@ make_repo() {  # <name> -> echoes path
+     local d="$SCRATCH/$1"
+     mkdir -p "$d/.claude"
+     git -C "$d" init -q 2>/dev/null || { git init -q "$d"; }
++    printf '/.claude/handoff.md\n' >> "$d/.git/info/exclude"
+     printf '%s' "$d"
+ }
+
+@@ -363,7 +364,12 @@ echo "-- a shipped note is not pending: tracked, or reached through a symlink (#
+
+ # Tracked, the ordinary way.
+ TRACKED="$(make_repo tracked)"
++printf '!/.claude/handoff.md\n' > "$TRACKED/.gitignore"
+ printf 'tracked-note-sentinel\n' > "$TRACKED/.claude/handoff.md"
++run_hook "$TRACKED" startup
++assert_empty "untracked note with a negated ignore rule: no output" "$HOOK_OUT"
++run_hook_pointer "$TRACKED" startup 1
++assert_empty "untracked note with a negated ignore rule: no pointer" "$HOOK_OUT"
+ git -C "$TRACKED" add .claude/handoff.md
+ run_hook "$TRACKED" startup
+ assert_eq        "tracked note: exit 0"                      "0" "$HOOK_EXIT"
+@@ -373,7 +379,7 @@ assert_empty     "tracked note: no output"                   "$HOOK_OUT"
+ # silent about the file when Git cannot establish its tracking status.
+ BROKEN="$(make_repo broken)"
+ printf 'note in a damaged checkout\n' > "$BROKEN/.claude/handoff.md"
+-git -C "$BROKEN" add .claude/handoff.md || exit 1
++git -C "$BROKEN" add -f .claude/handoff.md || exit 1
+ printf 'bad index\n' > "$BROKEN/.git/index"
+ run_hook "$BROKEN" startup
+ assert_empty "unreadable index: no announcement" "$HOOK_OUT"
+@@ -416,6 +422,7 @@ git_fixture_init "$CASE_REPO" || exit 1
+ mkdir "$CASE_REPO/.Claude"
+ printf 'indexed mixed-case note\n' > "$CASE_REPO/.Claude/HandOff.md"
+ git -C "$CASE_REPO" add .Claude/HandOff.md || exit 1
++printf '/.claude/handoff.md\n' >> "$CASE_REPO/.git/info/exclude"
+ if [[ -f "$CASE_REPO/.claude/handoff.md" ]]; then
+     git -C "$CASE_REPO" config core.ignoreCase false || exit 1
+     run_hook "$CASE_REPO" startup
+@@ -723,7 +730,13 @@ echo "-- sibling-repo visibility, opt-in via REPO_HANDOFF_SIBLING_ROOT (#257) --
+ # A loose FILE at the root level proves the single-level glob ignores non-dirs.
+ SIBROOT="$SCRATCH/siblings"
+ mkdir -p "$SIBROOT/alpha/.claude" "$SIBROOT/beta/.claude" "$SIBROOT/gamma"
+-git -C "$SIBROOT/alpha" init -q 2>/dev/null || git init -q "$SIBROOT/alpha"
++for sibling in alpha beta; do
++    git_fixture_init "$SIBROOT/$sibling" || exit 1
++    printf '/.claude/handoff.md\n' >> "$SIBROOT/$sibling/.git/info/exclude"
++done
++mkdir -p "$SIBROOT/plain/.claude" "$SIBROOT/unignored/.claude"
++git_fixture_init "$SIBROOT/unignored" || exit 1
++touch "$SIBROOT/plain/.claude/handoff.md" "$SIBROOT/unignored/.claude/handoff.md"
+ printf '%s' "$NOTE_BODY"                   > "$SIBROOT/alpha/.claude/handoff.md"
+ printf 'sibling-beta-body-sentinel\n'      > "$SIBROOT/beta/.claude/handoff.md"
+ set_mtime_ago "$SIBROOT/beta/.claude/handoff.md" -9d "9 days ago"
+@@ -753,6 +766,8 @@ CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext //
+ assert_contains "sibling scan: says no note is pending here" "$CTX" \
+     "No /repo:handoff note is pending in THIS repository"
+ assert_contains "sibling scan: names the opt-in variable"  "$CTX" "REPO_HANDOFF_SIBLING_ROOT ($SIBROOT)"
++assert_not_contains "sibling scan: skips a non-Git directory" "$CTX" "$SIBROOT/plain/.claude/handoff.md"
++assert_not_contains "sibling scan: skips an unignored note" "$CTX" "$SIBROOT/unignored/.claude/handoff.md"
+ assert_contains "sibling scan: reports the alpha note path" "$CTX" "$SIBROOT/alpha/.claude/handoff.md"
+ assert_contains "sibling scan: reports the beta note path"  "$CTX" "$SIBROOT/beta/.claude/handoff.md"
+ assert_contains "sibling scan: counts both notes"          "$CTX" "found 2 pending handoff notes"
+@@ -820,6 +835,7 @@ assert_empty "sibling root has no notes: no output"       "$HOOK_OUT"
+ LOCALWINS="$SIBROOT/localwins"
+ mkdir -p "$LOCALWINS/.claude"
+ git -C "$LOCALWINS" init -q 2>/dev/null || git init -q "$LOCALWINS"
++printf '/.claude/handoff.md\n' >> "$LOCALWINS/.git/info/exclude"
+ printf '%s' "$NOTE_BODY" > "$LOCALWINS/.claude/handoff.md"
+ run_hook_sibling "$LOCALWINS" startup "$SIBROOT"
+ CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+@@ -849,7 +865,11 @@ fi
+ #     glob order, and the truncation is disclosed rather than hidden.
+ CAPROOT="$SCRATCH/sibroot-cap"
+ for i in $(seq -w 1 70); do mkdir -p "$CAPROOT/d$i"; done
+-mkdir -p "$CAPROOT/d01/.claude" "$CAPROOT/d70/.claude"
++for sibling in d01 d70; do
++    git_fixture_init "$CAPROOT/$sibling" || exit 1
++    mkdir -p "$CAPROOT/$sibling/.claude"
++    printf '/.claude/handoff.md\n' >> "$CAPROOT/$sibling/.git/info/exclude"
++done
+ printf 'early\n' > "$CAPROOT/d01/.claude/handoff.md"
+ printf 'late\n'  > "$CAPROOT/d70/.claude/handoff.md"
+ run_hook_sibling "$BARE" startup "$CAPROOT"
+@@ -911,17 +931,15 @@ run_hook_raw '[]'
+ assert_eq        "JSON array payload: exit 0"             "0" "$HOOK_EXIT"
+ assert_empty     "JSON array payload: no output"          "$HOOK_OUT"
+
+-# Non-git cwd falls back to treating cwd itself as the root (the original
+-# proposal's `root=$(git rev-parse --show-toplevel) || root=$PWD`).
++# A plain directory cannot confirm the writer's ignore rule.
+ NOGIT="$SCRATCH/nogit"
+ mkdir -p "$NOGIT/.claude"
+ printf '%s' "$NOTE_BODY" > "$NOGIT/.claude/handoff.md"
+ run_hook "$NOGIT" startup
+-assert_eq        "non-git cwd: exit 0"                    "0" "$HOOK_EXIT"
+-CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+-assert_contains  "non-git cwd: falls back to cwd as root" "$CTX" "$NOGIT/.claude/handoff.md"
++assert_eq    "non-git cwd: exit 0" "0" "$HOOK_EXIT"
++assert_empty "non-git cwd: no announcement" "$HOOK_OUT"
+ run_hook_pointer "$NOGIT" startup 1
+-assert_contains  "non-git cwd: pointer still names the local note" "$HOOK_OUT" "$NOGIT/.claude/handoff.md"
++assert_empty "non-git cwd: no pointer" "$HOOK_OUT"
+
+ # ---------------------------------------------------------------------------
+ echo ""
+@@ -1072,6 +1090,9 @@ else
+     assert_eq        "main-checkout note: ...one level deeper"  "$NR/.claude/handoff.md" "$(hook_path "$WT3/.claude/sub")"
+     git -C "$WTMAIN" worktree remove --force "$WT3" >/dev/null 2>&1
+     printf 'second-worktree-local-sentinel\n' > "$WT2/.claude/handoff.md"
++    assert_eq "worktree's unignored note yields to the main checkout's ignored note" \
++        "$WTMAIN/.claude/handoff.md" "$(hook_path "$WT2")"
++    printf '/.claude/handoff.md\n' >> "$WTMAIN/.git/info/exclude"
+     CTX=$(hook_ctx "$WT2")
+     assert_contains     "old path: a note in this checkout is still found" "$CTX" "$WT2/.claude/handoff.md"
+     assert_contains     "old path: its body, not the main checkout's"      "$CTX" "second-worktree-local-sentinel"
+@@ -1084,7 +1105,6 @@ else
+     #     ignored note INSIDE a worktree leaves it clean, so the normal removal
+     #     takes the note with it. (The ignore rule comes from the shared
+     #     info/exclude, so the worktree has no change of its own to show.)
+-    printf '.claude/handoff.md\n' >> "$WTMAIN/.git/info/exclude"
+     printf 'lost-with-the-worktree-sentinel\n' > "$WT2/.claude/handoff.md"
+     assert_eq        "premise: an ignored note leaves the worktree clean" "" "$(git -C "$WT2" status --porcelain 2>&1)"
+     CTX=$(hook_ctx "$WT2")
+@@ -1115,6 +1135,7 @@ else
+     assert_eq        "bare: the writer keeps the note in this checkout" "$WTBW" "$(note_root_of "$WTBW")"
+     assert_empty     "bare: no note anywhere -> silence"        "$(hook_ctx "$WTBW")"
+     mkdir -p "$WTBW/.claude"
++    printf '/.claude/handoff.md\n' > "$WTBW/.gitignore"
+     printf 'bare-worktree-sentinel\n' > "$WTBW/.claude/handoff.md"
+     CTX=$(hook_ctx "$WTBW")
+     assert_contains  "bare: this checkout's note is read"       "$CTX" "$WTBW/.claude/handoff.md"
+@@ -1123,7 +1144,6 @@ else
+     # (g) Parity, on the remaining shapes: wherever the writer would put the note
+     #     is where the hook reads it from.
+     assert_eq        "parity: main checkout"                    "$WTMAIN/.claude/handoff.md" "$(hook_path "$WTMAIN")"
+-    assert_eq        "parity: non-git directory (the cwd itself)" "$NOGIT/.claude/handoff.md" "$(hook_path "$NOGIT")"
+     assert_eq        "parity: non-git directory, writer"        "$NOGIT" "$(note_root_of "$NOGIT")"
+
+     # (h) The main checkout's note passes the same eligibility checks as a
+@@ -1134,6 +1154,7 @@ else
+     git -C "$ELMAIN" worktree add -q "$ELWT" -b topic >/dev/null 2>&1
+     ELMAIN="$(cd "$ELMAIN" && pwd -P)"; ELWT="$(cd "$ELWT" && pwd -P)"
+     mkdir -p "$ELMAIN/.claude" "$ELWT/.claude"
++    printf '/.claude/handoff.md\n' > "$ELMAIN/.gitignore"
+     printf 'main-body-sentinel\n' > "$ELMAIN/.claude/handoff.md"
+     CTX=$(printf '{"cwd":"%s","source":"startup"}' "$ELWT" | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+     assert_contains     "main note, pointer only: names the path" "$CTX" "$ELMAIN/.claude/handoff.md"
+diff --git a/skills/repo/SKILL.md b/skills/repo/SKILL.md
+index c5fe91c..a00caf5 100644
+--- a/skills/repo/SKILL.md
++++ b/skills/repo/SKILL.md
+@@ -114,7 +114,7 @@ For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` m
+
+ ## Handoff-note hook (SessionStart)
+
+-`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). Only the operator's own untracked note is pending: one git tracks, or one reached through a symlink, is not announced, and the Antigravity bridge receives the note's path and age only. It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. From a linked worktree with no note of its own it reads the main checkout's note, where `/repo:handoff` writes one so that it survives the worktree's removal. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `.claude/skills/repo/references/guard-config.md` or `.agents/skills/repo/references/guard-config.md`).
++`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). The note must be an ignored, untracked regular file in its checkout. The hook skips symlinks. The Antigravity bridge receives only the note's path and age. It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. From a linked worktree with no note of its own it reads the main checkout's note, where `/repo:handoff` writes one so that it survives the worktree's removal. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `.claude/skills/repo/references/guard-config.md` or `.agents/skills/repo/references/guard-config.md`).
+
+ ## Refreshing this install (`resync-installed.sh`)
+
+diff --git a/skills/repo/references/guard-config.md b/skills/repo/references/guard-config.md
+index 8ad3f3a..820b553 100644
+--- a/skills/repo/references/guard-config.md
++++ b/skills/repo/references/guard-config.md
+@@ -67,10 +67,10 @@ See `hooks/repo/guard-destructive.sh` for the full stable interface (JSON I/O co
+
+ ## Handoff-note hook (`session-start-handoff.sh`) details
+
+-- **Pending notes.** The hook looks for the operator's untracked, regular-file `.claude/handoff.md`. It checks the Git index regardless of ignore rules, including tracked spellings that resolve to the same file on a case-insensitive volume. The reader uses Python 3 to open the note relative to its directory, refuse symlink traversal, and verify the nonblocking descriptor is a regular file. It stays silent if the directory or file changes identity during the read. It skips symlinks at the file or directory and a `.claude/` that is itself a Git checkout. A Git discovery or index error suppresses the local announcement. Outside Git, the hook looks for the note under the session's working directory. From a linked worktree with no eligible note of its own, it applies the same checks to the note in the main checkout.
++- **Pending notes.** The checkout holding `.claude/handoff.md` must ignore it. The hook also checks the Git index, including tracked spellings that resolve to the same file on a case-insensitive volume. The reader uses Python 3 to open the note relative to its directory, refuse symlink traversal, and verify the nonblocking descriptor is a regular file. It stays silent if the directory or file changes identity during the read. It skips symlinks at the file or directory and a `.claude/` that is itself a Git checkout. A session outside a Git worktree, or a failed Git check, produces no local announcement. From a linked worktree with no eligible note of its own, it applies the same checks to the note in the main checkout.
+ - **Size cap:** Notes at or under `MAX_BODY_BYTES` (10 KB) inline their full body into `hookSpecificOutput.additionalContext`; oversized notes fall back to an outline of `#`/`##` headers plus an explicit oversize warning.
+ - **Antigravity CLI:** `guard-agy-bridge.sh` runs the hook with `REPO_HANDOFF_POINTER_ONLY=1`, so the `SessionStart` `systemMessage` carries the note's path and age and never its body or headers, at any size; the agent reads the file itself. The bridge words that message from the hook's path and age metadata. The installed SessionStart entry and reader preflight both check the bridge and handoff hook for pointer protocol support. An incompatible pin on either side suppresses the announcement and fails preflight. To restore announcements, update the pinned hook or remove its pin and reinstall.
+-- **Sibling visibility (opt-in):** Export `REPO_HANDOFF_SIBLING_ROOT=<dir of checkouts>` to list sibling repos under that root (`"$ROOT"/*/.claude/handoff.md`, capped at `MAX_SIBLING_DIRS=64`) that hold a handoff note when the current repo has none (**path and age only, never the body**). Read-only, never `cd`s into siblings, fails open on missing/unreadable root.
++- **Sibling visibility (opt-in):** Export `REPO_HANDOFF_SIBLING_ROOT=<dir of checkouts>` to list sibling repos under that root (`"$ROOT"/*/.claude/handoff.md`, capped at `MAX_SIBLING_DIRS=64`) that hold a handoff note when the current repo has none (**path and age only, never the body**). The scan verifies each candidate in its own checkout. A missing or unreadable root yields no announcement.
+ - **Disable:** Remove the `SessionStart` entries from `.claude/settings.json` or run `uninstall.sh`.
+
+ ## Refreshing & pinning (`resync-installed.sh`)
+diff --git a/skills/repo/references/handoff-runtimes.md b/skills/repo/references/handoff-runtimes.md
+index 79146c4..106d61c 100644
+--- a/skills/repo/references/handoff-runtimes.md
++++ b/skills/repo/references/handoff-runtimes.md
+@@ -128,8 +128,9 @@ even under `--force`.
+
+ ## Publishing the note (step 4, every runtime)
+
+-The shipped reader skips a note that git tracks, a symlink or non-file, and a
+-note under a symlinked or separately checked-out `.claude/`. A separate check
++The reader requires Git to confirm that the checkout holding the note ignores
++it. It also skips a tracked note, a symlink or non-file, and a note under a
++symlinked or separately checked-out `.claude/`. A separate check
+ followed by a write can land somewhere else, so this block checks and writes in
+ one process, bound to the directory it checked. The note is owner-only, and is
+ staged in a directory that ignores its own contents, so a run killed part-way
+
+base-commit: 8c1193e7b85364b343e3330d50034b8fc93f57ac

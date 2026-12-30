@@ -13,6 +13,15 @@
 # that never gets absorbed lingers silently. handoff.md calls a stale note "a
 # trap of its own". This hook makes both facts visible at session start.
 #
+# WHERE THE NOTE IS LOOKED FOR (issue #1618): first in the current checkout's
+#         own .claude/handoff.md, exactly as before. If it has none and it is
+#         a LINKED worktree, in the main checkout's .claude/handoff.md instead.
+#         /repo:handoff writes a worktree's note there, because Loom removes a
+#         merged worktree once git reports it clean and an ignored file does
+#         not make it dirty: a note left in the worktree went with it, and the
+#         next session, opened in the main checkout, never saw it.
+#         See main_checkout_note for how the main checkout is recognised.
+#
 # =============================================================================
 # STABLE INTERFACE (the contract install.sh/uninstall.sh and the tests rely on)
 # =============================================================================
@@ -23,7 +32,7 @@
 #         Anything else in the payload is ignored.
 #
 # Output: silence + exit 0  => nothing to surface;  otherwise EXACTLY one JSON
-#         object on stdout:
+#         object on stdout (pointer-only mode, below, has its own shape):
 #           { "hookSpecificOutput": { "hookEventName": "SessionStart",
 #               "additionalContext": "..." } }
 #         The "hookEventName" field is REQUIRED by Claude Code's schema -
@@ -44,6 +53,18 @@
 #         any other file in the repo. Deleting the note after it is absorbed is
 #         the /repo:handoff one-shot contract's job, not this hook's. The only
 #         file it may ever write is its own diagnostic error log.
+#
+# WHOSE NOTE (issue #1606): Git must confirm the note is ignored in the
+#         checkout that holds it before the hook reads or announces it.
+#         The hook skips:
+#           - a note git tracks. The index decides, whatever the ignore rules
+#             say: `git add -f` tracks, `git rm --cached` releases. In a
+#             repository whose index git cannot read, the note is not
+#             announced either.
+#           - a note that is a symlink, wherever it points;
+#           - a note inside a .claude/ directory that is a symlink or a
+#             nested checkout (including an initialized submodule).
+#         Each is treated like no note at all: silence, or the sibling scan.
 #
 # SOURCE GATING: only "startup" and "resume" are acted on. install.sh wires
 #         exactly those two matchers, and this script re-checks .source anyway
@@ -77,11 +98,37 @@
 #         in repo A left no trace readable from repo B.
 #         The scan is deliberately bounded and inert: a single level
 #         ("$ROOT"/*/.claude/handoff.md), at most MAX_SIBLING_DIRS entries
-#         examined, no recursion, no `cd` into a sibling repo, no git
-#         invocation, and no write of any kind. A root that is missing,
-#         unreadable, or empty of notes resolves to silence, like every other
-#         failure path here.
+#         examined. Only candidate notes need Git checks. Their contents are
+#         never opened. A missing or unreadable root, or one without eligible
+#         notes, resolves to silence.
+#
+# BOUND READ (issue #1606): the note is read from one open descriptor, and the
+#         checks above are made against the file on that descriptor. A note or
+#         .claude/ that is replaced while the hook runs resolves to silence.
+#
+# POINTER-ONLY MODE (issue #1606), REPO_HANDOFF_POINTER_ONLY=1, set by
+#         hooks/repo/guard-agy-bridge.sh for Antigravity, whose systemMessage
+#         must carry no text from a note. The note is not opened, and the
+#         output is metadata in a shape of its own, never additionalContext:
+#           {"handoffPointer":{"kind":"local","path":P,"ageHours":N}}
+#           {"handoffPointer":{"kind":"sibling","capped":B,
+#               "notes":[{"path":P,"ageHours":N}, ...]}}
+#         The bridge words the message itself. A copy of this hook that
+#         predates the mode (one pinned across an upgrade) answers with
+#         additionalContext, which the bridge drops. Everything else (whose
+#         note, audience, source gating) is unchanged. Any other value, or
+#         unset: the ordinary payload policy below.
 # =============================================================================
+
+# Probe with empty stdin. An older hook ignores the argument and prints nothing.
+if [[ "${1:-}" == --handoff-protocol ]]; then
+    echo handoff-pointer-v1
+    exit 0
+fi
+
+# Older managed wiring may still call the bridge directly after a payload-only
+# resync. Antigravity identifies itself even if that bridge predates pointer mode.
+if [[ "${ANTIGRAVITY_AGENT:-}" == 1 ]]; then REPO_HANDOFF_POINTER_ONLY=1; fi
 
 # Age thresholds (hours). STALE_HOURS is the ">7d" line handoff.md warns about.
 RECENT_HOURS=48
@@ -104,7 +151,7 @@ MAX_SIBLING_DIRS=64
 MAX_BODY_BYTES=10240
 MAX_HEADERS=9
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
 # =============================================================================
 # LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880) — the same
@@ -230,25 +277,6 @@ log_hook_error() {
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [session-start-handoff] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
 }
 
-# note_age_hours <file> -> echoes whole hours since mtime, or returns 1.
-#
-# Portable mtime: BSD/macOS `stat -f %m` vs GNU `stat -c %Y`. GNU's `-f` means
-# "filesystem status" (not "-f FORMAT"), so it does not fail cleanly - it can
-# print a filesystem report. Validate against ^[0-9]+$ before trusting either
-# form rather than relying on exit status alone.
-note_age_hours() {  # <file>
-    local f="$1" mtime now age
-    mtime=$(stat -f %m "$f" 2>/dev/null) || mtime=""
-    [[ "$mtime" =~ ^[0-9]+$ ]] || { mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=""; }
-    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
-    now=$(date +%s 2>/dev/null) || now=""
-    [[ "$now" =~ ^[0-9]+$ ]] || return 1
-    age=$(( (now - mtime) / 3600 ))
-    # Clock skew / a future mtime would otherwise produce a negative age.
-    if (( age < 0 )); then age=0; fi
-    printf '%s' "$age"
-}
-
 # age_label <hours> -> "just now" | "Nh old" | "Nd old"
 age_label() {  # <hours>
     local h="$1"
@@ -258,9 +286,125 @@ age_label() {  # <hours>
     fi
 }
 
+# Bind the eligibility checks, age, size and content to one directory and
+# file identity. Bash redirections cannot request O_NOFOLLOW or O_NONBLOCK.
+# Pointer mode uses only metadata and never opens the note.
+local_note() {  # <checkout-root> <pointer-only>
+    local note="$1/.claude/handoff.md"
+    [[ ! -L "$1/.claude" && ! -L "$note" && -f "$note" ]] || return 0
+    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; return 0; }
+    python3 -I -S - "$1" "$2" \
+        "$MAX_BODY_BYTES" "$MAX_HEADERS" <<'PYTHON'
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+
+root, pointer_only, body_cap, max_headers = sys.argv[1:]
+directory = os.path.join(root, ".claude")
+name = "handoff.md"
+
+
+def open_directory():
+    # Only lookup in the directory is needed, so do not require permission to
+    # list it: O_PATH on Linux, O_SEARCH on macOS.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_PATH"):
+        return os.open(directory, os.O_PATH | flags)
+    try:
+        return os.open(directory, os.O_RDONLY | flags)
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        # O_SEARCH is O_EXEC | O_DIRECTORY; not every Python exports either.
+        return os.open(directory, getattr(os, "O_EXEC", 0x40000000) | flags)
+
+
+def pending_note():
+    # This short-lived process owns both descriptors until it exits.
+    parent = open_directory()
+    parent_stat = os.fstat(parent)
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or not os.access(name, os.R_OK, dir_fd=parent):
+        return
+
+    def same_local_note():
+        # A nested checkout has its own index, outside the parent index check.
+        try:
+            os.stat(".git", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            return os.path.samestat(parent_stat, os.lstat(directory)) and os.path.samestat(info, current)
+        return False
+
+    if not same_local_note():
+        return
+    # A sibling scan can encounter a directory beneath another checkout.
+    # Only the checkout root is a handoff destination.
+    toplevel = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root)
+    if not os.path.samefile(root, toplevel[:-1]):
+        return
+    subprocess.run(["git", "check-ignore", "-q", "--", ".claude/handoff.md"], cwd=root, check=True)
+
+    # Git may record either component with different case on a folding
+    # volume. Compare each indexed spelling to the original file identity.
+    tracked = subprocess.check_output(
+        ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
+    for path in tracked.split(b"\0")[:-1]:
+        if path == b".claude/handoff.md":
+            return
+        try:
+            indexed = os.stat(os.path.join(os.fsencode(root), path))
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(info, indexed):
+            return
+
+    result = {"ageHours": max(0, (int(time.time()) - int(info.st_mtime)) // 3600)}
+    if pointer_only == "1":
+        return result if same_local_note() else None
+
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened) or not same_local_note():
+        return
+    result["size"] = opened.st_size
+    if opened.st_size <= int(body_cap):
+        content = subprocess.check_output(["head", "-c", body_cap], stdin=fd)
+    else:
+        # grep returns 1 for a valid note without headings.
+        headings = subprocess.run(["grep", "-m", max_headers, "-E", "^#{1,2} "],
+                                  stdin=fd, stdout=subprocess.PIPE)
+        if headings.returncode not in (0, 1):
+            return
+        content = b"\n".join(line.lstrip(b"#").lstrip(b" ") for line in headings.stdout.split(b"\n"))
+    result["text"] = content.decode("utf-8", "replace").rstrip("\n")
+    if same_local_note():
+        return result
+
+
+try:
+    result = pending_note()
+    if result is not None:
+        print(json.dumps(result))
+except (OSError, subprocess.CalledProcessError):
+    pass
+PYTHON
+}
+
+# emit_pointer <handoffPointer JSON> -> the pointer-only mode's one object.
+emit_pointer() {
+    local out
+    out=$(jq -cn --argjson p "$1" '{handoffPointer: $p}' 2>/dev/null) || out=""
+    [[ -n "$out" ]] || { log_hook_error "jq failed to build output JSON - emitting no pointer"; return 0; }
+    printf '%s\n' "$out"
+}
+
 # emit_context <text> -> the ONE JSON object this hook is allowed to print.
-# Every emitting path funnels through here so the output contract (exactly one
-# well-formed object, or silence) has a single implementation. Never emits
+# Every emitting path funnels through here or emit_pointer, so the output
+# contract (exactly one well-formed object, or silence) holds on each. Never emits
 # anything when jq could not build valid JSON.
 emit_context() {  # <additionalContext text>
     local out
@@ -268,6 +412,33 @@ emit_context() {  # <additionalContext text>
         '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}' 2>/dev/null) || out=""
     [[ -n "$out" ]] || { log_hook_error "jq failed to build output JSON - emitting no context"; return 0; }
     printf '%s\n' "$out"
+}
+
+# main_checkout_note <repo-root> -> prints <main-checkout>/.claude/handoff.md
+# when <repo-root> is a LINKED worktree, or nothing.
+#
+# The main checkout is where git keeps the repository's own .git directory:
+# `--git-common-dir` names it from every worktree, and a linked worktree is the
+# one checkout whose own git dir (`--absolute-git-dir`) is something else. Run
+# with -C <repo-root> so a relative answer is relative to the checkout, not to
+# wherever the session's cwd sits. Anything else prints nothing, and the note
+# stays where this checkout keeps it: the main checkout itself (same answer
+# either way), a bare repository's worktrees (common dir `x.git`: there is no
+# main checkout to hold a note), a separate git dir, or not a git repository.
+# Mirrors the NOTE_ROOT rule in commands/repo/handoff.md check 4 and in the
+# Antigravity preflight block of skills/repo/references/handoff-runtimes.md -
+# hooks are installed as standalone scripts, so it is duplicated, not sourced,
+# and test-session-start-handoff.sh holds the three equal. Every failure is
+# "no main checkout", never an error.
+main_checkout_note() {  # <repo-root>
+    local common gitdir
+    common=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 0
+    [[ -n "$common" ]] || return 0
+    [[ "$common" == /* ]] || common="$1/$common"
+    [[ "$common" == */.git ]] || return 0
+    gitdir=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    [[ -n "$gitdir" && "$gitdir" != "$common" ]] || return 0
+    printf '%s/.claude/handoff.md' "${common%/.git}"
 }
 
 # sibling_context -> echoes the sibling-note context text, or nothing at all.
@@ -280,8 +451,7 @@ emit_context() {  # <additionalContext text>
 # contract (see the READ-ONLY header note above).
 #
 # Bounded by construction: one glob level, at most MAX_SIBLING_DIRS entries
-# examined, no recursion, no `cd`, no git invocation. Any failure resolves to
-# silence rather than noise.
+# examined. Only regular-file candidates go through the pointer-only check.
 sibling_context() {
     local root="${REPO_HANDOFF_SIBLING_ROOT:-}"
     [[ -n "$root" ]] || return 0
@@ -293,20 +463,24 @@ sibling_context() {
         return 0
     fi
 
-    local dir note examined=0 capped=0 found=0 lines="" hours label
-    for dir in "$root"/*/; do
+    if [[ "$root" != /* ]]; then
+        root=$(CDPATH='' cd -- "$root" && pwd -P) || return 0
+    fi
+
+    local dir note examined=0 capped=0 found=0 lines="" hours label notes='[]'
+    for dir in "${root%/}"/*/; do
         # An unmatched glob comes back as the literal pattern; -d rejects it.
         [[ -d "$dir" ]] || continue
         if (( examined >= MAX_SIBLING_DIRS )); then capped=1; break; fi
         examined=$(( examined + 1 ))
 
         # Never report the repo the session is already in.
-        [[ "${dir%/}" != "$REPO_ROOT" ]] || continue
+        [[ ! "$dir" -ef "$REPO_ROOT" ]] || continue
 
         note="${dir}.claude/handoff.md"
         [[ -f "$note" && -r "$note" ]] || continue
 
-        hours=$(note_age_hours "$note") || hours=""
+        hours=$(local_note "${dir%/}" 1 2>/dev/null | jq -er '.ageHours') || continue
         [[ "$hours" =~ ^[0-9]+$ ]] || continue
         label=$(age_label "$hours")
         if (( hours >= STALE_HOURS )); then
@@ -314,6 +488,10 @@ sibling_context() {
         fi
 
         found=$(( found + 1 ))
+        if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+            notes=$(jq -cn --argjson a "$notes" --arg p "$note" --argjson h "$hours" \
+                '$a + [{path: $p, ageHours: $h}]' 2>/dev/null) || return 0
+        fi
         lines="$lines
   - $note ($label)"
     done
@@ -321,6 +499,12 @@ sibling_context() {
     # Silence is still the answer when there is nothing to say; "no note here"
     # only becomes worth reporting once a note exists somewhere else.
     (( found > 0 )) || return 0
+
+    if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+        jq -cn --argjson n "$notes" --argjson c "$capped" \
+            '{kind: "sibling", capped: ($c == 1), notes: $n}' 2>/dev/null || true
+        return 0
+    fi
 
     local noun="note"
     if (( found > 1 )); then noun="notes"; fi
@@ -392,32 +576,70 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     exit 0
 fi
 
-# Resolve the repo root from cwd (handles worktrees). Fall back to cwd itself
-# when it is not a git repo, mirroring the original proposal's
-# `root=$(git rev-parse --show-toplevel) || root=$PWD`.
+# The writer needs Git to verify the ignore rule in the checkout it writes to.
 [[ -n "$CWD" && -d "$CWD" ]] || exit 0
-REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || REPO_ROOT=""
-[[ -n "$REPO_ROOT" ]] || REPO_ROOT="$CWD"
+REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || exit 0
 
+# Prefer an eligible note in this checkout, including one left in a linked
+# worktree by an older /repo:handoff.
 NOTE="$REPO_ROOT/.claude/handoff.md"
-if [[ ! -f "$NOTE" || ! -r "$NOTE" ]]; then
-    # No note HERE. Before going silent, the opt-in sibling scan (issue #257)
-    # gets a chance to say whether there is one somewhere else - path and age
-    # only. Unset root => sibling_context prints nothing => unchanged silence.
+NOTE_HOME=""
+LOCAL_NOTE=$(local_note "$REPO_ROOT" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
+if [[ -z "$LOCAL_NOTE" ]]; then
+    # No note HERE. A linked worktree's note is written to the main checkout
+    # (issue #1618, see the header), so look there before concluding anything.
+    MAIN_NOTE=$(main_checkout_note "$REPO_ROOT") || MAIN_NOTE=""
+    if [[ -n "$MAIN_NOTE" ]]; then
+        LOCAL_NOTE=$(local_note "${MAIN_NOTE%/.claude/handoff.md}" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
+        if [[ -n "$LOCAL_NOTE" ]]; then
+            NOTE="$MAIN_NOTE"
+            NOTE_HOME="the main checkout"
+        fi
+    fi
+fi
+if [[ -z "$LOCAL_NOTE" ]]; then
+    # No note in this repository. Before going silent, the opt-in sibling scan
+    # (issue #257) gets a chance to say whether there is one somewhere else -
+    # path and age only. Unset root => sibling_context prints nothing =>
+    # unchanged silence.
     SIB_CONTEXT=$(sibling_context) || SIB_CONTEXT=""
     [[ -n "$SIB_CONTEXT" ]] || exit 0
-    emit_context "$SIB_CONTEXT"
+    if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+        emit_pointer "$SIB_CONTEXT"
+    else
+        emit_context "$SIB_CONTEXT"
+    fi
     exit 0
 fi
 
-AGE_H=$(note_age_hours "$NOTE") || AGE_H=""
+AGE_H=$(jq -er '.ageHours' <<<"$LOCAL_NOTE") || exit 0
 [[ "$AGE_H" =~ ^[0-9]+$ ]] || { log_hook_error "could not stat mtime of $NOTE - emitting no context"; exit 0; }
 AGE_LABEL=$(age_label "$AGE_H")
+
+# Pointer-only mode (issue #1606): path and age, and the note is not opened.
+if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+    POINTER=$(jq -cn --arg p "$NOTE" --argjson h "$AGE_H" \
+        '{kind: "local", path: $p, ageHours: $h}' 2>/dev/null) || POINTER=""
+    [[ -z "$POINTER" ]] || emit_pointer "$POINTER"
+    exit 0
+fi
+
+NOTE_BYTES=$(jq -er '.size' <<<"$LOCAL_NOTE") || exit 0
+NOTE_TEXT=$(jq -r '.text' <<<"$LOCAL_NOTE") || exit 0
 
 CONTEXT="A /repo:handoff note is pending in this repository.
 
   Path: $NOTE
   Age:  $AGE_LABEL"
+
+if [[ -n "$NOTE_HOME" ]]; then
+    # Read from a linked worktree: say why the Path is outside this checkout,
+    # so it is not mistaken for the sibling scan's do-not-touch foreign note.
+    CONTEXT="$CONTEXT
+  Home: $NOTE_HOME. /repo:handoff writes a worktree's note there so that it
+        survives the worktree's removal (issue #1618); the Path above is the
+        file to read, and to delete once absorbed."
+fi
 
 if (( AGE_H >= STALE_HOURS )); then
     CONTEXT="$CONTEXT
@@ -430,35 +652,26 @@ fi
 # outline conveys shape but nothing to act on, which was the observed failure.
 # Above the cap, fall back to that outline plus an explicit oversize warning so a
 # pathological note cannot bloat every launch. The read-in-full / one-shot
-# directive below is appended in BOTH branches.
-NOTE_BYTES=$(wc -c < "$NOTE" 2>/dev/null | tr -d '[:space:]') || NOTE_BYTES=""
-[[ "$NOTE_BYTES" =~ ^[0-9]+$ ]] || NOTE_BYTES=0
-
+# directive below is appended in EVERY branch.
 if (( NOTE_BYTES <= MAX_BODY_BYTES )); then
-    # Full body inline. `|| BODY=""` keeps a read failure on the fail-open path.
-    BODY=$(cat "$NOTE" 2>/dev/null) || BODY=""
     CONTEXT="$CONTEXT
 
 The full note follows between the markers - read it now:
 
 ----- BEGIN HANDOFF NOTE -----
-$BODY
+$NOTE_TEXT
 ----- END HANDOFF NOTE -----"
 else
-    # Oversize fallback: headers only. `|| true` because grep exits 1 when the
-    # note has no headers at all (a valid, non-error state) and head closing the
-    # pipe early can surface as a non-zero status.
-    HEADERS=$(grep -E '^#{1,2} ' "$NOTE" 2>/dev/null | head -n "$MAX_HEADERS" | sed 's/^#* *//' || true)
     CONTEXT="$CONTEXT
   OVERSIZE: this note is ${NOTE_BYTES} bytes, above the ${MAX_BODY_BYTES}-byte
-            inline cap, so only its section headers are shown below. Open the
-            note and read it in full now - the actionable detail is in the body,
-            not these headers."
-    if [[ -n "$HEADERS" ]]; then
+        inline cap, so only its section headers are shown below. Open the
+        note and read it in full now - the actionable detail is in the body,
+        not these headers."
+    if [[ -n "$NOTE_TEXT" ]]; then
         CONTEXT="$CONTEXT
 
 Sections:
-$(printf '%s\n' "$HEADERS" | sed 's/^/  - /')"
+$(printf '%s\n' "$NOTE_TEXT" | sed 's/^/  - /')"
     fi
 fi
 
