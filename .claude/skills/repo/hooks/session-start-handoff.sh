@@ -54,10 +54,9 @@
 #         the /repo:handoff one-shot contract's job, not this hook's. The only
 #         file it may ever write is its own diagnostic error log.
 #
-# WHOSE NOTE (issue #1606): only the operator's own untracked file is a
-#         pending note. The hook reads no other, because its body is inlined
-#         on the Claude Code path and a repository can ship a file at that path. Not
-#         announced, on any path:
+# WHOSE NOTE (issue #1606): Git must confirm the note is ignored in the
+#         checkout that holds it before the hook reads or announces it.
+#         The hook skips:
 #           - a note git tracks. The index decides, whatever the ignore rules
 #             say: `git add -f` tracks, `git rm --cached` releases. In a
 #             repository whose index git cannot read, the note is not
@@ -99,10 +98,9 @@
 #         in repo A left no trace readable from repo B.
 #         The scan is deliberately bounded and inert: a single level
 #         ("$ROOT"/*/.claude/handoff.md), at most MAX_SIBLING_DIRS entries
-#         examined, no recursion, no `cd` into a sibling repo, no git
-#         invocation, and no write of any kind. A root that is missing,
-#         unreadable, or empty of notes resolves to silence, like every other
-#         failure path here.
+#         examined. Only candidate notes need Git checks. Their contents are
+#         never opened. A missing or unreadable root, or one without eligible
+#         notes, resolves to silence.
 #
 # BOUND READ (issue #1606): the note is read from one open descriptor, and the
 #         checks above are made against the file on that descriptor. A note or
@@ -279,25 +277,6 @@ log_hook_error() {
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [session-start-handoff] $msg" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
 }
 
-# note_age_hours <file> -> echoes whole hours since mtime, or returns 1.
-#
-# Portable mtime: BSD/macOS `stat -f %m` vs GNU `stat -c %Y`. GNU's `-f` means
-# "filesystem status" (not "-f FORMAT"), so it does not fail cleanly - it can
-# print a filesystem report. Validate against ^[0-9]+$ before trusting either
-# form rather than relying on exit status alone.
-note_age_hours() {  # <file>
-    local f="$1" mtime now age
-    mtime=$(stat -f %m "$f" 2>/dev/null) || mtime=""
-    [[ "$mtime" =~ ^[0-9]+$ ]] || { mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=""; }
-    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
-    now=$(date +%s 2>/dev/null) || now=""
-    [[ "$now" =~ ^[0-9]+$ ]] || return 1
-    age=$(( (now - mtime) / 3600 ))
-    # Clock skew / a future mtime would otherwise produce a negative age.
-    if (( age < 0 )); then age=0; fi
-    printf '%s' "$age"
-}
-
 # age_label <hours> -> "just now" | "Nh old" | "Nd old"
 age_label() {  # <hours>
     local h="$1"
@@ -310,8 +289,11 @@ age_label() {  # <hours>
 # Bind the eligibility checks, age, size and content to one directory and
 # file identity. Bash redirections cannot request O_NOFOLLOW or O_NONBLOCK.
 # Pointer mode uses only metadata and never opens the note.
-local_note() {  # <checkout-root> <in-git>
-    python3 -I -S - "$1" "$2" "${REPO_HANDOFF_POINTER_ONLY:-}" \
+local_note() {  # <checkout-root> <pointer-only>
+    local note="$1/.claude/handoff.md"
+    [[ ! -L "$1/.claude" && ! -L "$note" && -f "$note" ]] || return 0
+    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; return 0; }
+    python3 -I -S - "$1" "$2" \
         "$MAX_BODY_BYTES" "$MAX_HEADERS" <<'PYTHON'
 import json
 import os
@@ -320,7 +302,7 @@ import subprocess
 import sys
 import time
 
-root, in_git, pointer_only, body_cap, max_headers = sys.argv[1:]
+root, pointer_only, body_cap, max_headers = sys.argv[1:]
 directory = os.path.join(root, ".claude")
 name = "handoff.md"
 
@@ -359,20 +341,26 @@ def pending_note():
 
     if not same_local_note():
         return
-    if in_git == "true":
-        # Git may record either component with different case on a folding
-        # volume. Compare each indexed spelling to the original file identity.
-        tracked = subprocess.check_output(
-            ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
-        for path in tracked.split(b"\0")[:-1]:
-            if path == b".claude/handoff.md":
-                return
-            try:
-                indexed = os.stat(os.path.join(os.fsencode(root), path))
-            except FileNotFoundError:
-                continue
-            if os.path.samestat(info, indexed):
-                return
+    # A sibling scan can encounter a directory beneath another checkout.
+    # Only the checkout root is a handoff destination.
+    toplevel = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root)
+    if not os.path.samefile(root, toplevel[:-1]):
+        return
+    subprocess.run(["git", "check-ignore", "-q", "--", ".claude/handoff.md"], cwd=root, check=True)
+
+    # Git may record either component with different case on a folding
+    # volume. Compare each indexed spelling to the original file identity.
+    tracked = subprocess.check_output(
+        ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
+    for path in tracked.split(b"\0")[:-1]:
+        if path == b".claude/handoff.md":
+            return
+        try:
+            indexed = os.stat(os.path.join(os.fsencode(root), path))
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(info, indexed):
+            return
 
     result = {"ageHours": max(0, (int(time.time()) - int(info.st_mtime)) // 3600)}
     if pointer_only == "1":
@@ -463,8 +451,7 @@ main_checkout_note() {  # <repo-root>
 # contract (see the READ-ONLY header note above).
 #
 # Bounded by construction: one glob level, at most MAX_SIBLING_DIRS entries
-# examined, no recursion, no `cd`, no git invocation. Any failure resolves to
-# silence rather than noise.
+# examined. Only regular-file candidates go through the pointer-only check.
 sibling_context() {
     local root="${REPO_HANDOFF_SIBLING_ROOT:-}"
     [[ -n "$root" ]] || return 0
@@ -493,7 +480,7 @@ sibling_context() {
         note="${dir}.claude/handoff.md"
         [[ -f "$note" && -r "$note" ]] || continue
 
-        hours=$(note_age_hours "$note") || hours=""
+        hours=$(local_note "${dir%/}" 1 2>/dev/null | jq -er '.ageHours') || continue
         [[ "$hours" =~ ^[0-9]+$ ]] || continue
         label=$(age_label "$hours")
         if (( hours >= STALE_HOURS )); then
@@ -589,47 +576,21 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     exit 0
 fi
 
-# Git uses the same exit status for an ordinary non-repository directory and
-# discovery errors such as refused ownership. Only fall back to cwd when Git
-# reports no repository and there is no inaccessible or damaged checkout.
+# The writer needs Git to verify the ignore rule in the checkout it writes to.
 [[ -n "$CWD" && -d "$CWD" ]] || exit 0
-NOTE_IN_GIT_REPO=true
-if ! REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null); then
-    # Both the normal and mount-boundary forms start with this diagnostic.
-    diagnostic=$(LC_ALL=C git -C "$CWD" rev-parse --git-dir 2>&1) && exit 0
-    [[ "$diagnostic" == 'fatal: not a git repository (or any '* ]] || exit 0
-    # A missing HEAD can make Git skip a .git directory during discovery.
-    REPO_ROOT=$(CDPATH='' cd -- "$CWD" && pwd -P) || exit 0
-    ancestor="$REPO_ROOT"
-    while :; do
-        [[ -x "$ancestor" && ! -e "$ancestor/.git" && ! -L "$ancestor/.git" ]] || exit 0
-        [[ "$ancestor" != / ]] || break
-        ancestor=${ancestor%/*}
-        ancestor=${ancestor:-/}
-    done
-    NOTE_IN_GIT_REPO=false
-fi
+REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || exit 0
 
-# This checkout's own note first: a note in the main checkout, or one left in
-# this worktree by an older /repo:handoff, is read exactly as before.
+# Prefer an eligible note in this checkout, including one left in a linked
+# worktree by an older /repo:handoff.
 NOTE="$REPO_ROOT/.claude/handoff.md"
 NOTE_HOME=""
-LOCAL_NOTE=""
-# pending_at <checkout-root> <in-git> -> sets LOCAL_NOTE when that checkout holds
-# an eligible note. An ineligible note reads as no note at all.
-pending_at() {
-    local n="$1/.claude/handoff.md"
-    [[ ! -L "$1/.claude" && ! -L "$n" && -f "$n" ]] || return 0
-    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; exit 0; }
-    LOCAL_NOTE=$(local_note "$1" "$2" 2>/dev/null) || exit 0
-}
-pending_at "$REPO_ROOT" "$NOTE_IN_GIT_REPO"
+LOCAL_NOTE=$(local_note "$REPO_ROOT" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
 if [[ -z "$LOCAL_NOTE" ]]; then
     # No note HERE. A linked worktree's note is written to the main checkout
     # (issue #1618, see the header), so look there before concluding anything.
     MAIN_NOTE=$(main_checkout_note "$REPO_ROOT") || MAIN_NOTE=""
     if [[ -n "$MAIN_NOTE" ]]; then
-        pending_at "${MAIN_NOTE%/.claude/handoff.md}" true
+        LOCAL_NOTE=$(local_note "${MAIN_NOTE%/.claude/handoff.md}" "${REPO_HANDOFF_POINTER_ONLY:-}" 2>/dev/null) || exit 0
         if [[ -n "$LOCAL_NOTE" ]]; then
             NOTE="$MAIN_NOTE"
             NOTE_HOME="the main checkout"

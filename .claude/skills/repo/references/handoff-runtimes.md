@@ -128,8 +128,9 @@ even under `--force`.
 
 ## Publishing the note (step 4, every runtime)
 
-The shipped reader skips a note that git tracks, a symlink or non-file, and a
-note under a symlinked or separately checked-out `.claude/`. A separate check
+The reader requires Git to confirm that the checkout holding the note ignores
+it. It also skips a tracked note, a symlink or non-file, and a note under a
+symlinked or separately checked-out `.claude/`. A separate check
 followed by a write can land somewhere else, so this block checks and writes in
 one process, bound to the directory it checked. The note is owner-only, and is
 staged in a directory that ignores its own contents, so a run killed part-way
