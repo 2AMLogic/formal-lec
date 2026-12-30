@@ -116,6 +116,13 @@ fn value(function: &BitExpr, ones: &[Bit]) -> bool {
         BitExpr::And(left, right) => value(left, ones) && value(right, ones),
         BitExpr::Or(left, right) => value(left, ones) || value(right, ones),
         BitExpr::Xor(left, right) => value(left, ones) != value(right, ones),
+        BitExpr::Mux(select, then, otherwise) => {
+            if value(select, ones) {
+                value(then, ones)
+            } else {
+                value(otherwise, ones)
+            }
+        }
     }
 }
 
@@ -1398,6 +1405,8 @@ fn words_only_systemverilog_reserves_are_names() {
 
 #[test]
 fn diagnostics_are_deterministic() {
+    const LEFT: &str =
+        "only a net, a select or a concatenation of them can be on the left of an assignment";
     let header = "module t (input a, output y);";
     let cases: Vec<(Vec<&str>, usize, &str)> = vec![
         (
@@ -1472,24 +1481,20 @@ fn diagnostics_are_deterministic() {
             "the pin `A` is connected twice on instance `u`",
         ),
         (
-            vec![header, "  INV u (.A(), .Y(y));", "endmodule"],
-            2,
-            "the pin `A` of instance `u` has no connection",
-        ),
-        (
             vec![header, "  INV u (.*);", "endmodule"],
             2,
             "the wildcard connection `.*` is not supported",
         ),
+        // An escaped identifier names something, and white space ends it.
         (
-            vec![header, "  INV u (y, a);", "endmodule"],
+            vec![header, "  wire \\ ;", "endmodule"],
             2,
-            "a cell instance needs named pin connections",
+            "an escaped identifier has no name",
         ),
         (
-            vec![header, "  INV u ();", "endmodule"],
+            vec![header, "  wire \\a"],
             2,
-            "the instance `u` has no pin connections",
+            "an escaped identifier is not ended by white space",
         ),
         (
             vec![header, "  INV u (.A(a), .Y(w));", "endmodule"],
@@ -1532,11 +1537,6 @@ fn diagnostics_are_deterministic() {
             "the `bufif0` primitive is not supported",
         ),
         (
-            vec![header, "  assign y = a ? a : a;", "endmodule"],
-            2,
-            "the operator `?` is not supported in a continuous assignment",
-        ),
-        (
             vec![header, "  assign y = a && a;", "endmodule"],
             2,
             "the operator `&&` is not supported in a continuous assignment",
@@ -1557,15 +1557,51 @@ fn diagnostics_are_deterministic() {
             "the operator `>>` is not supported in a continuous assignment",
         ),
         (
-            vec![header, "  assign y = {a, a};", "endmodule"],
+            vec![header, "  assign y = {a, 1};", "endmodule"],
             2,
-            "a concatenation is not supported in a continuous assignment",
+            "the constant 1 has no size; write one such as 1'b0",
         ),
         (
             vec![header, "  assign {y, y} = a;", "endmodule"],
             2,
-            "a concatenation is not supported on the left of an assignment",
+            "`y` is listed twice on the left of an assignment",
         ),
+        (
+            vec![
+                "module t (input a, output [0:3] y);",
+                "  assign {y[0:2], {y[2]}} = a;",
+                "endmodule",
+            ],
+            2,
+            "`y[2]` is listed twice on the left of an assignment",
+        ),
+        (
+            vec![header, "  assign {y, a} = a;", "endmodule"],
+            2,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![
+                "module t (a, y);",
+                "  output y;",
+                "  wire a;",
+                "  assign {y, {a}} = 2'b01;",
+                "  input a;",
+                "endmodule",
+            ],
+            4,
+            "the input `a` cannot be driven",
+        ),
+        (
+            vec![header, "  assign {y, 1'b0} = a;", "endmodule"],
+            2,
+            LEFT,
+        ),
+        (vec![header, "  assign {2{y}} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {y {y}} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {y & a} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {~y} = a;", "endmodule"], 2, LEFT),
+        (vec![header, "  assign {(y)} = a;", "endmodule"], 2, LEFT),
         (
             vec![header, "  assign y = 1'bx;", "endmodule"],
             2,
@@ -1686,11 +1722,7 @@ fn diagnostics_are_deterministic() {
             2,
             "a `buf` instance cannot drive a constant",
         ),
-        (
-            vec![header, "  assign 1'b0 = a;", "endmodule"],
-            2,
-            "expected a net name",
-        ),
+        (vec![header, "  assign 1'b0 = a;", "endmodule"], 2, LEFT),
         // A word only SystemVerilog reserves is a type before a name.
         (
             vec![header, "  wire bit w;", "endmodule"],
@@ -1987,11 +2019,6 @@ fn diagnostics_are_deterministic() {
             vec![header, "  `define X 1", "endmodule"],
             2,
             "a compiler directive is not supported",
-        ),
-        (
-            vec![header, "  wire \\a ;", "endmodule"],
-            2,
-            "an escaped identifier is not supported",
         ),
         (
             vec![header, "  wire 'b0;", "endmodule"],
@@ -2339,4 +2366,854 @@ fn diagnostics_display_their_line() {
             message: "unresolved reference to net `b`".to_owned(),
         }
     );
+}
+
+#[test]
+fn reads_escaped_identifiers_by_their_names() {
+    // A backslash, the name, and the white space that ends it (IEEE Std
+    // 1364-2005, 3.7.1). The name is what stands between, so a dot, a
+    // bracket or a reserved word can be part of it, and the backslash and
+    // the space are not. This is how Yosys writes a flattened hierarchy.
+    let source = "module \\top  (\\a , \\b , \\out );
+  input \\a ;
+  input [1:0] \\b ;
+  output \\out ;
+  wire \\n.x , \\n.y , \\module , \\begin ;
+  assign \\n.x  = \\a  & \\b [1];
+  assign \\n.y  = \\n.x ;
+  INV \\u.i  (.A(\\n.y ), .Y(\\module ));
+  assign \\begin  = \\module ;
+  BUF \\u.j  (\\begin , \\out );
+endmodule";
+    let top = module(source, "top");
+    let m = &top;
+    assert_eq!(
+        names(m.nets().iter()),
+        ["a", "b", "out", "n.x", "n.y", "module", "begin"]
+    );
+    let instances: Vec<&Connection> = m
+        .connections()
+        .iter()
+        .filter(|connection| {
+            matches!(
+                connection,
+                Connection::Instance { .. } | Connection::Positional { .. }
+            )
+        })
+        .collect();
+    // By name, and by position: each instance under its path, each pin
+    // and term the net it is tied to.
+    let pin_names = ["A", "Y"];
+    let described: Vec<NameRow> = instances
+        .iter()
+        .map(|connection| match connection {
+            Connection::Instance { name, cell, pins } => (
+                name.as_str(),
+                cell.as_str(),
+                pins.iter()
+                    .map(|pin| (pin.pin.as_str(), net_name(m, &pin.bits)))
+                    .collect(),
+            ),
+            Connection::Positional { name, cell, ports } => (
+                name.as_str(),
+                cell.as_str(),
+                ports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bits)| (pin_names[index], net_name(m, bits.as_deref().unwrap())))
+                    .collect(),
+            ),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        described,
+        [
+            ("u.i", "INV", vec![("A", "n.y"), ("Y", "module")]),
+            ("u.j", "BUF", vec![("A", "begin"), ("Y", "out")]),
+        ]
+    );
+    // A plain header whose first port is escaped is not an ANSI one.
+    let escaped = module("module m (\\input ); input \\input ; endmodule", "m");
+    assert_eq!(names(escaped.inputs()), ["input"]);
+
+    // The ending white space is part of the token: a line end after an
+    // escaped name ends the line, and what follows is read on the next.
+    let error =
+        Design::parse("module m (input a, output y);\n  wire \\w\n  @;\nendmodule").unwrap_err();
+    assert_eq!(
+        (error.line, error.message.as_str()),
+        (3, "unexpected character U+0040")
+    );
+    // A carriage return, with or without a line feed, ends it the same way.
+    for end in ["\r", "\r\n"] {
+        let error = Design::parse(&format!(
+            "module m (input a, output y);{end}  wire \\w{end}  @;{end}endmodule"
+        ))
+        .unwrap_err();
+        assert_eq!(error.line, 3);
+    }
+    // Anything but white space continues the name.
+    let dotted = module("module m; wire \\a;b ; endmodule", "m");
+    assert!(dotted.net("a;b").is_some());
+    // A name that nothing follows is not ended.
+    let error = Design::parse("module m; wire \\a").unwrap_err();
+    assert_eq!(
+        error.message,
+        "an escaped identifier is not ended by white space"
+    );
+}
+
+/// An instance with its cell and, per pin or term, the net it is tied to.
+type NameRow<'s> = (&'s str, &'s str, Vec<(&'s str, &'s str)>);
+
+/// The name of the one net a connection holds, or `constant`.
+fn net_name<'m>(module: &'m Module, bits: &[Signal]) -> &'m str {
+    match bits {
+        [Signal::Net(bit)] => module.location(*bit).expect("a bit of the module").0.name(),
+        [Signal::Const(_)] => "constant",
+        _ => panic!("one bit, {bits:?}"),
+    }
+}
+
+#[test]
+fn keeps_connections_by_position_in_source_order() {
+    // The ports a positional connection stands for are the module's to
+    // say, so the reader keeps the terms as written: an empty term is
+    // `None`, and a constant or a concatenation is a term like any other.
+    let source = "module t (input a, input b, output y, output z);
+  INV u (y, a, , 1'b0, {a, b});
+  INV v (), w (.A(a), .Y(z));
+  BUF x (.A(), .Y());
+endmodule";
+    let t = module(source, "t");
+    let m = &t;
+    let described: Vec<&Connection> = m.connections().iter().collect();
+    let a = scalar(m, "a");
+    let b = scalar(m, "b");
+    let y = scalar(m, "y");
+    let z = scalar(m, "z");
+    assert_eq!(
+        described[0],
+        &Connection::Positional {
+            name: "u".to_owned(),
+            cell: "INV".to_owned(),
+            ports: vec![
+                Some(vec![Signal::Net(y)]),
+                Some(vec![Signal::Net(a)]),
+                None,
+                Some(vec![Signal::Const(false)]),
+                Some(vec![Signal::Net(a), Signal::Net(b)]),
+            ],
+        }
+    );
+    // An instance with empty brackets connects no pin, and a pin with
+    // empty brackets is unconnected: it holds no bit.
+    assert_eq!(
+        described[1],
+        &Connection::Instance {
+            name: "v".to_owned(),
+            cell: "INV".to_owned(),
+            pins: vec![],
+        }
+    );
+    assert_eq!(
+        described[2],
+        &Connection::Instance {
+            name: "w".to_owned(),
+            cell: "INV".to_owned(),
+            pins: vec![
+                PinConnection {
+                    pin: "A".to_owned(),
+                    bits: vec![Signal::Net(a)]
+                },
+                PinConnection {
+                    pin: "Y".to_owned(),
+                    bits: vec![Signal::Net(z)]
+                },
+            ],
+        }
+    );
+    assert_eq!(
+        described[3],
+        &Connection::Instance {
+            name: "x".to_owned(),
+            cell: "BUF".to_owned(),
+            pins: vec![
+                PinConnection {
+                    pin: "A".to_owned(),
+                    bits: vec![]
+                },
+                PinConnection {
+                    pin: "Y".to_owned(),
+                    bits: vec![]
+                },
+            ],
+        }
+    );
+    // The instance names are apart from the nets, and a pin named twice is
+    // still an error, written with empty brackets or not.
+    for (statement, message) in [
+        (
+            "  INV y (a, a);",
+            "the instance `y` is already declared as a net",
+        ),
+        (
+            "  INV u (.A(), .A());",
+            "the pin `A` is connected twice on instance `u`",
+        ),
+        (
+            "  INV u (.*);",
+            "the wildcard connection `.*` is not supported",
+        ),
+    ] {
+        let source = format!("module t (input a, output y);\n{statement}\nendmodule");
+        let error = Design::parse(&source).unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (2, message));
+    }
+}
+
+#[test]
+fn concatenations_are_read_on_both_sides_of_an_assignment() {
+    let text = source(&[
+        "module t (input [7:0] a, input [0:3] b, input c,",
+        "          output [3:0] y, output [0:3] z, output w, output v);",
+        "  wire [5:0] n;",
+        "  assign { y[3:2], {z[0:1], y[1:0]}, w } = { a[7:6], {b[1:2], {1'b1, c}}, a[0] };",
+        "  assign {z[2:3], v} = {b[0], c, a[1]}, n = {a[3], {2'b10}};",
+        "endmodule",
+    ]);
+    let module = module(&text, "t");
+    let one = |name: &str, index: i32| net(bit(&module, name, index));
+    let constant = BitExpr::Const;
+    let expected = vec![
+        (bit(&module, "y", 3), one("a", 7)),
+        (bit(&module, "y", 2), one("a", 6)),
+        (bit(&module, "z", 0), one("b", 1)),
+        (bit(&module, "z", 1), one("b", 2)),
+        (bit(&module, "y", 1), constant(true)),
+        (bit(&module, "y", 0), net(scalar(&module, "c"))),
+        (scalar(&module, "w"), one("a", 0)),
+        (bit(&module, "z", 2), one("b", 0)),
+        (bit(&module, "z", 3), net(scalar(&module, "c"))),
+        (scalar(&module, "v"), one("a", 1)),
+        // `{a[3], {2'b10}}` has three bits, extended to the six of `n`.
+        (bit(&module, "n", 5), constant(false)),
+        (bit(&module, "n", 4), constant(false)),
+        (bit(&module, "n", 3), constant(false)),
+        (bit(&module, "n", 2), one("a", 3)),
+        (bit(&module, "n", 1), constant(true)),
+        (bit(&module, "n", 0), constant(false)),
+    ];
+    assert_eq!(assignments(&module), expected);
+}
+
+#[test]
+fn a_concatenation_takes_the_total_width_of_its_items() {
+    let text = source(&[
+        "module t (input [1:0] a, input b, output [1:0] h, output l,",
+        "          output [3:0] y, output [3:0] n, output [2:0] m);",
+        // Cut to the three bits of the left side.
+        "  assign {h, l} = {b, a, a};",
+        // Extended with zeros, before and after an operator.
+        "  assign y = {a, b};",
+        "  assign n = ~{a, b};",
+        "  assign m = {a, b} & {1'b1, a};",
+        "endmodule",
+    ]);
+    let module = module(&text, "t");
+    let targets = |names: &[&str]| -> Vec<Bit> {
+        names
+            .iter()
+            .flat_map(|name| module.net(name).unwrap().bits())
+            .collect()
+    };
+    for a in 0..4 {
+        for b in 0..2 {
+            let mut set = ones(&module, "a", a);
+            set.extend(ones(&module, "b", b));
+            let ab = a << 1 | b;
+            let read = |names: &[&str]| driven(&module, &targets(names), &set);
+            assert_eq!(read(&["h", "l"]), (b << 4 | a << 2 | a) & 7);
+            assert_eq!(read(&["y"]), ab);
+            assert_eq!(read(&["n"]), !ab & 15);
+            assert_eq!(read(&["m"]), ab & (4 | a));
+        }
+    }
+}
+
+#[test]
+fn bounds_how_deep_concatenations_nest() {
+    const DEEPEST: usize = 256;
+    let nested =
+        |depth: usize, name: &str| format!("{}{name}{}", "{".repeat(depth), "}".repeat(depth));
+    // Each place that reads a concatenation, with the deepest one on a line
+    // of its own.
+    let statements: [fn(&str) -> String; 4] = [
+        |item| format!("  assign\n{item} = a;"),
+        |item| format!("  assign y =\n{};", item.replace('y', "a")),
+        |item| format!("  BUF u (.A(\n{}), .Y(y));", item.replace('y', "a")),
+        |item| format!("  buf (y,\n{});", item.replace('y', "a")),
+    ];
+    for statement in statements {
+        let parse = |depth| {
+            Design::parse(&source(&[
+                "module t (input a, output y);",
+                &statement(&nested(depth, "y")),
+                "endmodule",
+            ]))
+        };
+        assert!(parse(DEEPEST).is_ok());
+        for depth in [DEEPEST + 1, 1_000_000] {
+            let error = parse(depth).unwrap_err();
+            assert_eq!(
+                (error.line, error.message.as_str()),
+                (3, "concatenations nest more than 256 deep")
+            );
+        }
+    }
+    // The level is left at each `}`: it bounds depth, not how many there are.
+    let many = vec![nested(DEEPEST - 1, "a"); 3].join(", ");
+    let text = source(&[
+        "module t (input a, output [2:0] y);",
+        &format!("  assign y = {{{many}}};"),
+        "endmodule",
+    ]);
+    assert!(Design::parse(&text).is_ok());
+}
+
+/// The value the assignments of a module with the body `assign y = <rhs>;`
+/// drive onto its `width` bits of `y`, under every assignment to its inputs
+/// `a`, `b` (two bits), `c`, `d`, `e`, `f` and `v` (three bits).
+fn truth_table(width: usize, rhs: &str) -> Vec<u32> {
+    let text = format!(
+        "module t (input a, input [1:0] b, input c, input d, input e, input f,\n  \
+         input [2:0] v, output [{}:0] y);\n  assign y = {rhs};\nendmodule\n",
+        width - 1
+    );
+    let module = module(&text, "t");
+    let inputs: Vec<Bit> = module.inputs().flat_map(|net| net.bits()).collect();
+    let targets: Vec<Bit> = module.net("y").unwrap().bits().collect();
+    (0..1u32 << inputs.len())
+        .map(|assignment| {
+            let ones: Vec<Bit> = inputs
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| assignment >> k & 1 == 1)
+                .map(|(_, &bit)| bit)
+                .collect();
+            driven(&module, &targets, &ones)
+        })
+        .collect()
+}
+
+#[test]
+fn reads_expressions_as_concatenation_items_at_their_own_widths() {
+    for (width, written, explicit) in [
+        (4, "{~a, b}", "{1'b0, ~a, b}"),
+        (4, "~a", "{~a, ~a, ~a, ~a} ^ 4'b0000"),
+        (4, "{a & c, ~d}", "{2'b00, a & c, ~d}"),
+        (4, "{{a ^ c, ~b}, d}", "{a ^ c, ~b[1], ~b[0], d}"),
+        (2, "{~a, b, d | e}", "{b[0], d | e}"),
+        (
+            4,
+            "{c ? a : b, d}",
+            "{1'b0, c & b[1], c & a | ~c & b[0], d}",
+        ),
+    ] {
+        // The second row is `~a` extended before it is negated.
+        let explicit = if written == "~a" {
+            "{3'b111, ~a}"
+        } else if written.starts_with("{c ?") {
+            "{1'b0, ~c & b[1], c & a | ~c & b[0], d}"
+        } else {
+            explicit
+        };
+        assert_eq!(
+            truth_table(width, written),
+            truth_table(width, explicit),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn reads_replications_of_whole_groups() {
+    for (written, explicit) in [
+        ("{2{a, 1'b0}}", "{a, 1'b0, a, 1'b0}"),
+        ("{4{a}}", "{a, a, a, a}"),
+        ("{2{{2{a}}}}", "{a, a, a, a}"),
+        ("{c, {2{d, {1{~e}}}}}", "{c, d, ~e, d, ~e}"),
+        ("{1_0{a}}", "{a, a, a, a}"),
+        ("{2{b}} & {a, c, d, e}", "{b, b} & {a, c, d, e}"),
+    ] {
+        assert_eq!(
+            truth_table(4, written),
+            truth_table(4, explicit),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn reads_conditionals() {
+    let same = |written: &str, explicit: &str| {
+        assert_eq!(
+            truth_table(4, written),
+            truth_table(4, explicit),
+            "{written}"
+        );
+    };
+    // Below `|`, and to the right.
+    same("a | c ? d : e ? f : b", "(a | c) ? d : (e ? f : b)");
+    same("a ? c ? d : e : f", "a ? (c ? d : e) : f");
+    assert_ne!(
+        truth_table(4, "a | c ? d : e"),
+        truth_table(4, "a | (c ? d : e)")
+    );
+    // Any set bit of the condition, at its own width: the high one alone.
+    same("v ? c : d", "(v[2] | v[1] | v[0]) ? c : d");
+    same("{a, 2'b00} ? c : d", "a ? c : d");
+    same("3'b000 ? c : d", "d");
+    same("~a ? c : d", "a ? d : c");
+    // The branches take the width of the context before the operator.
+    same("c ? ~a : b", "c ? {3'b111, ~a} : {2'b00, b}");
+    same("{c ? ~a : b}", "c ? {2'b00, 1'b1, ~a} : {2'b00, b}");
+    // Branches wider than the target are cut.
+    assert_eq!(
+        truth_table(1, "c ? b : {d, e}"),
+        truth_table(1, "c ? b[0] : e")
+    );
+}
+
+#[test]
+fn replicates_signals_at_instance_pins_in_order() {
+    let text = "module top (input a, input c, output y);
+        sub u (.p({2{a, c}}), .q(y));
+        sub w ({1{{2{c}}, a, a}}, );
+        LIB l (.A({1{a}}), .Y(y));
+        buf (y, {1{a}});
+      endmodule
+      module sub (input [3:0] p, output q); endmodule";
+    let module = module(text, "top");
+    let bit = |name: &str| Signal::Net(module.net(name).unwrap().bits().next().unwrap());
+    let (a, c) = (bit("a"), bit("c"));
+    let [Connection::Instance { pins, .. }, Connection::Positional { ports, .. }, ..] =
+        module.connections()
+    else {
+        panic!("two instances of `sub`");
+    };
+    assert_eq!(pins[0].bits, [a, c, a, c]);
+    assert_eq!(ports[0].as_deref(), Some(&[c, c, a, a][..]));
+}
+
+#[test]
+fn rejects_malformed_replications_conditionals_and_reductions() {
+    const COUNT: &str = "a replication count is a positive decimal number";
+    const WIDE: &str = "wider than 1048576 bits";
+    for (statement, expected) in [
+        ("assign y = {0{a}};", COUNT),
+        ("assign y = {a{a}};", COUNT),
+        ("assign y = {2'd2{a}};", COUNT),
+        ("assign y = {(2){a}};", "has no size"),
+        ("assign y = {a, {a {a}}};", COUNT),
+        ("assign y = {2{a}, a};", "expected `}`"),
+        ("assign y = {a, 2{a}};", "a replication is written"),
+        ("assign y = 2{a};", "a replication is written"),
+        ("assign y = {2{3{a}}};", "a replication is written"),
+        (
+            "assign y = {99999999999999999999{a}};",
+            "count is too large",
+        ),
+        ("assign y = {1000000000{a}};", WIDE),
+        ("assign y = {18446744073709551615{a, a}};", WIDE),
+        ("assign y = {1024{{1025{a}}}};", WIDE),
+        ("assign y = {{1048576{a}}, a};", WIDE),
+        ("sub u (.p({1000000000{a}}));", WIDE),
+        ("sub u (.p({1024{{1025{a}}}}));", WIDE),
+        ("assign y = a ? a;", "expected `:`"),
+        ("assign y = a ? : a;", "expected an operand"),
+        ("assign y = a ? a : ;", "expected an operand"),
+        ("assign y = a : a;", "expected `;`"),
+        ("assign y = {a ? a, a};", "expected `:`"),
+        ("assign {2{y}} = a;", "can be on the left of an assignment"),
+        ("assign {a & y} = a;", "the input `a` cannot be driven"),
+        ("assign {y & a} = a;", "can be on the left of an assignment"),
+        ("assign y ? a : a = a;", "expected `=`"),
+        ("assign y = ~^a;", "the operator `~^` is not supported"),
+        ("assign y = ^~a;", "the operator `^~` is not supported"),
+        ("assign y = {a, ~^a};", "the operator `~^` is not supported"),
+        ("buf ({1{y}}, a);", "a replication cannot be on an output"),
+        ("sub u (.q({1{y}}));", "output port `q` of module `sub`"),
+        ("sub u (a, {1{y}});", "output port `q` of module `sub`"),
+    ] {
+        let text = format!(
+            "module t (input a, output y);\n  {statement}\nendmodule\n\
+             module sub (input p, output q); endmodule\n"
+        );
+        let error = diagnostic(&text);
+        assert_eq!(error.line, 2, "{statement}: {}", error.message);
+        assert!(
+            error.message.contains(expected),
+            "{statement}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn bounds_the_width_and_the_total_of_an_expansion() {
+    let parse = |body: &str| {
+        Design::parse(&format!(
+            "module t (input a, output y);\n{body}\nendmodule\n\
+             module sub (input p); endmodule\n"
+        ))
+    };
+    // The widest replication, and one bit more.
+    assert!(parse("  assign y = {1048576{a}};").is_ok());
+    assert!(parse("  assign y = {1048577{a}};").is_err());
+    // A pin costs its width, and the source expands to 2^22 units at most.
+    let pins = |count: usize| {
+        (0..count)
+            .map(|k| format!("sub u{k} (.p({{1048576{{a}}}}));"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(parse(&pins(4)).is_ok());
+    let error = parse(&format!("{}\nsub z (.p({{1{{a}}}}));", pins(4))).unwrap_err();
+    assert_eq!(error.line, 6);
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    // So is a concatenation of bitwise expressions: `~(m & n)` has 4 terms
+    // a bit, so 2^20 bits of it are the whole bound.
+    let packed = |rest: &str| {
+        parse(&format!(
+            "  wire [1048575:0] m, n, w;\n  assign w = {{~(m & n)}};\n{rest}"
+        ))
+    };
+    assert!(packed("").is_ok());
+    let error = packed("  assign y = {~a};").unwrap_err();
+    assert_eq!(error.line, 4);
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    // Nesting and an operator around the concatenation do not hide it.
+    for source in ["{{~(m & n)}} | n", "{{~(m & n & m)}}"] {
+        let error = parse(&format!(
+            "  wire [1048575:0] m, n, w;\n  assign w = {source};"
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("past 4194304 units"), "{error}");
+    }
+    // A concatenation of nets alone builds one term a bit and costs nothing.
+    assert!(packed("  assign y = {a};").is_ok());
+    // Conditions that multiply are counted before they are built.
+    let error = parse("  assign y = {1048576{a & a}} ? a : a;").unwrap_err();
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+    let nested = (0..6).fold("a".to_owned(), |inner, _| {
+        format!("({{64{{{inner} ? a : a}}}} ? a : a)")
+    });
+    let error = parse(&format!("  assign y = {nested};")).unwrap_err();
+    assert!(error.message.contains("past 4194304 units"), "{error}");
+}
+
+#[test]
+fn bounds_how_deep_an_expression_nests() {
+    let parse = |rhs: String| {
+        Design::parse(&format!(
+            "module t (input a, output y);\n  assign y = {rhs};\nendmodule\n"
+        ))
+    };
+    for (open, close) in [("(", ")"), ("a ? ", " : a"), ("a ? a : ", "")] {
+        let nested = |depth: usize| format!("{}a{}", open.repeat(depth), close.repeat(depth));
+        assert!(parse(nested(256)).is_ok(), "{open}");
+        for depth in [257, 1_000_000] {
+            let error = parse(nested(depth)).unwrap_err();
+            assert_eq!(
+                (error.line, error.message.as_str()),
+                (2, "an expression nests more than 256 deep")
+            );
+        }
+    }
+    // A long chain of one operator is balanced.
+    for operator in ["&", "|", "^", "^~"] {
+        let chain = vec!["a"; 100_000].join(operator);
+        assert!(parse(chain).is_ok(), "{operator}");
+    }
+    // Operators that alternate under parentheses do add depth.
+    let tall = |levels: usize| {
+        parse((0..levels).fold("a".to_owned(), |inner, _| {
+            format!("~({inner} & a ^~ a | a)")
+        }))
+    };
+    assert!(tall(200).is_ok());
+    let Err(error) = tall(250) else {
+        panic!("250 levels of five operators are too deep");
+    };
+    assert_eq!(
+        error.message,
+        "an expression is more than 1024 operators deep"
+    );
+}
+
+/// The concurrent assertions of a module body, as the reader keeps them:
+/// `(text, line)`.
+fn assertions(module: &Module) -> Vec<(&str, usize)> {
+    module
+        .assertions()
+        .iter()
+        .map(|assertion| (assertion.text.as_str(), assertion.line))
+        .collect()
+}
+
+#[test]
+fn concurrent_assertions_are_read_as_text_under_their_line() {
+    let design = Design::parse(&source(&[
+        "module t (input clk, input a, output y);",
+        "  // The request is acknowledged, in a comment with a ) and a ;.",
+        "  p_hold: assert property (@(posedge clk) /* ( ) */ a |-> y);",
+        "  assume property (@(posedge clk)",
+        "      disable iff (a)",
+        "      ##[1:2] a);",
+        "  cover property (@(posedge negedge_ck) y);",
+        "  assign y = a;",
+        "  assert property (@(posedge clk) (a until y) || ##[*] a);",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert_eq!(
+        assertions(module),
+        [
+            (
+                "p_hold: assert property (@(posedge clk) /* ( ) */ a |-> y);",
+                3
+            ),
+            (
+                "assume property (@(posedge clk)\n      disable iff (a)\n      ##[1:2] a);",
+                4
+            ),
+            ("cover property (@(posedge negedge_ck) y);", 7),
+            (
+                "assert property (@(posedge clk) (a until y) || ##[*] a);",
+                9
+            ),
+        ]
+    );
+    // A statement read in its module is its own: no instance, no expansion.
+    for assertion in module.assertions() {
+        assert_eq!(
+            (assertion.instance.as_deref(), assertion.expansion),
+            (None, None)
+        );
+    }
+    // The nets and connections are read as if the statements were comments,
+    // and the statement after the assertion is read in its turn.
+    assert_eq!(names(module.nets().iter()), ["clk", "a", "y"]);
+    assert_eq!(module.assertions()[1].text.lines().count(), 3);
+}
+
+#[test]
+fn a_line_ending_inside_an_assertion_counts_once_whatever_it_is() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = format!(
+            "module t (input clk, input a, output y);{ending}  /* a comment{ending}     over two lines */{ending}  \
+             assert property (@(posedge clk){ending}     a{ending}     |-> y);{ending}  assign y = a;{ending}endmodule{ending}"
+        );
+        let design = Design::parse(&text).unwrap();
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 1, "{ending:?}");
+        assert_eq!(module.assertions()[0].line, 4, "{ending:?}");
+        assert_eq!(module.connections().len(), 1, "{ending:?}");
+    }
+}
+
+#[test]
+fn a_delimited_assertion_outside_the_property_subset_is_read_too() {
+    // What a comparison reads is the netlist: a delimited statement is cut
+    // out of it whatever its property says, and the property checker alone
+    // judges the text.
+    let design = Design::parse(&source(&[
+        "module t (input clk, input [1:0] a, output y);",
+        "  assert property (@(posedge clk) a[->2] within ##[+] a);",
+        "  assert property (@(posedge clk) $onehot(a) and (a intersect ##[*] a));",
+        "  assign y = a[0];",
+        "endmodule",
+    ]))
+    .unwrap();
+    assert_eq!(design.module("t").unwrap().assertions().len(), 2);
+}
+
+#[test]
+fn an_assertion_that_is_not_delimited_is_an_error_at_its_line() {
+    let parse = |statement: &str| {
+        Design::parse(&source(&[
+            "module t (input clk, input a, output y);",
+            "  assign y = a;",
+            statement,
+            "endmodule",
+        ]))
+    };
+    for (statement, line, message) in [
+        (
+            "  assert property (@(posedge clk) a",
+            3,
+            "expected `)` to close the property",
+        ),
+        // The error stands at what is there instead of the `;`.
+        (
+            "  assert property (@(posedge clk) a) /* ; */",
+            4,
+            "expected `;` after the property",
+        ),
+        (
+            "  p: assert property (@(posedge clk) a) else y = 1'b0;",
+            3,
+            "expected `;` after the property",
+        ),
+        (
+            "  assert property (@(posedge clk) a));",
+            3,
+            "expected `;` after the property",
+        ),
+        (
+            "  assert property (@(posedge clk) a /* not closed",
+            3,
+            "unterminated comment",
+        ),
+        (
+            "  assert property named_property;",
+            3,
+            "expected `(` after `property`",
+        ),
+        (
+            "  begin: assert property (@(posedge clk) a);",
+            3,
+            "the reserved word `begin` cannot be used as a name",
+        ),
+    ] {
+        let error = parse(statement).unwrap_err();
+        assert_eq!(
+            (error.line, error.message.as_str()),
+            (line, message),
+            "{statement}"
+        );
+    }
+}
+
+#[test]
+fn cells_and_instances_named_like_the_words_of_an_assertion_are_read_as_before() {
+    let design = Design::parse(&source(&[
+        "module t (input property, input a, output y);",
+        "  assert u (.property(property), .a(a), .y(y));",
+        "  cover w (.a(a), .y(y));",
+        "  assume v (.a(a), .y(y));",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert!(module.assertions().is_empty());
+    let cells: Vec<_> = module
+        .connections()
+        .iter()
+        .map(|connection| match connection {
+            Connection::Instance { name, cell, .. } => (name.as_str(), cell.as_str()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(cells, [("u", "assert"), ("w", "cover"), ("v", "assume")]);
+}
+
+#[test]
+fn an_escaped_label_is_kept_as_written_for_the_property_reader_to_refuse() {
+    let design = Design::parse(&source(&[
+        "module t (input clk, input a, output y);",
+        "  \\p : assert property (@(posedge clk) a |-> y);",
+        "  assign y = a;",
+        "endmodule",
+    ]))
+    .unwrap();
+    let module = design.module("t").unwrap();
+    assert_eq!(
+        assertions(module),
+        [("\\p : assert property (@(posedge clk) a |-> y);", 2)]
+    );
+}
+
+#[test]
+fn an_instance_named_property_of_a_cell_named_like_an_assertion_is_an_instance() {
+    for pins in [
+        "(.a(a), .y(y))",
+        "(a, y)",
+        "({a, 1'b0}, y[0:0], , 2'b01)",
+        "({2{a, 1'b0}}, y)",
+        "({a, {2{{1{a}}}}}, y)",
+        "()",
+    ] {
+        for cell in ["assert", "assume", "cover"] {
+            let design = Design::parse(&source(&[
+                "module t (input a, output [0:0] y);",
+                &format!("  {cell} property {pins};"),
+                "endmodule",
+            ]))
+            .unwrap();
+            let module = design.module("t").unwrap();
+            assert!(module.assertions().is_empty(), "{cell} {pins}");
+            assert!(
+                matches!(
+                    module.connections(),
+                    [Connection::Instance { name, .. } | Connection::Positional { name, .. }]
+                        if name == "property"
+                ),
+                "{cell} {pins}"
+            );
+        }
+    }
+    // A property that is no pin list is still an assertion.
+    for property in ["(a |-> y)", "((a))", "(a == y)", "(@(posedge a) y)", "(!a)"] {
+        let design = Design::parse(&source(&[
+            "module t (input a, output y);",
+            &format!("  assert property {property};"),
+            "endmodule",
+        ]))
+        .unwrap();
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 1, "{property}");
+    }
+}
+
+#[test]
+fn a_parenthesis_of_a_string_or_an_escaped_identifier_does_not_delimit_an_assertion() {
+    // Counted, each opening one would take what follows into the property up
+    // to the closing one, and the netlist would lose the statements between.
+    for (open, close) in [
+        (r#"$test$plusargs("mode(")"#, r#"$test$plusargs("mode)")"#),
+        (r#"$test$plusargs("\"(")"#, r#"$test$plusargs("\\", ")")"#),
+        ("$test$plusargs(\"a\\\n(\")", "$test$plusargs(\")\")"),
+        (r"\n( ", r"\n) "),
+        (r#"\n" "#, r#"\"n "#),
+        (r"\n//( ", r"\n/*) "),
+    ] {
+        let text = source(&[
+            "module t (input clk, input a, output y);",
+            &format!("  assert property (@(posedge clk) {open});"),
+            "  assign y = a;",
+            &format!("  assert property (@(posedge clk) {close});"),
+            "endmodule",
+        ]);
+        let design = Design::parse(&text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        let module = design.module("t").unwrap();
+        assert_eq!(module.assertions().len(), 2, "{text}");
+        assert_eq!(module.connections().len(), 1, "{text}");
+    }
+    for (property, message) in [
+        ("\"a)", "unterminated string"),
+        (r#""""a)""""#, "a triple-quoted string is not supported"),
+        ("`A", "a compiler directive is not supported"),
+    ] {
+        let text = source(&[
+            "module t (input clk);",
+            &format!("  assert property ({property});"),
+            "endmodule",
+        ]);
+        let error = Design::parse(&text).unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (2, message), "{text}");
+    }
 }

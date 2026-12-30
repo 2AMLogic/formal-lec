@@ -72,6 +72,121 @@ non-zero is reported as `failed` together with that version, however much it
 printed first, so a break that only one release shows can be told apart in the
 report.
 
+### Clock-gate oracle
+
+With Yosys installed, `tests/clock_gate_oracle.rs` checks the same checker on
+the pairs of `formal-lec/fixtures/lec/` whose flip-flops are clocked through a
+clock gate: `enable_gold.v` against `enable_gate.v`, `enable_icg.v` and
+`enable_bug.v`, and `enable_fall_gold.v` against `enable_fall_gate.v` and
+`enable_fall_icg.v`, and `enable_gold.v` against `enable_statetable.v` and
+`enable_statetable_bug.v`. The sequence oracle above cannot: `async2sync` gives
+every flip-flop an edge at each step, whatever its clock, so a gated clock
+has no effect and the miter of `enable_gold.v` and `enable_gate.v` finds a
+false difference (`sat -seq 5 -set-at 1 in_rst_n 0 -prove-asserts m` finds a
+model, on Yosys 0.67+post). Here each side is read with the four libraries
+of the fixtures, `gold_cells.lib`, `gate_cells.lib` and
+`clock_gate_cells.lib` and `clock_gate_statetable_model.lib`, since a
+clock-gated netlist takes its cells from all of them, and passed through
+`clk2fflogic`. That pass makes the clock an ordinary input: a flip-flop takes at a step the data of the step before when
+its clock made its edge between the two, or its reset value when the reset
+was active at the step before, and a latch loads at each step at which it is
+transparent.
+
+Yosys does not read a `statetable` cell: with 0.67+post, `read_liberty`
+stops at `Missing function on output` for its internal pin, and
+`-ignore_miss_func` drops the cell. The last library is therefore a
+hand-written `latch` model of the cells of `clock_gate_statetable.lib`, which
+the checker reads instead. On those two pairs the oracle judges the netlists,
+not the checker's reading of the tables, which `formal-lec/tests/liberty.rs`
+tests.
+
+`clocked_sequence_script` in `src/oracle/yosys.rs` writes the script. After
+the miter, `sat -seq <steps> -set-init-zero` fixes the clock at every step
+with `-set-at`: `in_clk` at the level before the edge at each odd step and
+at the other at each even step, so that the edge comes between each odd step
+and the even step after it (low then high for a rising-edge design, high then
+low for a falling-edge one). Every register starts at 0. The reset is held
+for both steps of its cycle, as far as the run goes, and every other input
+is free at every step.
+
+Two steps are one cycle of the checker: the registers first show the values
+of cycle `k` at the even step `2k` and keep them through the odd step
+`2k + 1`, whose inputs are those of the cycle, and cycle 0 is step 1, where
+the registers start. So a check to depth `d` is `sat -seq 2d+1`. On the seven
+pairs above, the oracle finds no difference over `2d + 1` steps when the
+checker reports `bounded_equivalent` at depth `d`, and finds one over
+`2N + 1` steps but not over `2N - 1` when the checker reports a difference at
+cycle `N`; a difference in a register is first shown at the even step `2N`.
+
+The agreement is measured on these fixtures and is not claimed for every
+pair. The checker has one value of each input in a cycle, while the script
+lets an input change between the two steps. So an asynchronous clear or
+preset can pulse at an even step alone, a run the checker does not have, and
+a pair it reports bounded equivalent can then differ in the oracle. The
+checker
+starts a register with neither a `clear` nor a `preset` free, where the
+script starts it at 0, so the two compare such a pair alike only when the
+reset gives every register its value, as the flip-flops of these fixtures
+all have a `clear`. Run it with:
+
+    cargo test -p formal-lec-harness --test clock_gate_oracle -- --nocapture
+
+Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
+on the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset), with that
+command: the five equivalent pairs find no model at each depth from 0 to 8
+and at depth 20 (`sat -seq 41`, under a second a run); `enable_gold.v`
+against `enable_bug.v` finds none over 3 steps and one over 4 and 5, where
+the checker reports cycle 2, and the checker's cycle for
+`enable_statetable_bug.v` is 2 as well, with no model over 3 steps and one
+over 5. Two gates the checker refuses are refuted by the
+oracle alone, with no model over 3 steps and one over 5: `enable_gate.v` with
+each latch enabled by the clock itself, transparent on the wrong phase (a
+`ClockGate` diagnostic for the checker), and with each latch replaced by a
+wire (a `GatedClock` diagnostic). The file takes 5 to 7 seconds. Without
+Yosys the live checks print `skipping: ...` and pass.
+
+### Clock-gate induction oracle
+
+With Yosys installed, `tests/clock_gate_induction_oracle.rs` checks the
+induction checker (`formal_lec::seq::induction`) on the same seven pairs by
+an unbounded method. The miter is the clock-gate oracle's, with the clock
+an input, and `sat -tempinduct -seq 1 -maxsteps 40` proves it by induction
+or fails its base case. A `-set-at` option reaches only the base case of
+that pass, and the base case of a length `k` runs the steps `1` to `k + 1`.
+So the script fixes the clock, with a `-set-at` for each of the steps `1`
+to `41`, in the base case only, and the base case and the step cover
+different clock behaviours:
+
+- **Base case.** The clock makes the pattern of the clock-gate oracle, two
+  steps to a cycle, and the base case is that oracle's run, as long as the
+  induction needs. It covers the cycle model of the checker, with the same
+  caveat as the clock-gate oracle: an input may change between the two
+  steps of a cycle, a run the checker does not have.
+- **Step.** The state at the first step and every input at every step are
+  free, the clock included. A proven step holds for every clock behaviour:
+  a clock that stays at a level for several steps, glitches or never ticks,
+  besides the pattern.
+
+A proof therefore covers every run from reset under the clock pattern, and
+a base-case failure is a difference in such a run. The induction length
+Yosys reports is its own and is not compared with the `k` of the checker.
+Run it with:
+
+    cargo test -p formal-lec-harness --test clock_gate_induction_oracle -- --nocapture
+
+Measured with Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)
+on the AWS dispatch worker (`yosys` on `PATH`, `YOSYS_BIN` unset), with that
+command: the five equivalent pairs are proved at induction length 1, where
+the checker proves them at `k = 1`; `enable_gold.v` against `enable_bug.v`
+fails the base case at length 3, the steps `1` to `4`, where the checker
+reports a difference at cycle 2, and `enable_statetable_bug.v` does the same;
+and the two gates the checker refuses,
+with the latch on the wrong phase and with no latch, fail the base case at
+length 3 too, the refusal and the refutation asserted as such and not as
+two equal verdicts. A limit reached or a log without a result fails the
+test. The file takes under a second. Without Yosys the live checks print
+`skipping: ...` and pass.
+
 ## ABC oracle
 
 With both an ABC executable and Yosys, `tests/abc_oracle.rs` adds a second,
@@ -186,6 +301,35 @@ to their original; that test takes about 19 seconds and the whole file 21.
 The ABC comparison of the five combinational pairs agrees with the checker
 on each. Without the tools the live tests print `skipping: ...` and pass;
 the stand-in `yosys` of the test file covers every outcome and class.
+
+## Ordinary latch oracle
+
+[`tests/latch_oracle.rs`](../tests/latch_oracle.rs) reads the same Liberty
+cells and Verilog fixtures as the checker. Its Yosys miter wraps both sides
+in a two-step input driver, flattens the design and runs `clk2fflogic`.
+Step `2n + 1` is the high phase of checker cycle `n`, with fresh data and
+reset inputs. The driver saves both for the low phase at step `2n + 2` and
+compares `q` only at that step. Reset is asserted throughout cycle 0 and
+free in every later cycle, including reassertion. The lock-up latch's free
+initial value is overwritten in the first low phase before either flip-flop
+samples it.
+
+The bounded run uses `sat -seq STEPS -prove mismatch 0 m` at depths 0
+through 4, where `STEPS = 2 * (depth + 1)`. The unbounded run uses
+`sat -tempinduct -seq 1 -maxsteps 20 -prove mismatch 0 m`. The driver
+enforces alternating levels, stable inputs and low-phase comparison in
+the induction step as well as the base.
+
+| Pair | First differing checker cycle | First differing Yosys sample | Induction |
+| --- | --- | --- | --- |
+| Two flip-flops with a lock-up latch | None through 4 | None through step 10 | Proved |
+| Lock-up latch fed from the pipeline input | 2 | Step 6 | Base case refuted |
+| Flip-flop versus master–slave latches | None through 4 | None through step 10 | Proved |
+| Both latches transparent low | 1 | Step 4 | Base case refuted |
+
+Measured with Yosys 0.67+post (git `b8e7da6f`). Reproduce with
+`cargo test -p formal-lec-harness --test latch_oracle -- --nocapture`
+and `yosys` on `PATH` or `YOSYS_BIN` set.
 
 ## SAT solver and DRAT checker oracles
 

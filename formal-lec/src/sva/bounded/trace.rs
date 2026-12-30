@@ -1,5 +1,11 @@
-//! The witness of a violated assertion of [`super::check`] as a VCD trace
-//! of the netlist.
+//! The witness of a violated assertion or a reached cover of
+//! [`super::check`] as a VCD trace of the netlist.
+//!
+//! [`cover_vcd`] does for a `Reached` cover what [`vcd`] does for a
+//! `Violated` assertion, with the same file layout, up to the cycle of the
+//! hit. Its replay check is that the named attempt holds on the cycles of the
+//! file, that no attempt of the cover holds on a shorter prefix, and that no
+//! assumption fails through the hit.
 //!
 //! [`vcd`] takes the netlist, the items and the options of the check, and
 //! the `Violated` result it gave, replays the witness of that result on the
@@ -11,9 +17,15 @@
 //!
 //! One scope, named as the module. It holds every named net of the module,
 //! in declaration order, as a `wire`: the input ports, the clock, the
-//! outputs and the internal wires. Then every register, as a `reg` named as
-//! the reports name it: by its instance, or `instance.symbol` when its cell
-//! holds several state groups. A bus keeps its declared range, `[3:0]` or
+//! outputs and the internal wires. A netlist with a hierarchy is read as
+//! [`crate::lec`] reads it, with every instance of a module expanded, so a
+//! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! A name the format cannot hold, such as the escaped identifier `$a`, or
+//! one that starts with a backslash, is written after a backslash, with `%`
+//! and any byte that is not printable ASCII as `%` and two hexadecimal digits.
+//!
+//! Then every register, as a `reg` named as the reports name it: by its
+//! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. Each register shows the value it holds in the cycle, after its
 //! `clear` or `preset` has acted, as [`crate::seq`] models it.
@@ -21,12 +33,10 @@
 //! # Time
 //!
 //! One cycle takes 10 time units ([`CYCLE`]), and cycle `n` starts at time
-//! `10 * n`. The active clock edge is at the start of the cycle: a register
-//! takes there the value it shows in the cycle, and the inputs of the cycle
-//! appear there too. The values the properties read in a cycle are what the
-//! file shows from `10 * n` on, so a failure in cycle `c` is at time
-//! `10 * c`. At `10 * n + 5` the clock returns to its idle level, and the
-//! nets derived from it take their other value there. A netlist without a
+//! `10 * n` with the active clock level, the new inputs and flip-flop state.
+//! At `10 * n + 5` the clock returns to its idle level. The properties
+//! sample the settled values at that time, including the values of ordinary
+//! latches after both phases. A netlist without a
 //! clock port, a combinational one sampled on a clock external to the
 //! module, has one time in a cycle.
 //!
@@ -41,7 +51,9 @@
 //!
 //! The selected assertion and all assumptions are bound to the netlist and
 //! sampling clock using the same rules as [`super::check`]. The evaluator
-//! checks their sampled nets. The selected attempt must fail at the reported
+//! checks their sampled nets: for an item written in a module below the top
+//! module, the nets of that module as its instance holds them, read from the
+//! file under their paths. The selected attempt must fail at the reported
 //! cycle, with no earlier failure of the assertion and no assumption failure
 //! through that cycle. A discrepancy gives [`Error::Replay`]. Only bits read
 //! by these properties must be known. Other bits may appear as `x` in the file.
@@ -147,19 +159,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{bind, sampling_clock, Assertion, Options};
+use super::{bind, declared_clock, identified, sampling_clock_of, Assertion, Cover, Options};
 use crate::aig::{Aig, Lit};
-use crate::lec::{self, Diagnostic, Netlist, Side};
-use crate::seq::safety::{Frame, Unrolling};
-use crate::seq::trace::{bits, value, Nets, CYCLE};
+use crate::frontend::verilog::{Bit, Expansion, Module, Net, Signal};
+use crate::lec::{Diagnostic, Netlist, Side};
+use crate::seq::safety::{Frame, Observations, SamplingClock, Unrolling};
+use crate::seq::trace::{bits, value, Nets, Variables, CYCLE};
 use crate::seq::{InitialState, Polarity, Reset};
 use crate::sva::{Directive, Item, SvaError, Trace, Verdict};
-use crate::vcd::{Dump, Type, Value, Variable, Writer};
+use crate::vcd::{Value, Writer};
 
 /// Why a witness is not written as a trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The result is not a `Violated` one and carries no witness.
+    /// The result is not a `Violated` or `Reached` one and carries no witness.
     NoWitness,
     /// The witness lists `listed` of the `needed` cycles up to the failure.
     /// It was cut at `limit`, the `cycles` limit of the options, which has
@@ -191,7 +204,8 @@ pub enum Error {
         /// The cycle the result names.
         cycle: usize,
     },
-    /// The result names `property`, and that index identifies no assertion.
+    /// The result names `property`, and that index identifies no assertion,
+    /// or no cover for a cover result.
     Item {
         /// The index in the items.
         property: usize,
@@ -239,6 +253,9 @@ pub enum Error {
     Replay(Replay),
     /// A property cannot be judged on the replayed trace.
     Evaluate(SvaError),
+    /// The conflicts of [`Options::budget`] ran out while the netlist was
+    /// lowered for the replay.
+    Stopped,
     /// The file cannot be written.
     Format(crate::vcd::Error),
 }
@@ -257,6 +274,22 @@ pub enum Replay {
         /// Name of the sampled net.
         net: String,
         /// Cycle of the unknown value.
+        cycle: usize,
+    },
+    /// The attempt of the cover that starts at `start` does not succeed
+    /// within the witness.
+    Unreached {
+        /// The start of the attempt the result names.
+        start: usize,
+        /// The cycle the result names.
+        cycle: usize,
+    },
+    /// The attempt of the cover that starts at `start` already succeeds
+    /// before the reported cycle.
+    ReachedEarlier {
+        /// The start of that attempt.
+        start: usize,
+        /// The reported cycle.
         cycle: usize,
     },
     /// The attempt that starts at `start` does not fail at `cycle`.
@@ -289,9 +322,10 @@ pub enum Replay {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped => write!(f, "the conflict limit stopped the replay"),
             Self::NoWitness => write!(
                 f,
-                "the result carries no witness: only a `violated` result does"
+                "the result carries no witness: only a `violated` or `reached` result does"
             ),
             Self::Truncated {
                 limit,
@@ -323,7 +357,8 @@ impl fmt::Display for Error {
             Self::Item { property } => {
                 write!(
                     f,
-                    "the result names property {property}, which does not identify an assertion"
+                    "the result names property {property}, which does not identify an item of \
+                     its kind"
                 )
             }
             Self::Missing { cycle: None, name } => {
@@ -364,10 +399,7 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Replay(replay) => {
-                write!(
-                    f,
-                    "the witness does not replay to the failure of the result: {replay}"
-                )
+                write!(f, "the witness does not replay to the result: {replay}")
             }
             Self::Evaluate(error) => {
                 write!(f, "a property cannot be judged on the trace: {error}")
@@ -383,6 +415,14 @@ impl fmt::Display for Replay {
             Self::UnknownSample { net, cycle } => {
                 write!(f, "a sampled bit of `{net}` is unknown in cycle {cycle}")
             }
+            Self::Unreached { start, cycle } => write!(
+                f,
+                "the attempt that starts at cycle {start} does not succeed by cycle {cycle}"
+            ),
+            Self::ReachedEarlier { start, cycle } => write!(
+                f,
+                "the attempt that starts at cycle {start} succeeds before cycle {cycle}"
+            ),
             Self::Attempt { start, cycle } => write!(
                 f,
                 "the attempt that starts at cycle {start} does not fail in cycle {cycle}"
@@ -429,7 +469,83 @@ pub fn vcd(
     else {
         return Err(Error::NoWitness);
     };
-    let (cycle, start) = (*cycle, *start);
+    let claim = Claim {
+        directive: Directive::Assert,
+        cycle: *cycle,
+        property: *property,
+        start: *start,
+        initial,
+        initial_truncated: *initial_truncated,
+        cycles,
+        truncated: *truncated,
+    };
+    replay(netlist, items, options, &claim)
+}
+
+/// The trace of the witness of `reached`, a `Reached` result of
+/// [`super::check`] on `netlist`, `items` and `options`, as a VCD file up to
+/// the cycle of the hit.
+pub fn cover_vcd(
+    netlist: &Netlist<'_>,
+    items: &[Item],
+    options: &Options<'_>,
+    reached: &Cover,
+) -> Result<String, Error> {
+    let Cover::Reached {
+        cycle,
+        property,
+        start,
+        initial,
+        initial_truncated,
+        cycles,
+        truncated,
+        ..
+    } = reached
+    else {
+        return Err(Error::NoWitness);
+    };
+    let claim = Claim {
+        directive: Directive::Cover,
+        cycle: *cycle,
+        property: *property,
+        start: *start,
+        initial,
+        initial_truncated: *initial_truncated,
+        cycles,
+        truncated: *truncated,
+    };
+    replay(netlist, items, options, &claim)
+}
+
+/// What a result with a witness says.
+struct Claim<'a> {
+    /// `Assert` for a failure, and `Cover` for a hit.
+    directive: Directive,
+    cycle: usize,
+    property: usize,
+    start: usize,
+    initial: &'a InitialState,
+    initial_truncated: bool,
+    cycles: &'a [BTreeMap<String, String>],
+    truncated: bool,
+}
+
+fn replay(
+    netlist: &Netlist<'_>,
+    items: &[Item],
+    options: &Options<'_>,
+    claim: &Claim<'_>,
+) -> Result<String, Error> {
+    let Claim {
+        directive,
+        cycle,
+        ref property,
+        start,
+        initial,
+        ref initial_truncated,
+        cycles,
+        ref truncated,
+    } = *claim;
     // A result read back from JSON names any cycle it likes: one whose
     // length does not exist is refused like one the witness does not reach.
     let Some(needed) = cycle.checked_add(1) else {
@@ -452,34 +568,65 @@ pub fn vcd(
         });
     }
 
-    let item = items
+    items
         .get(*property)
-        .filter(|item| item.directive == Directive::Assert)
+        .filter(|item| item.directive == directive)
         .ok_or(Error::Item {
             property: *property,
         })?;
     let mut diagnostics = Vec::new();
-    let Some(module) = lec::top_module(netlist, Side::Gold, &mut diagnostics) else {
-        return Err(unknown(diagnostics, options.limits.diagnostics));
+    let items = &*match super::super::inline::rebind(netlist, items) {
+        Ok(items) => items,
+        Err(missing) => {
+            return Err(unknown(
+                super::unbound(missing, items),
+                options.limits.diagnostics,
+            ))
+        }
     };
-    // On a combinational netlist the first item supplies the clock for the batch,
-    // even if a different assertion is being replayed.
-    let first_clock = sampling_clock(&items[0]);
-    let Some(mut unrolling) = Unrolling::build(
+    let item = &items[*property];
+    let resolve = |module: &Module| declared_clock(module, items);
+    let sampling: Option<SamplingClock<'_>> = items
+        .first()
+        .map(|_| &resolve as &dyn Fn(&Module) -> Option<(String, bool)>);
+    // Lowering may ask the solver about controls, on the run's budget.
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = budget.stopped_queries();
+    let unrolling = Unrolling::build(
         netlist,
         options.reset,
-        &[],
-        Some(first_clock),
+        Observations::Properties(sampling),
+        &budget,
         &mut diagnostics,
-    ) else {
+    );
+    if budget.stopped_queries() != stopped {
+        return Err(Error::Stopped);
+    }
+    let Some(mut unrolling) = unrolling else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
-    let clock = unrolling.clock().unwrap_or(first_clock);
+    // The netlist with its hierarchy expanded, whose nets the trace names.
+    let module = unrolling.module();
+    let module: &Module = &module;
+    // On a combinational netlist the first item supplies the clock for the batch,
+    // even if a different assertion is being replayed.
+    let first_clock = items.first().map(|item| sampling_clock_of(module, item));
+    let clock = unrolling
+        .clock()
+        .or_else(|| {
+            first_clock
+                .as_ref()
+                .map(|clock| (clock.name.as_str(), clock.falling))
+        })
+        .expect("the result names an item, so there is a first item");
+    let port = unrolling
+        .clock_port()
+        .and_then(|(name, offset)| module.net(name).and_then(|net| net.bits().nth(offset)));
     let mut watched = vec![None; module.bit_count() as usize];
     for (index, candidate) in items.iter().enumerate() {
         if index == *property || candidate.directive == Directive::Assume {
-            if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock) {
-                diagnostics.extend(found);
+            if let Err(found) = bind(module, &mut unrolling, &mut watched, candidate, clock, port) {
+                diagnostics.extend(identified(found, items, index));
             }
         }
     }
@@ -502,6 +649,8 @@ pub fn vcd(
         Side::Gold,
         unrolling.inputs().iter().copied(),
         unrolling.clock_port(),
+        unrolling.gates(),
+        crate::lec::Hierarchy::Sva,
         &mut diagnostics,
     );
     let nets = match (nets, diagnostics.is_empty()) {
@@ -510,28 +659,17 @@ pub fn vcd(
     };
 
     let mut writer = Writer::new();
-    writer.scope(module.name())?;
-    let net_variables: Vec<Variable> = module
-        .nets()
-        .iter()
-        .map(|net| {
-            let range = net.range().map(|range| (range.msb(), range.lsb()));
-            writer.variable(Type::Wire, net.name(), range)
-        })
-        .collect::<Result<_, _>>()?;
-    let register_variables: Vec<Variable> = unrolling
-        .registers()
-        .map(|name| writer.variable(Type::Reg, name, None))
-        .collect::<Result<_, _>>()?;
-    writer.upscope()?;
+    if item.expansion().is_some_and(|scope| scope.bound_checker) {
+        writer.property_comment(&item.name());
+    }
+    let variables = Variables::declare(&mut writer, module.name(), module, unrolling.registers())?;
     let mut dump = writer.end_definitions()?;
 
     // The clock port of the netlist, which no property reads as data, at
     // its active level.
     let clock = unrolling.clock().map(|(_, falling)| !falling);
     let mut assignment = Vec::new();
-    // The nets of each cycle at the active clock level, as the properties
-    // read them.
+    // The settled pre-edge nets of each cycle, as the properties read them.
     let mut sampled = Vec::with_capacity(needed);
     // The latches of the clock gates at the edge that starts the cycle:
     // those of the cycle before, whose value no witness gives before the
@@ -540,65 +678,141 @@ pub fn vcd(
     for (at, inputs) in witness.inputs.iter().enumerate() {
         let (aig, frame) = lower(&mut unrolling, at, &free, &witness, &mut assignment);
         let values = aig.evaluate(|lit| assignment[lit.node_id()]);
-        let states = frame.state.iter().map(|lit| lit.eval(&values));
-        sampled.push(nets.evaluate(inputs, clock, states, &before));
+        let states = frame
+            .active
+            .as_deref()
+            .unwrap_or(&frame.state)
+            .iter()
+            .map(|lit| lit.eval(&values));
+        let sample = nets.evaluate(inputs, clock, states, &before, &[]);
         let begin = CYCLE * at as u64;
         dump.time(begin)?;
         if at == 0 {
             dump.dumpvars()?;
         }
-        write(
-            &mut dump,
-            &net_variables,
-            &nets,
-            &register_variables,
-            sampled.last().expect("the cycle was sampled"),
-        )?;
+        variables.write(&mut dump, &nets, &sample)?;
         if let Some(active) = clock {
-            // The clock returns to its idle level, and the nets derived
-            // from it change; the register values are those of the cycle.
+            // Return to the idle level and show the pre-edge sample.
             dump.time(begin + CYCLE / 2)?;
             let states = frame.state.iter().map(|lit| lit.eval(&values));
-            // While the clock is idle a latch is transparent, and shows the
-            // enable it holds at the next edge.
+            // Clock-gate latches show the enable for the upcoming edge.
             let held: Vec<Value> = frame
                 .latches
                 .iter()
                 .map(|lit| Value::from(lit.eval(&values)))
                 .collect();
-            let idle = nets.evaluate(inputs, Some(!active), states, &held);
-            write(&mut dump, &net_variables, &nets, &register_variables, &idle)?;
+            let idle = nets.evaluate(inputs, Some(!active), states, &held, &[]);
+            variables.write(&mut dump, &nets, &idle)?;
+            sampled.push(idle);
+            before = held;
+        } else {
+            sampled.push(sample);
         }
-        before = frame
-            .latches
-            .iter()
-            .map(|lit| Value::from(lit.eval(&values)))
-            .collect();
     }
 
-    let mut trace = Trace::new(needed);
-    for (net, lits) in module.nets().iter().zip(&nets.lits) {
-        if !net
-            .bits()
-            .any(|bit| watched[bit.index() as usize].is_some())
-        {
+    let scope = item.expansion();
+    if directive == Directive::Cover {
+        let before = sampled_trace(scope, module, &nets, &watched, &sampled[..cycle])?;
+        let trace = sampled_trace(scope, module, &nets, &watched, &sampled)?;
+        check_cover(item, start, cycle, &trace, &before)?;
+    } else {
+        let trace = sampled_trace(scope, module, &nets, &watched, &sampled)?;
+        check(item, start, cycle, &trace)?;
+    }
+    // Each assumption on the nets of its own scope, as it names them.
+    for (index, assumption) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.directive == Directive::Assume)
+    {
+        let trace = sampled_trace(assumption.expansion(), module, &nets, &watched, &sampled)?;
+        let verdicts = assumption
+            .property
+            .evaluate(&trace)
+            .map_err(Error::Evaluate)?;
+        if let Some((start, tick)) = first_failure(&verdicts, |tick| tick <= cycle) {
+            return Err(Error::Replay(Replay::Assumption {
+                property: index,
+                start,
+                tick,
+            }));
+        }
+    }
+    Ok(dump.finish())
+}
+
+/// The nets the bound properties of `scope` read, over the cycles of
+/// `sampled`: those of the flattened module, or for an item below the top
+/// module those of the module of its instance, each reading the signal the
+/// flattened module holds for its bits. `lits` gives the literal of each
+/// bit of the flattened module in `nets`, and `watched` says which a bound
+/// property reads.
+fn sampled_trace(
+    scope: Option<&Expansion>,
+    module: &Module,
+    nets: &Nets,
+    watched: &[Option<usize>],
+    sampled: &[Vec<Value>],
+) -> Result<Trace, Error> {
+    // The literal of each bit of the flattened module, by bit.
+    let mut lits: Vec<Option<Lit>> = vec![None; module.bit_count() as usize];
+    for (net, word) in module.nets().iter().zip(&nets.lits) {
+        for (bit, &lit) in net.bits().zip(word) {
+            lits[bit.index() as usize] = Some(lit);
+        }
+    }
+    let nets: Vec<(&Net, Vec<Signal>)> = match scope {
+        None => module
+            .nets()
+            .iter()
+            .map(|net| (net, net.bits().map(Signal::Net).collect()))
+            .collect(),
+        Some(expansion) => expansion
+            .nets
+            .iter()
+            .map(|net| {
+                (
+                    net,
+                    net.bits()
+                        .map(|bit| expansion.bits[bit.index() as usize])
+                        .collect(),
+                )
+            })
+            .collect(),
+    };
+    let read = |bit: Bit| watched[bit.index() as usize].is_some();
+    let mut trace = Trace::new(sampled.len());
+    for (net, signals) in nets {
+        // A net some bound property reads a bit of. A bit joined to a
+        // constant has no bit to watch, and is known at every tick.
+        if !signals.iter().any(|&signal| match signal {
+            Signal::Const(_) => true,
+            Signal::Net(bit) => read(bit),
+        }) {
             continue;
         }
-        let mut column = Vec::with_capacity(needed);
+        let mut column = Vec::with_capacity(sampled.len());
         for (cycle, sample) in sampled.iter().enumerate() {
-            let mut word = Vec::with_capacity(lits.len());
-            for (bit, &lit) in net.bits().zip(lits) {
-                word.push(match value(lit, sample) {
-                    Value::One => true,
-                    Value::Zero => false,
-                    // Preserve the declared range of a partially read bus.
-                    Value::Unknown if watched[bit.index() as usize].is_none() => false,
-                    Value::Unknown => {
-                        return Err(Error::Replay(Replay::UnknownSample {
-                            net: net.name().to_owned(),
-                            cycle,
-                        }))
-                    }
+            let mut word = Vec::with_capacity(signals.len());
+            for &signal in &signals {
+                word.push(match signal {
+                    Signal::Const(value) => value,
+                    Signal::Net(bit) => match value(
+                        lits[bit.index() as usize]
+                            .expect("every net of the flattened module is sampled"),
+                        sample,
+                    ) {
+                        Value::One => true,
+                        Value::Zero => false,
+                        // Preserve the declared range of a partially read bus.
+                        Value::Unknown if !read(bit) => false,
+                        Value::Unknown => {
+                            return Err(Error::Replay(Replay::UnknownSample {
+                                net: net.name().to_owned(),
+                                cycle,
+                            }))
+                        }
+                    },
                 });
             }
             column.push(word);
@@ -616,8 +830,30 @@ pub fn vcd(
             }
         }
     }
-    check(items, item, start, cycle, &trace)?;
-    Ok(dump.finish())
+    Ok(trace)
+}
+
+/// Whether the attempt of the cover from `start` holds on `trace`, the
+/// cycles through `cycle`, and no attempt holds on `before`, those before it.
+fn check_cover(
+    item: &Item,
+    start: usize,
+    cycle: usize,
+    trace: &Trace,
+    before: &Trace,
+) -> Result<(), Error> {
+    let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
+    if verdicts.get(start) != Some(&Verdict::Holds) {
+        return Err(Error::Replay(Replay::Unreached { start, cycle }));
+    }
+    let earlier = item.property.evaluate(before).map_err(Error::Evaluate)?;
+    if let Some(start) = earlier
+        .iter()
+        .position(|&verdict| verdict == Verdict::Holds)
+    {
+        return Err(Error::Replay(Replay::ReachedEarlier { start, cycle }));
+    }
+    Ok(())
 }
 
 /// Lowers cycle `at` into the unrolling and gives it the inputs of the
@@ -651,34 +887,11 @@ fn lower<'u>(
     (aig, frame)
 }
 
-/// Writes the nets and registers of one cycle, as `sample` gives them.
-fn write(
-    dump: &mut Dump,
-    net_variables: &[Variable],
-    nets: &Nets,
-    register_variables: &[Variable],
-    sample: &[Value],
-) -> Result<(), Error> {
-    for (variable, lits) in net_variables.iter().zip(&nets.lits) {
-        let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
-        dump.change(*variable, &bits)?;
-    }
-    for (variable, lit) in register_variables.iter().zip(&nets.registers) {
-        dump.change(*variable, &[sample[lit.node_id()]])?;
-    }
-    Ok(())
-}
-
 /// Whether the replayed trace is one the result describes: the attempt that
 /// starts at `start` of the selected assertion fails at `cycle` and no
-/// attempt of it earlier, and no assumption fails through `cycle`.
-fn check(
-    items: &[Item],
-    item: &Item,
-    start: usize,
-    cycle: usize,
-    trace: &Trace,
-) -> Result<(), Error> {
+/// attempt of it earlier. The assumptions are judged apart, each on the
+/// trace of its own scope.
+fn check(item: &Item, start: usize, cycle: usize, trace: &Trace) -> Result<(), Error> {
     let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
     if !matches!(
         verdicts.get(start),
@@ -688,19 +901,6 @@ fn check(
     }
     if let Some((start, tick)) = first_failure(&verdicts, |tick| tick < cycle) {
         return Err(Error::Replay(Replay::Earlier { start, tick }));
-    }
-    for (index, item) in items.iter().enumerate() {
-        if item.directive != Directive::Assume {
-            continue;
-        }
-        let verdicts = item.property.evaluate(trace).map_err(Error::Evaluate)?;
-        if let Some((start, tick)) = first_failure(&verdicts, |tick| tick <= cycle) {
-            return Err(Error::Replay(Replay::Assumption {
-                property: index,
-                start,
-                tick,
-            }));
-        }
     }
     Ok(())
 }

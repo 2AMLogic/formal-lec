@@ -15,12 +15,16 @@ mod simulator;
 use std::collections::BTreeSet;
 
 use formal_lec::frontend::liberty::Library;
-use formal_lec::frontend::verilog::{Bit, Design, Module, Net};
+use formal_lec::frontend::verilog::{Bit, Design, Module, Net, Signal};
 use formal_lec::lec::{DiagnosticKind, Netlist};
 use formal_lec::seq::{Polarity, Reset};
-use formal_lec::sva::bounded::{check, Antecedent, Assertion, Limits, Options, Report};
+use formal_lec::sva::bounded::{
+    check, trace, Antecedent, Assertion, Cover, Limits, Options, Report,
+};
 use formal_lec::sva::{
-    parse, Body, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Item, Select, Trace, Verdict,
+    inline, parse, Body, Construct, Delay, Directive, Edge, ErrorKind, Expr, ExprKind, Inline,
+    InlineError, Item, PropertyExpr, Repetition, RepetitionKind, Select, SequenceExpr, Trace,
+    Verdict,
 };
 use simulator::{digits, sized, Simulator, Values};
 
@@ -32,6 +36,15 @@ const ENABLE_GATE: &str = include_str!("../fixtures/lec/enable_gate.v");
 const COUNTER: &str = include_str!("../fixtures/lec/counter_gate.v");
 const PIPE: &str = include_str!("../fixtures/lec/safety_pipe.v");
 const PAIR: &str = include_str!("../fixtures/lec/safety_pair.v");
+/// A two-bit enabled shift register kept as a hierarchy of three modules,
+/// and the same register as Yosys writes it after `flatten`.
+const SHIFT_HIER: &str = include_str!("../fixtures/lec/shift_hier.v");
+const SHIFT_FLAT: &str = include_str!("../fixtures/lec/shift_flat.v");
+/// The controller whose state is at most one hot, in the gold cells.
+const FSM_ONEHOT: &str = include_str!("../fixtures/lec/fsm_onehot.v");
+/// A hierarchy with the assertions written in its leaf module, instantiated
+/// four times under the top module.
+const INLINE_LEAF: &str = include_str!("../fixtures/lec/inline_leaf.v");
 
 const RESET: Reset<'static> = Reset {
     input: "rst_n",
@@ -92,6 +105,7 @@ fn empty_public_sequences_match_without_reading_a_sample() {
             Body::Sequence(sequence) => sequence,
             Body::Implication { antecedent, .. } if clear_antecedent => antecedent,
             Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
         };
         empty.terms.clear();
         assert_eq!(
@@ -105,6 +119,37 @@ fn empty_public_sequences_match_without_reading_a_sample() {
             "{body}: {result:?}"
         );
     }
+}
+
+/// An empty consequent built in Rust is timed as overlapping, which must not
+/// drop the empty match that `|=>` starts it on.
+#[test]
+fn an_empty_match_under_non_overlapping_reaches_an_empty_consequent() {
+    let case = Case::new(PAIR);
+    let mut items = items("cover property (@(posedge clk) en[*0] |=> en);");
+    let Body::Implication { consequent, .. } = &mut items[0].property.body else {
+        unreachable!()
+    };
+    consequent.terms.clear();
+    let mut trace = Trace::new(1);
+    trace.add_bit("en", &[false]).unwrap();
+    assert_eq!(
+        items[0].property.evaluate(&trace).unwrap(),
+        [Verdict::Holds]
+    );
+    let options = Options::default();
+    let report = check(&case.netlist(), &items, &options);
+    let Report::Checked {
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(covers.results[..], [Cover::Reached { .. }]),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -129,18 +174,35 @@ fn an_empty_antecedent_starts_a_failing_consequent_at_the_implication_offset() {
 }
 
 #[test]
-fn both_checkers_reject_invalid_delays_in_public_properties() {
+fn both_checkers_reject_invalid_delays_and_repetitions_in_public_properties() {
     let case = Case::new(PAIR);
     let options = Options {
         depth: 2,
         ..Options::default()
     };
     for (body, delay, kind) in [
-        ("1'b0", Delay { min: 2, max: 1 }, ErrorKind::Syntax),
-        ("1'b0", Delay { min: 0, max: 1024 }, ErrorKind::Limit),
+        (
+            "1'b0",
+            Delay {
+                min: 2,
+                max: Some(1),
+            },
+            ErrorKind::Syntax,
+        ),
+        (
+            "1'b0",
+            Delay {
+                min: 0,
+                max: Some(1024),
+            },
+            ErrorKind::Limit,
+        ),
         (
             "##[0:31] 1'b1 |-> 1'b0",
-            Delay { min: 0, max: 32 },
+            Delay {
+                min: 0,
+                max: Some(32),
+            },
             ErrorKind::Limit,
         ),
     ] {
@@ -149,24 +211,93 @@ fn both_checkers_reject_invalid_delays_in_public_properties() {
         let sequence = match &mut property.body {
             Body::Sequence(sequence) => sequence,
             Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
         };
         sequence.terms[0].delay = delay;
-        let error = property.evaluate(&Trace::new(3)).unwrap_err();
-        assert_eq!(error.kind, kind);
-        assert_eq!(property.evaluate(&Trace::new(0)).unwrap_err(), error);
-        assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
-        let report = check(&case.netlist(), &items, &options);
-        let Assertion::Unknown { diagnostics, .. } = single(report) else {
-            panic!("invalid delay accepted: {delay:?}");
-        };
-        assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
-        assert_eq!(diagnostics[0].detail, error.to_string());
-
-        items[0].directive = Directive::Assume;
-        let report = check(&case.netlist(), &items, &options);
-        assert!(matches!(report, Report::Unknown { diagnostics, .. }
-            if diagnostics[0].detail == error.to_string()));
+        checkers_refuse(&case, &mut items, &options, kind);
     }
+    // A repetition is checked the same way, with the line of its term.
+    for (body, repetition, kind) in [
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Goto,
+                min: 0,
+                max: Some(2),
+            },
+            ErrorKind::Unsupported(Construct::Repetition),
+        ),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 2,
+                max: Some(1),
+            },
+            ErrorKind::Syntax,
+        ),
+        (
+            "1'b0",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: Some(1025),
+            },
+            ErrorKind::Limit,
+        ),
+        (
+            "##[0:31] 1'b1 |-> 1'b1",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: Some(33),
+            },
+            ErrorKind::Limit,
+        ),
+        (
+            "1'b1[*1:31] |-> 1'b1[*1:33]",
+            Repetition {
+                kind: RepetitionKind::Consecutive,
+                min: 1,
+                max: Some(34),
+            },
+            ErrorKind::Limit,
+        ),
+    ] {
+        let mut items = one(body);
+        let property = &mut items[0].property;
+        let sequence = match &mut property.body {
+            Body::Sequence(sequence) => sequence,
+            Body::Implication { consequent, .. } => consequent,
+            Body::Composed(_) => unreachable!(),
+        };
+        sequence.terms[0].repetition = repetition;
+        checkers_refuse(&case, &mut items, &options, kind);
+    }
+}
+
+/// A property built in Rust with an invalid delay or repetition gives the
+/// same error in the evaluator, read back from its printed form, and as a
+/// diagnostic in both directives.
+fn checkers_refuse(case: &Case, items: &mut [Item], options: &Options<'_>, kind: ErrorKind) {
+    let error = items[0].property.evaluate(&Trace::new(3)).unwrap_err();
+    assert_eq!(error.kind, kind);
+    assert_eq!(
+        items[0].property.evaluate(&Trace::new(0)).unwrap_err(),
+        error
+    );
+    assert_eq!(parse(&items[0].to_string()).unwrap_err(), error);
+    let report = check(&case.netlist(), items, options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("invalid delay or repetition accepted: {error}");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+    assert_eq!(diagnostics[0].detail, error.to_string());
+
+    items[0].directive = Directive::Assume;
+    let report = check(&case.netlist(), items, options);
+    assert!(matches!(report, Report::Unknown { diagnostics, .. }
+        if diagnostics[0].detail == error.to_string()));
 }
 
 /// A verdict without its witness.
@@ -284,20 +415,31 @@ impl Case {
     }
 
     fn batch(&self, source: &str, reset: Option<Reset<'_>>, depth: usize) -> Report {
-        let items = items(source);
+        self.batch_items(&items(source), reset, depth)
+    }
+
+    /// The same, on items given as read. A violation of an item that names
+    /// the nets of the top module is replayed on the simulator; one of an
+    /// item below the top module is judged by the trace of
+    /// `tests/sva_trace.rs`.
+    fn batch_items(&self, items: &[Item], reset: Option<Reset<'_>>, depth: usize) -> Report {
         let options = Options {
             max_results: 100,
             depth,
             reset,
             limits: limits(),
+            budget: None,
+            ..Options::default()
         };
-        let report = check(&self.netlist(), &items, &options);
+        let report = check(&self.netlist(), items, &options);
         if let Report::Checked { results, .. } | Report::ContradictoryAssumptions { results, .. } =
             &report
         {
             for result in results {
-                if matches!(result, Assertion::Violated { .. }) {
-                    self.replay(result, &items, &options);
+                if let Assertion::Violated { property, .. } = result {
+                    if items[*property].expansion().is_none() {
+                        self.replay(result, items, &options);
+                    }
                 }
             }
         }
@@ -347,6 +489,8 @@ impl Case {
             cycle,
             property,
             label,
+            inline,
+            property_name,
             start,
             initial,
             initial_truncated,
@@ -359,6 +503,8 @@ impl Case {
         assert!(!truncated && !initial_truncated, "{report:?}");
         assert_eq!(cycles.len(), cycle + 1, "{report:?}");
         assert_eq!(label, &items[*property].label, "{report:?}");
+        assert_eq!(inline, &items[*property].inline, "{report:?}");
+        assert_eq!(property_name, &items[*property].property_name, "{report:?}");
         assert_eq!(items[*property].directive, Directive::Assert, "{report:?}");
         for (n, inputs) in cycles.iter().enumerate() {
             if let Some(reset) = options.reset.filter(|reset| n < reset.cycles) {
@@ -629,14 +775,16 @@ fn expected(judged: &[Judged], assertion: usize, assumes: &[usize], depth: usize
 
 /// The disable condition and the terms of the sequences of a property.
 fn expressions(item: &Item) -> Vec<&Expr> {
-    let sequences: Vec<&formal_lec::sva::Sequence> = match &item.property.body {
-        formal_lec::sva::Body::Sequence(sequence) => vec![sequence],
-        formal_lec::sva::Body::Implication {
+    let mut sequences = Vec::new();
+    match &item.property.body {
+        Body::Sequence(sequence) => sequences.push(sequence),
+        Body::Implication {
             antecedent,
             consequent,
             ..
-        } => vec![antecedent, consequent],
-    };
+        } => sequences.extend([antecedent, consequent]),
+        Body::Composed(property) => property_chains(property, &mut sequences),
+    }
     item.property
         .disable
         .iter()
@@ -647,6 +795,38 @@ fn expressions(item: &Item) -> Vec<&Expr> {
                 .map(|term| &term.expr),
         )
         .collect()
+}
+
+fn property_chains<'a>(property: &'a PropertyExpr, found: &mut Vec<&'a formal_lec::sva::Sequence>) {
+    match property {
+        PropertyExpr::Sequence(sequence) => sequence_chains(sequence, found),
+        PropertyExpr::Implication {
+            antecedent,
+            consequent,
+            ..
+        } => {
+            sequence_chains(antecedent, found);
+            property_chains(consequent, found);
+        }
+        PropertyExpr::Not(inner) => property_chains(inner, found),
+        PropertyExpr::And(of) | PropertyExpr::Or(of) => {
+            of.iter().for_each(|part| property_chains(part, found))
+        }
+        other => panic!("not one of the composed bodies here: {other}"),
+    }
+}
+
+fn sequence_chains<'a>(sequence: &'a SequenceExpr, found: &mut Vec<&'a formal_lec::sva::Sequence>) {
+    match sequence {
+        SequenceExpr::Chain(chain) => found.push(chain),
+        SequenceExpr::Concat(parts) => parts
+            .iter()
+            .for_each(|(_, part)| sequence_chains(part, found)),
+        SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of) => {
+            of.iter().for_each(|part| sequence_chains(part, found))
+        }
+        other => panic!("not one of the composed bodies here: {other}"),
+    }
 }
 
 /// The union of bit selects, part selects and whole-net reads in the items.
@@ -685,7 +865,12 @@ fn visit<'e>(expr: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         | ExprKind::BitNot(a)
         | ExprKind::Past(a, _)
         | ExprKind::Rose(a)
-        | ExprKind::Fell(a) => visit(a, f),
+        | ExprKind::Fell(a)
+        | ExprKind::Stable(a)
+        | ExprKind::Changed(a)
+        | ExprKind::OneHot(a)
+        | ExprKind::OneHot0(a)
+        | ExprKind::CountOnes(a) => visit(a, f),
         ExprKind::Binary(_, a, b) => {
             visit(a, f);
             visit(b, f);
@@ -707,6 +892,8 @@ fn against_exhaustive(case: &Case, reset: Option<Reset<'_>>, bodies: &[&str], ma
                 depth,
                 reset,
                 limits: limits(),
+                budget: None,
+                ..Options::default()
             };
             let report = single(check(&case.netlist(), &items, &options));
             if matches!(report, Assertion::Violated { .. }) {
@@ -916,6 +1103,184 @@ fn delay_ranges_match_an_exhaustive_search() {
 }
 
 #[test]
+fn repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[*2]",
+            "en[*3]",
+            "!en[*2]",
+            "!en[*3]",
+            "en && wrap[*2]",
+            "en[*2:3]",
+            "en[*1:3] ##1 !en",
+            "en[*2:3] ##1 !en",
+            "##[1:2] en[*2]",
+            "##[0:1] !en[*2:3]",
+            "en ##[1:2] !en[*2]",
+            "en ##[1:2] !en[*2:3]",
+            "en[*2] |-> !wrap",
+            "en[*3] |-> !wrap",
+            "en[*2] |=> !wrap",
+            "en[*1:2] |-> count == $past(count)",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |-> count == $past(count)",
+            "en ##[1:2] !en[*2:3] |=> count == $past(count)",
+            "en |-> !en[*2]",
+            "en |=> !en[*2]",
+            "en |=> !en[*2] ##1 en",
+            "en |-> ##[0:1] !en[*2]",
+            "en |-> ##[1:2] !en[*2:3] ##1 en",
+            "count == 4'd3 |-> ##[1:2] count[*2]",
+            "count == 4'd3 ##1 wrap[*1:2] |-> 1'b0",
+            "$rose(en)[*2] |-> 1'b0",
+            "$rose(en) |-> en[*2]",
+            "$fell(en) |=> !en[*2:3]",
+            "$past(en)[*2] |-> !wrap",
+            "$past(en)[*1:2] |-> !wrap",
+            "1'b1[*3] ##1 1'b0",
+            "1'b1[*2:3] ##1 1'b0",
+            "1'b1[*2:4] ##1 1'b0",
+            "1'b1 ##[0:1] 1'b1[*2:4] ##[0:1] 1'b0",
+            "1'b1 ##[0:1] 1'b1[*1:2] ##[0:1] 1'b1[*1:2] ##[0:1] 1'b0",
+            "##[3:3] 1'b1[*2] ##[0:1] 1'b0",
+            "en[*1024]",
+            "en[*1:1024] |-> !wrap",
+            "en ##[0:31] !en[*1:32]",
+            // No count near 2^32 is reached within the depth: the attempt
+            // stays pending, in bounded work. A range up to 2^32 is a limit
+            // error, as `en[*1:1024]` is the widest range accepted.
+            "en[*4294967295]",
+            "en[*4294967294:4294967295]",
+            "##[1:2] en[*4294967295]",
+            "en[*4294967295] |-> !wrap",
+            "en |-> !en[*4294967295]",
+            "en ##1 en[*4294967295] |=> !wrap",
+            "disable iff (en) en[*4294967295] ##1 !en",
+        ],
+        4,
+    );
+    let bodies = [
+        "d[*2]",
+        "d[*3]",
+        "d[*2:3]",
+        "d[*1:2] ##1 r0",
+        "d[*2] |=> r0",
+        "d[*2] |-> r0",
+        "d[*2] |-> q",
+        "d |-> d[*2]",
+        "d |-> ##[0:1] r0[*2]",
+        "d ##[1:2] d[*2:3] |=> r0",
+        "d[*2:3] ##1 r0 |-> q",
+        "r0[*2] |-> q",
+        "$fell(d)[*2] |=> r0",
+        "disable iff (d) d[*2] |=> r0",
+        "disable iff (q) r0[*1:2] |-> q",
+        "disable iff ($rose(d)) d ##[1:2] r0[*2]",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 4);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 4);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[*2]",
+            "en[*2:3] ##1 !en",
+            "en[*2:3] |-> count == $past(count)",
+            "en[*2:3] |=> count == $past(count)",
+            "en[*2] ##1 !en |-> count == $past(count)",
+            "en ##[0:2] !en[*1:3] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> ##[0:1] count[*1:2]",
+            "count == 2'b11 |-> ##[1:2] count[*2:3]",
+            "full |-> step[*1:2]",
+            "$rose(en) |-> count[0][*2:3]",
+            "disable iff (keep) en[*2] |-> step",
+            "disable iff (count == 2'b11) count == 2'b11[*2:3] |=> count == 2'b11",
+            "disable iff ($past(en)) en[*1:3] |-> count == $past(count)",
+            "disable iff (en) en[*2:3] ##1 !en ##1 !en",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn zero_goto_and_non_consecutive_repetitions_match_an_exhaustive_search() {
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "en[->1]",
+            "en[->2] ##1 wrap",
+            "!en[=1] ##1 en",
+            "en[=2] ##0 !en",
+            "en[*0:2] ##1 !en",
+            "en ##1 !en[*0:2] ##1 en",
+            "en ##0 !wrap[*0:1] ##0 en",
+            "en ##2 wrap[*0] ##1 !en",
+            "##1 en[*0:2] ##2 en",
+            "en |-> !en[->1] ##1 en",
+            "en |=> en[=1] ##1 !en",
+            "en[->1] |-> count == $past(count)",
+            "en[->2] |=> !en",
+            "en[=1] |-> count == 4'd0",
+            "en[=1:2] |=> count != 4'd0",
+            "en[*0:2] |-> count == $past(count)",
+            "en[*0:2] |=> count == $past(count)",
+            "en[*0] |=> !en",
+            "en[*0:1] ##2 wrap[*0:1] |-> !en[=1]",
+            "$rose(en)[->2] |-> 1'b0",
+            "en ##[0:2] !en[->1:2] |=> en[*0:2] ##1 !en",
+            // The older forms through the same state machines.
+            "1'b1[*0] ##1 en ##[1:2] !en[*2] |-> !wrap",
+            "1'b1[*0:1] ##1 en[*2:3] ##1 !en",
+            "en[->4000000000]",
+            "en[=4000000000] |-> !wrap",
+            "##4294967295 en[->1]",
+            "en[*0:1023] ##1 !en",
+            "disable iff (en) !en[->1] ##1 1'b0",
+            "disable iff (en) en[=1] |-> 1'b0",
+            "disable iff ($past(en)) en[*0:2] |=> !en[->1]",
+            // Unknown at the first cycles: neither counted nor waited through.
+            "$past(en)[->1]",
+            "$past(en)[=1]",
+            "$past(en, 2)[->1:2] ##1 !en",
+            "$past(en)[=1:2] |-> wrap",
+            "##1 $past(en, 3)[->1] |=> en",
+            "en |-> $past(en, 2)[=1]",
+        ],
+        5,
+    );
+    let bodies = [
+        "d[->1] |-> r0",
+        "d[->2] |=> r0",
+        "d[=1] |-> q",
+        "d[=1:2] ##1 r0 |-> q",
+        "d[*0:2] ##1 r0 |=> q",
+        "d[*0:2] |=> r0",
+        "d |-> r0[->1] ##1 !q",
+        "d |=> r0[=1] ##1 q",
+        "d ##1 r0[*0:2] ##1 q",
+        "disable iff (q) d[=1] |-> r0",
+    ];
+    against_exhaustive(&Case::new(PIPE), Some(RESET), &bodies, 5);
+    against_exhaustive(&Case::new(PIPE), None, &bodies, 5);
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "en[->2] |-> count == $past(count)",
+            "en[=1] |=> count == $past(count)",
+            "en ##1 !en[*0:2] |=> count == $past(count, 2)",
+            "count == 2'b11 |-> en[->1] ##1 count == 2'b00",
+            "disable iff (keep) en[=1] |-> step",
+        ],
+        5,
+    );
+}
+
+#[test]
 fn a_disable_condition_matches_an_exhaustive_search() {
     against_exhaustive(
         &Case::new(COUNTER),
@@ -945,6 +1310,11 @@ fn a_disable_condition_matches_an_exhaustive_search() {
             "disable iff (en) en |-> ##[1:2] 1'b0",
             "disable iff (!en) en ##[1:3] !en ##[1:3] !en",
             "disable iff (count == 4'd0) count == 4'd0 |-> ##[0:1] 1'b0",
+            "disable iff (en) en[*2] ##1 !en",
+            "disable iff (!en) en[*3] |-> !wrap",
+            "disable iff (wrap) en ##[1:2] !en[*2:3]",
+            "disable iff (count[1]) 1'b1[*3] ##1 1'b0",
+            "disable iff (count == 4'd2) en[*2:3] ##1 !en ##1 en",
         ],
         4,
     );
@@ -972,7 +1342,7 @@ fn a_disable_condition_matches_an_exhaustive_search() {
 }
 
 #[test]
-fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() {
+fn assumptions_with_ranges_repetitions_and_a_disable_condition_match_an_exhaustive_search() {
     let case = Case::new(COUNTER);
     let all = items(
         "assume property (@(posedge clk) en ##[1:2] !en);
@@ -980,11 +1350,24 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         assume property (@(posedge clk) disable iff (!rst_n) en |=> !wrap);
         assume property (@(posedge clk) disable iff (1'b1) 1'b0);
         assume property (@(posedge clk) disable iff (en) 1'b0);
+        assume property (@(posedge clk) en[*2] ##1 !en);
+        assume property (@(posedge clk) disable iff (en) en[*3] |-> !wrap);
+        assume property (@(posedge clk) en |-> !en[->1] ##1 1'b0);
+        assume property (@(posedge clk) en[=1] |-> en);
+        assume property (@(posedge clk) disable iff (!rst_n) en[*0:1] |=> !en[*0:1] ##1 en);
         assert property (@(posedge clk) en |-> !wrap);
         assert property (@(posedge clk) !wrap);
         assert property (@(posedge clk) en ##2 !en);
         assert property (@(posedge clk) en |-> ##[1:2] !en);
-        assert property (@(posedge clk) 1'b0);",
+        assert property (@(posedge clk) 1'b0);
+        assert property (@(posedge clk) en[*2] |-> !wrap);
+        assert property (@(posedge clk) en[*2:3] ##1 !en);
+        assert property (@(posedge clk) disable iff (count == 4'd0) en[*3] |-> !wrap);
+        assert property (@(posedge clk) en ##[1:2] !en[*2:3] |=> !wrap);
+        assert property (@(posedge clk) en[->2] |-> !wrap);
+        assert property (@(posedge clk) en |-> !en[->1] ##1 !wrap);
+        assert property (@(posedge clk) en[=1] |=> count == $past(count));
+        assert property (@(posedge clk) en[*0:2] |=> !wrap);",
     );
     let judged = case.judge(&all, Some(RESET), 5);
     for assumes in [
@@ -997,10 +1380,19 @@ fn assumptions_with_ranges_and_a_disable_condition_match_an_exhaustive_search() 
         &[0, 2],
         &[1, 3, 4],
         &[2, 4],
+        &[5],
+        &[6],
+        &[1, 5],
+        &[2, 5, 6],
+        &[7],
+        &[8],
+        &[9],
+        &[1, 7, 9],
+        &[5, 8],
     ] {
         let mut chosen: Vec<Item> = assumes.iter().map(|&i| all[i].clone()).collect();
-        chosen.extend_from_slice(&all[5..]);
-        let verdicts: Vec<_> = (5..all.len())
+        chosen.extend_from_slice(&all[10..]);
+        let verdicts: Vec<_> = (10..all.len())
             .map(|index| expected(&judged, index, assumes, 4))
             .collect();
         for depth in 0..=4 {
@@ -1038,8 +1430,11 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: Some("a".to_owned()),
+        inline: None,
+        property_name: None,
         depth,
         antecedent,
+        pending: None,
     };
     // `wrap` is `en` and a count of 15, which `en` held high first reaches
     // in cycle 16.
@@ -1078,8 +1473,11 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 20,
-            antecedent: Antecedent::Matches
+            antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // With `en` free the count holds still, so the count of 15 can stay.
@@ -1113,8 +1511,11 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 15,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
     assert_eq!(
@@ -1148,8 +1549,11 @@ fn the_counter_violates_and_passes_at_its_hand_computed_cycles() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 15,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
 }
@@ -1165,8 +1569,11 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 15,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     let report = case.run(source, Some(RESET), 16);
@@ -1189,8 +1596,11 @@ fn a_consequent_due_after_the_bound_is_pending() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 1,
             antecedent: Antecedent::None,
+            pending: None,
         }
     );
     let report = case.run(source, Some(RESET), 2);
@@ -1213,8 +1623,11 @@ fn a_pass_whose_antecedent_never_matches_is_reported_vacuous() {
     let vacuous = |depth| Assertion::BoundedPass {
         property: 0,
         label: None,
+        inline: None,
+        property_name: None,
         depth,
         antecedent: Antecedent::NeverMatches,
+        pending: None,
     };
     // `wrap` says the count is 15, so `wrap` with a count of 14 never holds.
     assert_eq!(
@@ -1321,8 +1734,11 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
     let pass = |depth, antecedent| Assertion::BoundedPass {
         property: 0,
         label: None,
+        inline: None,
+        property_name: None,
         depth,
         antecedent,
+        pending: None,
     };
     // A sequence and an implication that can only be disabled.
     assert_eq!(
@@ -1426,6 +1842,8 @@ fn a_pass_whose_every_attempt_is_disabled_is_reported_vacuous() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
+        ..Options::default()
     };
     assert_eq!(
         check(&case.netlist(), &items, &options).to_json(),
@@ -1447,6 +1865,14 @@ fn a_final_disable_preserves_only_attempts_decided_while_enabled() {
         ("##[0:2] 1'b1 |-> 1'b1", Disabled),
         ("1'b0 ##2 1'b1 |=> 1'b0", NeverMatches),
         ("1'b1 |-> ##[0:2] 1'b1", Matches),
+        // A repeated antecedent term is pending until its longest count is
+        // read, so it is disabled by the condition one tick later.
+        ("1'b1[*2] |-> 1'b1", Disabled),
+        ("1'b1[*2] |=> 1'b1", Disabled),
+        ("1'b1[*1:2] |-> 1'b1", Disabled),
+        ("1'b1[*1:1] |-> 1'b1", Matches),
+        ("1'b0[*2:3] ##1 1'b1 |=> 1'b0", NeverMatches),
+        ("1'b1[*2:2] |-> 1'b1", Disabled),
     ] {
         let source = format!(
             "assume property (@(posedge clk) ##1 r);
@@ -1487,15 +1913,62 @@ fn trace_vacuity(item: &Item, prefixes: &[formal_lec::sva::Trace], reset: &[bool
     if !enabled {
         return Antecedent::Disabled;
     }
-    let formal_lec::sva::Body::Implication { antecedent, .. } = body.body else {
+    let formal_lec::sva::Body::Implication {
+        antecedent,
+        overlapping,
+        ..
+    } = body.body
+    else {
         return Antecedent::None;
     };
+    // The antecedent's non-empty matches are those of the sequence that
+    // ends in `##0 1'b1`.
     let mut trigger = item.property.clone();
-    trigger.body = formal_lec::sva::Body::Sequence(antecedent);
-    if trigger
-        .evaluate(prefixes.last().unwrap())
-        .unwrap()
-        .contains(&Verdict::Holds)
+    trigger.body = formal_lec::sva::Body::Sequence(antecedent.clone());
+    let mut last = antecedent.terms[0].clone();
+    let parsed = one("1'b1").remove(0).property.body;
+    let formal_lec::sva::Body::Sequence(parsed) = parsed else {
+        unreachable!()
+    };
+    last.expr = parsed.terms[0].expr.clone();
+    last.delay = Delay::fixed(0);
+    last.repetition = parsed.terms[0].repetition;
+    let mut matched = false;
+    // An empty match of a `|=>` antecedent is one for every enabled start.
+    if !overlapping {
+        let mut empty = item.property.clone();
+        empty.body = formal_lec::sva::Body::Implication {
+            antecedent: antecedent.clone(),
+            overlapping: true,
+            consequent: parsed.clone(),
+        };
+        let only_empty = antecedent
+            .terms
+            .iter()
+            .all(|term| term.repetition.max == Some(0));
+        let may_be_empty =
+            only_empty || (antecedent.terms.len() == 1 && antecedent.terms[0].repetition.min == 0);
+        matched = may_be_empty && reset.iter().any(|&r| !r);
+        if only_empty {
+            return if matched {
+                Antecedent::Matches
+            } else {
+                Antecedent::NeverMatches
+            };
+        }
+    }
+    trigger.body = match trigger.body {
+        formal_lec::sva::Body::Sequence(mut sequence) => {
+            sequence.terms.push(last);
+            formal_lec::sva::Body::Sequence(sequence)
+        }
+        other => other,
+    };
+    if matched
+        || trigger
+            .evaluate(prefixes.last().unwrap())
+            .unwrap()
+            .contains(&Verdict::Holds)
     {
         Antecedent::Matches
     } else {
@@ -1514,6 +1987,24 @@ fn full_depth_vacuity_agrees_with_the_evaluator_on_every_three_tick_trace() {
         "a |-> ##[0:3] !a",
         "a ##[0:1] 1'b1 |=> ##1 1'b1",
         "##2 a |-> a",
+        "a[*2:3] |-> 1'b1",
+        "##[0:1] a[*1:2] |=> ##[0:3] a",
+        "a[*2] |-> ##[0:3] !a",
+        "a[*1:2] |-> 1'b1",
+        "a[*2:3] ##1 !a |=> ##[0:3] a",
+        "a ##[0:1] a[*1:2] |=> ##[0:3] !a",
+        "a ##1 a[*2] |-> ##[0:3] !a",
+        "a[*1:2] ##1 a[*1:2] |-> ##[0:3] !a",
+        "##[0:1] a[*2] ##[0:1] a[*2] |=> ##[0:3] !a",
+        "a ##1 !a[*2:3] ##1 a[*1:2] |=> ##[0:3] !a",
+        "a[->1] |-> 1'b1",
+        "a[->2] |=> ##[0:3] !a",
+        "a[=1] |-> ##[0:3] !a",
+        "a ##1 a[*0] ##1 !a |-> 1'b1",
+        "a[*0:2] |-> 1'b1",
+        "a[*0] |=> ##[0:3] !a",
+        "##2 a[*0:1] ##1 a[->1] |-> 1'b1",
+        "a[*0:1] ##1 a[=1] |=> ##[0:3] !a",
     ]
     .iter()
     .flat_map(|body| one(&format!("disable iff (r) {body}")))
@@ -1650,8 +2141,11 @@ fn non_overlapping_is_not_compiled_as_overlapping() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 8,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // Negative control: the overlapping implication reads `q` in the same
@@ -1764,8 +2258,11 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The unknown value of `en` rising to 1 is a rise, and falling to 0 a
@@ -1832,8 +2329,11 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // Nothing changes before the first cycle: `$rose($past(en))` is false
@@ -1862,6 +2362,195 @@ fn the_first_cycle_rule_of_the_sampled_value_functions_decides_verdicts() {
             0
         )),
         Expected::Passed
+    );
+}
+
+#[test]
+fn sampled_value_and_bit_vector_functions_match_an_exhaustive_search() {
+    // Arguments of one bit (`en`), four (`count` of the counter) and two
+    // (`count` of the pair), at every depth from 0, so at cycle 0 too.
+    against_exhaustive(
+        &Case::new(COUNTER),
+        Some(RESET),
+        &[
+            "$stable(en)",
+            "$changed(en)",
+            "$onehot(en)",
+            "$onehot0(en)",
+            "$countones(en) == 32'd1",
+            "$stable(count)",
+            "$changed(count)",
+            "$onehot(count)",
+            "$onehot0(count)",
+            "$countones(count) == 32'd1",
+            "$countones(count) == 32'd2",
+            "$countones(count) == 32'd3",
+            "$countones(count) != 32'd0",
+            "$stable($past(en)) |-> 1'b0",
+            "$changed($past(en)) |-> 1'b0",
+            "$past($stable(en)) |-> 1'b0",
+            "$past($changed(en)) |-> 1'b0",
+            "$onehot($past(count)) |-> 1'b0",
+            "$onehot0($past(count)) |-> 1'b0",
+            "$countones($past(count)) == 32'd0 |-> 1'b0",
+            "$onehot(count[3:2]) |-> $onehot0(count[1:0])",
+            "$countones(count) == 32'd3 |-> 1'b0",
+            "$countones(count) == 32'd2 |-> 1'b0",
+            "!en |=> $stable(count)",
+            "!en |-> $stable(count)",
+            "en |=> $changed(count)",
+            "$changed(en) |=> $countones(count) == 32'd1",
+        ],
+        4,
+    );
+    against_exhaustive(
+        &Case::new(PAIR),
+        None,
+        &[
+            "$stable(count)",
+            "$changed(count)",
+            "$onehot(count)",
+            "$onehot0(count)",
+            "$countones(count) == 32'd2",
+            "$countones(count) == 32'd1",
+            "$onehot(count) |=> $onehot0(count)",
+            "$changed(count) |-> $countones(count) == 32'd1",
+            "$countones(count) == 32'd2 |-> 1'b0",
+            "!en |=> $stable(count)",
+            "en |=> $stable(count)",
+            "$stable(count) |-> $past(count) == count",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn the_first_cycle_rule_of_stable_changed_and_the_bit_vector_functions_decides_verdicts() {
+    let case = Case::new(COUNTER);
+    // The reset clears the count at the edge that ends cycle 0, so the count
+    // is 0 in cycles 0 and 1, and `en` is free in every cycle.
+    for (body, cycle, start) in [
+        // At cycle 0 `en` is known where its past is unknown: changed.
+        ("$changed(en) |-> 1'b0", 0, 0),
+        ("$changed(count) |-> 1'b0", 0, 0),
+        // From cycle 1 on both values are known: `en` is free and can equal
+        // its past, and the count is 0 in cycles 0 and 1.
+        ("$stable(en) |-> 1'b0", 1, 1),
+        ("$stable(count) |-> 1'b0", 1, 1),
+        // A constant is stable everywhere.
+        ("$stable(1'b1) |-> 1'b0", 0, 0),
+        // Two unknown values are equal, so `$past(en)` is stable in cycle 0,
+        // and changed in cycle 1, where it is known and its past is not.
+        ("$stable($past(en)) |-> 1'b0", 0, 0),
+        ("$changed($past(en)) |-> 1'b0", 1, 1),
+        // Before cycle 0 nothing changes: that is what `$past` reads there.
+        ("$past($stable(en)) |-> 1'b0", 0, 0),
+        ("$past($changed(en)) |-> 1'b0", 1, 1),
+        // The unknown count has no bit that is 1: at most one, not exactly
+        // one. The count is 1 first in cycle 2, so `$onehot(count)` holds
+        // there and `$onehot($past(count))` one cycle later.
+        ("$onehot0($past(count)) |-> 1'b0", 0, 0),
+        ("$countones($past(count)) == 32'd0 |-> 1'b0", 0, 0),
+        ("$onehot0(count) |-> 1'b0", 0, 0),
+        ("$onehot($past(count)) |-> 1'b0", 3, 3),
+        ("$onehot(count) |-> 1'b0", 2, 2),
+        // Two bits of the count are 1 first when it is 3, in cycle 4.
+        ("$countones(count) == 32'd2 |-> 1'b0", 4, 4),
+    ] {
+        let report = case.run(
+            &format!("assert property (@(posedge clk) {body});"),
+            Some(RESET),
+            4,
+        );
+        assert!(
+            matches!(
+                &report,
+                Assertion::Violated {
+                    cycle: at,
+                    start: from,
+                    ..
+                } if *at == cycle && *from == start
+            ),
+            "{body}: {report:?}"
+        );
+    }
+    // Five bits of a four-bit count are never 1.
+    assert_eq!(
+        shape(&case.run(
+            "assert property (@(posedge clk) $countones(count) == 32'd5 |-> 1'b0);",
+            Some(RESET),
+            4
+        )),
+        Expected::Passed
+    );
+}
+
+#[test]
+fn onehot0_holds_on_the_one_hot_fsm_and_catches_a_wrong_next_state_gate() {
+    let cells = Library::parse(GOLD_CELLS).expect("the library parses");
+    let fsm = Case::with_cells(FSM_ONEHOT, cells.clone(), false);
+    let invariant = "assert property (@(posedge clk) $onehot0(state));";
+    // The reset state is all zeros and the controller reaches only 000, 001
+    // and 010, so at most one bit of `state` is 1 in every one of the 13
+    // cycles.
+    assert_eq!(
+        fsm.run(invariant, Some(RESET), 12),
+        Assertion::BoundedPass {
+            property: 0,
+            label: None,
+            inline: None,
+            property_name: None,
+            depth: 12,
+            antecedent: Antecedent::None,
+            pending: None,
+        }
+    );
+    // Exactly one bit is no invariant of this netlist: the idle state sets
+    // none, so the attempt of cycle 0 fails there.
+    let report = fsm.run(
+        "assert property (@(posedge clk) $onehot(state));",
+        Some(RESET),
+        12,
+    );
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    // The count says the same as `$onehot0`.
+    let count = "assert property (@(posedge clk) $countones(state) == 32'd0 \
+                 || $countones(state) == 32'd1);";
+    assert_eq!(shape(&fsm.run(count, Some(RESET), 12)), Expected::Passed);
+    // One wrong next-state gate: DONE is entered whenever the controller is
+    // in RUN. The reset holds it in IDLE through cycle 0; with `go` in
+    // cycle 1 it is in RUN in cycle 2, and in 011 in cycle 3. The witness
+    // replays.
+    let wrong = Case::with_cells(
+        &FSM_ONEHOT.replace("assign nxt[1] = run & step;", "assign nxt[1] = run;"),
+        cells,
+        false,
+    );
+    let report = wrong.run(invariant, Some(RESET), 12);
+    assert!(
+        matches!(
+            report,
+            Assertion::Violated {
+                cycle: 3,
+                start: 3,
+                ..
+            }
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        shape(&wrong.run(count, Some(RESET), 12)),
+        Expected::Violated(3)
     );
 }
 
@@ -1905,8 +2594,11 @@ fn assumptions_restrict_the_traces_and_keep_their_own_verdict() {
         Assertion::BoundedPass {
             property: 1,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 4,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The free register starts at either value, and the witness says which.
@@ -2058,6 +2750,8 @@ fn assertions_have_independent_results_in_item_order() {
         unknown: 0,
         truncated: false,
         results,
+        covers: None,
+        limit: None,
     } = case.batch(source, None, 1)
     else {
         panic!("expected four results");
@@ -2073,8 +2767,11 @@ fn assertions_have_independent_results_in_item_order() {
         Assertion::BoundedPass {
             property: 3,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 1,
-            antecedent: Antecedent::None
+            antecedent: Antecedent::None,
+            pending: None,
         }
     );
     assert!(matches!(
@@ -2093,6 +2790,7 @@ fn assertions_have_independent_results_in_item_order() {
             property: 1,
             cycle: 0,
             label: None,
+            property_name: None,
             start: 0,
             ..
         }
@@ -2119,8 +2817,11 @@ fn assertions_have_independent_results_in_item_order() {
                 Assertion::BoundedPass {
                     property: index + 1,
                     label: None,
+                    inline: None,
+                    property_name: None,
                     depth,
-                    antecedent
+                    antecedent,
+                    pending: None,
                 }
             );
         }
@@ -2140,8 +2841,11 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     assert_eq!(
@@ -2153,8 +2857,11 @@ fn a_single_combinational_property_supplies_its_clock() {
         Assertion::BoundedPass {
             property: 0,
             label: None,
+            inline: None,
+            property_name: None,
             depth: 3,
             antecedent: Antecedent::Matches,
+            pending: None,
         }
     );
     // The shared netlist uses the proposed sampling clock as data.
@@ -2308,7 +3015,8 @@ fn a_latch_in_a_flip_flop_control_is_a_shared_diagnostic() {
         };
         let report = check(&netlist, &one("q"), &Options::default());
         assert!(
-            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics }
+            matches!(&report, Report::Unknown { total: 1, truncated: false, diagnostics, limit: None,
+}
             if diagnostics[0].kind == DiagnosticKind::Latch
                 && diagnostics[0].name == "l"
                 && diagnostics[0].side.is_none()),
@@ -2486,6 +3194,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated: false,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2495,6 +3204,8 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             Assertion::ContradictoryAssumptions {
                 property: 1,
                 label: Some("due".into()),
+                inline: None,
+                property_name: None,
                 cycle: 1,
             }
         );
@@ -2520,6 +3231,7 @@ fn a_contradiction_keeps_earlier_violations_and_their_report_limits() {
             unknown: 1,
             truncated,
             results,
+            covers: None,
         } = report
         else {
             panic!("{report:?}");
@@ -2557,6 +3269,8 @@ fn the_result_limit_counts_violated_and_unknown_assertions_outside_the_report() 
             unknown,
             truncated,
             results,
+            covers: None,
+            limit: None,
         } = check(&case.netlist(), &items, &options)
         else {
             panic!("expected results");
@@ -2621,12 +3335,6 @@ fn invalid_assertion_bindings_have_typed_diagnostics() {
         ),
         (
             "posedge clk",
-            "count == 3'b000",
-            DiagnosticKind::Property,
-            "4 and 3 bits",
-        ),
-        (
-            "posedge clk",
             "en[0]",
             DiagnosticKind::Property,
             "is a scalar",
@@ -2680,6 +3388,8 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         unknown,
         truncated,
         results,
+        covers: None,
+        limit: None,
     } = case.batch(source, None, 0)
     else {
         panic!("expected results");
@@ -2689,9 +3399,12 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
     let Assertion::Unknown {
         property: 0,
         label: Some(label),
+        inline: None,
+        property_name: None,
         total: 2,
         truncated: false,
         diagnostics,
+        limit: None,
     } = &results[0]
     else {
         panic!("expected a diagnostic result: {:?}", results[0]);
@@ -2733,12 +3446,13 @@ fn invalid_assertions_keep_their_place_alongside_valid_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results }
-            if matches!(results.as_slice(),
-                [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
-                    if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
-    ));
+            report,
+            Report::Checked { total: 5, violated: 1, unknown: 3, truncated: true, results, covers: None, limit: None,
+    }
+                if matches!(results.as_slice(),
+                    [Assertion::Unknown { total: 2, truncated: true, diagnostics, .. }]
+                        if diagnostics.len() == 1 && diagnostics[0].detail.contains("absent"))
+        ));
 }
 
 #[test]
@@ -2758,13 +3472,14 @@ fn an_invalid_assumption_withholds_all_assertion_results() {
         },
     );
     assert!(matches!(
-        report,
-        Report::Unknown { total: 2, truncated: true, diagnostics }
-            if diagnostics.len() == 1
-                && diagnostics[0].kind == DiagnosticKind::Property
-                && diagnostics[0].name == "broken"
-                && diagnostics[0].detail.contains("absent")
-    ));
+            report,
+            Report::Unknown { total: 2, truncated: true, diagnostics, limit: None,
+    }
+                if diagnostics.len() == 1
+                    && diagnostics[0].kind == DiagnosticKind::Property
+                    && diagnostics[0].name == "broken"
+                    && diagnostics[0].detail.contains("absent")
+        ));
 }
 
 #[test]
@@ -2799,6 +3514,8 @@ fn the_report_is_bounded() {
                 cycles: 3,
                 ..Limits::default()
             },
+            budget: None,
+            ..Options::default()
         },
     ));
     let Assertion::Violated {
@@ -2829,6 +3546,8 @@ fn the_report_is_bounded() {
                 registers: 0,
                 ..Limits::default()
             },
+            budget: None,
+            ..Options::default()
         },
     ));
     assert!(
@@ -2846,6 +3565,8 @@ fn the_report_is_bounded() {
             depth: 20,
             reset: Some(RESET),
             limits: Limits::default(),
+            budget: None,
+            ..Options::default()
         },
     ));
     assert!(
@@ -2871,8 +3592,9 @@ fn the_json_is_deterministic_and_round_trips() {
             max_results: 100,
             depth,
             reset: Some(RESET),
-            limits: limits(),
-        };
+            limits: limits(), budget: None,
+            ..Options::default()
+};
         let report = check(&case.netlist(), &items, &options);
         let again = check(&case.netlist(), &items, &options);
         assert_eq!(report.to_json(), again.to_json(), "{source}");
@@ -2885,6 +3607,8 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 1,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
+        ..Options::default()
     };
     assert_eq!(
         check(&case.netlist(), &asserted, &options).to_json(),
@@ -2907,6 +3631,8 @@ fn the_json_is_deterministic_and_round_trips() {
         depth: 16,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
+        ..Options::default()
     };
     let json = check(&case.netlist(), &items, &options).to_json();
     assert!(json.starts_with(r#"{"verdict":"checked","total":1,"violated":1,"unknown":0,"truncated":false,"results":[{"verdict":"violated","cycle":16,"property":0,"label":null,"start":16,"initial":{},"initial_truncated":false,"cycles":[{"en":"#), "{json}");
@@ -2935,7 +3661,9 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
+            limit: None,
         }
     );
     let assumed =
@@ -2948,7 +3676,8 @@ fn the_default_options_check_cycle_zero_without_a_reset() {
             violated: 0,
             unknown: 0,
             truncated: false,
-            results: vec![]
+            results: vec![],
+            covers: None,
         }
     );
 }
@@ -2964,6 +3693,8 @@ fn a_witness_names_its_cycles_and_the_free_registers() {
         depth: 10,
         reset: Some(RESET),
         limits: limits(),
+        budget: None,
+        ..Options::default()
     };
     let Assertion::Violated {
         cycle,
@@ -3088,4 +3819,1381 @@ fn a_property_that_reads_a_latch_or_a_gated_clock_of_a_clock_gate_is_a_diagnosti
         && diagnostic.side.is_none()),
         "{diagnostics:?}"
     );
+}
+
+fn in_cells<'a>(design: &'a Design, cells: &'a Library) -> Netlist<'a> {
+    Netlist {
+        design,
+        library: cells,
+        top: None,
+    }
+}
+
+#[test]
+fn judges_a_property_on_a_hierarchical_netlist_as_on_its_flattened_form() {
+    let cells = Library::parse(GOLD_CELLS).unwrap();
+    let side = |design| in_cells(design, &cells);
+    let (hier, flat) = (
+        Design::parse(SHIFT_HIER).unwrap(),
+        Design::parse(SHIFT_FLAT).unwrap(),
+    );
+    let options = Options {
+        depth: 6,
+        reset: Some(RESET),
+        ..Options::default()
+    };
+    // The reset is a free input once released, so the properties of the
+    // register are disabled while it is asserted.
+    for (body, holds) in [
+        // The register holds while the enable is low.
+        ("disable iff (!rst_n) en == 1'b0 |=> q == $past(q)", true),
+        ("disable iff (!rst_n) en == 1'b0 |=> q != $past(q)", false),
+        // It takes the input on the cycle the enable is high.
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b1 |=> q[0] == 1'b1",
+            true,
+        ),
+        (
+            "disable iff (!rst_n) en == 1'b1 && d == 1'b0 |=> q[0] == 1'b1",
+            false,
+        ),
+        ("disable iff (!rst_n) both |-> q == 2'b11", true),
+        // The reset is asynchronous, and clears within the cycle.
+        ("!rst_n |-> q == 2'b00", true),
+        ("!rst_n |-> q == 2'b01", false),
+    ] {
+        let items = one(body);
+        let on_hier = single(check(&side(&hier), &items, &options));
+        let on_flat = single(check(&side(&flat), &items, &options));
+        assert_eq!(on_hier, on_flat, "{body}");
+        assert_eq!(
+            matches!(on_hier, Assertion::BoundedPass { .. }),
+            holds,
+            "{body}: {on_hier:?}"
+        );
+    }
+    // A name that is no net of the top module is still a diagnostic.
+    let report = check(&side(&hier), &one("nxt == 1'b1"), &options);
+    let Assertion::Unknown { diagnostics, .. } = single(report) else {
+        panic!("a net that does not exist is bound");
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Property);
+}
+
+/// A netlist in the gate cells with a hierarchy, which the cycle simulator
+/// of these tests cannot step: the witnesses of its child modules are
+/// judged by the trace of `tests/sva_trace.rs`.
+struct Hier {
+    design: Design,
+    cells: Library,
+}
+
+impl Hier {
+    fn new(source: &str) -> Self {
+        Self {
+            design: Design::parse(source).expect("the netlist parses"),
+            cells: Library::parse(CELLS).expect("the library parses"),
+        }
+    }
+
+    /// The top module, the first of the source.
+    fn module(&self) -> &Module {
+        &self.design.modules()[0]
+    }
+
+    fn netlist(&self) -> Netlist<'_> {
+        Netlist {
+            design: &self.design,
+            library: &self.cells,
+            top: None,
+        }
+    }
+
+    /// A check to `depth`, every result kept.
+    fn batch(&self, items: &[Item], reset: Option<Reset<'_>>, depth: usize) -> Report {
+        check(
+            &self.netlist(),
+            items,
+            &Options {
+                max_results: 100,
+                depth,
+                reset,
+                limits: limits(),
+                budget: None,
+                ..Options::default()
+            },
+        )
+    }
+}
+
+/// The gate counter with `statements` written in its module body, before
+/// `endmodule`: the properties file of the README, inline.
+fn counter_with(statements: &str) -> String {
+    COUNTER.replacen("endmodule", &format!("{statements}\nendmodule"), 1)
+}
+
+const COUNTER_STATEMENTS: &str =
+    "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count));
+    assume property (@(posedge clk) ##1 !rst_n |-> count == 4'b0000);
+    cover property (@(posedge clk) count == 4'd1);
+    h: assert property (@(posedge clk) count == 4'd1 |-> !wrap);
+    never: assert property (@(posedge clk) count == 4'd15 |-> wrap);";
+
+/// The leaf fixture with the first `statement` of its text replaced.
+fn leaf_with(statement: &str, replacement: &str) -> String {
+    assert!(INLINE_LEAF.contains(statement), "{statement}");
+    INLINE_LEAF.replacen(statement, replacement, 1)
+}
+
+/// The items read from the modules of `source` under its top module, with
+/// no properties file.
+fn inline_items(source: &str) -> Vec<Item> {
+    let hier = Hier::new(source);
+    inline::read(&hier.netlist(), &[]).expect("the inline assertions read")
+}
+
+/// The JSON of a value without the `inline` field of each result, which is
+/// the one difference between a report on inline items and one on the same
+/// items of a properties file.
+fn json_without_inline(value: &impl serde::Serialize) -> serde_json::Value {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("inline");
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut json = serde_json::to_value(value).expect("the report serializes");
+    strip(&mut json);
+    json
+}
+
+/// The shape of a result: the item, the verdict, and the cycle and start of
+/// a violation.
+fn shape_of(result: &Assertion) -> (usize, &'static str, Option<usize>, Option<usize>) {
+    match result {
+        Assertion::Violated {
+            property,
+            cycle,
+            start,
+            ..
+        } => (*property, "violated", Some(*cycle), Some(*start)),
+        Assertion::BoundedPass {
+            property,
+            antecedent: Antecedent::NeverMatches,
+            ..
+        } => (*property, "vacuous", None, None),
+        Assertion::BoundedPass { property, .. } => (*property, "pass", None, None),
+        Assertion::Unknown { property, .. } => (*property, "unknown", None, None),
+        result => panic!("{result:?}"),
+    }
+}
+
+/// The result of assertion `property`.
+fn by_property(results: &[Assertion], property: usize) -> &Assertion {
+    results
+        .iter()
+        .find(|result| match result {
+            Assertion::BoundedPass { property: p, .. }
+            | Assertion::Violated { property: p, .. }
+            | Assertion::Unknown { property: p, .. }
+            | Assertion::ContradictoryAssumptions { property: p, .. } => *p == property,
+        })
+        .unwrap_or_else(|| panic!("no result for property {property}: {results:?}"))
+}
+
+/// Where each item stands: the directive, the path of its instance, and its
+/// line.
+fn places(items: &[Item]) -> Vec<(&str, &str, usize)> {
+    items
+        .iter()
+        .map(|item| {
+            let directive = match item.directive {
+                Directive::Assert => "assert",
+                Directive::Assume => "assume",
+                Directive::Cover => "cover",
+            };
+            let instance = item
+                .inline
+                .as_ref()
+                .map_or("<file>", |inline| inline.instance.as_str());
+            (directive, instance, item.line)
+        })
+        .collect()
+}
+
+#[test]
+fn inline_and_file_properties_of_the_top_module_give_one_report() {
+    let case = Case::new(&counter_with(COUNTER_STATEMENTS));
+    let file = Case::new(COUNTER);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let inline = inline::read(&case.netlist(), &[]).unwrap();
+    // The inline items come first, then those of the properties file, each
+    // with its own labels.
+    let extra = items("extra: assert property (@(posedge clk) en |-> count != 4'd7);");
+    let both = inline::read(&case.netlist(), &extra).unwrap();
+    assert_eq!(places(&both).len(), 6);
+    assert!(both[..5].iter().all(|item| item.inline.is_some()));
+    assert!(both[5..].iter().all(|item| item.inline.is_none()));
+    let on_inline = case.batch_items(&inline, options.reset, options.depth);
+    let on_file = file.batch(COUNTER_STATEMENTS, options.reset, options.depth);
+    assert_eq!(
+        json_without_inline(&on_inline),
+        json_without_inline(&on_file),
+        "{on_inline:?}\n{on_file:?}"
+    );
+    // The witnesses agree cycle by cycle, assertion, cover and vacuous pass
+    // alike.
+    let Report::Checked {
+        results: inline_results,
+        covers: Some(inline_covers),
+        ..
+    } = &on_inline
+    else {
+        panic!("{on_inline:?}")
+    };
+    let Report::Checked {
+        results: file_results,
+        covers: Some(file_covers),
+        ..
+    } = &on_file
+    else {
+        panic!("{on_file:?}")
+    };
+    assert_eq!(inline_results.len(), file_results.len());
+    for (inline, file) in inline_results.iter().zip(file_results) {
+        assert_eq!(
+            json_without_inline(inline),
+            json_without_inline(&file),
+            "{inline:?}\n{file:?}"
+        );
+    }
+    assert_eq!(
+        json_without_inline(inline_covers),
+        json_without_inline(file_covers)
+    );
+    // Each result says where its item stands, and the file's says nothing.
+    assert!(inline_results.iter().all(|result| matches!(
+        result,
+        Assertion::BoundedPass {
+            inline: Some(_),
+            ..
+        } | Assertion::Violated {
+            inline: Some(_),
+            ..
+        }
+    )));
+    assert!(inline_results.iter().all(|result| match result {
+        Assertion::BoundedPass { inline, .. } | Assertion::Violated { inline, .. } => {
+            inline
+                .as_ref()
+                .is_some_and(|inline| inline.instance.is_empty())
+        }
+        _ => false,
+    }));
+    let Assertion::Violated {
+        property: 0,
+        cycle: 2,
+        start: 2,
+        inline: Some(Inline { instance, line, .. }),
+        ..
+    } = &inline_results[0]
+    else {
+        panic!("{:?}", inline_results[0])
+    };
+    assert_eq!((instance.as_str(), *line), ("", 31));
+    assert!(matches!(
+        &on_inline,
+        Report::Checked {
+            total: 3,
+            violated: 1,
+            ..
+        }
+    ));
+    // The same items in one check: those of the file follow the inline ones.
+    let Report::Checked {
+        results: both_results,
+        total: 4,
+        ..
+    } = case.batch_items(&both, options.reset, options.depth)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        both_results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            (3, "pass", None, None),
+            (4, "vacuous", None, None),
+            (5, "pass", None, None)
+        ]
+    );
+    assert!(both_results[..3].iter().all(|result| match result {
+        Assertion::BoundedPass { inline, .. } | Assertion::Violated { inline, .. } => {
+            inline.is_some()
+        }
+        _ => false,
+    }));
+    assert!(matches!(
+        &both_results[3],
+        Assertion::BoundedPass { inline: None, .. }
+    ));
+}
+
+#[test]
+fn child_items_come_in_the_order_of_the_expansion_and_bind_through_the_instance() {
+    let items = inline_items(INLINE_LEAF);
+    assert_eq!(
+        places(&items),
+        [
+            ("assert", "", 36),
+            ("assert", "u0", 68),
+            ("assert", "u0", 69),
+            ("assert", "u0", 70),
+            ("cover", "u0", 71),
+            ("assert", "u1", 68),
+            ("assert", "u1", 69),
+            ("assert", "u1", 70),
+            ("cover", "u1", 71),
+            ("assert", "u2", 68),
+            ("assert", "u2", 69),
+            ("assert", "u2", 70),
+            ("cover", "u2", 71),
+            ("assert", "m0", 49),
+            ("assert", "m0.inner", 68),
+            ("assert", "m0.inner", 69),
+            ("assert", "m0.inner", 70),
+            ("cover", "m0.inner", 71),
+        ]
+    );
+    // The lines are those of the netlist, and each item says the same as
+    // its inline identity.
+    assert!(items.iter().all(|item| item
+        .inline
+        .as_ref()
+        .is_some_and(|inline| inline.line == item.line)));
+    // The expansion of each instance binds the nets of the leaf to what the
+    // instance joins them to.
+    let hier = Hier::new(INLINE_LEAF);
+    let expansion_of = |property: usize| {
+        items[property]
+            .expansion
+            .clone()
+            .expect("an item below the top module has an expansion")
+    };
+    assert!(items[0].expansion().is_none());
+    let (u0, u1, u2, inner) = (
+        expansion_of(1),
+        expansion_of(5),
+        expansion_of(9),
+        expansion_of(14),
+    );
+    // The top module, whose bits the flattened netlist keeps.
+    let top = hier.module();
+    assert_eq!(
+        u0.nets.iter().map(|net| net.name()).collect::<Vec<_>>(),
+        ["ck", "rst_n", "a", "b", "y", "n", "d"]
+    );
+    let signal =
+        |expansion: &formal_lec::frontend::verilog::Expansion, name: &str, index: Option<i32>| {
+            let net = expansion.net(name).unwrap();
+            let bit = match index {
+                Some(index) => net.bit(index).unwrap(),
+                None => net.bits().next().unwrap(),
+            };
+            expansion.bits[bit.index() as usize]
+        };
+    let top_bit = |name: &str, index: Option<i32>| {
+        let net = top.net(name).unwrap();
+        Signal::Net(match index {
+            Some(index) => net.bit(index).unwrap(),
+            None => net.bits().next().unwrap(),
+        })
+    };
+    // `a[1]` is `x[1]` in `u0`, `w[7]` in `u1` and the input `c` in `u2`;
+    // `a[0]` of `u2` is the constant of its concatenation; the internal nets
+    // of an instance are its own, so they are no bit of the top module.
+    assert_eq!(signal(&u0, "a", Some(1)), top_bit("x", Some(1)));
+    assert_eq!(signal(&u0, "a", Some(0)), top_bit("x", Some(0)));
+    assert_eq!(signal(&u1, "a", Some(1)), top_bit("w", Some(7)));
+    assert_eq!(signal(&u1, "a", Some(0)), top_bit("w", Some(6)));
+    assert_eq!(signal(&u2, "a", Some(1)), top_bit("c", None));
+    assert_eq!(signal(&u2, "a", Some(0)), Signal::Const(false));
+    assert_eq!(signal(&inner, "a", Some(1)), top_bit("x", Some(1)));
+    assert_eq!(signal(&inner, "b", None), top_bit("b2", None));
+    assert_eq!(signal(&u0, "b", None), top_bit("b0", None));
+    assert_eq!(signal(&u1, "b", None), top_bit("b1", None));
+    assert_eq!(signal(&u0, "y", None), top_bit("y0", None));
+    // The clock of every instance is the clock of the top module, and the
+    // reset its reset.
+    for expansion in [&u0, &u1, &u2, &inner] {
+        assert_eq!(signal(expansion, "ck", None), top_bit("clk", None));
+        assert_eq!(signal(expansion, "rst_n", None), top_bit("rst_n", None));
+        assert!(!matches!(
+            signal(expansion, "n", None),
+            Signal::Net(bit) if top.location(bit).is_some()
+        ));
+    }
+    // Every instance gives its own results, by what its ports are joined to.
+    let report = hier.batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        total: 14,
+        violated: 9,
+        unknown: 0,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            // `u0`: `b0 && x == 2'b11 |=> y0` fails in cycle 1 after the reset.
+            (1, "pass", None, None),
+            (2, "violated", Some(1), Some(0)),
+            (3, "violated", Some(2), Some(2)),
+            // `u1`, its `a` the part select `w[7:6]` with other bounds.
+            (5, "pass", None, None),
+            (6, "violated", Some(1), Some(0)),
+            (7, "violated", Some(2), Some(2)),
+            // `u2`: with `a[0]` a constant 0, `a == 2'b11` never matches.
+            (9, "pass", None, None),
+            (10, "vacuous", None, None),
+            (11, "violated", Some(2), Some(2)),
+            // `m0`, then its own leaf, two levels down.
+            (13, "violated", Some(2), Some(0)),
+            (14, "pass", None, None),
+            (15, "violated", Some(1), Some(0)),
+            (16, "violated", Some(2), Some(2)),
+        ]
+    );
+    for result in results {
+        let (property, inline) = match result {
+            Assertion::BoundedPass {
+                property, inline, ..
+            }
+            | Assertion::Violated {
+                property, inline, ..
+            } => (*property, inline),
+            result => panic!("{result:?}"),
+        };
+        assert_eq!(inline, &items[property].inline, "{result:?}");
+    }
+    assert_eq!(
+        covers
+            .results
+            .iter()
+            .map(|cover| match cover {
+                Cover::Reached {
+                    property,
+                    cycle,
+                    start,
+                    ..
+                } => (*property, "reached", Some(*cycle), Some(*start)),
+                cover => panic!("{cover:?}"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            (4, "reached", Some(2), Some(2)),
+            (8, "reached", Some(2), Some(2)),
+            (12, "reached", Some(2), Some(2)),
+            (17, "reached", Some(2), Some(2))
+        ]
+    );
+}
+
+#[test]
+fn composed_assertions_and_covers_use_each_childs_port_binding() {
+    let hier = Hier::new(
+        "module top (input clk, input d, output y);
+             assign y = d;
+             leaf high (.ck(clk), .a(1'b1));
+             leaf low  (.ck(clk), .a(1'b0));
+         endmodule
+         module leaf (input ck, input a);
+             p: assert property (@(posedge ck) (a intersect 1'b1) |=> !a);
+             c: cover property (@(posedge ck) (a intersect 1'b1) ##1 a);
+         endmodule",
+    );
+    let netlist = hier.netlist();
+    let items = inline::read(&netlist, &[]).unwrap();
+    let options = Options {
+        depth: 1,
+        ..Options::default()
+    };
+    let report = check(&netlist, &items, &options);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(1), Some(0)),
+            (2, "vacuous", None, None)
+        ]
+    );
+    assert!(
+        matches!(
+            covers.results.as_slice(),
+            [
+                Cover::Reached {
+                    start: 0,
+                    cycle: 1,
+                    ..
+                },
+                Cover::NotReached { .. }
+            ]
+        ),
+        "{report:?}"
+    );
+    trace::vcd(&netlist, &items, &options, &results[0]).unwrap();
+    trace::cover_vcd(&netlist, &items, &options, &covers.results[0]).unwrap();
+}
+
+#[test]
+fn an_assumption_of_a_child_module_binds_through_a_constant_and_a_part_select() {
+    // `b |-> a[0]` in the leaf: `b0 |-> x[0]` in `u0`, `b1 |-> w[6]` in
+    // `u1`, `b1 |-> 1'b0` in `u2`, so `b1` can never be set, and
+    // `b2 |-> x[0]` in `m0.inner`.
+    let source = leaf_with(
+        "    seen: cover property (@(posedge ck) y);",
+        "    assume property (@(posedge ck) b |-> a[0]);\n    seen: cover property (@(posedge ck) y);",
+    );
+    let items = inline_items(&source);
+    let hier = Hier::new(&source);
+    let report = hier.batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        covers: Some(covers),
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(
+        results.iter().map(shape_of).collect::<Vec<_>>(),
+        [
+            (0, "violated", Some(2), Some(2)),
+            (1, "pass", None, None),
+            (2, "violated", Some(1), Some(0)),
+            (3, "violated", Some(2), Some(2)),
+            // `b1` is held low by the assumption of `u2`, so `y1` never
+            // leaves 0 and the request of `u1` never comes. The assumption
+            // takes an item index in each instance.
+            (6, "pass", None, None),
+            (7, "vacuous", None, None),
+            (8, "pass", None, None),
+            // `y` of `u2` is `c & b1`, which stays 0.
+            (11, "pass", None, None),
+            (12, "vacuous", None, None),
+            (13, "pass", None, None),
+            (16, "violated", Some(2), Some(0)),
+            (17, "pass", None, None),
+            (18, "violated", Some(1), Some(0)),
+            (19, "violated", Some(2), Some(2)),
+        ]
+    );
+    assert_eq!(
+        places(&items)[4].1,
+        "u0",
+        "the assumption follows the assertions of its instance"
+    );
+    assert_eq!(
+        covers
+            .results
+            .iter()
+            .map(|cover| (cover_property(cover), cover_verdict(cover)))
+            .collect::<Vec<_>>(),
+        [
+            (5, "reached"),
+            (10, "not_reached"),
+            (15, "not_reached"),
+            (21, "reached")
+        ]
+    );
+    // Without the assumption the same items see `b1` free.
+    let free = Hier::new(INLINE_LEAF).batch(&inline_items(INLINE_LEAF), Some(RESET), 4);
+    let Report::Checked { results, .. } = &free else {
+        panic!()
+    };
+    assert_eq!(
+        shape_of(by_property(results, 6)),
+        (6, "violated", Some(1), Some(0))
+    );
+}
+
+fn cover_property(cover: &Cover) -> usize {
+    match cover {
+        Cover::Reached { property, .. }
+        | Cover::NotReached { property, .. }
+        | Cover::ContradictoryAssumptions { property, .. }
+        | Cover::Unknown { property, .. } => *property,
+    }
+}
+
+fn cover_verdict(cover: &Cover) -> &'static str {
+    match cover {
+        Cover::Reached { .. } => "reached",
+        Cover::NotReached { .. } => "not_reached",
+        Cover::ContradictoryAssumptions { .. } => "contradictory",
+        Cover::Unknown { .. } => "unknown",
+    }
+}
+
+#[test]
+fn a_name_a_child_module_lacks_is_unknown_and_never_a_net_of_its_parent() {
+    // `x` is a net of the top module and of no leaf: the parent's net must
+    // not answer for it.
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) x |-> n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&source);
+    let report = Hier::new(&source).batch(&items, Some(RESET), 4);
+    let Report::Checked {
+        results,
+        violated: 9,
+        unknown: 4,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let unknown: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            Assertion::Unknown {
+                property,
+                inline,
+                diagnostics,
+                ..
+            } => Some((*property, inline, diagnostics)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unknown
+            .iter()
+            .map(|(property, inline, _)| (
+                *property,
+                inline.as_ref().map(|inline| inline.instance.as_str())
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, Some("u0")),
+            (5, Some("u1")),
+            (9, Some("u2")),
+            (14, Some("m0.inner"))
+        ]
+    );
+    for (property, _, diagnostics) in &unknown {
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.kind,
+                    diagnostic.name.as_str(),
+                    diagnostic.detail.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                DiagnosticKind::Property,
+                items[*property].name().as_str(),
+                "`x` is not a net of the module"
+            )],
+            "one diagnostic, named under the path of the instance"
+        );
+    }
+    let names: Vec<&str> = unknown
+        .iter()
+        .map(|(_, _, diagnostics)| diagnostics[0].name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["u0.p_xor", "u1.p_xor", "u2.p_xor", "m0.inner.p_xor"]
+    );
+    // An assumption that cannot be binds nothing: the batch is unknown, and
+    // the diagnostic says where the statement stands.
+    let source = leaf_with(
+        "    seen: cover property (@(posedge ck) y);",
+        "    assume property (@(posedge ck) x);\n    seen: cover property (@(posedge ck) y);",
+    );
+    let items = inline_items(&source);
+    let options = Options {
+        depth: 2,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let Report::Unknown {
+        total, diagnostics, ..
+    } = check(&Hier::new(&source).netlist(), &items, &options)
+    else {
+        panic!("expected an unknown batch")
+    };
+    assert_eq!(total, 4);
+    // Diagnostics are sorted, so the path of `m0.inner` comes first.
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.name.as_str())
+            .collect::<Vec<_>>(),
+        ["m0.inner.line 71", "u0.line 71", "u1.line 71", "u2.line 71"]
+    );
+}
+
+#[test]
+fn a_child_clock_must_be_the_clock_port_its_instance_is_joined_to() {
+    // The leaf samples `b`, which is not the clock the flip-flops take.
+    let wrong = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge b) n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&wrong);
+    let report = Hier::new(&wrong).batch(&items, Some(RESET), 2);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let clocks: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            Assertion::Unknown {
+                property,
+                diagnostics,
+                ..
+            } => Some((*property, diagnostics)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clocks
+            .iter()
+            .map(|(property, diagnostics)| (
+                *property,
+                diagnostics[0].kind,
+                diagnostics[0].name.as_str(),
+                diagnostics[0].detail.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u0` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (5, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u1` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (9, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `u2` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+            (14, DiagnosticKind::PropertyClock, "b", "property at line 68 of instance `m0.inner` samples the posedge of `b`, which is not the posedge of `clk` the netlist is clocked by"),
+        ]
+    );
+    // A clock port of a child that the instance joins to another input is
+    // not the clock either, and a name no module holds is an external clock
+    // the flip-flops do not take.
+    let joined = "module top (input wire clk, input wire rst_n, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    gate g (.ck(d), .a(q));
+endmodule
+module gate (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a);
+endmodule";
+    let items = inline_items(joined);
+    let report = Hier::new(joined).batch(&items, Some(RESET), 2);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown {
+        property: 0,
+        inline,
+        diagnostics,
+        ..
+    } = &results[0]
+    else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        inline.as_ref().map(|inline| inline.instance.as_str()),
+        Some("g")
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.name.as_str(), diagnostic.detail.as_str()))
+            .collect::<Vec<_>>(),
+        [(DiagnosticKind::PropertyClock, "ck", "property at line 6 of instance `g` samples the posedge of `ck`, which is not the posedge of `clk` the netlist is clocked by")]
+    );
+    let external = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(negedge ext) n == (a[1] ^ a[0]));",
+    );
+    let items = inline_items(&external);
+    let report = Hier::new(&external).batch(&items, Some(RESET), 2);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown { diagnostics, .. } = &results[1] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        (diagnostics[0].name.as_str(), diagnostics[0].detail.as_str()),
+        (
+            "ext",
+            "property at line 68 samples the negedge of `ext`, expected the posedge of `clk`"
+        )
+    );
+}
+
+#[test]
+fn a_child_clock_on_the_wrong_edge_is_unknown() {
+    // The net is the one the flip-flop takes; only the edge differs.
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.ck(clk), .a(q));
+endmodule
+module leaf (input wire ck, input wire a);
+    p: assert property (@(negedge ck) a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 1);
+    let Report::Checked {
+        results,
+        violated: 0,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    let Assertion::Unknown { diagnostics, .. } = &results[0] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(
+        (diagnostics[0].kind, diagnostics[0].detail.as_str()),
+        (
+            DiagnosticKind::PropertyClock,
+            "property at line 6 of instance `g` samples the negedge of `ck`, which is not the posedge of `clk` the netlist is clocked by"
+        )
+    );
+}
+
+#[test]
+fn children_on_opposite_edges_of_a_combinational_clock_do_not_mix() {
+    // The first item fixes the edge for the batch.
+    let source = "module top (input wire clk, input wire x, output wire y);
+    assign y = x;
+    rise r (.ck(clk), .a(y));
+    fall f (.ck(clk), .a(y));
+endmodule
+module rise (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a == a);
+endmodule
+module fall (input wire ck, input wire a);
+    p: assert property (@(negedge ck) a == a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 1);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&results[0], Assertion::BoundedPass { .. }),
+        "{results:?}"
+    );
+    let Assertion::Unknown { diagnostics, .. } = &results[1] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+}
+
+#[test]
+fn a_combinational_netlist_samples_on_the_clock_a_child_names() {
+    let source = "module top (input wire clk, input wire [1:0] x, output wire y);
+    leaf c (.ck(clk), .a(x), .b(x[1]), .y(y));
+endmodule
+module leaf (input wire ck, input wire [1:2] a, input wire b, output wire y);
+    assign y = b;
+    assert property (@(posedge ck) a[1] |-> !b);
+    p: assert property (@(posedge ck) y == b);
+endmodule
+module alone (input wire a);
+    assert property (@(posedge a) a);
+endmodule";
+    let hier = Hier::new(source);
+    // Two modules that nothing instantiates: the top module is named.
+    assert!(matches!(
+        inline::read(&Netlist { top: None, ..hier.netlist() }, &[]),
+        Err(InlineError::Hierarchy(diagnostics)) if diagnostics.iter().all(|d| d.kind == DiagnosticKind::TopModule)
+    ));
+    // The assertion of `alone`, which the top module does not instantiate,
+    // gives no item; the first item is the leaf's under `c`, and its `ck`
+    // declares the sampling clock `clk` of the top module.
+    let netlist = Netlist {
+        top: Some("top"),
+        ..hier.netlist()
+    };
+    let items = inline::read(&netlist, &[]).unwrap();
+    assert_eq!(places(&items), [("assert", "c", 6), ("assert", "c", 7)]);
+    let options = Options {
+        depth: 1,
+        limits: limits(),
+        ..Options::default()
+    };
+    let report = check(&netlist, &items, &options);
+    let Report::Checked {
+        results,
+        total: 2,
+        violated: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    // `a[1]` is `x[1]`, and so is `b`: the first assertion fails at once.
+    assert_eq!(shape_of(&results[0]), (0, "violated", Some(0), Some(0)));
+    assert_eq!(shape_of(&results[1]), (1, "pass", None, None));
+    let Assertion::Violated {
+        inline: Some(inline),
+        ..
+    } = &results[0]
+    else {
+        panic!()
+    };
+    assert_eq!((inline.instance.as_str(), inline.line), ("c", 6));
+}
+
+#[test]
+fn a_label_the_top_module_shares_with_the_properties_file_is_an_error() {
+    let hier = Hier::new(INLINE_LEAF);
+    let collision = items("top_hold: assert property (@(posedge clk) a);");
+    assert_eq!(
+        inline::read(&hier.netlist(), &collision),
+        Err(InlineError::Label {
+            name: "top_hold".to_owned(),
+            first: "line 36 of the netlist".to_owned(),
+            second: "line 1 of the properties file".to_owned(),
+        })
+    );
+    // Two statements of one module are read one by one, so a label the top
+    // module uses twice is refused here, as a properties file would be.
+    let twice = counter_with(concat!(
+        "    p: assert property (@(posedge clk) en);\n",
+        "    p: assert property (@(posedge clk) !en);"
+    ));
+    let twice = Hier::new(&twice);
+    assert!(matches!(
+        inline::read(&twice.netlist(), &[]),
+        Err(InlineError::Label { name, first, second })
+            if name == "p" && first == "line 31 of the netlist" && second == "line 32 of the netlist"
+    ));
+    // A label of a child module is under the path of its instance, so the
+    // properties file may use it too.
+    let shared = items("p_hold: assert property (@(posedge clk) a);");
+    let items = inline::read(&hier.netlist(), &shared).unwrap();
+    assert_eq!(items.len(), 19);
+    assert_eq!(items[18].inline, None);
+}
+
+#[test]
+fn a_statement_outside_the_subset_is_an_error_at_its_line_of_the_netlist() {
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) n[->0] ##1 a[0]);",
+    );
+    let hier = Hier::new(&source);
+    assert_eq!(
+        inline::read(&hier.netlist(), &[]),
+        Err(InlineError::Assertion {
+            instance: "u0".to_owned(),
+            error: formal_lec::sva::SvaError {
+                line: 68,
+                kind: ErrorKind::Unsupported(Construct::Repetition),
+                message: "a goto or non-consecutive repetition with a zero lower bound is not \
+                          supported: found [->0]"
+                    .to_owned(),
+            },
+        })
+    );
+    // A statement of the top module reports no instance, and the line is
+    // the line of the netlist: the first statement outside the subset stops
+    // the read.
+    let top = Hier::new(&counter_with(
+        "    assert property (@(posedge clk) en[->0] |-> wrap);",
+    ));
+    assert!(matches!(
+        inline::read(&top.netlist(), &[]),
+        Err(InlineError::Assertion { instance, error })
+            if instance.is_empty() && error.line == 31 && error.kind == ErrorKind::Unsupported(Construct::Repetition)
+    ));
+    // A hierarchy that cannot be expanded is left to the check to report:
+    // the reader gives its diagnostics, and says nothing of the assertions.
+    let recursive = "module top (input wire clk);
+    top u (.clk(clk));
+    assert property (@(posedge clk) clk);
+endmodule";
+    let hier = Hier::new(recursive);
+    let Err(InlineError::Hierarchy(diagnostics)) = inline::read(&hier.netlist(), &[]) else {
+        panic!("expected the hierarchy to be refused")
+    };
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.side.is_none()));
+    let Report::Unknown {
+        diagnostics: checked,
+        ..
+    } = hier.batch(&[], None, 1)
+    else {
+        panic!("expected an unknown check")
+    };
+    assert_eq!(diagnostics, checked);
+}
+
+#[test]
+fn a_bit_a_constant_joins_is_unknown_before_the_first_cycle_like_a_net() {
+    // `!$past(a[0])` fails in cycle 0 for every instance, `u2` included,
+    // whose `a[0]` is `1'b0`: the trace evaluator knows no value of a net
+    // before the first tick, and the compiler reads the bit the same way.
+    let source = leaf_with(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) !$past(a[0]));",
+    );
+    let items = inline_items(&source);
+    let hier = Hier::new(&source);
+    let options = Options {
+        depth: 3,
+        reset: Some(RESET),
+        limits: limits(),
+        ..Options::default()
+    };
+    let report = hier.batch(&items, options.reset, options.depth);
+    let Report::Checked { results, .. } = &report else {
+        panic!("{report:?}")
+    };
+    for property in [1, 5, 9, 14] {
+        assert_eq!(
+            shape_of(by_property(results, property)),
+            (property, "violated", Some(0), Some(0)),
+            "{results:?}"
+        );
+    }
+    // The trace of the instance whose bit is a constant replays to the result.
+    let violated = by_property(results, 9);
+    let text = trace::vcd(&hier.netlist(), &items, &options, violated).unwrap();
+    assert!(text.contains(" u2.y $end"), "{text}");
+}
+
+/// Every verdict of the compiled comparisons is the evaluator's, on every
+/// value of the inputs at cycle 0, and on every pair of values at cycles 0
+/// and 1.
+#[test]
+fn comparisons_of_unequal_widths_match_the_evaluator_on_every_input() {
+    let case = Case::new(
+        "module m (input a, input [1:0] v, input [0:2] w, output q); assign q = a; endmodule",
+    );
+    let bodies = [
+        "~a == 4'd0",
+        "~a < 4'd2",
+        "~(!a) == 4'd0",
+        "~a",
+        "~a && v",
+        "a < v",
+        "v <= w",
+        "w > v",
+        "v >= w[1:2]",
+        "v[1] != w",
+        "w[0:1] == v",
+        "(~a & w) < v",
+        "(~v ^ w) >= 4'd5",
+        "(v | ~w[2]) > w",
+        "~(v & w) <= 4'd12",
+        "~(a == v) > 2'd2",
+        "$countones(w) <= v",
+        "$countones(v) == $countones(w)",
+        "~$countones(v) < $countones(w)",
+        "~$countones(v) > $countones(w)",
+        "~$countones(v) >= w",
+        "(~$countones(v) | $countones(a)) <= $countones(w)",
+        "$past(~$countones(v)) < $countones(w)",
+        "$past(v) < w",
+        "!($past(v) < w)",
+        "$past(v) <= 3'd7",
+        "~$past(a) == 4'd0",
+        "!(~$past(a) == 4'd0)",
+        "($past(w[0:1]) | 3'd4) != v",
+        "!(($past(w[0:1]) | 3'd4) == v)",
+        "$past(~a) > v",
+        "a < v <= w == a",
+    ];
+    // `bits` holds `a`, then `v` from bit 1, then `w[0:2]` from bit 3.
+    let pin = |bits: u32| {
+        format!(
+            "a == 1'd{} && v == 2'd{} && w == 3'd{}",
+            bits & 1,
+            bits >> 1 & 3,
+            bits >> 3
+        )
+    };
+    let column = |values: &[u32], from: u32, width: u32| -> Vec<Vec<bool>> {
+        values
+            .iter()
+            .map(|bits| {
+                (from..from + width)
+                    .rev()
+                    .map(|i| bits >> i & 1 == 1)
+                    .collect()
+            })
+            .collect()
+    };
+    let one_tick = (0..64).map(|bits| vec![bits]);
+    let two_ticks = (0..64 * 64).map(|pair| vec![pair % 64, pair / 64]);
+    for values in one_tick.chain(two_ticks) {
+        let depth = values.len() - 1;
+        let pins: Vec<String> = values.iter().map(|&bits| pin(bits)).collect();
+        let source: String = bodies
+            .iter()
+            .map(|body| {
+                format!(
+                    "assert property (@(posedge clk) {} |-> {body});\n",
+                    pins.join(" ##1 ")
+                )
+            })
+            .collect();
+        let items = items(&source);
+        let mut trace = Trace::new(values.len());
+        trace
+            .add_bit(
+                "a",
+                &values.iter().map(|bits| bits & 1 == 1).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        trace.add_bus("v", (1, 0), column(&values, 1, 2)).unwrap();
+        trace.add_bus("w", (0, 2), column(&values, 3, 3)).unwrap();
+        let options = Options {
+            depth,
+            ..Options::default()
+        };
+        let Report::Checked { results, .. } = check(&case.netlist(), &items, &options) else {
+            panic!("expected results")
+        };
+        for ((item, result), body) in items.iter().zip(&results).zip(&bodies) {
+            // Only the attempt from cycle 0 reads every pinned cycle.
+            let expected = match item.property.evaluate(&trace).unwrap()[0] {
+                Verdict::Holds => Expected::Passed,
+                Verdict::Fails { tick } => Expected::Violated(tick),
+                other => panic!("{body} on {values:?}: {other:?}"),
+            };
+            assert_eq!(shape(result), expected, "{body} on {values:?}");
+        }
+    }
+}
+
+#[test]
+fn a_clock_a_child_lacks_is_never_a_port_of_its_parent() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.a(q));
+    p: assert property (@(posedge clk) q);
+endmodule
+module leaf (input wire a);
+    allow: assume property (@(posedge clk) a);
+endmodule";
+    let inline = inline_items(source);
+    let report = Hier::new(source).batch(&inline, None, 1);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::PropertyClock);
+
+    // On a combinational netlist, the external clock of a child that comes
+    // first is not the port `clk` a property of the file names.
+    let source = "module top (input wire clk, input wire x, output wire y);
+    assign y = x;
+    leaf g (.a(y));
+endmodule
+module leaf (input wire a);
+    p: assert property (@(posedge clk) a == a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("q: assert property (@(posedge clk) y == x);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 1);
+    let Report::Checked {
+        results,
+        unknown: 1,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&results[0], Assertion::BoundedPass { .. }));
+    assert!(matches!(&results[1], Assertion::Unknown { .. }));
+}
+
+#[test]
+fn an_empty_batch_needs_no_sampling_clock() {
+    let hier = Hier::new("module top (input wire a, output wire y); assign y = a; endmodule");
+    let report = hier.batch(&[], None, 0);
+    assert!(
+        matches!(report, Report::Checked { total: 0, .. }),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn like_assumptions_keep_a_diagnostic_each() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf left (.ck(d), .a(q));
+    leaf right (.ck(d), .a(q));
+    assume property (@(negedge clk) q);
+endmodule
+module leaf (input wire ck, input wire a);
+    assume property (@(posedge ck) a);
+endmodule";
+    let hier = Hier::new(source);
+    let file = items("\nassume property (@(negedge clk) q);");
+    let all = inline::read(&hier.netlist(), &file).unwrap();
+    let report = hier.batch(&all, None, 0);
+    let Report::Unknown {
+        total: 4,
+        diagnostics,
+        ..
+    } = &report
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+}
+
+#[test]
+fn a_report_on_a_child_item_round_trips() {
+    let source = "module top (input wire clk, input wire d, output wire q);
+    dfq r (.D(d), .CP(clk), .Q(q));
+    leaf g (.ck(clk), .a(q));
+endmodule
+module leaf (input wire ck, input wire a);
+    p: assert property (@(posedge ck) a == a);
+endmodule";
+    let items = inline_items(source);
+    let report = Hier::new(source).batch(&items, None, 0);
+    let parsed: Report = serde_json::from_str(&report.to_json()).expect("the JSON reads back");
+    assert_eq!(parsed, report);
+}
+
+/// Two top modules that join the net of the same leaf instance to different
+/// constants.
+const TWO_TOPS: &str = "module gold (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b1));
+endmodule
+module gate (input clk, input d, output y);
+    assign y = d;
+    leaf u (.ck(clk), .a(1'b0));
+endmodule
+module other (input clk, input d, output y);
+    assign y = d;
+    spare u (.ck(clk));
+endmodule
+module leaf (input ck, input a);
+    p: assert property (@(posedge ck) a);
+endmodule
+module spare (input ck);
+endmodule";
+
+#[test]
+fn a_child_property_binds_to_the_top_module_the_check_is_given() {
+    let hier = Hier::new(TWO_TOPS);
+    let top = |name: &'static str| Netlist {
+        top: Some(name),
+        ..hier.netlist()
+    };
+    let options = Options {
+        limits: limits(),
+        ..Options::default()
+    };
+    let from_gold = inline::read(&top("gold"), &[]).unwrap();
+    let from_gate = inline::read(&top("gate"), &[]).unwrap();
+    assert_eq!(
+        check(&top("gate"), &from_gold, &options),
+        check(&top("gate"), &from_gate, &options)
+    );
+    let Report::Checked { violated: 1, .. } = check(&top("gate"), &from_gold, &options) else {
+        panic!("the leaf of `gate` reads `1'b0`")
+    };
+    // Replay binds the same way.
+    let Report::Checked { results, .. } = check(&top("gate"), &from_gold, &options) else {
+        unreachable!()
+    };
+    assert_eq!(
+        trace::vcd(&top("gate"), &from_gold, &options, &results[0]).unwrap(),
+        trace::vcd(&top("gate"), &from_gate, &options, &results[0]).unwrap()
+    );
+    assert!(matches!(
+        trace::vcd(&top("other"), &from_gold, &options, &results[0]),
+        Err(trace::Error::Unknown { .. })
+    ));
+    let Report::Checked { violated: 0, .. } = check(&top("gold"), &from_gate, &options) else {
+        panic!("the leaf of `gold` reads `1'b1`")
+    };
+    // `other` holds no such statement under `u`: nothing is judged.
+    let report = check(&top("other"), &from_gold, &options);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(&diagnostics[..], [diagnostic] if diagnostic.name == "u.p"
+            && diagnostic.detail.contains("does not hold this statement")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_netlist_diagnostic_of_each_child_assumption_says_where_it_stands() {
+    let source = "module top (input clk, input d, output y);
+    assign y = d;
+    leaf left (.ck(clk));
+    leaf right (.ck(clk));
+endmodule
+module leaf (input ck);
+    must: assume property (@(posedge ck) ck);
+endmodule";
+    let report = Hier::new(source).batch(&inline_items(source), None, 0);
+    let Report::Unknown { diagnostics, .. } = &report else {
+        panic!("{report:?}")
+    };
+    let details: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.kind, DiagnosticKind::ClockAsData);
+            diagnostic.detail.as_str()
+        })
+        .collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    for (property, instance) in ["left", "right"].into_iter().enumerate() {
+        let origin = format!("(property {property} of instance `{instance}`, line 7)");
+        assert!(
+            details.iter().any(|detail| detail.ends_with(&origin)),
+            "{details:?}"
+        );
+    }
 }

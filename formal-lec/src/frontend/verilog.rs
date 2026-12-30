@@ -1,21 +1,89 @@
 //! Structural Verilog reader: modules, nets, gate primitives, cell instances
-//! and continuous Boolean assignments, resolved to single bits.
+//! and continuous Boolean assignments, resolved to single bits, and the
+//! concurrent assertions of the module bodies, kept as text.
 //!
 //! Written from the published Verilog hardware description language (IEEE
 //! Std 1364: the module declaration with an ANSI or a plain port list, the
 //! `input`, `output` and `wire` declarations and their `[msb:lsb]` ranges,
 //! the built-in gate primitives `and`, `or`, `nand`, `nor`, `xor`, `xnor`,
-//! `not` and `buf`, module instances with named port connections, sized
-//! constants, and continuous assignments over the bitwise Boolean operators
-//! `~`, `&`, `^`, `^~` and `|`, which bind in that order, and parentheses).
-//! One `assign`, gate or instance statement may list several items apart by
-//! commas. A line ends at a line feed, a carriage return or the two together.
+//! `not` and `buf`, module instances with named or positional port
+//! connections, sized constants, and continuous assignments over the bitwise
+//! Boolean operators `~`, `&`, `^`, `^~` or `~^`, and `|`, which bind in
+//! that order, the conditional `?:`, concatenations, replications and
+//! parentheses). One `assign`, gate or instance statement may list
+//! several items apart by commas. A line ends at a line feed, a carriage
+//! return or the two together.
+//!
+//! An escaped identifier (IEEE Std 1364-2005, 3.7.1) is a
+//! backslash, one or more characters that are not white space, and the
+//! white space that ends it. The name is the characters between the two, so
+//! `\a.n ` names `a.n`, and a dot or a bracket may be part of a name. A
+//! reserved word after a backslash is a name, not the word. Yosys names the
+//! nets and instances of a flattened hierarchy this way (`write_verilog`
+//! after `flatten`), which is how a netlist with `a.b` in it is read.
 //!
 //! The reader keeps what equivalence checking needs: module, port, net and
 //! instance names; the declared range of every bus, ascending or descending;
 //! and, for every connection, the single bits it joins in source order. A
-//! cell instance keeps its cell type and named pin bindings unresolved, so
-//! that a later stage can bind them to a library model.
+//! cell instance keeps its cell type and pin bindings unresolved, so that a
+//! later stage can bind them to a library model. A pin may be left
+//! unconnected, written `.p()`, and so may every pin of an instance, written
+//! `()`; the reader keeps the pin without bits, and the model decides what
+//! an unconnected pin means. A connection by position is kept in the order
+//! of the instance, as the reader meets it before the module it names.
+//!
+//! A concurrent assertion in the body of a module, `[label :]
+//! (assert | assume | cover) property (...);` (IEEE Std 1800-2017, 16.14),
+//! names no net and joins no bit: the reader cuts the statement out of the
+//! source, from its label or its keyword to the `;` that ends it, and keeps
+//! it as text with its line ([`Module::assertions`]). Its parentheses must
+//! balance and the `;` must follow the closing one, apart from comments;
+//! an error says so at the line of the statement, or at what stands where
+//! the `;` should. Nothing else in the parentheses is read here, so a
+//! property may hold any character, and a statement outside the subset a
+//! property checker reads is kept like any other: a comparison reads the
+//! netlist, and [`formal_lec::sva`](crate::sva) alone reads the property.
+//! A label is a name; an escaped one is kept with its backslash, for that
+//! reader to refuse. A word that only SystemVerilog gives a meaning, such
+//! as `assert`, still names a cell where an instance name follows it.
+//!
+//! The items `sequence name ... endsequence`, `property name ...
+//! endproperty`, `default clocking [name] @(...); endclocking` and `default
+//! disable iff ...;` of a module body (IEEE Std 1800-2017, 14.12, 16.8,
+//! 16.12 and 16.15) are kept the same way, each as text with its line
+//! ([`Module::declarations`]), from its first keyword to its end keyword (and
+//! the `: name` after it) or, for `default disable iff`, to the first `;`
+//! outside parentheses. `default clocking name;` is refused. `sequence`,
+//! `property` and `clocking` are not reserved words of Verilog, so each may
+//! still name a cell. Where `sequence a (b, c);` reads both as the header of a
+//! declaration and as an instance of a cell `sequence` connected by
+//! position, it is a declaration only when `endsequence` follows it before
+//! any word that no declaration body holds, such as `wire`, `assert` or
+//! `endmodule`, and likewise for `property`.
+//!
+//! An unlabelled `assert property (a);`, `assume` or `cover`, also reads as
+//! an instance `property` of a cell, connected by position. It is an
+//! assertion when the parentheses hold one term and its module holds one of
+//! the declaration or default items below, anywhere in it; otherwise it is the
+//! instance, as `a` then has to be a net.
+//!
+//! A design with more than one module has a hierarchy, and
+//! [`Design::flattened`] expands it: every instance of a module of the
+//! design is replaced by the contents of that module, with its nets and its
+//! instances named by the path to them, joined with a dot, as Yosys names
+//! them. The ports of the expanded module are joined to the bits the
+//! instance connects, so a port connected to a part select or to a constant
+//! reads that, and a port left unconnected keeps a net of its own. The
+//! assertions and declarations take no part in the expansion, so a netlist reads the same
+//! with and without them; `Design::flattened_with_assertions` keeps them
+//! too, each with the path of its instance and an [`Expansion`] that gives
+//! the signal of the flattened module for every bit of that module, as the
+//! logic of the instance binds them.
+//!
+//! File-scope `bind` directives (IEEE Std 1800-2017, 23.11) name a module
+//! or selected instance paths. SVA expansion attaches the checker as a
+//! child at each target and resolves its named and wildcard connections
+//! there. Equivalence checking expands only ordinary instances.
 //!
 //! Every bit of a module is one [`Bit`]. Bits are numbered per module: each
 //! net takes the next bits in declaration order, from its left range bound
@@ -25,11 +93,57 @@
 //! either order and with the same range: the two name one net, which keeps
 //! the bits of the first.
 //!
+//! The left side of a continuous assignment is a net, a bit or part select,
+//! or a concatenation of these and of further concatenations, its first item
+//! the most significant (IEEE Std 1364-2005, 6.1 and 5.1.14). No bit is
+//! listed twice within one left side, and neither an expression nor a
+//! replication stands there.
+//!
+//! On the right, a concatenation may stand wherever an operand may, so
+//! `{a, b} & c` is read. Its items are expressions, nested concatenations and
+//! conditionals included: `{a & b, ~c}`. Each item has its own width, the
+//! width of the concatenation is their sum, leftmost most significant, and it
+//! is unsigned: like a net, it is extended with zeros or cut by its context.
+//! A replication `{N{item, item}}` repeats its whole group `N` times in
+//! order, where `N` is a positive decimal number without a size or a base.
+//!
+//! The conditional `c ? t : e` binds below `|` and associates to the right
+//! (IEEE Std 1364-2005, 5.1.2 and 5.1.13). Its condition has its own width
+//! and is true when any of its bits is set. Its branches take the wider of
+//! the context and their own widths.
+//!
+//! The connection of an instance pin is a list of signals, not an expression:
+//! nets, selects, sized constants, concatenations and replications of these.
+//! A replication cannot be connected to an output: of a module of the design
+//! that is an error of [`Design::parse`], and of a library cell one that the
+//! binding to the library reports.
+//!
 //! A continuous assignment is resolved bit by bit at the width of its
 //! context: every operand is extended with zeros to the wider of the two
 //! sides before an operator is applied to it, so `~a` drives ones into the
 //! bits of a target that is wider than `a`, and the bits of the right side
 //! above the target are cut.
+//!
+//! # Bounds
+//!
+//! A source is rejected, at its line and before anything of the rejected size
+//! is allocated, when it passes one of these:
+//!
+//! * no concatenation or replication on the right side of an assignment or
+//!   in a pin connection is wider than 2^20 bits, whatever reads it. A
+//!   concatenation on the left of an assignment has no bound of its own: it
+//!   names each declared bit at most once;
+//! * one source expands to at most 2^22 = 4,194,304 units of work. A
+//!   replication in a pin connection costs its width. An assignment with a
+//!   conditional, a replication or a concatenation with an operator in an
+//!   item costs its target width times an upper bound on the terms of one of
+//!   its bits, where a condition of width `w` whose bits have `n` terms
+//!   counts `w * (n + 1)`;
+//! * concatenations nest at most 256 deep, and so do parentheses,
+//!   conditionals and concatenations taken together;
+//! * the Boolean function of one bit is at most 1024 operators deep. A chain
+//!   of one operator, such as `a | b | c | d`, is balanced, so its depth
+//!   grows with the logarithm of its length.
 //!
 //! A sized constant in binary, octal, decimal or hexadecimal, such as `1'b0`
 //! or `4'ha`, may stand wherever a net is read: in an expression, at an input
@@ -48,7 +162,8 @@
 //! direction, a select on a scalar, a duplicate net or pin, a net and an
 //! instance that share a name, a reserved word used as a name, a driven
 //! input and every construct outside the grammar above are reported at
-//! their line, and nothing is returned.
+//! their line, and nothing is returned. Concurrent assertions, declarations
+//! and default items are the constructs whose inside is not read.
 //!
 //! ```
 //! use formal_lec::frontend::verilog::{Connection, Design, Gate, Signal};
@@ -70,7 +185,12 @@
 //! assert_eq!(*inputs, [Signal::Net(a)]);
 //! ```
 
+mod bind;
+use bind::BindPlan;
+pub(crate) use bind::{read_bind, Bind};
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range as Span;
 use std::{fmt, mem};
 
 /// One bit of one net of one module.
@@ -257,6 +377,9 @@ pub enum BitExpr {
     And(Box<BitExpr>, Box<BitExpr>),
     Or(Box<BitExpr>, Box<BitExpr>),
     Xor(Box<BitExpr>, Box<BitExpr>),
+    /// The second expression when the first, the select, is 1, and the third
+    /// when it is 0: one bit of a conditional `?:`.
+    Mux(Box<BitExpr>, Box<BitExpr>, Box<BitExpr>),
 }
 
 /// One bit of a continuous assignment.
@@ -273,9 +396,10 @@ pub struct Assignment {
 pub struct PinConnection {
     /// The pin name of the cell.
     pub pin: String,
-    /// The bits connected to the pin, from the most significant end. The
-    /// direction of the pin is unknown here, so a constant on an output pin
-    /// is for the library model to reject.
+    /// The bits connected to the pin, from the most significant end, or
+    /// none when the pin is left unconnected, written `.p()`. The direction
+    /// of the pin is unknown here, so a constant on an output pin is for
+    /// the library model to reject.
     pub bits: Vec<Signal>,
 }
 
@@ -296,17 +420,90 @@ pub enum Connection {
         /// the last terminal alone for a `not` or a `buf`.
         inputs: Vec<Signal>,
     },
-    /// An instance of a named cell, its pins bound by name.
+    /// An instance of a named cell, its pins bound by name, each connected
+    /// or left unconnected.
     Instance {
         name: String,
         /// The cell type, left for a library model to resolve.
         cell: String,
-        /// The pin connections in source order.
+        /// The pin connections in source order. A pin that is not listed is
+        /// unconnected.
         pins: Vec<PinConnection>,
+    },
+    /// An instance of a named cell, its ports bound by position (IEEE Std
+    /// 1364-2005, 12.2.2): one entry per connection in source order, each
+    /// with the bits it connects or `None` for an empty connection. Only a
+    /// module of the design has its ports in a known order, so a later
+    /// stage resolves the entries against the module it names, or reports
+    /// an instance it cannot.
+    Positional {
+        name: String,
+        /// The cell type, left for a later stage to resolve.
+        cell: String,
+        /// The connections in source order.
+        ports: Vec<Option<Vec<Signal>>>,
     },
     /// A continuous assignment, one entry per driven bit from its most
     /// significant end.
     Assign { assignments: Vec<Assignment> },
+}
+
+/// An `assert property`, `assume property` or `cover property` statement
+/// of the body of a module, kept as it was written (IEEE Std 1800-2017,
+/// 16.14). The reader names no net of it: the statement is cut out of the
+/// source between its label or keyword and its `;`, and
+/// [`formal_lec::sva`](crate::sva) reads the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assertion {
+    /// The one-based line of the netlist the statement starts on.
+    pub line: usize,
+    /// The statement from its label or its keyword to its `;`, both included.
+    pub text: String,
+    /// The path of the instance whose module holds the statement, once the
+    /// hierarchy is expanded and the statement is below the compared
+    /// module: `None` in the module it was read in, and in the compared
+    /// module itself.
+    pub instance: Option<String>,
+    /// The [`Expansion`] that binds the names of the statement to the
+    /// flattened module, for a statement below the compared module, as an
+    /// index into [`Module::expansions`]; `None` otherwise.
+    pub expansion: Option<usize>,
+}
+
+/// A `sequence ... endsequence`, `property ... endproperty`, `default
+/// clocking ... endclocking` or `default disable iff ...;` item of the body
+/// of a module, kept as it was written (IEEE Std 1800-2017, 14.12, 16.8,
+/// 16.12 and 16.15). As for an [`Assertion`], the reader names no net of it,
+/// and [`formal_lec::sva`](crate::sva) reads the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    /// The one-based line of the netlist the item starts on.
+    pub line: usize,
+    /// The item from its first keyword to its end, both included.
+    pub text: String,
+}
+
+/// A module expanded under an instance of a flattened hierarchy, as its
+/// assertions read it: the nets it declares, and for every bit of it the
+/// signal the flattened module holds there, indexed by [`Bit::index`]. A
+/// port joined to the instance's connection reads the bits or the constant
+/// it is joined to, so `a[3]` of the module may be `w[7]` of the flattened
+/// module, and an internal net its net under the path of the instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expansion {
+    /// The nets of the module as it declares them, in declaration order.
+    pub nets: Vec<Net>,
+    /// The signal of each bit of the module in the flattened module.
+    pub bits: Vec<Signal>,
+    /// Whether the instance is in a bound checker.
+    pub bound_checker: bool,
+}
+
+impl Expansion {
+    /// The net the module declares with `name`.
+    pub fn net(&self, name: &str) -> Option<&Net> {
+        self.nets.iter().find(|net| net.name == name)
+    }
 }
 
 /// One parsed module: its nets, its ports and its connections.
@@ -317,9 +514,31 @@ pub struct Module {
     ports: Vec<u32>,
     connections: Vec<Connection>,
     bits: u32,
+    /// The concurrent assertions of the body, in source order; of a
+    /// flattened module, those of every instance below it too.
+    assertions: Vec<Assertion>,
+    /// The expansions its assertions below the compared module bind through.
+    expansions: Vec<Expansion>,
+    /// The declarations and defaults of the body, in source order; none in
+    /// a flattened module.
+    declarations: Vec<Declaration>,
+    /// Of a module flattened with its assertions, the path and the module
+    /// name of every instance, the compared module included, that holds an
+    /// assertion or a declaration, in the order of the expansion.
+    scopes: Vec<(String, String)>,
+    replicated: Replicated,
 }
 
 impl Module {
+    /// Whether the connection of `pin` of the instance `name` holds a
+    /// replication, so the pin must not drive it.
+    pub(crate) fn replicates(&self, name: &str, pin: &str) -> bool {
+        !self.replicated.is_empty()
+            && self
+                .replicated
+                .contains_key(&(name.to_owned(), PinKey::Named(pin.to_owned())))
+    }
+
     /// The name in the module declaration.
     pub fn name(&self) -> &str {
         &self.name
@@ -364,6 +583,34 @@ impl Module {
         self.bits
     }
 
+    /// The concurrent assertions of the module body, in source order; of
+    /// a module expanded with them kept, those of every instance below it
+    /// too, each under the path of its instance. A module expanded for a
+    /// comparison, which reads no assertion, holds none.
+    pub fn assertions(&self) -> &[Assertion] {
+        &self.assertions
+    }
+
+    /// The expansions the assertions below the compared module bind
+    /// through, in the order of the expansion.
+    pub fn expansions(&self) -> &[Expansion] {
+        &self.expansions
+    }
+
+    /// The `sequence`, `property`, `default clocking` and `default disable
+    /// iff` items of the module body, in source order. They are scoped to
+    /// this module, and a flattened module holds none.
+    pub fn declarations(&self) -> &[Declaration] {
+        &self.declarations
+    }
+
+    /// The instances of a module flattened with its assertions that hold an
+    /// assertion or a declaration: the path, empty for the compared module,
+    /// and the module name of each.
+    pub(crate) fn scopes(&self) -> &[(String, String)] {
+        &self.scopes
+    }
+
     /// The net a bit belongs to and, for a bus, its declared index.
     pub fn location(&self, bit: Bit) -> Option<(&Net, Option<i32>)> {
         if bit.index() >= self.bits {
@@ -381,6 +628,7 @@ impl Module {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Design {
     modules: Vec<Module>,
+    pub(crate) binds: Vec<Bind>,
 }
 
 impl Design {
@@ -389,7 +637,36 @@ impl Design {
     /// outside the grammar, or the first malformed or unresolved reference,
     /// stops the read at its line.
     pub fn parse(text: &str) -> Result<Self, VerilogError> {
-        Parser::new(text.strip_prefix('\u{feff}').unwrap_or(text))?.design()
+        let mut design = Self {
+            modules: Vec::new(),
+            binds: Vec::new(),
+        };
+        design.add_source(text)?;
+        Ok(design)
+    }
+
+    /// Reads another compilation unit, preserving its source line numbers.
+    /// References between modules are resolved across all units.
+    pub fn add_source(&mut self, text: &str) -> Result<(), VerilogError> {
+        let modules = self.modules.len();
+        let binds = self.binds.len();
+        let result = Parser::new(text.strip_prefix('\u{feff}').unwrap_or(text))?
+            .design(self)
+            .and_then(|()| self.check_replicated_outputs());
+        if result.is_err() {
+            self.modules.truncate(modules);
+            self.binds.truncate(binds);
+        }
+        result
+    }
+
+    /// Whether SVA must elaborate any bind directives in this design.
+    pub fn has_binds(&self) -> bool {
+        !self.binds.is_empty()
+    }
+
+    pub(crate) fn bound_checker(&self, module: &Module) -> bool {
+        self.binds.iter().any(|bind| bind.checker == module.name())
     }
 
     /// The modules in source order.
@@ -400,6 +677,851 @@ impl Design {
     /// The module declared with `name`.
     pub fn module(&self, name: &str) -> Option<&Module> {
         self.modules.iter().find(|module| module.name == name)
+    }
+
+    /// Reports a replication connected to an output of a module of the
+    /// design, at the first such line.
+    fn check_replicated_outputs(&self) -> Result<(), VerilogError> {
+        let mut first: Option<VerilogError> = None;
+        for module in &self.modules {
+            if module.replicated.is_empty() {
+                continue;
+            }
+            let cells: BTreeMap<&str, &Module> = module
+                .connections
+                .iter()
+                .filter_map(|connection| match connection {
+                    Connection::Instance { name, cell, .. }
+                    | Connection::Positional { name, cell, .. } => {
+                        Some((name.as_str(), self.module(cell)?))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for ((instance, pin), &line) in &module.replicated {
+                let Some(cell) = cells.get(instance.as_str()) else {
+                    continue;
+                };
+                let port = match pin {
+                    PinKey::Named(pin) => cell.ports().find(|port| port.name() == pin),
+                    PinKey::Position(position) => cell.ports().nth(*position),
+                };
+                let Some(port) = port.filter(|port| port.direction() == Some(Direction::Output))
+                else {
+                    continue;
+                };
+                if first.as_ref().is_none_or(|first| line < first.line) {
+                    first = Some(error(
+                        line,
+                        format!(
+                            "a replication cannot be connected to the output port `{}` of module `{}`",
+                            port.name(),
+                            cell.name()
+                        ),
+                    ));
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The module `top` with every instance of a module of this design
+    /// expanded into it, the one module a checker lowers.
+    ///
+    /// The nets of `top` come first with their bits unchanged, so a
+    /// [`Bit`] of `top` is the same bit here. Each instance of a module of
+    /// the design is replaced by the contents of that module, whatever a
+    /// library cell of the same name computes: its nets and its instances
+    /// are named by the path to them, joined with a dot, as `flatten` in
+    /// Yosys names them, so an instance `r` of module `b` in an instance
+    /// `a` of `top` is `a.r` once `b` is expanded into `a`, and `a` into
+    /// `top`. Each port of an expanded module is joined to the bits the
+    /// instance connects, most significant end first: a part select, a
+    /// concatenation or a constant. A port that the instance leaves
+    /// unconnected, or that it connects to something the port cannot take,
+    /// keeps a net of its own under its path, so an input nothing drives
+    /// reads as undriven. A connection by position is resolved against the
+    /// port list of the module it names. An instance of a cell that is no
+    /// module of the design is kept as it is, under its path.
+    ///
+    /// A module expanded within itself, a connection to a port the module
+    /// lacks or wider than the port, an output tied to a constant, a name
+    /// two nets or instances share once expanded (an escaped instance
+    /// `\a.b ` beside an instance `b` in an instance `a`) and an expansion
+    /// past a [`FlattenLimits`] bound are errors, and nothing is returned:
+    /// all of them, or those found up to the bound. The names of gate primitives are not part of the rule:
+    /// nothing reads them.
+    ///
+    /// The concurrent assertions of the modules take no part in the
+    /// expansion: the module returned holds none, so a netlist reads the
+    /// same with and without them. [`Design::flattened_with_assertions`]
+    /// keeps them.
+    ///
+    /// A module named in `black_boxes` is not expanded: each of its
+    /// instances is kept as an instance of that name, under its path, with
+    /// its connections by name, like an instance of a library cell. A
+    /// connection by position is resolved against the module's ports first,
+    /// and a connection to a port the module lacks or of another width is
+    /// an error as for an expanded module.
+    pub(crate) fn flattened<'d>(
+        &'d self,
+        top: &'d Module,
+        black_boxes: &[&str],
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(
+            top,
+            FlattenLimits::default(),
+            black_boxes,
+            FlattenMode::Netlist,
+        )
+    }
+
+    /// [`Design::flattened`] with bound checker modules attached and concurrent assertions kept: the
+    /// assertions of `top` first, then those of every instance below it,
+    /// once per instance, in the order of the expansion, each with the path
+    /// of its instance and the [`Expansion`] its names bind through. They
+    /// count against the `objects` bound, so a hierarchy whose assertions
+    /// take the expansion past it is a [`FlattenErrorKind::Bound`] error
+    /// here, and may well expand without them.
+    pub(crate) fn flattened_with_assertions<'d>(
+        &'d self,
+        top: &'d Module,
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), &[], FlattenMode::Assertions)
+    }
+
+    /// The circuit for SVA checking and replay, including checker logic.
+    pub(crate) fn flattened_for_sva<'d>(
+        &'d self,
+        top: &'d Module,
+    ) -> Result<Module, Vec<FlattenError>> {
+        self.flattened_within(top, FlattenLimits::default(), &[], FlattenMode::Checkers)
+    }
+
+    /// Expands this hierarchy under the bounds of the requested mode.
+    fn flattened_within<'d>(
+        &'d self,
+        top: &'d Module,
+        limits: FlattenLimits,
+        black_boxes: &[&str],
+        mode: FlattenMode,
+    ) -> Result<Module, Vec<FlattenError>> {
+        let identity: Vec<Signal> = (0..top.bit_count())
+            .map(|index| Signal::Net(Bit(index)))
+            .collect();
+        let mut flattener = Flattener::new(
+            self,
+            top,
+            limits,
+            black_boxes,
+            matches!(mode, FlattenMode::Assertions),
+        );
+        if !matches!(mode, FlattenMode::Netlist) {
+            flattener.bind_plan = BindPlan::new(self, top);
+        }
+        flattener.expand(top, "", &identity, None);
+        flattener.finish_binds();
+        match flattener.errors.is_empty() {
+            true => Ok(Module {
+                name: top.name().to_owned(),
+                nets: flattener.nets,
+                ports: top.ports.clone(),
+                connections: flattener.connections,
+                bits: flattener.bits,
+                assertions: flattener.assertions,
+                expansions: flattener.expansions,
+                declarations: Vec::new(),
+                scopes: flattener.scopes,
+                replicated: flattener.replicated,
+            }),
+            false => Err(flattener.errors),
+        }
+    }
+}
+
+/// The most bits a flattened module may declare. Expanding a hierarchy can
+/// grow with its depth, each level instantiating the next twice, so the
+/// expansion stops at this size with a [`FlattenErrorKind::Bound`] error.
+pub(crate) const MAX_FLAT_BITS: u32 = 1 << 22;
+
+/// The most objects the expanded modules may add: instances, connections,
+/// pins, the terms of assigned expressions and nets. A hierarchy of
+/// connected ports grows without declaring a new bit.
+const MAX_FLAT_OBJECTS: u64 = 1 << 22;
+
+/// The most bits of the modules being expanded together: the compared
+/// module aside, one instance a level, each with a map from its bits to the
+/// flattened ones. A bit a port joins is no new bit of the flattened module
+/// but takes room in the map.
+const MAX_MAPPED_BITS: u64 = 1 << 22;
+
+/// The most levels of module instances below the compared module. The
+/// expansion recurses once per level, and each level lengthens every path.
+const MAX_FLAT_DEPTH: usize = 256;
+
+enum FlattenMode {
+    Netlist,
+    Checkers,
+    Assertions,
+}
+
+/// The bounds of one expansion.
+#[derive(Clone, Copy, Debug)]
+struct FlattenLimits {
+    bits: u32,
+    objects: u64,
+    mapped: u64,
+    depth: usize,
+}
+
+impl Default for FlattenLimits {
+    fn default() -> Self {
+        Self {
+            bits: MAX_FLAT_BITS,
+            objects: MAX_FLAT_OBJECTS,
+            mapped: MAX_MAPPED_BITS,
+            depth: MAX_FLAT_DEPTH,
+        }
+    }
+}
+
+/// Why [`Design::flattened`] cannot expand a design into one module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlattenErrorKind {
+    /// A module instantiated within itself.
+    Recursive,
+    /// A connection to a port the module lacks, or more connections by
+    /// position than the module has ports.
+    UnknownPort,
+    /// A connection wider or narrower than the port of the module.
+    Width,
+    /// Two nets or instances with one name once expanded.
+    Ambiguous,
+    /// An expansion past a [`FlattenLimits`] bound: its bits, the objects
+    /// it adds, the bits of the modules expanded together or the depth of
+    /// its hierarchy.
+    Bound,
+    /// An output port connected to a constant.
+    ConstantOutput,
+    /// An unresolved bind target or checker module.
+    BindTarget,
+    /// An invalid actual for a checker port.
+    BindConnection,
+}
+
+/// One reason a design cannot be flattened, with what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlattenError {
+    pub(crate) kind: FlattenErrorKind,
+    /// The instance path, or the name that two nets or instances share.
+    pub(crate) name: String,
+    pub(crate) detail: String,
+}
+
+/// The number of terms of an expression.
+fn terms(expr: &BitExpr) -> usize {
+    match expr {
+        BitExpr::Const(_) | BitExpr::Net(_) => 1,
+        BitExpr::Not(operand) => 1 + terms(operand),
+        BitExpr::And(lhs, rhs) | BitExpr::Or(lhs, rhs) | BitExpr::Xor(lhs, rhs) => {
+            1 + terms(lhs) + terms(rhs)
+        }
+        BitExpr::Mux(select, then, otherwise) => 1 + terms(select) + terms(then) + terms(otherwise),
+    }
+}
+
+/// The pin connections of an instance as the reader kept them.
+enum Pins<'p> {
+    Named(&'p [PinConnection]),
+    Positional(&'p [Option<Vec<Signal>>]),
+    Bound(&'p Bind, &'p Module),
+}
+
+/// Assembles the flattened module of a design: the nets and connections
+/// expanded so far, the names they took, and the errors found.
+struct Flattener<'d> {
+    design: &'d Design,
+    /// The modules whose instances are kept, not expanded.
+    black_boxes: &'d [&'d str],
+    nets: Vec<Net>,
+    connections: Vec<Connection>,
+    /// The replicated pins of the library cells kept, under their paths.
+    replicated: Replicated,
+    bits: u32,
+    /// What each name of the flattened module stands for, for the error of
+    /// a name that two nets or instances share.
+    names: BTreeMap<String, String>,
+    /// The modules being expanded, the compared module first.
+    stack: Vec<&'d str>,
+    errors: Vec<FlattenError>,
+    limits: FlattenLimits,
+    /// The objects the expanded modules have added.
+    objects: u64,
+    /// The bits of the modules being expanded, the compared module aside.
+    mapped: u64,
+    /// Whether a bound was reported, after which the expansion stops: one
+    /// error says it.
+    exhausted: bool,
+    /// Whether the assertions of the modules are kept.
+    keeps_assertions: bool,
+    bind_plan: BindPlan<'d>,
+    instance_path: Vec<&'d str>,
+    in_checker: bool,
+    /// The assertions kept so far.
+    assertions: Vec<Assertion>,
+    /// An expansion per instance kept so far, in the order of the expansion.
+    expansions: Vec<Expansion>,
+    /// The scopes met so far, as [`Module::scopes`] gives them.
+    scopes: Vec<(String, String)>,
+}
+
+/// The path of `name` below `path`: the two joined with a dot, or `name`
+/// alone at the compared module.
+fn under(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+impl<'d> Flattener<'d> {
+    fn new(
+        design: &'d Design,
+        top: &'d Module,
+        limits: FlattenLimits,
+        black_boxes: &'d [&'d str],
+        keeps_assertions: bool,
+    ) -> Self {
+        // The reader already gives the nets and instances of a module one
+        // name space, so the names of the compared module are taken.
+        let mut names = BTreeMap::new();
+        for net in top.nets() {
+            names.insert(net.name().to_owned(), format!("the net `{}`", net.name()));
+        }
+        for connection in top.connections() {
+            let name = match connection {
+                Connection::Instance { name, .. } | Connection::Positional { name, .. } => name,
+                _ => continue,
+            };
+            names.insert(name.clone(), format!("the instance `{name}`"));
+        }
+        Self {
+            design,
+            black_boxes,
+            nets: top.nets.to_vec(),
+            connections: Vec::new(),
+            replicated: Replicated::new(),
+            bits: top.bits,
+            names,
+            stack: vec![top.name()],
+            errors: Vec::new(),
+            limits,
+            objects: 0,
+            mapped: 0,
+            exhausted: false,
+            keeps_assertions,
+            bind_plan: BindPlan::default(),
+            instance_path: Vec::new(),
+            in_checker: false,
+            assertions: Vec::new(),
+            expansions: Vec::new(),
+            scopes: Vec::new(),
+        }
+    }
+
+    fn error(&mut self, kind: FlattenErrorKind, name: impl Into<String>, detail: String) {
+        self.errors.push(FlattenError {
+            kind,
+            name: name.into(),
+            detail,
+        });
+    }
+
+    /// Reports that the expansion passed a bound, and stops it.
+    fn exhaust(&mut self, instance: &str, detail: String) {
+        self.exhausted = true;
+        self.error(FlattenErrorKind::Bound, instance, detail);
+    }
+
+    /// Counts `cost` objects added by the expansion of `instance`, and
+    /// tells whether the expansion may go on. The connections of the
+    /// compared module, whose path is empty, are the source's own and are
+    /// not counted.
+    fn charge(&mut self, instance: &str, cost: usize) -> bool {
+        if !instance.is_empty() {
+            self.objects = self.objects.saturating_add(cost as u64);
+            if self.objects > self.limits.objects && !self.exhausted {
+                let limit = self.limits.objects;
+                self.exhaust(
+                    instance,
+                    format!("expanding it adds more than {limit} objects to the flattened module"),
+                );
+            }
+        }
+        !self.exhausted
+    }
+
+    /// Takes the name of a net or instance of the flattened module for
+    /// `what`, or reports that something else has it.
+    fn claim(&mut self, name: &str, what: impl Into<String>) {
+        let what = what.into();
+        match self.names.get(name) {
+            None => {
+                self.names.insert(name.to_owned(), what);
+            }
+            Some(other) => self.error(
+                FlattenErrorKind::Ambiguous,
+                name,
+                format!("{what} and {other} are both named `{name}` once expanded"),
+            ),
+        }
+    }
+
+    /// Copies the connections of `module` into the flattened module under
+    /// `path`, each bit of the module read through `map`: a [`Signal::Net`]
+    /// of the flattened module for a net the module keeps, or the bit or
+    /// constant an instance joins to a port of the module. An instance of a
+    /// module of the design is expanded in place. The assertions of the
+    /// module are kept under `path` when they are kept at all, each bound
+    /// through `expansion` when it stands below the compared module.
+    fn expand(&mut self, module: &'d Module, path: &str, map: &[Signal], expansion: Option<usize>) {
+        if self.keeps_assertions {
+            let items = module.assertions().len() + module.declarations().len();
+            if !self.charge(path, items) {
+                return;
+            }
+            if items > 0 {
+                self.scopes
+                    .push((path.to_owned(), module.name().to_owned()));
+            }
+            for assertion in module.assertions() {
+                self.assertions.push(Assertion {
+                    line: assertion.line,
+                    text: assertion.text.clone(),
+                    instance: (!path.is_empty()).then(|| path.to_owned()),
+                    expansion,
+                });
+            }
+        }
+        for connection in module.connections() {
+            let cost = match connection {
+                Connection::Gate {
+                    outputs, inputs, ..
+                } => 1 + outputs.len() + inputs.len(),
+                Connection::Assign { assignments } => assignments
+                    .iter()
+                    .map(|assignment| 1 + terms(&assignment.source))
+                    .sum(),
+                Connection::Instance { pins, .. } => {
+                    1 + pins.iter().map(|pin| 1 + pin.bits.len()).sum::<usize>()
+                }
+                Connection::Positional { ports, .. } => {
+                    1 + ports
+                        .iter()
+                        .map(|port| 1 + port.as_ref().map_or(0, Vec::len))
+                        .sum::<usize>()
+                }
+            };
+            if !self.charge(path, cost) {
+                return;
+            }
+            match connection {
+                Connection::Gate {
+                    name,
+                    gate,
+                    outputs,
+                    inputs,
+                } => {
+                    self.connections.push(Connection::Gate {
+                        name: name.clone(),
+                        gate: *gate,
+                        outputs: outputs.iter().map(|&bit| self.bit(bit, map)).collect(),
+                        inputs: inputs
+                            .iter()
+                            .map(|&signal| Self::signal(signal, map))
+                            .collect(),
+                    });
+                }
+                Connection::Assign { assignments } => {
+                    self.connections.push(Connection::Assign {
+                        assignments: assignments
+                            .iter()
+                            .map(|assignment| Assignment {
+                                target: self.bit(assignment.target, map),
+                                source: self.expr(&assignment.source, map),
+                            })
+                            .collect(),
+                    });
+                }
+                Connection::Instance { name, cell, pins } => {
+                    if self.design.module(cell).is_none() {
+                        for pin in pins {
+                            if module.replicates(name, &pin.pin) {
+                                let key = PinKey::Named(pin.pin.clone());
+                                self.replicated.insert((under(path, name), key), 0);
+                            }
+                        }
+                    }
+                    self.instance(path, map, name, cell, Pins::Named(pins));
+                }
+                Connection::Positional { name, cell, ports } => {
+                    self.instance(path, map, name, cell, Pins::Positional(ports));
+                }
+            }
+        }
+        self.expand_binds(module, path, map);
+    }
+
+    /// The bit of the flattened module that `map` gives a driven bit of an
+    /// expanded module. Only a port joined to a constant maps to one, and
+    /// an output joined to a constant is reported and keeps a net, so a
+    /// driver never meets a constant.
+    fn bit(&self, bit: Bit, map: &[Signal]) -> Bit {
+        match map[bit.index() as usize] {
+            Signal::Net(bit) => bit,
+            Signal::Const(_) => unreachable!("a driver of a module targets a net"),
+        }
+    }
+
+    /// `map` applied to a connection bit of an expanded module.
+    fn signal(signal: Signal, map: &[Signal]) -> Signal {
+        match signal {
+            Signal::Const(value) => Signal::Const(value),
+            Signal::Net(bit) => map[bit.index() as usize],
+        }
+    }
+
+    fn expr(&self, expr: &BitExpr, map: &[Signal]) -> BitExpr {
+        match expr {
+            BitExpr::Const(value) => BitExpr::Const(*value),
+            BitExpr::Net(bit) => match map[bit.index() as usize] {
+                Signal::Const(value) => BitExpr::Const(value),
+                Signal::Net(bit) => BitExpr::Net(bit),
+            },
+            BitExpr::Not(operand) => BitExpr::Not(Box::new(self.expr(operand, map))),
+            BitExpr::And(lhs, rhs) => {
+                BitExpr::And(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+            BitExpr::Or(lhs, rhs) => {
+                BitExpr::Or(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+            BitExpr::Xor(lhs, rhs) => {
+                BitExpr::Xor(Box::new(self.expr(lhs, map)), Box::new(self.expr(rhs, map)))
+            }
+            BitExpr::Mux(select, then, otherwise) => BitExpr::Mux(
+                Box::new(self.expr(select, map)),
+                Box::new(self.expr(then, map)),
+                Box::new(self.expr(otherwise, map)),
+            ),
+        }
+    }
+
+    /// Copies or expands the instance `name` of `cell` in the module at
+    /// `path`, its connections read through `map`.
+    fn instance(&mut self, path: &str, map: &[Signal], name: &'d str, cell: &str, pins: Pins<'_>) {
+        let full = under(path, name);
+        // The compared module's own names are the reader's, already apart.
+        if !path.is_empty() || matches!(pins, Pins::Bound(..)) {
+            let what = match self.design.module(cell) {
+                Some(module) => format!("the instance `{full}` of module `{}`", module.name()),
+                None => format!("the instance `{full}` of cell `{cell}`"),
+            };
+            self.claim(&full, what);
+        }
+        let Some(module) = self.design.module(cell) else {
+            // A library cell, or a cell the library lacks: kept under its
+            // path for the binding to resolve.
+            self.connections.push(match pins {
+                Pins::Bound(bind, _) => {
+                    self.error(
+                        FlattenErrorKind::BindTarget,
+                        full,
+                        format!("line {}: unknown checker module `{cell}`", bind.line),
+                    );
+                    return;
+                }
+                Pins::Named(pins) => Connection::Instance {
+                    name: full,
+                    cell: cell.to_owned(),
+                    pins: pins
+                        .iter()
+                        .map(|pin| PinConnection {
+                            pin: pin.pin.clone(),
+                            bits: pin.bits.iter().map(|&bit| Self::signal(bit, map)).collect(),
+                        })
+                        .collect(),
+                },
+                Pins::Positional(ports) => Connection::Positional {
+                    name: full,
+                    cell: cell.to_owned(),
+                    ports: ports
+                        .iter()
+                        .map(|port| {
+                            port.as_ref().map(|bits| {
+                                bits.iter().map(|&bit| Self::signal(bit, map)).collect()
+                            })
+                        })
+                        .collect(),
+                },
+            });
+            return;
+        };
+        if self.black_boxes.contains(&cell) {
+            // A black box: kept as an instance of the module's name, its
+            // connections by name against the module's ports.
+            let ports = self.ports(module, &full, map, pins);
+            let pins = module
+                .ports()
+                .zip(ports)
+                .filter_map(|(port, bits)| {
+                    bits.map(|bits| PinConnection {
+                        pin: port.name().to_owned(),
+                        bits,
+                    })
+                })
+                .collect();
+            self.connections.push(Connection::Instance {
+                name: full,
+                cell: cell.to_owned(),
+                pins,
+            });
+            return;
+        }
+        if self.stack.contains(&module.name()) {
+            self.error(
+                FlattenErrorKind::Recursive,
+                full,
+                format!("module `{cell}` is instantiated within itself"),
+            );
+            return;
+        }
+        // The stack holds the compared module and one module a level.
+        let depth = self.limits.depth;
+        if self.stack.len() > depth {
+            self.exhaust(
+                &full,
+                format!("it is more than {depth} levels of instances below the compared module"),
+            );
+            return;
+        }
+        // An instance costs its ports, connected or not.
+        if !self.charge(&full, 1 + module.ports.len()) {
+            return;
+        }
+        // The connections of the ports and the map of the bits each take
+        // room for every bit of the module, joined or not.
+        let size = u64::from(module.bit_count());
+        if self.mapped + size > self.limits.mapped {
+            let limit = self.limits.mapped;
+            self.exhaust(
+                &full,
+                format!("the modules expanded together hold more than {limit} bits"),
+            );
+            return;
+        }
+        let was_in_checker = self.in_checker;
+        let bound = matches!(pins, Pins::Bound(..));
+        let ports = self.ports(module, &full, map, pins);
+        if self.exhausted {
+            return;
+        }
+        let mut joined: Vec<bool> = vec![false; module.nets().len()];
+        for (index, bits) in ports.iter().enumerate() {
+            if bits.is_some() {
+                joined[module.ports[index] as usize] = true;
+            }
+        }
+        // The nets no port joins are new bits. They are counted before
+        // anything the size of the module is allocated.
+        let added = module
+            .nets()
+            .iter()
+            .zip(&joined)
+            .filter(|(_, joined)| !**joined)
+            .map(|(net, _)| net.width() as u64)
+            .sum::<u64>();
+        if u64::from(self.bits) + added > u64::from(self.limits.bits) {
+            let limit = self.limits.bits;
+            self.exhaust(
+                &full,
+                format!("expanding it takes the flattened module past {limit} bits"),
+            );
+            return;
+        }
+        // A bit of the module as the flattened module holds it: the bits a
+        // port is joined to, or a new net under the path of the instance.
+        let mut inner = vec![Signal::Const(false); module.bit_count() as usize];
+        for (index, bits) in ports.iter().enumerate() {
+            let Some(bits) = bits else {
+                continue;
+            };
+            let net = &module.nets()[module.ports[index] as usize];
+            // A joined port adds no net, and its path is still its name.
+            let name = under(&full, net.name());
+            let what = format!("the port `{name}` of instance `{full}`");
+            // The same port already claimed means that two instances share
+            // this path, which is reported for the instances.
+            if self.names.get(&name) != Some(&what) {
+                self.claim(&name, what);
+            }
+            for (bit, signal) in net.bits().zip(bits) {
+                inner[bit.index() as usize] = *signal;
+            }
+        }
+        for (net, joined) in module.nets().iter().zip(&joined) {
+            if *joined {
+                continue;
+            }
+            let width = u32::try_from(net.width()).expect("a net width fits in u32");
+            if !self.charge(&full, 1) {
+                return;
+            }
+            let name = under(&full, net.name());
+            self.claim(&name, format!("the net `{name}` of instance `{full}`"));
+            let first = self.bits;
+            self.bits += width;
+            // A port of the expanded module is a wire of the flattened one.
+            self.nets.push(Net {
+                name,
+                direction: None,
+                range: net.range,
+                first,
+            });
+            for (offset, bit) in net.bits().enumerate() {
+                inner[bit.index() as usize] = Signal::Net(Bit(first + offset as u32));
+            }
+        }
+        // Only the map is needed below.
+        drop(ports);
+        // The module's assertions, when kept, read its bits through the map.
+        let expansion = if self.keeps_assertions && !module.assertions().is_empty() {
+            if !self.charge(&full, module.nets().len() + inner.len()) {
+                return;
+            }
+            self.expansions.push(Expansion {
+                nets: module.nets().to_vec(),
+                bits: inner.clone(),
+                bound_checker: was_in_checker || bound,
+            });
+            Some(self.expansions.len() - 1)
+        } else {
+            None
+        };
+        self.stack.push(module.name());
+        self.mapped += size;
+        self.in_checker |= bound;
+        self.instance_path.push(name);
+        self.expand(module, &full, &inner, expansion);
+        self.instance_path.pop();
+        self.in_checker = was_in_checker;
+        self.mapped -= size;
+        self.stack.pop();
+    }
+
+    /// The bits each port of `module` is connected to on the instance
+    /// `instance`, in port-list order and most significant end first, or
+    /// `None` for a port left unconnected or connected in a way reported.
+    /// The connections are read through `map`, the map of the module the
+    /// instance stands in, so that a nested instance joins its ports to the
+    /// bits of the flattened module.
+    fn ports(
+        &mut self,
+        module: &Module,
+        instance: &str,
+        map: &[Signal],
+        pins: Pins<'_>,
+    ) -> Vec<Option<Vec<Signal>>> {
+        let joined = |bits: &[Signal]| bits.iter().map(|&bit| Self::signal(bit, map)).collect();
+        let mut ports: Vec<Option<Vec<Signal>>> = match pins {
+            Pins::Bound(bind, target) => {
+                return self.bound_ports(module, instance, map, bind, target)
+            }
+            Pins::Named(pins) => {
+                for pin in pins {
+                    if module
+                        .net(&pin.pin)
+                        .is_none_or(|net| net.direction().is_none())
+                    {
+                        self.error(
+                            FlattenErrorKind::UnknownPort,
+                            instance,
+                            format!("module `{}` has no port `{}`", module.name(), pin.pin),
+                        );
+                    }
+                }
+                module
+                    .ports()
+                    .map(|port| {
+                        pins.iter()
+                            .find(|pin| pin.pin == port.name())
+                            .filter(|pin| !pin.bits.is_empty())
+                            .map(|pin| joined(&pin.bits))
+                    })
+                    .collect()
+            }
+            Pins::Positional(connections) => {
+                let count = module.ports().count();
+                if connections.len() > count {
+                    self.error(
+                        FlattenErrorKind::UnknownPort,
+                        instance,
+                        format!(
+                            "module `{}` has {count} ports and the instance has {} connections by position",
+                            module.name(),
+                            connections.len()
+                        ),
+                    );
+                }
+                module
+                    .ports()
+                    .enumerate()
+                    .map(|(index, _)| {
+                        connections
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|bits| joined(bits))
+                    })
+                    .collect()
+            }
+        };
+        for (index, port) in module.ports().enumerate() {
+            let Some(bits) = ports[index].as_ref() else {
+                continue;
+            };
+            // A connection the port cannot take is reported, and the port
+            // is left unconnected.
+            let problem = if bits.len() != port.width() {
+                Some((
+                    FlattenErrorKind::Width,
+                    format!(
+                        "port `{}` of module `{}` is {} bits wide and its connection holds {}",
+                        port.name(),
+                        module.name(),
+                        port.width(),
+                        bits.len()
+                    ),
+                ))
+            } else if port.direction() == Some(Direction::Output)
+                && bits.iter().any(|bit| matches!(bit, Signal::Const(_)))
+            {
+                Some((
+                    FlattenErrorKind::ConstantOutput,
+                    format!(
+                        "the output port `{}` of module `{}` is connected to a constant, and a constant cannot be driven",
+                        port.name(),
+                        module.name()
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((kind, detail)) = problem {
+                self.error(kind, instance, detail);
+                ports[index] = None;
+            }
+        }
+        ports
     }
 }
 
@@ -421,6 +1543,25 @@ impl std::error::Error for VerilogError {}
 
 /// The widest bus a module may declare.
 const MAX_NET_WIDTH: u64 = 1 << 20;
+
+/// The deepest a concatenation may nest. Each level is a level of recursion
+/// in the parser, so an unbounded depth would let a source overflow the
+/// stack.
+const MAX_CONCAT_DEPTH: usize = 256;
+
+/// The deepest parentheses, conditionals and concatenations may nest taken
+/// together. Each level is several frames of recursion in the parser.
+const MAX_EXPR_NESTING: usize = 256;
+
+/// The most operators on a path through the function of one bit. The function
+/// is a tree that is built, copied, evaluated and dropped by recursion.
+const MAX_EXPR_HEIGHT: usize = 1024;
+
+/// The widest concatenation or replication.
+const MAX_EXPR_WIDTH: usize = MAX_NET_WIDTH as usize;
+
+/// The most one source expands to, as the module documentation counts it.
+const MAX_EXPANSION: u64 = 1 << 22;
 
 /// Switch-level primitives, which have no Boolean function.
 const UNSUPPORTED_GATES: &[&str] = &[
@@ -637,6 +1778,30 @@ const OPERATORS: &[&str] = &[
     "~&", "~|", "~", "!", "&", "|", "^", "=", "<", ">", "+", "-", "*", "/", "%", "?",
 ];
 
+/// What a replication count must be.
+const COUNT: &str = "a replication count is a positive decimal number without a size or a base";
+
+/// Reports a concatenation or replication of more than [`MAX_EXPR_WIDTH`]
+/// bits.
+fn check_width(line: usize, width: usize) -> Result<(), VerilogError> {
+    if width > MAX_EXPR_WIDTH {
+        return Err(error(
+            line,
+            format!("a concatenation or replication is wider than {MAX_EXPR_WIDTH} bits"),
+        ));
+    }
+    Ok(())
+}
+
+/// The width of `count` copies of `group` bits.
+fn replicated_width(line: usize, count: u64, group: usize) -> Result<usize, VerilogError> {
+    let width = usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(group))
+        .unwrap_or(usize::MAX);
+    check_width(line, width).map(|()| width)
+}
+
 fn error(line: usize, message: impl Into<String>) -> VerilogError {
     VerilogError {
         line,
@@ -647,7 +1812,10 @@ fn error(line: usize, message: impl Into<String>) -> VerilogError {
 /// The bits a reference to `net` selects, or `None` when it selects none:
 /// a select on a scalar, an index outside the declared range, or a slice
 /// that runs against the declared direction.
-fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
+///
+/// The selected bits are consecutive, so they are returned as the positions
+/// of the first and past the last, which takes no storage a bit.
+fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Span<u32>> {
     let range = net.range()?;
     let base = range.offset(left)?;
     let count = match right {
@@ -660,11 +1828,8 @@ fn select(net: &Net, left: i32, right: Option<i32>) -> Option<Vec<Bit>> {
             u64::from(left.abs_diff(right)) + 1
         }
     };
-    Some(
-        (0..count as u32)
-            .map(|k| Bit(net.first + base + k))
-            .collect(),
-    )
+    let first = net.first + base;
+    Some(first..first + count as u32)
 }
 
 /// Why a reference to `net` selecting `left`, or `[left:right]`, selects
@@ -807,10 +1972,19 @@ enum TokenKind {
 struct Token<'a> {
     kind: TokenKind,
     /// The text of an identifier, number, operator or punctuation; of a
-    /// based token, its source from the apostrophe to the last digit.
+    /// based token, its source from the apostrophe to the last digit. An
+    /// escaped identifier is its name, without the backslash and the white
+    /// space that ends it.
     text: &'a str,
     /// The one-based line the token starts on.
     line: usize,
+    /// Whether an identifier was escaped (IEEE Std 1364-2005, 3.7.1): a
+    /// backslash, its name and a white space. A reserved word so written
+    /// is a name, and not the word.
+    escaped: bool,
+    /// The offset of the token in the source: of an escaped identifier, of
+    /// its backslash.
+    start: usize,
 }
 
 fn is_identifier_start(byte: u8) -> bool {
@@ -870,33 +2044,18 @@ impl<'a> Lexer<'a> {
                         kind: TokenKind::Eof,
                         text: "",
                         line: self.line,
+                        escaped: false,
+                        start: self.pos,
                     })
                 }
                 Some(byte) if byte.is_ascii_whitespace() => {
                     self.line += usize::from(self.at_line_end());
                     self.pos += 1;
                 }
-                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
-                    while !matches!(self.bytes.get(self.pos), None | Some(b'\n' | b'\r')) {
-                        self.pos += 1;
-                    }
-                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
                 Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
                     let line = self.line;
-                    self.pos += 2;
-                    loop {
-                        match self.bytes.get(self.pos) {
-                            None => return Err(error(line, "unterminated comment")),
-                            Some(b'*') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
-                                self.pos += 2;
-                                break;
-                            }
-                            Some(_) => {
-                                self.line += usize::from(self.at_line_end());
-                                self.pos += 1;
-                            }
-                        }
-                    }
+                    self.block_comment(line)?;
                 }
                 Some(&byte) if is_identifier_start(byte) => {
                     let start = self.pos;
@@ -918,9 +2077,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     return Ok(self.token(TokenKind::Punct, start));
                 }
-                Some(b'\\') => {
-                    return Err(error(self.line, "an escaped identifier is not supported"))
-                }
+                Some(b'\\') => return self.escaped(),
                 Some(b'`') => {
                     return Err(error(self.line, "a compiler directive is not supported"))
                 }
@@ -942,6 +2099,67 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Skips a `//` comment up to its line end, which is read as white
+    /// space after it.
+    fn line_comment(&mut self) {
+        while !matches!(self.bytes.get(self.pos), None | Some(b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips a `/* */` comment from its slash, counting its line ends. One
+    /// that the source ends inside is an error at the line it starts on.
+    fn block_comment(&mut self, line: usize) -> Result<(), VerilogError> {
+        self.pos += 2;
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Err(error(line, "unterminated comment")),
+                Some(b'*') if self.bytes.get(self.pos + 1) == Some(&b'/') => {
+                    self.pos += 2;
+                    return Ok(());
+                }
+                Some(_) => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    /// Skips a string literal from its opening quote. A backslash takes the
+    /// character after it, a line end included, into the string; a line end
+    /// with none ends no string, and is an error. A triple-quoted string is
+    /// refused rather than read as three strings.
+    fn string_literal(&mut self) -> Result<(), VerilogError> {
+        let line = self.line;
+        if self.bytes[self.pos..].starts_with(br#"""""#) {
+            return Err(error(line, "a triple-quoted string is not supported"));
+        }
+        self.pos += 1;
+        loop {
+            match self.bytes.get(self.pos) {
+                None | Some(b'\n' | b'\r') => return Err(error(line, "unterminated string")),
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    if self.bytes.get(self.pos) == Some(&b'\r')
+                        && self.bytes.get(self.pos + 1) == Some(&b'\n')
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos < self.bytes.len() {
+                        self.line += usize::from(self.at_line_end());
+                        self.pos += 1;
+                    }
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+    }
+
     /// Whether the byte at `pos` is the last of a line end: a line feed, or a
     /// carriage return that no line feed follows. LF, CR and CRLF so each end
     /// one line.
@@ -959,7 +2177,47 @@ impl<'a> Lexer<'a> {
             kind,
             text: &self.text[start..self.pos],
             line: self.line,
+            escaped: false,
+            start,
         }
+    }
+
+    /// Reads an escaped identifier (IEEE Std 1364-2005, 3.7.1) at its
+    /// backslash: the characters up to the white space that ends it are its
+    /// name, without the backslash and without that space, which is read as
+    /// part of the token. The name may hold any character but white space,
+    /// a dot or a bracket included. A backslash that white space or the end
+    /// of the source follows at once names nothing.
+    fn escaped(&mut self) -> Result<Token<'a>, VerilogError> {
+        let start = self.pos + 1;
+        self.pos = start;
+        while matches!(self.bytes.get(self.pos), Some(&byte) if !byte.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(error(self.line, "an escaped identifier has no name"));
+        }
+        let token = Token {
+            kind: TokenKind::Ident,
+            text: &self.text[start..self.pos],
+            line: self.line,
+            escaped: true,
+            start: start - 1,
+        };
+        match self.bytes.get(self.pos) {
+            None => {
+                return Err(error(
+                    self.line,
+                    "an escaped identifier is not ended by white space",
+                ))
+            }
+            Some(byte) if byte.is_ascii_whitespace() => {
+                self.line += usize::from(self.at_line_end());
+                self.pos += 1;
+            }
+            Some(_) => unreachable!("the name stops at the first white space"),
+        }
+        Ok(token)
     }
 
     /// Reads an unsigned decimal number.
@@ -994,48 +2252,461 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::Based,
             text: &self.text[start..self.pos],
             line,
+            escaped: false,
+            start,
         }
+    }
+
+    /// The next unescaped word, or the next other character, of a text that
+    /// is not read as Verilog: comments, string literals and escaped
+    /// identifiers are passed over, and a compiler directive is an error.
+    /// `None` at the end of the source.
+    fn piece(&mut self) -> Result<Option<&'a str>, VerilogError> {
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Ok(None),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(b'"') => self.string_literal()?,
+                Some(b'\\') => {
+                    self.escaped()?;
+                }
+                Some(b'`') => {
+                    return Err(error(self.line, "a compiler directive is not supported"))
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(&byte) => {
+                    let start = self.pos;
+                    if is_identifier_byte(byte) {
+                        while matches!(self.bytes.get(self.pos), Some(&byte) if is_identifier_byte(byte))
+                        {
+                            self.pos += 1;
+                        }
+                    } else {
+                        self.pos += self.text[start..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    return Ok(Some(&self.text[start..self.pos]));
+                }
+            }
+        }
+    }
+
+    /// Whether the word `end` follows before any of [`OUTSIDE_DECLARATIONS`].
+    fn end_follows(mut self, end: &str) -> bool {
+        while let Ok(Some(piece)) = self.piece() {
+            if piece == end {
+                return true;
+            }
+            if OUTSIDE_DECLARATIONS.contains(&piece) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Reads to the end of a declaration or default item that starts on
+    /// `line`: the word `end`, or for `;` the first one outside parentheses.
+    /// The item cannot run past the end of its module.
+    fn item_end(&mut self, end: &str, line: usize) -> Result<(), VerilogError> {
+        let mut depth = 0usize;
+        loop {
+            match self.piece()? {
+                None | Some("endmodule") => {
+                    return Err(error(line, format!("the item is not closed with `{end}`")))
+                }
+                Some("(") => depth += 1,
+                Some(")") => depth = depth.saturating_sub(1),
+                Some(found) if found == end && (end != ";" || depth == 0) => break,
+                Some(_) => {}
+            }
+        }
+        // The item is no number a base could follow.
+        self.sized = false;
+        Ok(())
+    }
+
+    /// Reads to the `;` that ends a concurrent assertion whose `(` was the
+    /// last token read, and tells where that `;` ends: the bytes from the
+    /// `(` to it are the property. Its parentheses must balance, where those
+    /// of a comment, of a string literal or of an escaped identifier do not
+    /// count. A compiler directive is an error, as elsewhere, since what it
+    /// stands for is unknown. Nothing else in it is read here, so the
+    /// characters a property holds that no structural token does are no
+    /// error. `line` is the line the statement starts on.
+    fn assertion_end(&mut self, line: usize) -> Result<usize, VerilogError> {
+        let mut depth = 1usize;
+        loop {
+            match self.bytes.get(self.pos) {
+                None => return Err(error(line, "expected `)` to close the property")),
+                Some(b'(') => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    depth -= 1;
+                    self.pos += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(b'"') => self.string_literal()?,
+                Some(b'\\') => {
+                    self.escaped()?;
+                }
+                Some(b'`') => {
+                    return Err(error(self.line, "a compiler directive is not supported"))
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        loop {
+            match self.bytes.get(self.pos) {
+                Some(b';') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'/') => self.line_comment(),
+                Some(b'/') if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    let start = self.line;
+                    self.block_comment(start)?;
+                }
+                Some(byte) if byte.is_ascii_whitespace() => {
+                    self.line += usize::from(self.at_line_end());
+                    self.pos += 1;
+                }
+                Some(_) | None => return Err(error(self.line, "expected `;` after the property")),
+            }
+        }
+        // The statement is no number a base could follow.
+        self.sized = false;
+        Ok(self.pos)
+    }
+}
+
+/// Words that no body of a `sequence` or `property` declaration holds.
+const OUTSIDE_DECLARATIONS: &[&str] = &[
+    "assert",
+    "assign",
+    "assume",
+    "cover",
+    "default",
+    "endmodule",
+    "endproperty",
+    "endsequence",
+    "inout",
+    "input",
+    "module",
+    "output",
+    "property",
+    "sequence",
+    "wire",
+];
+
+/// Whether what follows the `(` last read by `lexer` is the pin list of an
+/// instance: empty, by name, or by position, where each term is empty, a net
+/// with an optional select, a constant, a concatenation or a replication.
+fn pin_list_follows(mut lexer: Lexer<'_>) -> bool {
+    let (mut braces, mut brackets) = (0usize, 0usize);
+    // Whether a term has ended, so only `[` , `,` or a close may follow.
+    let mut ended = false;
+    let mut after_open_brace = false;
+    let mut after_count = false;
+    let mut first = true;
+    loop {
+        let Ok(token) = lexer.next() else {
+            return false;
+        };
+        let word = token.kind == TokenKind::Ident;
+        match token.text {
+            "." if first && !token.escaped => return true,
+            ")" if !token.escaped => return braces == 0 && brackets == 0,
+            "[" if !token.escaped => brackets += 1,
+            "]" if !token.escaped && brackets > 0 => (brackets, ended) = (brackets - 1, true),
+            ":" | "-" if !token.escaped && brackets > 0 => {}
+            // A decimal count directly after `{` can open a replication group.
+            "{" if !token.escaped && (!ended || after_count) => {
+                (braces, ended) = (braces + 1, false)
+            }
+            "}" if !token.escaped && braces > 0 => (braces, ended) = (braces - 1, true),
+            "," if !token.escaped && brackets == 0 => ended = false,
+            _ if token.kind == TokenKind::Number && brackets > 0 => {}
+            // The base and digits of a sized constant follow its size.
+            _ if token.kind == TokenKind::Based => ended = true,
+            _ if (word || token.kind == TokenKind::Number) && !ended => ended = true,
+            _ => return false,
+        }
+        after_count = after_open_brace && token.kind == TokenKind::Number;
+        after_open_brace = !token.escaped && token.text == "{";
+        first = false;
     }
 }
 
 /// A continuous-assignment expression as written, before the width of its
-/// context is applied to it.
-enum Expr {
-    /// A net reference or a constant: its bits from the most significant end.
-    Operand(Vec<Signal>),
+/// context is applied to it. Concatenations and replications are not expanded
+/// here: only the bits a context reads are ever built.
+struct Expr {
+    kind: ExprKind,
+    /// The self-determined width (IEEE Std 1364-2005, 5.4.1).
+    width: usize,
+    /// An upper bound on the terms of one bit of the expression.
+    terms: u64,
+    /// An upper bound on the depth of one bit of the expression.
+    height: usize,
+    /// Whether it holds a conditional, a replication or a concatenation
+    /// with an operator in an item, which are charged to the expansion
+    /// bound.
+    expands: bool,
+}
+
+enum ExprKind {
+    /// A net reference: the positions of its bits, the most significant
+    /// first. It is held as a span, so an operand takes no storage a bit
+    /// before a bit of it is read.
+    Nets(Span<u32>),
+    /// A constant: its bits from the most significant end, without its
+    /// leading zeros, which every bit above the ones held reads as.
+    Constant(Vec<bool>),
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Xor(Box<Expr>, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    /// The condition and the two branches.
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// The items from the least significant end, each with the position of
+    /// its lowest bit.
+    Concat(Vec<(usize, Expr)>),
+    /// A group repeated to the width of the expression.
+    Repeat(Box<Expr>),
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    And,
+    Or,
+    Xor,
 }
 
 impl Expr {
+    fn nets(bits: Span<u32>) -> Self {
+        Self::operand(bits.len(), ExprKind::Nets(bits))
+    }
+
+    /// The constant of these bits, the most significant first.
+    fn constant(mut bits: Vec<bool>) -> Self {
+        let width = bits.len();
+        let zeros = bits.iter().position(|&bit| bit).unwrap_or(width);
+        Self::operand(width, ExprKind::Constant(bits.split_off(zeros)))
+    }
+
+    /// An expression that holds no other.
+    fn operand(width: usize, kind: ExprKind) -> Self {
+        Self {
+            width,
+            kind,
+            terms: 1,
+            height: 1,
+            expands: false,
+        }
+    }
+
+    fn not(operand: Expr) -> Self {
+        Self {
+            width: operand.width,
+            terms: operand.terms.saturating_add(1),
+            height: operand.height + 1,
+            expands: operand.expands,
+            kind: ExprKind::Not(Box::new(operand)),
+        }
+    }
+
+    fn binary(op: BinaryOp, left: Expr, right: Expr) -> Self {
+        Self {
+            width: left.width.max(right.width),
+            terms: left.terms.saturating_add(right.terms).saturating_add(1),
+            height: left.height.max(right.height) + 1,
+            expands: left.expands || right.expands,
+            kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
+        }
+    }
+
+    /// Joins the operands of a chain of one associative operator in pairs,
+    /// keeping their order, until one expression is left.
+    fn balanced(op: BinaryOp, mut operands: Vec<Expr>) -> Self {
+        while operands.len() > 1 {
+            let mut rest = operands.into_iter();
+            let mut joined = Vec::new();
+            while let Some(left) = rest.next() {
+                joined.push(match rest.next() {
+                    Some(right) => Expr::binary(op, left, right),
+                    None => left,
+                });
+            }
+            operands = joined;
+        }
+        operands.pop().expect("a chain has an operand")
+    }
+
+    fn conditional(condition: Expr, then: Expr, otherwise: Expr) -> Self {
+        // The select is the OR of the bits of the condition, a balanced tree.
+        let width = condition.width as u64;
+        let select_terms = width.saturating_mul(condition.terms.saturating_add(1));
+        let select_height =
+            condition.height + condition.width.next_power_of_two().trailing_zeros() as usize;
+        Self {
+            width: then.width.max(otherwise.width),
+            terms: select_terms
+                .saturating_add(then.terms)
+                .saturating_add(otherwise.terms)
+                .saturating_add(1),
+            height: select_height.max(then.height).max(otherwise.height) + 1,
+            expands: true,
+            kind: ExprKind::Conditional(Box::new(condition), Box::new(then), Box::new(otherwise)),
+        }
+    }
+
+    /// A concatenation of `items`, the most significant first.
+    fn concat(items: Vec<Expr>) -> Self {
+        let mut low = 0;
+        let mut terms = 1;
+        let mut height = 1;
+        let mut expands = false;
+        let items = items
+            .into_iter()
+            .rev()
+            .map(|item| {
+                let at = low;
+                low += item.width;
+                terms = item.terms.max(terms);
+                height = item.height.max(height);
+                // An item with an operator is built afresh for every bit
+                // it gives, so the assignment is charged for its terms.
+                expands |= item.expands || item.terms > 1;
+                (at, item)
+            })
+            .collect();
+        Self {
+            kind: ExprKind::Concat(items),
+            width: low,
+            terms,
+            height,
+            expands,
+        }
+    }
+
+    /// `group` repeated to `width` bits, a multiple of its own width.
+    fn repeat(group: Expr, width: usize) -> Self {
+        Self {
+            width,
+            terms: group.terms,
+            height: group.height,
+            expands: true,
+            kind: ExprKind::Repeat(Box::new(group)),
+        }
+    }
+
     /// The function of the bit `from_right` bits from the least significant
     /// end of the expression in its context.
     ///
-    /// The operands of a bitwise operator take the width of their context,
-    /// the wider side of the assignment, before the operator is applied
-    /// (IEEE Std 1364-2005, 5.4 and 5.5): a net or a constant is unsigned,
-    /// so it reads as zero above its own width, and an operator is applied
-    /// at every bit of the context, the ones above its operands included.
+    /// The operands of a bitwise operator, and the branches of a conditional,
+    /// take the width of their context, the wider side of the assignment,
+    /// before the operator is applied (IEEE Std 1364-2005, 5.4 and 5.5): a
+    /// net, a constant or a concatenation is unsigned, so it reads as zero
+    /// above its own width, and an operator is applied at every bit of the
+    /// context, the ones above its operands included.
     fn bit(&self, from_right: usize) -> BitExpr {
         let bit = |operand: &Expr| Box::new(operand.bit(from_right));
-        match self {
-            Expr::Operand(bits) => match bits
-                .len()
-                .checked_sub(1 + from_right)
-                .map(|position| bits[position])
-            {
-                Some(Signal::Net(bit)) => BitExpr::Net(bit),
-                Some(Signal::Const(value)) => BitExpr::Const(value),
-                None => BitExpr::Const(false),
-            },
-            Expr::Not(operand) => BitExpr::Not(bit(operand)),
-            Expr::And(left, right) => BitExpr::And(bit(left), bit(right)),
-            Expr::Or(left, right) => BitExpr::Or(bit(left), bit(right)),
-            Expr::Xor(left, right) => BitExpr::Xor(bit(left), bit(right)),
+        match &self.kind {
+            ExprKind::Nets(bits) if from_right < bits.len() => {
+                BitExpr::Net(Bit(bits.end - 1 - from_right as u32))
+            }
+            ExprKind::Nets(_) => BitExpr::Const(false),
+            ExprKind::Constant(bits) => BitExpr::Const(
+                bits.len()
+                    .checked_sub(1 + from_right)
+                    .is_some_and(|position| bits[position]),
+            ),
+            ExprKind::Not(operand) => BitExpr::Not(bit(operand)),
+            ExprKind::Binary(op, left, right) => {
+                let (left, right) = (bit(left), bit(right));
+                match op {
+                    BinaryOp::And => BitExpr::And(left, right),
+                    BinaryOp::Or => BitExpr::Or(left, right),
+                    BinaryOp::Xor => BitExpr::Xor(left, right),
+                }
+            }
+            ExprKind::Conditional(condition, then, otherwise) => BitExpr::Mux(
+                Box::new(condition.any(0, condition.width)),
+                bit(then),
+                bit(otherwise),
+            ),
+            // An item and a group are read below their own widths only, at
+            // which they are self-determined.
+            ExprKind::Concat(items) if from_right < self.width => {
+                let after = items.partition_point(|&(low, _)| low <= from_right);
+                let (low, item) = &items[after - 1];
+                item.bit(from_right - low)
+            }
+            ExprKind::Repeat(group) if from_right < self.width => {
+                group.bit(from_right % group.width)
+            }
+            ExprKind::Concat(_) | ExprKind::Repeat(_) => BitExpr::Const(false),
         }
     }
+
+    /// Whether any of the `count` bits from `low` up is set.
+    fn any(&self, low: usize, count: usize) -> BitExpr {
+        if count == 1 {
+            return self.bit(low);
+        }
+        let half = count.div_ceil(2);
+        BitExpr::Or(
+            Box::new(self.any(low, half)),
+            Box::new(self.any(low + half, count - half)),
+        )
+    }
+}
+
+/// The operands read so far of the chains of `&`, of `^` and of `|` that are
+/// not yet ended, and the `~` before the next operand.
+#[derive(Default)]
+struct Chain {
+    ands: Vec<Expr>,
+    xors: Vec<Expr>,
+    ors: Vec<Expr>,
+    /// Whether an odd number of XNORs stands in the chain of `^`.
+    complemented: bool,
+    negate: bool,
+}
+
+/// What is open around the expression being read.
+enum Open {
+    /// A `(`, with the chains it is an operand of.
+    Parenthesis(Chain),
+    /// A `?` after its condition.
+    Then(Expr),
+    /// A `:` after the condition and the first branch.
+    Otherwise(Expr, Expr),
+    /// The `{` of a concatenation, or both of a replication.
+    Concatenation {
+        enclosing: Chain,
+        line: usize,
+        count: Option<u64>,
+        items: Vec<Expr>,
+        width: usize,
+    },
 }
 
 /// How a range reads in a diagnostic.
@@ -1046,7 +2717,37 @@ fn describe(range: Option<Range>) -> String {
     )
 }
 
+/// Which pin of an instance: its name, or its position from 0.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PinKey {
+    Named(String),
+    Position(usize),
+}
+
+/// The pins whose connection holds a replication, by instance and pin, each
+/// with its line: no output may be connected so.
+type Replicated = BTreeMap<(String, PinKey), usize>;
+
+/// Net references in an expression can be resolved while reading a module
+/// or later, in the target module of a bind.
+trait NetScope {
+    fn net(&self, name: &str) -> Option<&Net>;
+}
+
+impl NetScope for Module {
+    fn net(&self, name: &str) -> Option<&Net> {
+        self.net(name)
+    }
+}
+
+impl NetScope for ModuleBuilder<'_> {
+    fn net(&self, name: &str) -> Option<&Net> {
+        self.net(name)
+    }
+}
+
 struct ModuleBuilder<'a> {
+    replicated: Replicated,
     name: String,
     /// Whether the ports were declared in the module header.
     ansi: bool,
@@ -1065,12 +2766,20 @@ struct ModuleBuilder<'a> {
     ports: Vec<u32>,
     connections: Vec<Connection>,
     instances: BTreeSet<String>,
+    /// The concurrent assertions of the body, in source order.
+    assertions: Vec<Assertion>,
+    /// The declarations and defaults of the body, in source order.
+    declarations: Vec<Declaration>,
+    /// Whether the module holds a declaration or a default item, once a
+    /// statement that also reads as an instance has asked.
+    has_declarations: Option<bool>,
     bits: u32,
 }
 
 impl<'a> ModuleBuilder<'a> {
     fn new(name: &'a str, ansi: bool) -> Self {
         Self {
+            replicated: Replicated::new(),
             name: name.to_owned(),
             ansi,
             nets: Vec::new(),
@@ -1081,6 +2790,9 @@ impl<'a> ModuleBuilder<'a> {
             ports: Vec::new(),
             connections: Vec::new(),
             instances: BTreeSet::new(),
+            assertions: Vec::new(),
+            declarations: Vec::new(),
+            has_declarations: None,
             bits: 0,
         }
     }
@@ -1110,6 +2822,16 @@ impl<'a> ModuleBuilder<'a> {
     /// The position in `nets` of the net that holds `bit`.
     fn net_index(&self, bit: Bit) -> usize {
         self.nets.partition_point(|net| net.first <= bit.index()) - 1
+    }
+
+    /// How a diagnostic names `bit`: its net, with the index of a bus.
+    fn bit_name(&self, bit: Bit) -> String {
+        let net = &self.nets[self.net_index(bit)];
+        let offset = i64::from(bit.index() - net.first);
+        match net.range.and_then(|range| range.index(offset)) {
+            Some(index) => format!("{}[{index}]", net.name),
+            None => net.name.clone(),
+        }
     }
 
     /// Declares a net, or joins the declaration to an earlier one of the
@@ -1270,6 +2992,11 @@ impl<'a> ModuleBuilder<'a> {
             ports: self.ports,
             connections: self.connections,
             bits: self.bits,
+            assertions: self.assertions,
+            expansions: Vec::new(),
+            declarations: self.declarations,
+            scopes: Vec::new(),
+            replicated: self.replicated,
         })
     }
 }
@@ -1277,6 +3004,15 @@ impl<'a> ModuleBuilder<'a> {
 struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token<'a>,
+    /// How many concatenations are open around the current token.
+    nesting: usize,
+    /// How many parentheses, conditionals and concatenations of an
+    /// expression are open around the current token.
+    depth: usize,
+    /// What the source has expanded to so far, at most [`MAX_EXPANSION`].
+    expanded: u64,
+    /// Whether a connection read a replication since this was last cleared.
+    replication: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1289,7 +3025,14 @@ impl<'a> Parser<'a> {
             sized: false,
         };
         let token = lexer.next()?;
-        Ok(Self { lexer, token })
+        Ok(Self {
+            lexer,
+            token,
+            nesting: 0,
+            depth: 0,
+            expanded: 0,
+            replication: false,
+        })
     }
 
     fn advance(&mut self) -> Result<Token<'a>, VerilogError> {
@@ -1302,13 +3045,14 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the current token is `text`, an operator or punctuation.
+    /// An escaped identifier spelled like one, such as `\~ `, is a name.
     fn at(&self, text: &str) -> bool {
-        self.token.text == text
+        matches!(self.token.kind, TokenKind::Op | TokenKind::Punct) && self.token.text == text
     }
 
     /// The current token when it is the identifier `keyword`.
     fn at_keyword(&self, keyword: &str) -> bool {
-        self.token.kind == TokenKind::Ident && self.token.text == keyword
+        self.token.kind == TokenKind::Ident && !self.token.escaped && self.token.text == keyword
     }
 
     /// Consumes `text` when it is the current token.
@@ -1334,7 +3078,7 @@ impl<'a> Parser<'a> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error(message));
         }
-        if is_reserved(self.token.text) {
+        if !self.token.escaped && is_reserved(self.token.text) {
             return Err(self.error(format!(
                 "the reserved word `{}` cannot be used as a name",
                 self.token.text
@@ -1343,23 +3087,27 @@ impl<'a> Parser<'a> {
         Ok(self.advance()?.text)
     }
 
-    fn design(&mut self) -> Result<Design, VerilogError> {
-        let mut modules: Vec<Module> = Vec::new();
+    fn design(&mut self, design: &mut Design) -> Result<(), VerilogError> {
         while self.token.kind != TokenKind::Eof {
+            if self.at_keyword("bind") {
+                design.binds.push(self.bind()?);
+                self.expect(";")?;
+                continue;
+            }
             if !self.at_keyword("module") {
                 return Err(self.error("expected `module`"));
             }
             let line = self.token.line;
             let module = self.module()?;
-            if modules.iter().any(|other| other.name() == module.name()) {
+            if design.module(module.name()).is_some() {
                 return Err(error(
                     line,
                     format!("the module `{}` is defined twice", module.name()),
                 ));
             }
-            modules.push(module);
+            design.modules.push(module);
         }
-        Ok(Design { modules })
+        Ok(())
     }
 
     fn module(&mut self) -> Result<Module, VerilogError> {
@@ -1397,6 +3145,7 @@ impl<'a> Parser<'a> {
             Ok(Token {
                 kind: TokenKind::Ident,
                 text: "input" | "output" | "inout",
+                escaped: false,
                 ..
             })
         )
@@ -1453,17 +3202,16 @@ impl<'a> Parser<'a> {
 
     fn is_direction(&self) -> bool {
         self.token.kind == TokenKind::Ident
+            && !self.token.escaped
             && matches!(self.token.text, "input" | "output" | "inout")
     }
 
     fn direction(&mut self) -> Result<Direction, VerilogError> {
         let token = self.advance()?;
         match token.text {
-            "input" if token.kind == TokenKind::Ident => Ok(Direction::Input),
-            "output" if token.kind == TokenKind::Ident => Ok(Direction::Output),
-            "inout" if token.kind == TokenKind::Ident => {
-                Err(error(token.line, "`inout` ports are not supported"))
-            }
+            "input" if !token.escaped => Ok(Direction::Input),
+            "output" if !token.escaped => Ok(Direction::Output),
+            "inout" if !token.escaped => Err(error(token.line, "`inout` ports are not supported")),
             _ => Err(error(token.line, "expected `input` or `output`")),
         }
     }
@@ -1485,7 +3233,8 @@ impl<'a> Parser<'a> {
     /// ends or goes on to its next name.
     fn other_type(&self) -> Result<(), VerilogError> {
         let word = self.token.text;
-        if self.token.kind != TokenKind::Ident || !BEHAVIORAL.contains(&word) {
+        if self.token.kind != TokenKind::Ident || self.token.escaped || !BEHAVIORAL.contains(&word)
+        {
             return Ok(());
         }
         let next = self.lexer.clone().next();
@@ -1494,6 +3243,7 @@ impl<'a> Parser<'a> {
                 next,
                 Ok(Token {
                     text: "," | ";" | ")",
+                    escaped: false,
                     ..
                 })
             )
@@ -1515,7 +3265,14 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::Ident,
                 ..
             })
-        ) && matches!(ahead.next(), Ok(Token { text: "(", .. }))
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                text: "(",
+                escaped: false,
+                ..
+            })
+        )
     }
 
     fn range(&mut self) -> Result<Option<Range>, VerilogError> {
@@ -1557,6 +3314,20 @@ impl<'a> Parser<'a> {
         if self.token.kind != TokenKind::Ident {
             return Err(self.error("expected a declaration, an instance or `assign`"));
         }
+        // A concurrent assertion, labelled or not, before anything reads
+        // its property.
+        if self.at_assertion(builder) || self.at_labelled_assertion() {
+            return self.assertion(builder);
+        }
+        if self.at_declaration() {
+            return self.declaration(builder);
+        }
+        // An escaped identifier is a name, and at the start of an item it
+        // names a cell.
+        // `cell_instance` consumes the type, as for a plain one.
+        if self.token.escaped {
+            return self.cell_instance(builder, self.token.text);
+        }
         match self.token.text {
             "input" | "output" | "inout" => self.port_declaration(builder),
             "wire" => self.wire_declaration(builder),
@@ -1575,6 +3346,233 @@ impl<'a> Parser<'a> {
             }
             cell => self.cell_instance(builder, cell),
         }
+    }
+
+    /// Whether the current token is `assert`, `assume` or `cover` before
+    /// `property`, each an unescaped word: a concurrent assertion with no
+    /// label. A cell of one of these names has an instance name next, which
+    /// may be `property`: what follows is then its parameters or its pin
+    /// list, and is read as an instance. So `(a)`, which reads either way,
+    /// is a pin list, unless the module makes it a property: see
+    /// [`Parser::is_local_property`].
+    fn at_assertion(&self, builder: &mut ModuleBuilder<'a>) -> bool {
+        if self.token.kind != TokenKind::Ident
+            || self.token.escaped
+            || !matches!(self.token.text, "assert" | "assume" | "cover")
+        {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        if !matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "property",
+                escaped: false,
+                ..
+            })
+        ) {
+            return false;
+        }
+        match ahead.next() {
+            Ok(Token { text: "#", .. }) => false,
+            Ok(Token { text: "(", .. }) => {
+                !pin_list_follows(ahead.clone()) || self.is_local_property(builder, ahead)
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether the parentheses `lexer` has just opened, which read as a pin
+    /// list by position too, hold a property of this module: they hold one
+    /// term, and the module has a declaration or a default item anywhere in
+    /// it, which only assertions have a use for.
+    fn is_local_property(&self, builder: &mut ModuleBuilder<'a>, mut lexer: Lexer<'a>) -> bool {
+        let Ok(first) = lexer.next() else {
+            return false;
+        };
+        if matches!(first.text, "." | ")") {
+            return false;
+        }
+        // A pin list has a comma between two terms.
+        let mut rest = lexer.clone();
+        let (mut open, mut text) = (0usize, first.text);
+        loop {
+            match text {
+                "(" | "{" | "[" => open += 1,
+                ")" if open == 0 => break,
+                ")" | "}" | "]" => open = open.saturating_sub(1),
+                "," if open == 0 => return false,
+                "" => return false,
+                _ => {}
+            }
+            let Ok(token) = rest.next() else {
+                return false;
+            };
+            text = if token.escaped { "name" } else { token.text };
+        }
+        *builder.has_declarations.get_or_insert_with(|| {
+            // Those read so far, and then the rest of the module.
+            let mut ahead = self.lexer.clone();
+            let mut before = "";
+            while let Ok(Some(piece)) = ahead.piece() {
+                match (before, piece) {
+                    (_, "endmodule") => break,
+                    (_, "endsequence" | "endproperty") | ("default", "clocking" | "disable") => {
+                        return true
+                    }
+                    _ => before = piece,
+                }
+            }
+            !builder.declarations.is_empty()
+        })
+    }
+
+    /// Whether the current token is the label of a concurrent assertion: a
+    /// name, `:`, then `assert`, `assume` or `cover` before `property`.
+    fn at_labelled_assertion(&self) -> bool {
+        if self.token.kind != TokenKind::Ident {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        matches!(
+            ahead.next(),
+            Ok(Token {
+                text: ":",
+                escaped: false,
+                ..
+            })
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "assert" | "assume" | "cover",
+                escaped: false,
+                ..
+            })
+        ) && matches!(
+            ahead.next(),
+            Ok(Token {
+                kind: TokenKind::Ident,
+                text: "property",
+                escaped: false,
+                ..
+            })
+        )
+    }
+
+    /// Reads a concurrent assertion, `[label :] (assert | assume | cover)
+    /// property (...);`, as the text it was written in. Nothing in the
+    /// parentheses is read as Verilog: the property may hold characters no
+    /// structural token does, and the statement names no net here.
+    fn assertion(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
+        let (start, line) = (self.token.start, self.token.line);
+        if self.at_labelled_assertion() {
+            self.identifier("expected a label")?;
+            self.expect(":")?;
+        }
+        self.advance()?;
+        self.advance()?;
+        if !self.at("(") {
+            return Err(self.error("expected `(` after `property`"));
+        }
+        // The current token is the `(`, so the lexer stands right after it.
+        let end = self.lexer.assertion_end(line)?;
+        builder.assertions.push(Assertion {
+            line,
+            text: self.lexer.text[start..end].to_owned(),
+            instance: None,
+            expansion: None,
+        });
+        self.token = self.lexer.next()?;
+        Ok(())
+    }
+
+    /// Whether the current token starts a `sequence` or `property`
+    /// declaration or a `default clocking` or `default disable iff` item.
+    ///
+    /// `sequence` and `property` are not Verilog words, so each may name a
+    /// cell. A declaration is the word, a name and `;`, or the word, a name,
+    /// a parenthesized list and `;`. Where that list also reads as the pin
+    /// list of an instance, by position, it is a declaration only when the
+    /// matching `endsequence` or `endproperty` follows before anything that
+    /// cannot stand in its body.
+    fn at_declaration(&self) -> bool {
+        if self.token.kind != TokenKind::Ident || self.token.escaped {
+            return false;
+        }
+        let mut ahead = self.lexer.clone();
+        let Ok(second) = ahead.next() else {
+            return false;
+        };
+        let word = second.kind == TokenKind::Ident && !second.escaped;
+        let end = match self.token.text {
+            "default" => return word && matches!(second.text, "clocking" | "disable"),
+            "sequence" => "endsequence",
+            "property" => "endproperty",
+            _ => return false,
+        };
+        if second.kind != TokenKind::Ident || (word && is_reserved(second.text)) {
+            return false;
+        }
+        match ahead.next() {
+            Ok(Token { text: ";", .. }) => true,
+            Ok(Token { text: "(", .. }) => {
+                if !pin_list_follows(ahead.clone()) {
+                    return true;
+                }
+                // A formal argument never starts with a dot.
+                if matches!(ahead.clone().next(), Ok(Token { text: ".", .. })) {
+                    return false;
+                }
+                ahead.end_follows(end)
+            }
+            _ => false,
+        }
+    }
+
+    /// Reads a declaration or default item as the text it was written in.
+    fn declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
+        let (start, line) = (self.token.start, self.token.line);
+        let end = match self.token.text {
+            "sequence" => "endsequence",
+            "property" => "endproperty",
+            _ => {
+                self.advance()?;
+                if self.token.text == "clocking" {
+                    let mut ahead = self.lexer.clone();
+                    let named = matches!(
+                        ahead.next(),
+                        Ok(Token {
+                            kind: TokenKind::Ident,
+                            ..
+                        })
+                    );
+                    if named && matches!(ahead.next(), Ok(Token { text: ";", .. })) {
+                        return Err(error(line, "`default clocking <name>;` is not supported"));
+                    }
+                    "endclocking"
+                } else {
+                    ";"
+                }
+            }
+        };
+        self.lexer.item_end(end, line)?;
+        let mut stop = self.lexer.pos;
+        self.token = self.lexer.next()?;
+        // The name after the end keyword.
+        if end != ";" && self.at(":") {
+            self.advance()?;
+            if self.token.kind == TokenKind::Ident {
+                stop = self.lexer.pos;
+                self.advance()?;
+            }
+        }
+        builder.declarations.push(Declaration {
+            line,
+            text: self.lexer.text[start..stop].to_owned(),
+        });
+        Ok(())
     }
 
     fn port_declaration(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
@@ -1617,14 +3615,14 @@ impl<'a> Parser<'a> {
 
     /// Reads a reference to a declared net: a name with an optional bit or
     /// slice select, resolved to its bits from the most significant end.
-    fn net_reference(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Bit>, VerilogError> {
+    fn net_reference(&mut self, builder: &impl NetScope) -> Result<Span<u32>, VerilogError> {
         let line = self.token.line;
         let name = self.identifier("expected a net name")?;
         let net = builder
             .net(name)
             .ok_or_else(|| error(line, format!("unresolved reference to net `{name}`")))?;
         if !self.eat("[")? {
-            return Ok(net.bits().collect());
+            return Ok(net.first..net.first + net.width() as u32);
         }
         let left = self.bound()?;
         let right = if self.eat(":")? {
@@ -1639,8 +3637,11 @@ impl<'a> Parser<'a> {
     /// Reads the current number as the size of a sized constant, and the
     /// base and the digits after it. The constant is reported at the line of
     /// its size.
-    fn constant(&mut self) -> Result<Vec<Signal>, VerilogError> {
+    fn constant(&mut self) -> Result<Vec<bool>, VerilogError> {
         let size = self.advance()?;
+        if self.at("{") {
+            return Err(error(size.line, "a replication is written `{count{...}}`"));
+        }
         if self.token.kind != TokenKind::Based {
             return Err(error(
                 size.line,
@@ -1651,30 +3652,133 @@ impl<'a> Parser<'a> {
             ));
         }
         let based = self.advance()?;
-        let bits =
-            constant_bits(size.text, based.text).map_err(|message| error(size.line, message))?;
-        Ok(bits.into_iter().map(Signal::Const).collect())
+        constant_bits(size.text, based.text).map_err(|message| error(size.line, message))
     }
 
     /// Reads a connection: a net reference, a sized constant, or a
-    /// concatenation of them.
+    /// concatenation or replication of them.
     fn connection(&mut self, builder: &ModuleBuilder<'a>) -> Result<Vec<Signal>, VerilogError> {
         if self.token.kind == TokenKind::Number {
-            return self.constant();
+            let bits = self.constant()?;
+            return Ok(bits.into_iter().map(Signal::Const).collect());
         }
-        if !self.eat("{")? {
+        if !self.at("{") {
             let bits = self.net_reference(builder)?;
-            return Ok(bits.into_iter().map(Signal::Net).collect());
+            return Ok(bits.map(|bit| Signal::Net(Bit(bit))).collect());
         }
+        let line = self.token.line;
+        self.open_concatenation()?;
+        let bits = if let Some(count) = self.replication_count()? {
+            if !self.at("{") {
+                return Err(self.error("expected `{` after a replication count"));
+            }
+            self.open_concatenation()?;
+            let group = self.connection_items(builder, line)?;
+            let width = replicated_width(line, count, group.len())?;
+            self.charge(line, width as u64)?;
+            self.replication = true;
+            self.expect("}")?;
+            self.nesting -= 1;
+            group.iter().copied().cycle().take(width).collect()
+        } else {
+            self.connection_items(builder, line)?
+        };
+        self.expect("}")?;
+        self.nesting -= 1;
+        Ok(bits)
+    }
+
+    /// Reads the items of a concatenation in a connection, up to its `}`.
+    fn connection_items(
+        &mut self,
+        builder: &ModuleBuilder<'a>,
+        line: usize,
+    ) -> Result<Vec<Signal>, VerilogError> {
         let mut bits = Vec::new();
         loop {
-            bits.extend(self.connection(builder)?);
+            let item = self.connection(builder)?;
+            check_width(line, bits.len() + item.len())?;
+            bits.extend(item);
+            // A count that is not a bare number, such as `2'd2 {a}`.
+            if self.at("{") {
+                return Err(self.error(COUNT));
+            }
             if !self.eat(",")? {
-                break;
+                return Ok(bits);
             }
         }
-        self.expect("}")?;
-        Ok(bits)
+    }
+
+    /// Reads the count of a replication after its `{`, or `None` when the
+    /// braces hold a concatenation.
+    fn replication_count(&mut self) -> Result<Option<u64>, VerilogError> {
+        // A name, a number or a parenthesis before `{` is meant as a count.
+        if self.token.kind == TokenKind::Ident {
+            if matches!(self.lexer.clone().next(), Ok(Token { text: "{", .. })) {
+                return Err(self.error(COUNT));
+            }
+            return Ok(None);
+        }
+        if self.token.kind != TokenKind::Number
+            || !matches!(
+                self.lexer.clone().next(),
+                Ok(Token {
+                    kind: TokenKind::Punct,
+                    text: "{",
+                    ..
+                })
+            )
+        {
+            return Ok(None);
+        }
+        let token = self.advance()?;
+        match token.text.replace('_', "").parse::<u64>() {
+            Ok(0) => Err(error(token.line, COUNT)),
+            Ok(count) => Ok(Some(count)),
+            Err(_) => Err(error(token.line, "the replication count is too large")),
+        }
+    }
+
+    /// Counts `cost` units of expansion, or reports that the source passes
+    /// the bound.
+    fn charge(&mut self, line: usize, cost: u64) -> Result<(), VerilogError> {
+        self.expanded = self.expanded.saturating_add(cost);
+        if self.expanded > MAX_EXPANSION {
+            return Err(error(
+                line,
+                format!(
+                    "concatenations, replications and conditionals expand the source past \
+                     {MAX_EXPANSION} units"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enters one level of an expression. The reader leaves it when it is
+    /// done; an error ends the parse, so it need not.
+    fn deepen(&mut self) -> Result<(), VerilogError> {
+        if self.depth == MAX_EXPR_NESTING {
+            return Err(self.error(format!(
+                "an expression nests more than {MAX_EXPR_NESTING} deep"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Reads the `{` that opens a concatenation, one level deeper than the
+    /// one around it. The reader of the concatenation leaves the level at
+    /// its `}`; an error ends the parse, so it need not.
+    fn open_concatenation(&mut self) -> Result<(), VerilogError> {
+        if self.nesting == MAX_CONCAT_DEPTH {
+            return Err(self.error(format!(
+                "concatenations nest more than {MAX_CONCAT_DEPTH} deep"
+            )));
+        }
+        self.expect("{")?;
+        self.nesting += 1;
+        Ok(())
     }
 
     /// Reads a connection that must denote exactly one bit.
@@ -1707,12 +3811,8 @@ impl<'a> Parser<'a> {
 
     /// Reads one `target = expression` of an `assign` statement.
     fn net_assignment(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
-        let line = self.token.line;
-        if self.at("{") {
-            return Err(self.error("a concatenation is not supported on the left of an assignment"));
-        }
-        let target = self.net_reference(builder)?;
-        builder.check_drivable(&target, line)?;
+        let mut target = Vec::new();
+        self.assignment_target(builder, &mut BTreeSet::new(), &mut target)?;
         self.expect("=")?;
         let source = self.expression(builder, target.len())?;
         builder.connections.push(Connection::Assign {
@@ -1722,6 +3822,59 @@ impl<'a> Parser<'a> {
                 .map(|(target, source)| Assignment { target, source })
                 .collect(),
         });
+        Ok(())
+    }
+
+    /// Reads the left side of an assignment, or one item of a concatenation
+    /// there, and appends its bits to `target` from the most significant
+    /// end. One left side names a bit once: `listed` holds the bits read so
+    /// far inside a concatenation. A net or a select that stands alone
+    /// cannot repeat one, so its bits are not listed.
+    fn assignment_target(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        listed: &mut BTreeSet<Bit>,
+        target: &mut Vec<Bit>,
+    ) -> Result<(), VerilogError> {
+        const ONLY: &str = "only a net, a select or a concatenation of them \
+                            can be on the left of an assignment";
+        let line = self.token.line;
+        if self.at("{") {
+            self.open_concatenation()?;
+            loop {
+                self.assignment_target(builder, listed, target)?;
+                if !self.eat(",")? {
+                    break;
+                }
+            }
+            // A replication, or an expression that starts with a net.
+            if !self.eat("}")? {
+                return Err(self.error(ONLY));
+            }
+            self.nesting -= 1;
+            return Ok(());
+        }
+        // A constant or an expression. Anything else that is not a name is
+        // reported as a missing one.
+        if matches!(self.token.kind, TokenKind::Number | TokenKind::Op) || self.at("(") {
+            return Err(self.error(ONLY));
+        }
+        let bits: Vec<Bit> = self.net_reference(builder)?.map(Bit).collect();
+        builder.check_drivable(&bits, line)?;
+        if self.nesting == 0 {
+            *target = bits;
+            return Ok(());
+        }
+        if let Some(&bit) = bits.iter().find(|&&bit| !listed.insert(bit)) {
+            return Err(error(
+                line,
+                format!(
+                    "`{}` is listed twice on the left of an assignment",
+                    builder.bit_name(bit)
+                ),
+            ));
+        }
+        target.extend(bits);
         Ok(())
     }
 
@@ -1735,12 +3888,13 @@ impl<'a> Parser<'a> {
         builder: &ModuleBuilder<'a>,
         width: usize,
     ) -> Result<Vec<BitExpr>, VerilogError> {
-        let expr = self.or_expr(builder)?;
+        let line = self.token.line;
+        let expr = self.conditional(builder)?;
         if self.token.kind == TokenKind::Op {
-            return Err(self.error(format!(
-                "the operator `{}` is not supported in a continuous assignment",
-                self.token.text
-            )));
+            return Err(self.unsupported_operator());
+        }
+        if expr.expands {
+            self.charge(line, expr.terms.saturating_mul(width as u64))?;
         }
         Ok((0..width)
             .rev()
@@ -1748,76 +3902,214 @@ impl<'a> Parser<'a> {
             .collect())
     }
 
-    fn or_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.xor_expr(builder)?;
-        while self.eat("|")? {
-            let right = self.xor_expr(builder)?;
-            left = Expr::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+    fn unsupported_operator(&self) -> VerilogError {
+        self.error(format!(
+            "the operator `{}` is not supported in a continuous assignment",
+            self.token.text
+        ))
     }
 
-    fn xor_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.and_expr(builder)?;
-        loop {
-            let xnor = self.eat("^~")? || self.eat("~^")?;
-            let xor = !xnor && self.eat("^")?;
-            if !xnor && !xor {
-                return Ok(left);
-            }
-            let right = self.and_expr(builder)?;
-            left = Expr::Xor(Box::new(left), Box::new(right));
-            if xnor {
-                left = Expr::Not(Box::new(left));
-            }
-        }
-    }
-
-    fn and_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        let mut left = self.unary_expr(builder)?;
-        while self.eat("&")? {
-            let right = self.unary_expr(builder)?;
-            left = Expr::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    /// Reads an operand with an optional `~` before it. The operand of a
-    /// unary operator is a primary (IEEE Std 1364-2005, A.8.3), so a second
-    /// `~` stands in parentheses.
-    fn unary_expr(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        if self.eat("~")? {
-            if self.at("~") {
-                return Err(self.error("a `~` directly after `~` needs parentheses"));
-            }
-            return Ok(Expr::Not(Box::new(self.primary(builder)?)));
-        }
-        self.primary(builder)
-    }
-
-    fn primary(&mut self, builder: &ModuleBuilder<'a>) -> Result<Expr, VerilogError> {
-        if self.eat("(")? {
-            let expr = self.or_expr(builder)?;
-            self.expect(")")?;
-            return Ok(expr);
-        }
-        if self.token.kind == TokenKind::Number {
-            return Ok(Expr::Operand(self.constant()?));
-        }
-        if self.token.kind == TokenKind::Ident {
-            let bits = self.net_reference(builder)?;
-            return Ok(Expr::Operand(bits.into_iter().map(Signal::Net).collect()));
-        }
-        if self.token.kind == TokenKind::Op {
+    /// Rejects an expression whose bits are deeper than the bound.
+    fn bounded(&self, expr: Expr) -> Result<Expr, VerilogError> {
+        if expr.height > MAX_EXPR_HEIGHT {
             return Err(self.error(format!(
-                "the operator `{}` is not supported in a continuous assignment",
-                self.token.text
+                "an expression is more than {MAX_EXPR_HEIGHT} operators deep"
             )));
         }
-        if self.at("{") {
-            return Err(self.error("a concatenation is not supported in a continuous assignment"));
+        Ok(expr)
+    }
+
+    /// Reads one expression: `condition ? then : otherwise`, which associates
+    /// to the right, or what binds tighter.
+    ///
+    /// The open parentheses, conditionals and concatenations are kept on a
+    /// stack of their own rather than in recursion, so the depth of a source
+    /// takes no call stack.
+    fn conditional(&mut self, builder: &impl NetScope) -> Result<Expr, VerilogError> {
+        let mut open: Vec<Open> = Vec::new();
+        let mut chain = Chain::default();
+        loop {
+            // An operand, or what opens one.
+            if self.eat("~")? {
+                if self.at("~") {
+                    return Err(self.error("a `~` directly after `~` needs parentheses"));
+                }
+                chain.negate = true;
+            }
+            if self.at("(") {
+                self.deepen()?;
+                self.advance()?;
+                open.push(Open::Parenthesis(mem::take(&mut chain)));
+                continue;
+            }
+            if self.at("{") {
+                let line = self.token.line;
+                self.open_braces()?;
+                let count = self.replication_count()?;
+                if count.is_some() {
+                    if !self.at("{") {
+                        return Err(self.error("expected `{` after a replication count"));
+                    }
+                    self.open_braces()?;
+                }
+                open.push(Open::Concatenation {
+                    enclosing: mem::take(&mut chain),
+                    line,
+                    count,
+                    items: Vec::new(),
+                    width: 0,
+                });
+                continue;
+            }
+            let mut operand = self.leaf(builder)?;
+            // The operand, and whatever it closes, up to where another one
+            // is wanted.
+            loop {
+                if mem::take(&mut chain.negate) {
+                    operand = self.bounded(Expr::not(operand))?;
+                }
+                chain.ands.push(operand);
+                if self.eat("&")? {
+                    break;
+                }
+                let ands = mem::take(&mut chain.ands);
+                chain.xors.push(self.chain(BinaryOp::And, ands, false)?);
+                // XNOR complements XOR, so a chain of them is the XOR of
+                // its operands, complemented once for each XNOR.
+                let xnor = self.eat("^~")? || self.eat("~^")?;
+                if xnor || self.eat("^")? {
+                    chain.complemented ^= xnor;
+                    break;
+                }
+                let xors = mem::take(&mut chain.xors);
+                let complemented = mem::take(&mut chain.complemented);
+                chain
+                    .ors
+                    .push(self.chain(BinaryOp::Xor, xors, complemented)?);
+                if self.eat("|")? {
+                    break;
+                }
+                let ors = mem::take(&mut chain.ors);
+                let mut value = self.chain(BinaryOp::Or, ors, false)?;
+                if self.at("?") {
+                    self.deepen()?;
+                    self.advance()?;
+                    open.push(Open::Then(value));
+                    break;
+                }
+                // `value` is a whole expression: close what it completes.
+                let closed = loop {
+                    match open.pop() {
+                        None => return Ok(value),
+                        Some(Open::Then(condition)) => {
+                            if !self.at(":") {
+                                return Err(self.error("expected `:` in a conditional expression"));
+                            }
+                            self.advance()?;
+                            open.push(Open::Otherwise(condition, value));
+                            break None;
+                        }
+                        Some(Open::Otherwise(condition, then)) => {
+                            self.depth -= 1;
+                            value = self.bounded(Expr::conditional(condition, then, value))?;
+                        }
+                        Some(Open::Parenthesis(enclosing)) => {
+                            self.expect(")")?;
+                            self.depth -= 1;
+                            chain = enclosing;
+                            break Some(value);
+                        }
+                        Some(Open::Concatenation {
+                            enclosing,
+                            line,
+                            count,
+                            mut items,
+                            mut width,
+                        }) => {
+                            width += value.width;
+                            check_width(line, width)?;
+                            items.push(value);
+                            if self.at("{") {
+                                return Err(self.error(COUNT));
+                            }
+                            if self.token.kind == TokenKind::Op {
+                                return Err(self.unsupported_operator());
+                            }
+                            if self.eat(",")? {
+                                open.push(Open::Concatenation {
+                                    enclosing,
+                                    line,
+                                    count,
+                                    items,
+                                    width,
+                                });
+                                break None;
+                            }
+                            self.close_braces()?;
+                            let mut joined = Expr::concat(items);
+                            if let Some(count) = count {
+                                let width = replicated_width(line, count, width)?;
+                                joined = Expr::repeat(joined, width);
+                                self.close_braces()?;
+                            }
+                            chain = enclosing;
+                            break Some(joined);
+                        }
+                    }
+                };
+                match closed {
+                    Some(closed) => operand = closed,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// The expression of one chain of operands.
+    fn chain(
+        &self,
+        op: BinaryOp,
+        operands: Vec<Expr>,
+        complemented: bool,
+    ) -> Result<Expr, VerilogError> {
+        let joined = Expr::balanced(op, operands);
+        self.bounded(if complemented {
+            Expr::not(joined)
+        } else {
+            joined
+        })
+    }
+
+    /// Reads an operand that holds no other: a net reference or a constant.
+    fn leaf(&mut self, builder: &impl NetScope) -> Result<Expr, VerilogError> {
+        if self.token.kind == TokenKind::Number {
+            return Ok(Expr::constant(self.constant()?));
+        }
+        if self.token.kind == TokenKind::Ident {
+            return Ok(Expr::nets(self.net_reference(builder)?));
+        }
+        if self.token.kind == TokenKind::Op {
+            return Err(self.unsupported_operator());
         }
         Err(self.error("expected an operand"))
+    }
+
+    /// Reads the `{` of a concatenation in an expression, which counts both
+    /// against the concatenations and against the nesting of the expression.
+    fn open_braces(&mut self) -> Result<(), VerilogError> {
+        // The bound on concatenations is reported before that on nesting.
+        if self.nesting < MAX_CONCAT_DEPTH {
+            self.deepen()?;
+        }
+        self.open_concatenation()
+    }
+
+    /// Reads the `}` that [`Parser::open_braces`] matches.
+    fn close_braces(&mut self) -> Result<(), VerilogError> {
+        self.expect("}")?;
+        self.nesting -= 1;
+        self.depth -= 1;
+        Ok(())
     }
 
     fn gate_instance(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
@@ -1854,8 +4146,11 @@ impl<'a> Parser<'a> {
         let line = self.token.line;
         self.expect("(")?;
         let mut terminals = Vec::new();
+        let mut replicated = Vec::new();
         loop {
+            self.replication = false;
             terminals.push(self.single_bit(builder, "a gate terminal")?);
+            replicated.push(self.replication);
             if !self.eat(",")? {
                 break;
             }
@@ -1888,6 +4183,16 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
+        // The outputs are the first terminals.
+        if replicated[..outputs.len()].contains(&true) {
+            return Err(error(
+                line,
+                format!(
+                    "a replication cannot be on an output of a `{}` instance",
+                    gate.name()
+                ),
+            ));
+        }
         let outputs = outputs
             .iter()
             .map(|&terminal| match terminal {
@@ -1924,7 +4229,12 @@ impl<'a> Parser<'a> {
         self.expect(";").map(|_| ())
     }
 
-    /// Reads one instance of a cell statement: its name and pin connections.
+    /// Reads one instance of a cell statement: its name and its
+    /// connections, by name or by position. Every pin may be left
+    /// unconnected, written `()`, and a pin named with empty brackets is
+    /// unconnected too (IEEE Std 1364-2005, 12.2.2). A connection by
+    /// position is one entry per term in the parentheses, an empty term
+    /// included; the port each stands for is the module's to say.
     fn named_instance(
         &mut self,
         builder: &mut ModuleBuilder<'a>,
@@ -1939,17 +4249,30 @@ impl<'a> Parser<'a> {
             return Err(self.error("instance arrays are not supported"));
         }
         self.instance_parameters()?;
-        let line = self.token.line;
         self.expect("(")?;
-        if self.at(")") {
-            return Err(error(
-                line,
-                format!("the instance `{name}` has no pin connections"),
-            ));
+        if self.eat(")")? {
+            builder.connections.push(Connection::Instance {
+                name: name.to_owned(),
+                cell: cell.to_owned(),
+                pins: Vec::new(),
+            });
+            return Ok(());
         }
-        if !self.at(".") {
-            return Err(self.error("a cell instance needs named pin connections"));
+        if self.at(".") {
+            self.named_pins(builder, name, cell)
+        } else {
+            self.positional_pins(builder, name, cell)
         }
+    }
+
+    /// Reads the named pin connections of instance `name` of `cell`, up to
+    /// the closing bracket.
+    fn named_pins(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        name: &str,
+        cell: &str,
+    ) -> Result<(), VerilogError> {
         let mut pins: Vec<PinConnection> = Vec::new();
         loop {
             self.expect(".")?;
@@ -1959,19 +4282,23 @@ impl<'a> Parser<'a> {
             let pin_line = self.token.line;
             let pin = self.identifier("expected a pin name after `.`")?;
             self.expect("(")?;
-            if self.at(")") {
-                return Err(error(
-                    self.token.line,
-                    format!("the pin `{pin}` of instance `{name}` has no connection"),
-                ));
-            }
-            let bits = self.connection(builder)?;
+            self.replication = false;
+            // A pin with empty brackets is unconnected: it holds no bit.
+            let bits = if self.at(")") {
+                Vec::new()
+            } else {
+                self.connection(builder)?
+            };
             self.expect(")")?;
             if pins.iter().any(|binding| binding.pin == pin) {
                 return Err(error(
                     pin_line,
                     format!("the pin `{pin}` is connected twice on instance `{name}`"),
                 ));
+            }
+            if self.replication {
+                let key = (name.to_owned(), PinKey::Named(pin.to_owned()));
+                builder.replicated.insert(key, pin_line);
             }
             pins.push(PinConnection {
                 pin: pin.to_owned(),
@@ -1990,10 +4317,231 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Reads the connections by position of instance `name` of `cell`, in
+    /// the order they are written, up to the closing bracket.
+    fn positional_pins(
+        &mut self,
+        builder: &mut ModuleBuilder<'a>,
+        name: &str,
+        cell: &str,
+    ) -> Result<(), VerilogError> {
+        let mut ports: Vec<Option<Vec<Signal>>> = Vec::new();
+        loop {
+            // An empty term, a comma or a closing bracket right after
+            // another, connects nothing.
+            let line = self.token.line;
+            self.replication = false;
+            let term = if self.at(",") || self.at(")") {
+                None
+            } else {
+                Some(self.connection(builder)?)
+            };
+            if self.replication {
+                let key = (name.to_owned(), PinKey::Position(ports.len()));
+                builder.replicated.insert(key, line);
+            }
+            ports.push(term);
+            if !self.eat(",")? {
+                break;
+            }
+        }
+        self.expect(")")?;
+        builder.connections.push(Connection::Positional {
+            name: name.to_owned(),
+            cell: cell.to_owned(),
+            ports,
+        });
+        Ok(())
+    }
+
     fn instance_parameters(&mut self) -> Result<(), VerilogError> {
         if self.at("#") {
             return Err(self.error("instance parameter values are not supported"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_property_is_collected_from_a_module_that_can_be_black_boxed() {
+        let design = Design::parse(
+            "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+            endmodule
+            module leaf (input ck, input a, output y);
+                assign y = a;
+                p: assert property (@(posedge ck) y);
+            endmodule",
+        )
+        .unwrap();
+        let top = design.module("top").unwrap();
+
+        let comparison = design.flattened(top, &["leaf"]).unwrap();
+        assert!(comparison.assertions().is_empty());
+        assert!(matches!(
+            comparison.connections(),
+            [Connection::Instance { name, cell, .. }] if name == "u" && cell == "leaf"
+        ));
+
+        let checked = design.flattened_with_assertions(top).unwrap();
+        let [assertion] = checked.assertions() else {
+            panic!("expected one assertion from the expanded leaf");
+        };
+        assert_eq!(assertion.instance.as_deref(), Some("u"));
+        let expansion = &checked.expansions()[assertion.expansion.unwrap()];
+        let local_clock = expansion.net("ck").unwrap().bits().next().unwrap();
+        let top_clock = top.net("clk").unwrap().bits().next().unwrap();
+        assert_eq!(
+            expansion.bits[local_clock.index() as usize],
+            Signal::Net(top_clock)
+        );
+    }
+
+    #[test]
+    fn declarations_and_defaults_leave_the_flattened_netlist_as_it_is() {
+        let with = "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+                default clocking @(posedge clk); endclocking
+            endmodule
+            module leaf (input ck, input a, output y);
+                sequence s; a; endsequence : s
+                property p; @(posedge ck) s; endproperty
+                default clocking cb @(posedge ck); endclocking : cb
+                default disable iff !a;
+                assign y = a;
+                assert property (p);
+            endmodule";
+        let without = "module top (input clk, input a, output y);
+                leaf u (clk, a, y);
+
+
+            endmodule
+            module leaf (input ck, input a, output y);
+
+
+
+
+                assign y = a;
+
+            endmodule";
+        let flat = |source: &str| {
+            let design = Design::parse(source).unwrap();
+            design
+                .flattened(design.module("top").unwrap(), &[])
+                .unwrap()
+        };
+        assert_eq!(flat(with), flat(without));
+        let design = Design::parse(with).unwrap();
+        assert_eq!(design.module("leaf").unwrap().declarations().len(), 4);
+    }
+
+    fn bound(source: &str, limits: FlattenLimits) -> Vec<(FlattenErrorKind, String)> {
+        let design = Design::parse(source).unwrap();
+        let top = design.module("top").unwrap();
+        match design.flattened_within(top, limits, &[], FlattenMode::Netlist) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors
+                .into_iter()
+                .map(|error| (error.kind, error.name))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn bounds_an_expansion_that_declares_no_new_bit() {
+        // Every port is connected, so no level adds a bit, and each level
+        // doubles the instances.
+        let source = "module top (input i); b u (.i(i)); endmodule
+            module b (input i); c u (.i(i)); c v (.i(i)); endmodule
+            module c (input i); d u (.i(i)); d v (.i(i)); endmodule
+            module d (input i); endmodule";
+        assert_eq!(bound(source, FlattenLimits::default()), []);
+        let limits = FlattenLimits {
+            objects: 12,
+            ..FlattenLimits::default()
+        };
+        let errors = bound(source, limits);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, FlattenErrorKind::Bound);
+    }
+
+    #[test]
+    fn bounds_the_bits_of_all_the_nets_of_one_instance() {
+        // Either bus of `a` fits the limit and the two together do not; a
+        // bus joined to a port adds no bit.
+        let source = "module top (input [7:0] i); a u (.p(i)); endmodule
+            module a (input [7:0] p); wire [7:0] v; wire [7:0] w; endmodule";
+        let limits = |bits| FlattenLimits {
+            bits,
+            ..FlattenLimits::default()
+        };
+        assert_eq!(bound(source, limits(24)), []);
+        assert_eq!(
+            bound(source, limits(23)),
+            [(FlattenErrorKind::Bound, "u".to_owned())]
+        );
+    }
+
+    #[test]
+    fn bounds_the_maps_of_the_modules_expanded_together() {
+        // Every port is joined to the same bus, so no level adds a bit, and
+        // the map of each still holds every bit of its module.
+        let source = "module top (input [7:0] i); a u (.p(i), .q(i), .r(i)); endmodule
+            module a (input [7:0] p, input [7:0] q, input [7:0] r);
+              b u (.p(p)); b v (.p(q));
+            endmodule
+            module b (input [7:0] p); endmodule";
+        let within = |mapped| {
+            bound(
+                source,
+                FlattenLimits {
+                    mapped,
+                    ..FlattenLimits::default()
+                },
+            )
+        };
+        // 24 bits of `a` and 8 of one `b` at a time: the second `b` takes
+        // the room the first gave back.
+        assert_eq!(within(32), []);
+        assert_eq!(within(31), [(FlattenErrorKind::Bound, "u.u".to_owned())]);
+        assert_eq!(within(23), [(FlattenErrorKind::Bound, "u".to_owned())]);
+    }
+
+    #[test]
+    fn bounds_the_depth_of_an_expansion() {
+        let source = "module top (); a u (); endmodule
+            module a (); b u (); endmodule
+            module b (); c u (); endmodule
+            module c (); endmodule";
+        let within = |depth| {
+            bound(
+                source,
+                FlattenLimits {
+                    depth,
+                    ..FlattenLimits::default()
+                },
+            )
+        };
+        assert_eq!(within(3), []);
+        assert_eq!(within(2), [(FlattenErrorKind::Bound, "u.u.u".to_owned())]);
+    }
+
+    #[test]
+    fn stops_a_long_chain_of_modules_before_the_stack_runs_out() {
+        let mut source = "module top (); m0 u (); endmodule\n".to_owned();
+        for level in 0..20_000 {
+            source.push_str(&format!(
+                "module m{level} (); m{} u (); endmodule\n",
+                level + 1
+            ));
+        }
+        source.push_str("module m20000 (); endmodule");
+        let errors = bound(&source, FlattenLimits::default());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, FlattenErrorKind::Bound);
     }
 }

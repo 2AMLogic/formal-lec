@@ -12,7 +12,7 @@ use std::process::Command;
 
 use formal_lec::frontend::liberty::Library;
 use formal_lec::frontend::verilog::Design;
-use formal_lec::lec::{self, Netlist};
+use formal_lec::lec::{self, Held, Netlist};
 use formal_lec::rup;
 use formal_lec::sat::{Cnf, Proof};
 use formal_lec::seq::induction::{self, Refutation};
@@ -745,6 +745,42 @@ fn the_reset_is_read_from_its_three_options() {
 }
 
 #[test]
+fn a_latch_fault_changes_the_vcd_only_in_the_sampled_phase() {
+    let path = scratch("latches").join("fault.vcd");
+    let run = launch(
+        &comparison(
+            "seq",
+            "master_slave_gold.v",
+            "master_slave_bug.v",
+            "gold_cells.lib",
+        ),
+        &[
+            "--depth",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(report["cycle"], 1);
+    assert_eq!(report["output"], "q");
+    assert_eq!(report["initial_gate"], serde_json::json!({}));
+    let trace = vcd::Vcd::parse(&fs::read_to_string(path).unwrap());
+    assert_eq!(trace.times(), [0, 5, 10, 15]);
+    for name in ["gate.master", "gate.slave", "gate.m", "gate.q"] {
+        let id = trace.find(name);
+        assert_eq!(trace.value(id, 10), "0", "{name} held high-clock");
+        assert_eq!(trace.value(id, 15), "1", "{name} transparent low-clock");
+    }
+    assert_eq!(trace.value(trace.find("gold.q"), 15), "0");
+}
+
+#[test]
 fn a_sequential_difference_writes_the_trace_of_its_witness() {
     let dir = scratch("trace");
     let vcd = dir.join("counter.vcd");
@@ -766,6 +802,7 @@ fn a_sequential_difference_writes_the_trace_of_its_witness() {
     assert_eq!(json["verdict"], "non_equivalent");
     assert_eq!(json["cycle"], 3);
     assert_eq!(json["truncated"], false);
+    assert!(json.get("black_boxes").is_none());
     assert_eq!(
         json["files"],
         serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
@@ -799,11 +836,11 @@ fn a_sequential_difference_writes_the_trace_of_its_witness() {
     assert_eq!(trace.value(gate, 20), "0001");
     assert_eq!(trace.value(gold, 30), "0010");
     assert_eq!(trace.value(gate, 30), "0110");
-    // It is what the library writes for the same report.
+    // The library can replay the same report read back from JSON.
     let case = Case::read("counter_gold.v", "counter_bug.v", "gate_cells.lib");
     let (gold, gate) = case.netlists();
     let options = from_reset(20, 1);
-    let report = seq::check(&gold, &gate, &options);
+    let report = serde_json::from_value(report_of(&json)).unwrap();
     assert_eq!(text, trace::vcd(&gold, &gate, &options, &report).unwrap());
 }
 
@@ -1045,7 +1082,8 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
     assert_eq!(report_of(&json), library);
 
     // Two transitions prove it, with the two matched registers as
-    // equalities.
+    // equalities, and the net `run` of the binary encoding against the
+    // one-hot register `state_reg_0`, which it equals on every trace.
     let run = proving_run(&arguments, 2, 1, &[]);
     assert_eq!(run.code, 0);
     let json = run.json();
@@ -1057,7 +1095,15 @@ fn induction_reports_unknown_below_the_depth_a_proof_needs() {
         .iter()
         .map(|equality| equality["gold"].as_str().unwrap())
         .collect();
-    assert_eq!(equalities, ["state_reg_0", "state_reg_1"]);
+    assert_eq!(equalities, ["state_reg_0", "state_reg_1", "run"]);
+    assert_eq!(
+        json["equalities"][2],
+        serde_json::json!({
+            "gold": "run", "gate": "state_reg_0", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["candidates_cut"], false);
     assert_eq!(json["certificate"]["base_cycles"], 3);
     let library =
         serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(2, 1)).to_json())
@@ -1253,6 +1299,109 @@ fn an_induction_certificate_is_written_as_one_file_per_formula_and_checks() {
 }
 
 #[test]
+fn a_retimed_pair_prints_its_net_equality_and_a_certificate_that_checks() {
+    // The pair is proved at `k = 1` by the equality of a net of the
+    // reference with a register of the netlist under test, named with its
+    // kind on each side, and every refutation of the certificate is written
+    // and checks.
+    let dir = fresh("induction-retimed");
+    let (drat, dimacs, vcd) = (
+        dir.join("proof.drat"),
+        dir.join("miter.cnf"),
+        dir.join("retime.vcd"),
+    );
+    let arguments = comparison(
+        "seq",
+        "retime_fwd_gold.v",
+        "retime_fwd_gate.v",
+        "gold_cells.lib",
+    );
+    let run = proving_run(
+        &arguments,
+        16,
+        1,
+        &[
+            "--drat",
+            drat.to_str().unwrap(),
+            "--dimacs",
+            dimacs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(
+        (
+            json["k"].as_u64(),
+            json["dropped"].as_u64(),
+            json["candidates_cut"].as_bool(),
+            json["truncated"].as_bool(),
+        ),
+        (Some(1), Some(2), Some(false), Some(false))
+    );
+    assert_eq!(json["equalities"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        json["equalities"][6],
+        serde_json::json!({
+            "gold": "both", "gate": "rp_reg", "complemented": false,
+            "gold_kind": "net", "gate_kind": "register",
+        })
+    );
+    assert_eq!(json["equalities"][0]["gold_kind"], "register");
+    let case = Case::read("retime_fwd_gold.v", "retime_fwd_gate.v", "gold_cells.lib");
+    let (gold, gate) = case.netlists();
+    let library =
+        serde_json::from_str::<Value>(&induction::check(&gold, &gate, &proving(16, 1)).to_json())
+            .unwrap();
+    assert_eq!(report_of(&json), library);
+    let induction::Report::Equivalent { certificate, .. } =
+        induction::check(&gold, &gate, &proving(16, 1))
+    else {
+        panic!("no proof")
+    };
+    assert_eq!(certificate.equalities().len(), 7);
+    let parts = json["files"]["drat"]["parts"].as_array().unwrap();
+    let formulas = json["files"]["dimacs"]["parts"].as_array().unwrap();
+    assert_eq!((parts.len(), formulas.len()), (2 + 2 * 7, 2 + 2 * 7));
+    assert_eq!(parts.last().unwrap()["part"], "equality-6.step");
+    for (part, formula) in parts.iter().zip(formulas) {
+        assert_eq!(part["part"], formula["part"]);
+        assert_eq!(
+            rup::check(
+                &Cnf::parse_dimacs(&fs::read_to_string(formula["path"].as_str().unwrap()).unwrap())
+                    .unwrap(),
+                &Proof::parse_drat(&fs::read_to_string(part["path"].as_str().unwrap()).unwrap())
+                    .unwrap()
+            ),
+            Ok(()),
+            "{}",
+            part["part"]
+        );
+    }
+    // The copy that lost an enable parts in the fourth cycle, with a trace.
+    let run = proving_run(
+        &comparison(
+            "seq",
+            "retime_fwd_gold.v",
+            "retime_fwd_bug.v",
+            "gold_cells.lib",
+        ),
+        16,
+        1,
+        &["--vcd", vcd.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    assert_eq!(run.json()["cycle"].as_u64(), Some(3));
+    assert_eq!(run.json()["output"].as_str(), Some("o"));
+    assert_eq!(
+        run.json()["files"]["vcd"]["written"],
+        serde_json::json!(true)
+    );
+    assert!(run.json().get("certificate").is_none());
+    assert!(run.json().get("candidates_cut").is_none());
+}
+
+#[test]
 fn the_file_list_of_a_certificate_is_cut_but_every_file_is_written() {
     // Seventy registers that each load their own bit: seventy equalities,
     // more than the report lists.
@@ -1438,6 +1587,7 @@ fn an_induction_difference_writes_the_trace_of_its_witness() {
         (json["cycle"].as_u64(), json["truncated"].as_bool()),
         (Some(3), Some(false))
     );
+    assert!(json.get("black_boxes").is_none());
     assert_eq!(
         json["files"],
         serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
@@ -1791,7 +1941,7 @@ fn counter_options(depth: usize, held: usize, max_results: usize) -> bounded::Op
 
 /// Whether the trace in `text` replays, in the trace evaluator, to the
 /// assertion `traced` names: the nets of the scope of the module, read at
-/// the start of each cycle, make the attempt that starts at `start` of that
+/// the idle sample of each cycle, make the attempt that starts at `start` of that
 /// assertion fail in cycle `cycle`, and no attempt of it earlier.
 fn replays(text: &str, netlist: &Design, source: &str, traced: &Value) {
     let trace = vcd::Vcd::parse(text);
@@ -1818,7 +1968,7 @@ fn replays(text: &str, netlist: &Design, source: &str, traced: &Value) {
         let variable = trace.find(&format!("{}.{}", module.name(), net.name()));
         let column: Vec<Vec<bool>> = (0..=cycle)
             .map(|at| {
-                let value = trace.value(variable, 10 * at as u64);
+                let value = trace.value(variable, 10 * at as u64 + 5);
                 assert!(!value.contains('x'), "{net:?} in cycle {at}");
                 value.bytes().map(|byte| byte == b'1').collect()
             })
@@ -1969,11 +2119,11 @@ fn a_violated_assertion_exits_with_1_and_prints_its_witness() {
 
 #[test]
 fn an_assertion_that_cannot_be_bound_exits_with_2() {
-    // A property that names a net the module lacks, or compares operands of
-    // different widths, has an unknown result with its diagnostics. The
+    // A property that names a net the module lacks, or selects outside one,
+    // has an unknown result with its diagnostics. The
     // other assertions are still checked.
     let source = "u: assert property (@(posedge clk) no_such_net |-> wrap);\n\
-                  w: assert property (@(posedge clk) count == 1'b1 |-> wrap);\n\
+                  w: assert property (@(posedge clk) count[4] |-> wrap);\n\
                   h: assert property (@(posedge clk) count == 4'b0001 |-> !wrap);\n";
     let run = launch(&counter("unbound", source, "3", "1", &[]), &[]);
     assert_eq!(run.code, 2);
@@ -1988,7 +2138,7 @@ fn an_assertion_that_cannot_be_bound_exits_with_2() {
     assert_eq!(results[0]["diagnostics"][0]["name"], "u");
     assert_eq!(
         results[1]["diagnostics"][0]["detail"],
-        "the operands of == have 4 and 1 bits"
+        "a select of `count` is outside [3:0]"
     );
     assert_eq!(results[2]["verdict"], "bounded_pass");
     // An assumption the netlist cannot bind leaves no result at all.
@@ -2309,9 +2459,9 @@ fn the_supplementary_lists_have_independent_limits_and_totals() {
 
 #[test]
 fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
-    // A repetition, and a cover statement, are typed errors at their lines.
-    let source = "// the request is held three times\n\
-                  assert property (@(posedge clk) en[*3] |-> wrap);\n";
+    // A goto repetition from zero is a typed error at its line.
+    let source = "// the request is seen any number of times\n\
+                  assert property (@(posedge clk) en[->0] |-> wrap);\n";
     let arguments = checking(
         "counter_gate.v",
         "gate_cells.lib",
@@ -2331,7 +2481,28 @@ fn a_property_file_outside_the_subset_exits_with_3_and_names_the_line() {
         )),
         "{message}"
     );
+    assert!(message.contains("with a zero lower bound"), "{message}");
     assert!(json.get("verdict").is_none());
+    // A goto repetition with a zero lower bound is refused by name.
+    let source = "assert property (@(posedge clk) en[->0:3] |-> wrap);\n";
+    let run = launch(
+        &checking(
+            "counter_gate.v",
+            "gate_cells.lib",
+            &properties("subset-zero", source),
+        ),
+        &["--depth", "3"],
+    );
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["line"], 1);
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains("zero lower bound"),
+        "{json}"
+    );
     // A file that is not a property file at all, a missing one, a netlist
     // that does not parse and a library that is a netlist are read errors.
     let source = "module m; endmodule\n";
@@ -2395,6 +2566,14 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
         (
             words(&["sva", "--induction", "2"]),
             "unknown option `--induction` for `sva`",
+        ),
+        (
+            words(&["sva", "--hold", "en=1'b0"]),
+            "unknown option `--hold` for `sva`",
+        ),
+        (
+            words(&["sva", "--ignore", "count"]),
+            "unknown option `--ignore` for `sva`",
         ),
         (
             words(&["sva", "--netlist", "a.v"]),
@@ -2516,6 +2695,36 @@ fn a_usage_error_of_sva_exits_with_3_and_prints_the_usage() {
 }
 
 #[test]
+fn an_assertion_reads_the_lockup_latch_in_the_idle_phase() {
+    let path = scratch("sva-lockup").join("fault.vcd");
+    let source = "held_low: assert property (@(posedge clk) !held);";
+    let args = checking(
+        "lockup_gate.v",
+        "gold_cells.lib",
+        &properties("lockup", source),
+    );
+    let run = launch(
+        &args,
+        &[
+            "--depth",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code, 1, "{} {}", run.stdout, run.stderr);
+    assert_eq!(run.json()["trace"]["cycle"], 2);
+    let trace = vcd::Vcd::parse(&fs::read_to_string(path).unwrap());
+    let held = trace.find("pipeline.held");
+    assert_eq!(trace.value(held, 20), "0");
+    assert_eq!(trace.value(held, 25), "1");
+}
+
+#[test]
 fn a_violated_assertion_writes_the_trace_of_its_witness() {
     // The second assertion fails one cycle before the first does; the
     // trace is still of the first in item order.
@@ -2574,6 +2783,49 @@ fn a_violated_assertion_writes_the_trace_of_its_witness() {
     assert_eq!(
         text,
         bounded::trace::vcd(&netlist, &items, &options, &results[0]).unwrap()
+    );
+}
+
+#[test]
+fn a_repetition_is_checked_and_traced_from_the_command_line() {
+    // `en` held for three ticks in a row: by the third, the count has taken
+    // the first two of them, which is not three. `en` low for two ticks out
+    // of reset: the count holds one tick later.
+    let source = "p_three: assert property (@(posedge clk) en[*3] |-> count == 4'd3);\n\
+                  p_two: assert property (@(posedge clk) disable iff (!rst_n) !en[*2] |=> count == $past(count));\n";
+    let dir = scratch("sva-repetition");
+    let path = dir.join("counter.vcd");
+    let run = launch(
+        &counter("repetition", source, "3", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["violated"], 1);
+    assert_eq!(json["results"][0]["verdict"], "violated");
+    assert_eq!(json["results"][0]["cycle"], 2);
+    assert_eq!(json["results"][0]["start"], 0);
+    assert_eq!(json["results"][1]["verdict"], "bounded_pass");
+    assert_eq!(json["results"][1]["antecedent"], "matches");
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 0, "label": "p_three", "cycle": 2, "start": 0})
+    );
+    // The witness replays in the evaluator, and the report is the one the
+    // library gives.
+    let text = fs::read_to_string(&path).unwrap();
+    let (design, library) = read_side("counter_gate.v", "gate_cells.lib");
+    replays(&text, &design, source, &json["trace"]);
+    let netlist = Netlist {
+        design: &design,
+        library: &library,
+        top: None,
+    };
+    let items = sva::parse(source).unwrap();
+    let report = bounded::check(&netlist, &items, &counter_options(3, 1, 100));
+    assert_eq!(
+        checked_report_of(&json),
+        serde_json::from_str::<Value>(&report.to_json()).unwrap()
     );
 }
 
@@ -2808,4 +3060,1319 @@ fn two_property_checks_give_the_same_bytes() {
         ));
     }
     assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn a_cover_is_reported_and_its_trace_gives_way_to_a_violation() {
+    // Out of reset in cycle 1, the enabled counter shows 1 in cycle 2 and 3
+    // in cycle 4. The first cover in file order is never reached, and the
+    // second is reached after the third.
+    let covers = "miss: cover property (@(posedge clk) !rst_n && count == 4'd1);\n\
+                  late: cover property (@(posedge clk) count == 4'd3);\n\
+                  cover property (@(posedge clk) count == 4'd1);\n";
+    let dir = scratch("sva-cover");
+    let path = dir.join("cover.vcd");
+    let run = launch(
+        &counter("cover", covers, "6", "1", &[]),
+        &[
+            "--vcd",
+            path.to_str().unwrap(),
+            "--max-results",
+            "1",
+            "--max-cycles",
+            "1",
+        ],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["total"], 0);
+    assert_eq!(json["covers"]["total"], 3);
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["truncated"], true);
+    assert_eq!(
+        json["covers"]["results"],
+        serde_json::json!([
+            {"verdict": "not_reached", "property": 0, "label": "miss", "depth": 6}
+        ])
+    );
+    // The selected cover is not among the printed results.
+    assert_eq!(
+        json["trace"],
+        serde_json::json!(
+            {"directive": "cover", "property": 1, "label": "late", "cycle": 4, "start": 4}
+        )
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let trace = vcd::Vcd::parse(&text);
+    assert_eq!(trace.times().last(), Some(&45));
+    assert_eq!(trace.value(trace.find("counter.count"), 40), "0011");
+
+    // A violated assertion keeps the trace, wherever it stands in the file.
+    let mixed = format!("{covers}p: assert property (@(posedge clk) count != 4'd2);\n");
+    let run = launch(
+        &counter("cover-mixed", &mixed, "6", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 2);
+    assert_eq!(json["covers"]["results"][1]["cycle"], 4);
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 3, "label": "p", "cycle": 3, "start": 3})
+    );
+
+    // With no hit there is nothing to write, and the run is still a success.
+    let missed = dir.join("missed.vcd");
+    let run = launch(
+        &counter("cover-miss", covers, "1", "1", &[]),
+        &["--vcd", missed.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["covers"]["reached"], 0);
+    assert_eq!(json["files"]["vcd"]["written"], false);
+    assert!(!missed.exists());
+}
+
+/// The scan pins of the scan-inserted bank held off, and its scan output
+/// left out, as the library takes them.
+const SCAN_HELD: [Held<&str>; 2] = [
+    Held {
+        input: "scan_en",
+        bit: None,
+        value: "1'b0",
+    },
+    Held {
+        input: "scan_in",
+        bit: None,
+        value: "1'b0",
+    },
+];
+const SCAN_IGNORED: [&str; 1] = ["scan_out"];
+
+/// The options of a `seq` run on the scan bank `gate`.
+fn scan_bank(gate: &str) -> Vec<String> {
+    comparison("seq", "regbank_gold.v", gate, "gate_cells.lib")
+}
+
+/// The options of a bounded check of the scan bank from the reset, under
+/// the constraints of [`SCAN_HELD`] and [`SCAN_IGNORED`].
+fn scan_reset(depth: usize) -> Options<'static> {
+    Options {
+        depth,
+        reset: Some(Reset {
+            input: "rst_n",
+            polarity: Polarity::ActiveLow,
+            cycles: 1,
+        }),
+        held: &SCAN_HELD,
+        ignored: &SCAN_IGNORED,
+        ..Options::default()
+    }
+}
+
+/// The words of `--hold` and `--ignore` that give the constraints of
+/// [`SCAN_HELD`] and [`SCAN_IGNORED`] on the command line.
+fn scan_off() -> Vec<&'static str> {
+    vec![
+        "--hold",
+        "scan_en=1'b0",
+        "--hold",
+        "scan_in=1'b0",
+        "--ignore",
+        "scan_out",
+    ]
+}
+
+#[test]
+fn a_constrained_comb_run_prints_its_constraints_and_exits_by_its_verdict() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    assert_eq!(json["certificate"]["basis"], "structural_hashing");
+    // It is the report of the library under the same options.
+    let case = Case::read("regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let (gold, gate) = case.netlists();
+    let certificate = lec::certify(
+        &gold,
+        &gate,
+        &lec::Options {
+            held: &SCAN_HELD,
+            ignored: &SCAN_IGNORED,
+            ..lec::Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report_of(&json),
+        serde_json::json!({
+            "verdict": "equivalent",
+            "endpoints": certificate.endpoints(),
+            "registers": certificate.registers(),
+            "constraints": {"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]},
+        })
+    );
+    // Without the constraints the pair cannot be compared, and the report
+    // says nothing about constraints.
+    let run = launch(&arguments, &[]);
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["verdict"], "unknown");
+    assert_eq!(json["total"], 3);
+    assert!(json.get("constraints").is_none());
+}
+
+#[test]
+fn a_constrained_comb_run_of_the_faulty_bank_exits_with_1_and_holds_its_witnesses() {
+    let arguments = comparison(
+        "comb",
+        "regbank_gold.v",
+        "regbank_scan_bug.v",
+        "gate_cells.lib",
+    );
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(json["differing"], 4);
+    for witness in json["witnesses"].as_array().unwrap() {
+        assert_eq!(witness["inputs"]["gate.scan_en"], "1'b0");
+        assert_eq!(witness["inputs"]["gate.scan_in"], "1'b0");
+    }
+    assert_eq!(
+        json["constraints"]["ignored"],
+        serde_json::json!(["scan_out"])
+    );
+}
+
+#[test]
+fn constrained_seq_runs_print_their_constraints_and_trace_under_them() {
+    // Bounded: the bank holds to the depth with its scan enable off.
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--depth",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "bounded_equivalent");
+    assert_eq!(json["depth"], 8);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    // The trace of the faulty bank is written under the same constraints.
+    let dir = scratch("scan-trace");
+    let vcd = dir.join("scan.vcd");
+    let run = launch(
+        &scan_bank("regbank_scan_bug.v"),
+        &[
+            "--depth",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+            "--vcd",
+            vcd.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["cycle"], 2);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    for cycle in json["cycles"].as_array().unwrap() {
+        assert_eq!(cycle["gate.scan_en"], "1'b0");
+        assert_eq!(cycle["gate.scan_in"], "1'b0");
+    }
+    assert_eq!(
+        json["files"],
+        serde_json::json!({"vcd": {"path": vcd.to_str().unwrap(), "written": true}})
+    );
+    let text = fs::read_to_string(&vcd).unwrap();
+    let trace = vcd::Vcd::parse(&text);
+    for name in ["gate.scan_en", "gate.scan_in"] {
+        let variable = trace.find(name);
+        for time in trace.times() {
+            assert_eq!(trace.value(variable, *time), "0", "{name} at {time}");
+        }
+    }
+    // It is what the library writes for the same report.
+    let case = Case::read("regbank_gold.v", "regbank_scan_bug.v", "gate_cells.lib");
+    let (gold, gate) = case.netlists();
+    let options = scan_reset(8);
+    let report = seq::check(&gold, &gate, &options);
+    assert_eq!(text, trace::vcd(&gold, &gate, &options, &report).unwrap());
+}
+
+#[test]
+fn a_constrained_proof_prints_its_constraints_and_certificates_under_them() {
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--induction",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 0);
+    let json = run.json();
+    assert_eq!(json["verdict"], "equivalent");
+    assert_eq!(json["k"], 1);
+    assert_eq!(
+        json["constraints"],
+        serde_json::json!({"held": [{"input": "scan_en", "value": "1'b0"}, {"input": "scan_in", "value": "1'b0"}], "ignored": ["scan_out"]})
+    );
+    assert_eq!(
+        json["equalities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|equality| equality["gate"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["r0", "r1", "r2", "r3"]
+    );
+    // The faulty bank is refuted from reset, with the constraints on the
+    // witness.
+    let run = launch(
+        &scan_bank("regbank_scan_bug.v"),
+        &[
+            "--induction",
+            "8",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ]
+        .into_iter()
+        .chain(scan_off())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(json["cycle"], 2);
+    assert_eq!(json["constraints"]["held"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_hold_or_an_ignore_the_command_line_cannot_read_is_a_usage_error() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let cases: Vec<(&[&str], &str)> = vec![
+        (
+            &["--hold", "scan_en"],
+            "`--hold` needs `<input>=<value>` or `<input>[<bit>]=<value>`",
+        ),
+        (&["--hold", "scan_en[0"], "`--hold` needs `<input>=<value>`"),
+        (
+            &["--hold", "scan_en[x]=1'b0"],
+            "a bit is named by its index, an integer",
+        ),
+        (&["--ignore"], "`--ignore` needs a value"),
+        (
+            &["--holds", "scan_en=1'b0"],
+            "unknown option `--holds` for `comb`",
+        ),
+    ];
+    for (more, expected) in cases {
+        let run = launch(&arguments, more);
+        assert_eq!(run.code, 3, "{more:?}");
+        let json = run.json();
+        assert_eq!(json["error"], "usage", "{more:?}");
+        assert!(
+            json["message"].as_str().unwrap().contains(expected),
+            "{more:?}"
+        );
+        assert!(run.stderr.contains("--hold <input>=<value>"), "{more:?}");
+    }
+    // The two flags may be repeated; a flag given once may not.
+    let run = launch(&arguments, &scan_off());
+    assert_eq!(run.code, 0);
+    let run = launch(
+        &arguments,
+        &[
+            "--top", "regbank", "--top", "regbank", "--ignore", "scan_out",
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("`--top` is given twice"));
+}
+
+#[test]
+fn a_hold_that_cannot_be_applied_exits_with_2_and_names_the_input() {
+    let arguments = comparison("comb", "regbank_gold.v", "regbank_scan.v", "gate_cells.lib");
+    let cases: Vec<(&[&str], &str, &str)> = vec![
+        (
+            &[
+                "--hold",
+                "scan_en=2'b00",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+            ],
+            "held_input",
+            "`scan_en` is 1 bit wide and the value has 2",
+        ),
+        (
+            &[
+                "--hold",
+                "nope=1'b0",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+            ],
+            "held_input",
+            "no netlist has an input port of this name",
+        ),
+        (
+            &[
+                "--hold",
+                "scan_en=1'b0",
+                "--hold",
+                "scan_in=1'b0",
+                "--ignore",
+                "scan_out",
+                "--ignore",
+                "scan_en",
+            ],
+            "ignored_port",
+            "an ignored port cannot be held",
+        ),
+    ];
+    for (more, kind, detail) in cases {
+        let run = launch(&arguments, more);
+        assert_eq!(run.code, 2, "{more:?}");
+        let json = run.json();
+        assert_eq!(json["verdict"], "unknown", "{more:?}");
+        let diagnostics = json["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{more:?}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["kind"], kind, "{more:?}");
+        assert!(
+            diagnostics[0]["detail"].as_str().unwrap().contains(detail),
+            "{more:?}"
+        );
+    }
+    // The clock of `seq` is neither held nor ignored.
+    let run = launch(
+        &scan_bank("regbank_scan.v"),
+        &[
+            "--depth",
+            "4",
+            "--hold",
+            "clk=1'b0",
+            "--hold",
+            "scan_en=1'b0",
+            "--hold",
+            "scan_in=1'b0",
+            "--ignore",
+            "scan_out",
+        ],
+    );
+    assert_eq!(run.code, 2);
+    let json = run.json();
+    assert_eq!(json["diagnostics"][0]["kind"], "held_input");
+    assert_eq!(json["diagnostics"][0]["name"], "clk");
+}
+
+/// A netlist of the test's own under the scratch directory `name`, written
+/// from `source`, and its path.
+fn netlist(name: &str, source: &str) -> String {
+    let path = scratch(&format!("sva-netlist-{name}")).join("netlist.v");
+    fs::write(&path, source).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// The gate counter with `statements` written in its module body.
+fn counter_inline(statements: &str) -> String {
+    fs::read_to_string(fixture("counter_gate.v"))
+        .unwrap()
+        .replacen("endmodule", &format!("{statements}\nendmodule"), 1)
+}
+
+/// A JSON value without the `inline` object of each result, which is the
+/// one thing a check of inline items says more than a check of the same
+/// items of a properties file.
+#[allow(dead_code)]
+fn without_inline(json: &Value) -> Value {
+    match json {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "inline")
+                .map(|(key, value)| (key.clone(), without_inline(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_inline).collect()),
+        value => value.clone(),
+    }
+}
+
+/// The arguments of a check of the netlist at `path`, in the gate cells,
+/// with the reset options and depth of `counter`, and no properties file.
+fn inline_check(path: &str, depth: &str, held: &str, more: &[&str]) -> Vec<String> {
+    [
+        "sva",
+        "--netlist",
+        path,
+        "--lib",
+        &fixture("gate_cells.lib"),
+        "--depth",
+        depth,
+        "--reset",
+        "rst_n",
+        "--reset-polarity",
+        "active-low",
+        "--reset-cycles",
+        held,
+    ]
+    .iter()
+    .map(|word| (*word).to_owned())
+    .chain(more.iter().map(|word| (*word).to_owned()))
+    .collect()
+}
+
+const INLINE_COUNTER: &str =
+    "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count));
+    assume property (@(posedge clk) ##1 !rst_n |-> count == 4'b0000);
+    cover property (@(posedge clk) count == 4'd1);
+    h: assert property (@(posedge clk) count == 4'd1 |-> !wrap);";
+
+#[test]
+fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
+    let inline = netlist("counter", &counter_inline(INLINE_COUNTER));
+    let run = launch(&inline_check(&inline, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    // The same bytes as the check of the properties file of the README,
+    // apart from where each item was read.
+    let file = counter("inline", INLINE_COUNTER, "3", "1", &[]);
+    // The items of the file stand at other lines, and name no instance.
+    let on_file = launch(&file, &[]).json();
+    let normalize = |json: &Value| {
+        let mut json = without_inline(json);
+        json["checked"] = Value::Null;
+        for assumption in json["assumptions"].as_array_mut().unwrap() {
+            assumption.as_object_mut().unwrap().remove("instance");
+            assumption["line"] = Value::from(0);
+        }
+        json
+    };
+    assert_eq!(normalize(&json), normalize(&on_file), "{json}\n{on_file}");
+    assert_eq!(json["checked"]["properties"], serde_json::json!(null));
+    assert_eq!(
+        json["results"][0]["inline"],
+        serde_json::json!({"instance": "", "line": 31})
+    );
+    assert_eq!(
+        json["results"][1]["inline"],
+        serde_json::json!({"instance": "", "line": 34})
+    );
+    assert_eq!(
+        json["assumptions"],
+        serde_json::json!([
+            {
+                "property": 1,
+                "line": 32,
+                "label": null,
+                "instance": "",
+                "source": "assume property (@(posedge clk) ##1 !rst_n |-> count == 4'h0);"
+            }
+        ])
+    );
+    // With `--vcd` the trace follows the first violated assertion, is
+    // written, and replays in the evaluator.
+    let dir = scratch("sva-inline-trace");
+    let path = dir.join("inline.vcd");
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--vcd", path.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let traced = run.json();
+    assert_eq!(traced["files"]["vcd"]["written"], true);
+    assert_eq!(
+        traced["trace"],
+        serde_json::json!({"property": 0, "label": "p_hold", "cycle": 2, "start": 2})
+    );
+    replays(
+        &fs::read_to_string(&path).unwrap(),
+        &read_side("counter_gate.v", "gate_cells.lib").0,
+        INLINE_COUNTER,
+        &traced["trace"],
+    );
+    // An empty file beside inline items adds none, and hides none.
+    let empty = properties("empty-beside-inline", "// nothing\n");
+    let both = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--properties", &empty],
+    );
+    let alone = launch(&inline_check(&inline, "3", "1", &[]), &[]);
+    assert_eq!(both.code, alone.code);
+    assert_eq!(both.json()["results"], alone.json()["results"]);
+    // With neither source holding a property the command still errors.
+    let plain = netlist(
+        "plain",
+        &fs::read_to_string(fixture("counter_gate.v")).unwrap(),
+    );
+    let run = launch(&inline_check(&plain, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(json["error"], "read");
+    assert!(json["message"].as_str().unwrap().contains("no module of `"));
+    assert!(json["message"].as_str().unwrap().contains("holds one"));
+    let run = launch(
+        &inline_check(&plain, "3", "1", &[]),
+        &[
+            "--properties",
+            &properties("nothing-inline", "// nothing\n"),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("holds no property"));
+    // A statement outside the subset is a read error at its line of the
+    // netlist, and a label the file shares with the top module is a clear
+    // error.
+    let odd = netlist(
+        "odd",
+        &counter_inline("    assert property (@(posedge clk) en[->0] |-> wrap);"),
+    );
+    let run = launch(&inline_check(&odd, "3", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    assert_eq!(
+        (json["error"].as_str(), json["line"].as_u64()),
+        (Some("read"), Some(31))
+    );
+    assert!(json["message"].as_str().unwrap().contains(&format!(
+        "cannot read `{odd}`: property line 31: a goto or non-consecutive repetition with a zero lower bound"
+    )));
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &[
+            "--properties",
+            &properties(
+                "dup-inline",
+                "p_hold: assert property (@(posedge clk) en |-> wrap);\n",
+            ),
+        ],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("the label `p_hold` names two items, at line 31 of the netlist and at line 1 of the properties file"));
+}
+
+#[test]
+fn with_both_sources_the_inline_items_come_first() {
+    let inline = netlist("both", &counter_inline(INLINE_COUNTER));
+    let extra = "extra: assert property (@(posedge clk) en |-> count != 4'd7);\nextra_too: assume property (@(posedge clk) en |-> count != 4'd7);";
+    let run = launch(
+        &inline_check(&inline, "3", "1", &[]),
+        &["--properties", &properties("both", extra)],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    // Three assertions, and two assumptions that `total` leaves out.
+    assert_eq!(json["total"], 3);
+    assert_eq!(json["assumptions_total"], 2);
+    assert_eq!(
+        json["checked"]["properties"],
+        serde_json::json!(properties("both", extra))
+    );
+    let results = json["results"].as_array().unwrap();
+    let inline_of = |index: usize| results[index]["inline"].clone();
+    assert_eq!(
+        inline_of(0),
+        serde_json::json!({"instance": "", "line": 31})
+    );
+    assert_eq!(
+        inline_of(1),
+        serde_json::json!({"instance": "", "line": 34})
+    );
+    assert_eq!(results[2].get("inline"), None, "{results:?}");
+    // The file's assertion is property 4, after the four inline items.
+    assert_eq!(results[2]["property"], 4);
+    assert_eq!(results[2]["label"], "extra");
+    let assumptions = json["assumptions"].as_array().unwrap();
+    assert_eq!(assumptions.len(), 2);
+    assert_eq!(assumptions[0]["instance"], "");
+    assert_eq!(assumptions[0]["property"], 1);
+    assert_eq!(assumptions[1].get("instance"), None);
+    assert_eq!(assumptions[1]["property"], 5);
+    // The first violated assertion in item order is the inline one, whose
+    // trace a file would hold.
+    assert_eq!(results[0]["verdict"], "violated");
+    assert_eq!(results[2]["verdict"], "bounded_pass");
+}
+
+#[test]
+fn a_child_modules_assertion_is_identified_by_its_instance_in_the_json() {
+    let source = fs::read_to_string(fixture("inline_leaf.v")).unwrap();
+    let run = launch(&inline_check(&fixture("inline_leaf.v"), "4", "1", &[]), &[]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    assert_eq!(
+        (json["total"].as_u64(), json["violated"].as_u64()),
+        (Some(14), Some(9))
+    );
+    let results = json["results"].as_array().unwrap();
+    let identified: Vec<(u64, Value, Value)> = results
+        .iter()
+        .map(|result| {
+            (
+                result["property"].as_u64().unwrap(),
+                result["label"].clone(),
+                result["inline"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        identified,
+        [
+            (
+                0,
+                serde_json::json!("top_hold"),
+                serde_json::json!({"instance": "", "line": 36})
+            ),
+            (
+                1,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u0", "line": 68})
+            ),
+            (
+                2,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u0", "line": 69})
+            ),
+            (
+                3,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u0", "line": 70})
+            ),
+            (
+                5,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u1", "line": 68})
+            ),
+            (
+                6,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u1", "line": 69})
+            ),
+            (
+                7,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u1", "line": 70})
+            ),
+            (
+                9,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "u2", "line": 68})
+            ),
+            (
+                10,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "u2", "line": 69})
+            ),
+            (
+                11,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "u2", "line": 70})
+            ),
+            (
+                13,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "m0", "line": 49})
+            ),
+            (
+                14,
+                serde_json::json!("p_xor"),
+                serde_json::json!({"instance": "m0.inner", "line": 68})
+            ),
+            (
+                15,
+                serde_json::json!(null),
+                serde_json::json!({"instance": "m0.inner", "line": 69})
+            ),
+            (
+                16,
+                serde_json::json!("p_hold"),
+                serde_json::json!({"instance": "m0.inner", "line": 70})
+            ),
+        ]
+    );
+    assert_eq!(
+        json["covers"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cover| cover["inline"].clone())
+            .collect::<Vec<_>>(),
+        [
+            serde_json::json!({"instance": "u0", "line": 71}),
+            serde_json::json!({"instance": "u1", "line": 71}),
+            serde_json::json!({"instance": "u2", "line": 71}),
+            serde_json::json!({"instance": "m0.inner", "line": 71}),
+        ]
+    );
+    // Without the assertion of the top module the trace follows the leaf's
+    // in `u0`, and the file shows the nets of the flattened netlist by
+    // their path.
+    let source = source.replace(
+        "    top_hold: assert property (@(posedge clk) rst_n |-> y0 == $past(y0));\n",
+        "",
+    );
+    assert_ne!(
+        source,
+        fs::read_to_string(fixture("inline_leaf.v")).unwrap()
+    );
+    let path = netlist("leaf", &source);
+    let vcd = scratch("sva-inline-leaf").join("leaf.vcd");
+    let run = launch(
+        &inline_check(&path, "4", "1", &[]),
+        &["--vcd", vcd.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(
+        json["trace"],
+        serde_json::json!({"property": 1, "label": null, "cycle": 1, "start": 0})
+    );
+    assert_eq!(json["files"]["vcd"]["written"], true);
+    let trace = vcd::Vcd::parse(&fs::read_to_string(&vcd).unwrap());
+    // The request at cycle 0 and the clear register at cycle 1 that fails it.
+    assert_eq!(trace.value(trace.find("top.x"), 0), "11");
+    assert_eq!(trace.value(trace.find("top.b0"), 0), "1");
+    // The output of the instance is the net `y0` of the top module.
+    assert_eq!(trace.value(trace.find("top.y0"), 10), "0");
+    assert_eq!(trace.value(trace.find("top.u0.n"), 0), "0");
+    // A name the leaf lacks is unknown under the path of each instance, and
+    // the diagnostic names it so: never the net of the parent.
+    let bad = source.replace(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) x |-> n == (a[1] ^ a[0]));",
+    );
+    let path = netlist("bad", &bad);
+    let run = launch(&inline_check(&path, "4", "1", &[]), &[]);
+    // A violated assertion comes first in the exit code.
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["unknown"], 4);
+    assert_eq!(
+        json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|result| result["verdict"] == "unknown")
+            .map(|result| result["diagnostics"][0]["name"].clone())
+            .collect::<Vec<_>>(),
+        ["u0.p_xor", "u1.p_xor", "u2.p_xor", "m0.inner.p_xor"]
+    );
+    // A statement outside the subset in a child module names the instance.
+    let odd = source.replace(
+        "    p_xor: assert property (@(posedge ck) n == (a[1] ^ a[0]));",
+        "    p_xor: assert property (@(posedge ck) n[->0] ##1 a[0]);",
+    );
+    let path = netlist("odd-leaf", &odd);
+    let run = launch(&inline_check(&path, "4", "1", &[]), &[]);
+    assert_eq!(run.code, 3);
+    let json = run.json();
+    // One line above the assertion of the top module is gone.
+    assert_eq!(json["line"], 67);
+    assert!(json["message"].as_str().unwrap().contains(
+        "property line 67 of instance `u0`: a goto or non-consecutive repetition with a zero lower bound"
+    ));
+}
+
+#[test]
+fn comb_and_seq_give_the_same_verdict_with_and_without_inline_assertions() {
+    // A delimited statement outside the subset is skipped like the others:
+    // a comparison reads the netlist, and the property checker alone reads
+    // the property.
+    let odd =
+        "    p_hold: assert property (@(posedge clk) rst_n |-> count == $past(count) /* ) ; */);
+    odd: assert property (@(posedge clk) (count until en) || always (##[*] en) else count = 4'd0);
+    assert property (@(posedge clk) ##1 count == 4'd3);";
+    let plain = netlist(
+        "plain",
+        &fs::read_to_string(fixture("counter_gate.v")).unwrap(),
+    );
+    let inline = netlist("inline", &counter_inline(INLINE_COUNTER));
+    let odd = netlist("odd", &counter_inline(odd));
+    let cells = fixture("gate_cells.lib");
+    let compare = |command: &str, gold: &str, gate: &str, more: &[&str]| {
+        let arguments: Vec<String> = [
+            command,
+            "--gold",
+            gold,
+            "--gate",
+            gate,
+            "--gold-lib",
+            &cells,
+            "--gate-lib",
+            &cells,
+        ]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+        launch(&arguments, more)
+    };
+    let report = |command: &str, path: &str| {
+        let more: Vec<&str> = if command == "seq" {
+            vec![
+                "--depth",
+                "6",
+                "--reset",
+                "rst_n",
+                "--reset-polarity",
+                "active-low",
+            ]
+        } else {
+            Vec::new()
+        };
+        let run = compare(command, path, path, &more);
+        assert_eq!(run.code, 0, "{command} {path}: {}", run.stdout);
+        report_of(&run.json())
+    };
+    for command in ["comb", "seq"] {
+        let expected = report(command, &plain);
+        assert_eq!(
+            expected["verdict"],
+            if command == "seq" {
+                "bounded_equivalent"
+            } else {
+                "equivalent"
+            }
+        );
+        for path in [&inline, &odd] {
+            assert_eq!(report(command, path), expected, "{command} {path}");
+        }
+    }
+    // A netlist with the assertions compares equivalent to one without.
+    let run = compare("comb", &plain, &inline, &[]);
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    // The same with the assertions in a child module, instantiated four
+    // times: the comparisons read the hierarchy as they do without them.
+    let leaf = fs::read_to_string(fixture("inline_leaf.v")).unwrap();
+    let bare_leaf = leaf
+        .lines()
+        .filter(|line| !line.contains("property"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let leaf = netlist("leaf-inline", &leaf);
+    let bare_leaf = netlist("leaf-plain", &bare_leaf);
+    let run = compare("comb", &bare_leaf, &leaf, &[]);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    let seq = [
+        "--depth",
+        "6",
+        "--reset",
+        "rst_n",
+        "--reset-polarity",
+        "active-low",
+    ];
+    let on_bare = compare("seq", &bare_leaf, &bare_leaf, &seq);
+    let on_inline = compare("seq", &leaf, &leaf, &seq);
+    assert_eq!((on_bare.code, on_inline.code), (0, 0));
+    assert_eq!(
+        report_of(&on_bare.json()),
+        report_of(&on_inline.json()),
+        "{}\n{}",
+        on_bare.stdout,
+        on_inline.stdout
+    );
+    // A statement that is not delimited is a read error for every command.
+    let open = netlist(
+        "open",
+        &counter_inline("    assert property (@(posedge clk) rst_n"),
+    );
+    let run = compare("comb", &plain, &open, &[]);
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("Verilog line 31: expected `)` to close the property"));
+}
+
+#[test]
+fn comb_takes_the_way_to_match_registers_and_the_most_pairs_to_list() {
+    let arguments = comparison("comb", "counter_gold.v", "counter_gate.v", "gate_cells.lib");
+    for way in ["net", "name"] {
+        let run = launch(
+            &arguments,
+            &["--match-registers", way, "--max-registers", "1"],
+        );
+        assert_eq!(run.code, 0, "{way}");
+        let registers = &run.json()["registers"];
+        assert_eq!(registers["total"], 4);
+        assert_eq!(registers["truncated"], true);
+        assert_eq!(registers["pairs"].as_array().unwrap().len(), 1);
+    }
+    let run = launch(&arguments, &["--match-registers", "nets"]);
+    assert_eq!(run.code, 3);
+    assert_eq!(run.json()["error"], "usage");
+}
+
+/// The files of a pair with a memory read port as a black box, in a
+/// directory of their own: the library, the reference and the netlist under
+/// test with the address inverted.
+#[derive(Clone)]
+struct BlackBoxFiles {
+    library: String,
+    gold: String,
+    gate: String,
+}
+
+fn black_box_files(name: &str, gate_address: &str) -> BlackBoxFiles {
+    let dir = fresh(name);
+    let write = |name: &str, text: String| {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let library = write(
+        "cells.lib",
+        format!(
+            "{}\n{}\n}}",
+            fs::read_to_string(fixture("gold_cells.lib"))
+                .unwrap()
+                .trim_end()
+                .trim_end_matches('}'),
+            r#"  cell ( RAM ) {
+    pin ( CLK ) { direction : input; }
+    pin ( A ) { direction : input; }
+    pin ( Q ) { direction : output; }
+  }"#
+        ),
+    );
+    let netlist = |cells: &str, address: &str| {
+        format!(
+            "module m (input clk, input rst_n, input d, output y);
+                wire q, r{extra};
+                DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+                {cells}
+                RAM u (.CLK(clk), .A({address}), .Q(r));
+                assign y = r;
+            endmodule",
+            extra = if cells.is_empty() { "" } else { ", n" }
+        )
+    };
+    BlackBoxFiles {
+        gold: write("gold.v", netlist("", "q")),
+        gate: write(
+            "gate.v",
+            netlist("XOR2 x (.A(q), .B(d), .Y(n));", gate_address),
+        ),
+        library,
+    }
+}
+
+fn black_box_comparison(command: &str, files: &BlackBoxFiles) -> Vec<String> {
+    [
+        command,
+        "--gold",
+        &files.gold,
+        "--gate",
+        &files.gate,
+        "--gold-lib",
+        &files.library,
+        "--gate-lib",
+        &files.library,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[test]
+fn a_black_box_is_named_on_comb_and_seq_and_refused_on_sva() {
+    let files = black_box_files("black_box", "n");
+    // Without the declaration the memory has no function.
+    let run = launch(&black_box_comparison("comb", &files), &[]);
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["diagnostics"][0]["kind"], "unsupported_cell");
+    // Declared, the pair is compared by the memory's pins, and the fault in
+    // its address cone is found.
+    let run = launch(
+        &black_box_comparison("comb", &files),
+        &["--blackbox", "RAM"],
+    );
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["verdict"], "non_equivalent");
+    assert_eq!(
+        json["constraints"]["black_boxes"],
+        serde_json::json!(["RAM"])
+    );
+    assert_eq!(json["witnesses"][0]["endpoint"]["kind"], "black_box_input");
+    assert_eq!(json["witnesses"][0]["endpoint"]["name"], "u.A");
+    assert_eq!(json["witnesses"][0]["black_boxes"]["u.Q"], "1'b0");
+    // The same pair with the address left alone is equivalent, with a
+    // certificate that names the black box's variable.
+    let same = BlackBoxFiles {
+        gate: files.gold.clone(),
+        ..files.clone()
+    };
+    let drat = fresh("black_box_drat").join("proof.drat");
+    let run = launch(
+        &black_box_comparison("comb", &same),
+        &["--blackbox", "RAM", "--drat", drat.to_str().unwrap()],
+    );
+    assert_eq!(run.code, 0);
+    assert_eq!(run.json()["verdict"], "equivalent");
+    assert_eq!(
+        run.json()["constraints"]["black_boxes"],
+        serde_json::json!(["RAM"])
+    );
+    assert_eq!(run.json()["files"]["drat"]["written"], true);
+
+    // The bounded check and the proof, each under the declaration.
+    for more in [
+        vec![
+            "--depth",
+            "1",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ],
+        vec![
+            "--induction",
+            "4",
+            "--reset",
+            "rst_n",
+            "--reset-polarity",
+            "active-low",
+        ],
+    ] {
+        let mut options = vec!["--blackbox", "RAM"];
+        options.extend(more.iter().copied());
+        let run = launch(&black_box_comparison("seq", &files), &options);
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        assert_eq!(run.json()["verdict"], "non_equivalent");
+        assert_eq!(run.json()["output"], "u.A");
+        assert_eq!(
+            run.json()["constraints"]["black_boxes"],
+            serde_json::json!(["RAM"])
+        );
+        assert_eq!(run.json()["black_boxes"][0]["u.Q"], "1'b0");
+        let run = launch(&black_box_comparison("seq", &same), &options);
+        assert_eq!(run.code, 0, "{}", run.stdout);
+        assert_eq!(
+            run.json()["constraints"]["black_boxes"],
+            serde_json::json!(["RAM"])
+        );
+        assert!(matches!(
+            run.json()["verdict"].as_str(),
+            Some("bounded_equivalent") | Some("equivalent")
+        ));
+    }
+    // `sva` takes no black box, and the flag may be repeated.
+    let run = launch(
+        &[
+            "sva".to_owned(),
+            "--blackbox".to_owned(),
+            "RAM".to_owned(),
+            "--depth".to_owned(),
+            "1".to_owned(),
+        ],
+        &[],
+    );
+    assert_eq!(run.code, 3);
+    assert!(run.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown option `--blackbox` for `sva`"));
+    let run = launch(
+        &black_box_comparison("comb", &same),
+        &["--blackbox", "RAM", "--blackbox", "NOPE"],
+    );
+    assert_eq!(run.code, 2);
+    assert_eq!(run.json()["diagnostics"][0]["kind"], "black_box");
+    // The usage documents the flag for `comb` and `seq` alone.
+    let help = launch(&["--help".to_owned()], &[]);
+    assert!(help.stdout.contains("[--blackbox <cell_or_module>]..."));
+    assert_eq!(
+        help.stdout.matches("--blackbox <cell_or_module>").count(),
+        2
+    );
+    assert!(help
+        .stdout
+        .contains("--blackbox <name>         (comb, seq)"));
+}
+
+#[test]
+fn a_bounded_pass_of_an_open_range_says_whether_an_attempt_is_pending() {
+    let check = |name: &str, body: &str| {
+        let source = format!("assert property (@(posedge clk) {body});\n");
+        let arguments = checking(
+            "counter_gate.v",
+            "gate_cells.lib",
+            &properties(name, &source),
+        );
+        let run = launch(&arguments, &["--depth", "3"]);
+        assert_eq!(run.code, 0, "{body}");
+        let json = run.json();
+        let result = json["results"][0].clone();
+        assert_eq!(result["verdict"], "bounded_pass", "{body}");
+        assert_eq!(result["depth"], 3, "{body}");
+        result
+    };
+    let waiting = check("open-waiting", "en |-> ##[1:$] wrap");
+    assert_eq!(waiting["pending"], true);
+    assert_eq!(waiting["antecedent"], "matches");
+    let settled = check("open-settled", "en |-> ##[*] (en || !en)");
+    assert_eq!(settled["pending"], false);
+    let finite = check("open-finite", "en |-> ##[0:2] (en || !en)");
+    assert!(finite.get("pending").is_none());
+}
+
+#[test]
+fn sva_accepts_multiple_verilog_files_and_binds_in_the_properties_file() {
+    let top = netlist(
+        "bind-top",
+        "module top(input clk, input a); leaf u(clk, a); endmodule",
+    );
+    let leaf = netlist("bind-leaf", "module leaf(input clk, input a); endmodule");
+    let checker = netlist(
+        "bind-checker",
+        "
+module observer(input clk, input a);
+    wire inverse;
+    inv1 inv (.I(a), .ZN(inverse));
+    default clocking @(posedge clk); endclocking
+    p: assert property (inverse);
+endmodule",
+    );
+    let file = properties(
+        "bind-file",
+        "
+        // bind ignored observer chk (.*);
+        file_pass: assert property (@(posedge clk) a || !a);
+        bind top.u observer chk
+            (.a(a ^ 1'b1), .*);
+        file_cover: cover property (@(posedge clk) a);",
+    );
+    let output = scratch("bind-cli").join("failure.vcd");
+    let actual = run(Command::new(PROGRAM).args([
+        "sva",
+        "--netlist",
+        &top,
+        "--verilog",
+        &leaf,
+        "--verilog",
+        &checker,
+        "--properties",
+        &file,
+        "--lib",
+        &fixture("gate_cells.lib"),
+        "--depth",
+        "1",
+        "--vcd",
+        output.to_str().unwrap(),
+    ]));
+    assert_eq!(actual.code, 1, "{}", actual.stdout);
+    let json = actual.json();
+    assert_eq!(
+        json["checked"]["verilog"],
+        serde_json::json!([leaf, checker])
+    );
+    assert_eq!(json["results"][0]["label"], "u.chk.p");
+    assert_eq!(json["trace"]["label"], "u.chk.p");
+    assert_eq!(json["results"][1]["label"], "file_pass");
+    assert_eq!(json["covers"]["results"][0]["label"], "file_cover");
+    let vcd = fs::read_to_string(output).unwrap();
+    assert!(vcd.contains("$comment u.chk.p $end"));
+    assert!(vcd.contains("u.chk.inverse"));
+}
+
+#[test]
+fn comb_and_seq_ignore_bound_checkers_with_inferred_or_explicit_top() {
+    let plain = fixture("counter_gate.v");
+    let augmented = netlist(
+        "bound-counter",
+        &format!(
+            "{}\n{}",
+            fs::read_to_string(&plain).unwrap(),
+            "
+        module observer(input clk, input en);
+            wire monitored;
+            checker_only_cell monitor (.A(en), .Y(monitored));
+            p: assert property (@(posedge clk) monitored);
+        endmodule
+        bind counter observer chk (.*);
+    "
+        ),
+    );
+    let cells = fixture("gate_cells.lib");
+    for command in ["comb", "seq"] {
+        for top in [vec![], vec!["--top", "counter"]] {
+            let compare = |gate: &str| {
+                let mut job = Command::new(PROGRAM);
+                job.args([
+                    command,
+                    "--gold",
+                    &plain,
+                    "--gate",
+                    gate,
+                    "--gold-lib",
+                    &cells,
+                    "--gate-lib",
+                    &cells,
+                ])
+                .args(&top);
+                if command == "seq" {
+                    job.args([
+                        "--depth",
+                        "3",
+                        "--reset",
+                        "rst_n",
+                        "--reset-polarity",
+                        "active-low",
+                    ]);
+                }
+                let actual = run(&mut job);
+                assert_eq!(actual.code, 0, "{}", actual.stdout);
+                report_of(&actual.json())
+            };
+            assert_eq!(compare(&augmented), compare(&plain));
+        }
+    }
 }

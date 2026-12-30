@@ -76,6 +76,8 @@ pub struct Simulator<'a> {
     /// What each state element holds before the cycle acts on it: a
     /// flip-flop its value, a latch its state.
     raw: Vec<bool>,
+    /// Latches omitted from the initial state whose reset value is unknown.
+    unspecified: Vec<usize>,
     /// The clock port and whether its active edge is falling, from
     /// [`Simulator::on_clock`].
     clock: Option<(&'a str, bool)>,
@@ -106,6 +108,7 @@ impl<'a> Simulator<'a> {
             first: Vec::new(),
             elements: Vec::new(),
             raw: Vec::new(),
+            unspecified: Vec::new(),
             clock: None,
         };
         for connection in module.connections() {
@@ -147,7 +150,9 @@ impl<'a> Simulator<'a> {
 
     /// The same simulator at cycle 0: each register holds the value
     /// `initial` gives it or, failing that, the value the reset gives it.
-    /// A latch that neither sets starts at 0.
+    /// At the first sample, try every setting of omitted, unreset latches.
+    /// A gate latch is overwritten before then, but an ordinary latch can
+    /// affect that sample or the state carried into the next cycle.
     pub fn started(mut self, initial: &Values, reset: Option<(&str, bool)>) -> Self {
         // Only a state element that `initial` leaves out needs the value
         // the reset gives it.
@@ -157,13 +162,13 @@ impl<'a> Simulator<'a> {
                 .any(|element| !initial.contains_key(&element.name))
         });
         let set = set.map(|reset| self.reset_values(reset));
+        self.unspecified.clear();
         for (index, element) in self.elements.iter().enumerate() {
             self.raw[index] = match initial.get(&element.name) {
                 Some(value) => digits(value, 1)[0],
                 None => set.as_ref().and_then(|set| set[index]).unwrap_or_else(|| {
                     if matches!(element.model, Sequential::Latch { .. }) {
-                        // The latch of a clock gate holds an enable that
-                        // reaches no output before its first edge.
+                        self.unspecified.push(index);
                         return false;
                     }
                     panic!(
@@ -186,7 +191,7 @@ impl<'a> Simulator<'a> {
     /// [`Simulator::new`] lists them: the value element `index` shows in the
     /// first cycle when every input and every initial state shows the same
     /// one, and `None` when they do not, so the reset does not set it. The
-    /// clock port, when the simulator has one, is tried at both its levels.
+    /// clock port starts at its active level, before any latch changes phase.
     pub fn reset_values(&self, reset: (&str, bool)) -> Vec<Option<bool>> {
         let ports: Vec<(&str, usize)> = self
             .module
@@ -198,36 +203,31 @@ impl<'a> Simulator<'a> {
             .map(|net| (net.name(), net.width()))
             .collect();
         let bits: usize = ports.iter().map(|(_, width)| width).sum();
-        let levels: Vec<Option<bool>> = self
-            .clock
-            .map(|(_, falling)| vec![Some(!falling), Some(falling)])
-            .unwrap_or_else(|| vec![None]);
+        let level = self.clock.map(|(_, falling)| !falling);
         let mut shown: Vec<Option<bool>> = vec![None; self.elements.len()];
         let mut varies = vec![false; self.elements.len()];
-        for level in levels {
-            for assignment in 0..1usize << bits {
-                let mut inputs = Values::new();
-                let mut offset = 0;
-                for (name, width) in &ports {
-                    let value: Vec<bool> = (0..*width)
-                        .map(|bit| assignment >> (offset + *width - 1 - bit) & 1 == 1)
-                        .collect();
-                    inputs.insert((*name).to_owned(), sized(&value));
-                    offset += width;
-                }
-                inputs.insert(reset.0.to_owned(), sized(&[reset.1]));
-                for state in 0..1usize << self.elements.len() {
-                    let raw: Vec<bool> = (0..self.elements.len())
-                        .map(|bit| state >> bit & 1 == 1)
-                        .collect();
-                    let shown_now = self.resting(&inputs, level, &raw).shown;
-                    for (index, value) in shown_now.into_iter().enumerate() {
-                        match (varies[index], shown[index]) {
-                            (true, _) => {}
-                            (false, None) => shown[index] = Some(value),
-                            (false, Some(before)) if before == value => {}
-                            (false, Some(_)) => varies[index] = true,
-                        }
+        for assignment in 0..1usize << bits {
+            let mut inputs = Values::new();
+            let mut offset = 0;
+            for (name, width) in &ports {
+                let value: Vec<bool> = (0..*width)
+                    .map(|bit| assignment >> (offset + *width - 1 - bit) & 1 == 1)
+                    .collect();
+                inputs.insert((*name).to_owned(), sized(&value));
+                offset += width;
+            }
+            inputs.insert(reset.0.to_owned(), sized(&[reset.1]));
+            for state in 0..1usize << self.elements.len() {
+                let raw: Vec<bool> = (0..self.elements.len())
+                    .map(|bit| state >> bit & 1 == 1)
+                    .collect();
+                let shown_now = self.resting(&inputs, level, &raw).shown;
+                for (index, value) in shown_now.into_iter().enumerate() {
+                    match (varies[index], shown[index]) {
+                        (true, _) => {}
+                        (false, None) => shown[index] = Some(value),
+                        (false, Some(before)) if before == value => {}
+                        (false, Some(_)) => varies[index] = true,
                     }
                 }
             }
@@ -305,7 +305,19 @@ impl<'a> Simulator<'a> {
     /// indexed by module bit. A bit without a known value stays unknown.
     #[allow(dead_code)]
     pub fn sample(&mut self, inputs: &Values) -> Vec<Option<bool>> {
-        let (bits, taken) = self.edge(inputs);
+        let expected = self.edge(inputs);
+        for assignment in 1..1usize << self.unspecified.len() {
+            for (bit, &state) in self.unspecified.iter().enumerate() {
+                self.raw[state] = assignment >> bit & 1 == 1;
+            }
+            assert_eq!(
+                self.edge(inputs),
+                expected,
+                "a free initial latch value is needed for replay"
+            );
+        }
+        self.unspecified.clear();
+        let (bits, taken) = expected;
         self.raw = taken;
         bits
     }
@@ -313,8 +325,7 @@ impl<'a> Simulator<'a> {
     /// Moves the registers through one cycle under `inputs` and returns the
     /// outputs of that cycle.
     pub fn step(&mut self, inputs: &Values) -> Values {
-        let (bits, taken) = self.edge(inputs);
-        self.raw = taken;
+        let bits = self.sample(inputs);
         self.module
             .outputs()
             .map(|net| {
@@ -339,13 +350,10 @@ impl<'a> Simulator<'a> {
         // latches keeping what they took in each half.
         let active = !falling;
         let first = self.resting(inputs, Some(active), &self.raw);
-        let mut halfway = self.raw.clone();
-        self.copy_latches(&first.shown, &mut halfway);
-        let second = self.resting(inputs, Some(!active), &halfway);
-        let mut end = self.raw.clone();
-        self.copy_latches(&second.shown, &mut end);
-        // The edge: the clock is active again and nothing else has changed.
-        let edge = self.resting(inputs, Some(active), &end);
+        let second = self.resting(inputs, Some(!active), &first.shown);
+        // The edge: evaluate clock pins as the clock becomes active again;
+        // every flip-flop samples its data and controls from before the edge.
+        let edge = self.resting(inputs, Some(active), &second.shown);
         let mut taken = self.raw.clone();
         for (index, element) in self.elements.iter().enumerate() {
             match element.model {
@@ -363,15 +371,6 @@ impl<'a> Simulator<'a> {
         // show in it and the clock no input of the trace.
         let bits = self.settle(inputs, None, &second.shown);
         (bits, taken)
-    }
-
-    /// The state of each latch in `shown`, for the start of the next half cycle.
-    fn copy_latches(&self, shown: &[bool], raw: &mut [bool]) {
-        for (index, element) in self.elements.iter().enumerate() {
-            if matches!(element.model, Sequential::Latch { .. }) {
-                raw[index] = shown[index];
-            }
-        }
     }
 
     /// The module under `inputs` and the clock port at `clock`, from the
@@ -395,6 +394,7 @@ impl<'a> Simulator<'a> {
                         clocked_on: Some(expr),
                         ..
                     } => {
+                        settled[index] = raw[index];
                         // A clock expression that does not settle, as one
                         // reading a clock the inputs do not give, never rises.
                         clocked[index] = self
@@ -496,8 +496,8 @@ impl<'a> Simulator<'a> {
                 bits[bit.index() as usize] = Some(level);
             }
         }
-        // An acyclic module settles in as many rounds as it has statements.
-        for _ in 0..=self.module.connections().len() + self.elements.len() {
+        // Every round but the last learns a bit, so their number bounds them.
+        for _ in 0..=bits.len() {
             let known = bits.iter().flatten().count();
             for connection in self.module.connections() {
                 match connection {
@@ -529,7 +529,12 @@ impl<'a> Simulator<'a> {
                             }
                         }
                     }
+                    // The state elements drive their pins below, in
+                    // instance order.
                     Connection::Instance { .. } => {}
+                    Connection::Positional { .. } => {
+                        unreachable!("a fixture connects a cell by name")
+                    }
                 }
             }
             for (instance, (cell, pins)) in self.instances.iter().enumerate() {
@@ -631,6 +636,11 @@ fn bit_expr(bits: &[Option<bool>], expr: &BitExpr) -> Option<bool> {
         BitExpr::And(a, b) => and(operand(a), operand(b)),
         BitExpr::Or(a, b) => or(operand(a), operand(b)),
         BitExpr::Xor(a, b) => xor(operand(a), operand(b)),
+        BitExpr::Mux(select, then, otherwise) => match operand(select) {
+            Some(true) => operand(then),
+            Some(false) => operand(otherwise),
+            None => operand(then).filter(|&then| operand(otherwise) == Some(then)),
+        },
     }
 }
 
@@ -652,4 +662,26 @@ fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 fn xor(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     Some(a? ^ b?)
+}
+
+/// The inputs of one side's netlist: a port one netlist has alone is named
+/// `gold.x` or `gate.x` in a witness, and that side reads its own under
+/// `x`; the other side's is dropped.
+#[allow(dead_code)]
+pub fn side_inputs(inputs: &Values, side: usize) -> Values {
+    let (own, other) = if side == 0 {
+        ("gold.", "gate.")
+    } else {
+        ("gate.", "gold.")
+    };
+    inputs
+        .iter()
+        .filter(|(name, _)| !name.starts_with(other))
+        .map(|(name, value)| {
+            (
+                name.strip_prefix(own).unwrap_or(name).to_owned(),
+                value.clone(),
+            )
+        })
+        .collect()
 }

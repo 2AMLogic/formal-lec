@@ -30,10 +30,12 @@
 pub mod aig;
 pub mod frontend;
 pub mod lec;
+pub mod limit;
 pub mod rup;
 pub mod sat;
 pub mod seq;
 pub mod sva;
+mod trim;
 pub mod tseitin;
 pub mod vcd;
 

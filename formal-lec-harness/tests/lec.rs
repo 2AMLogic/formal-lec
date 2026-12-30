@@ -6,7 +6,7 @@
 //! tests run a stand-in `yosys` that prints canned logs, so every outcome of
 //! the adapter and every class of the check are covered without the tools.
 
-use formal_lec::lec::{Endpoint, EndpointKind, Report, Witness};
+use formal_lec::lec::{Constraints, Endpoint, EndpointKind, Report, Witness};
 use formal_lec_harness::lec::{self, Class, LecOptions, LecReport, OracleVerdict, WitnessReplay};
 use formal_lec_harness::mapped::{fixtures, MappedPair, Side};
 use formal_lec_harness::oracle::{
@@ -96,7 +96,6 @@ fn stub(
     YosysOracle::new(stubs.shell("yosys", &script))
 }
 
-#[cfg(unix)]
 fn options() -> LecOptions {
     LecOptions::default()
 }
@@ -518,9 +517,14 @@ fn state_witness() -> Report {
             ]
             .into_iter()
             .collect(),
+            gate_state: Default::default(),
+            gate_endpoint: None,
+            black_boxes: Default::default(),
             gold: "1'b0".to_owned(),
             gate: "1'b1".to_owned(),
         }],
+        registers: Default::default(),
+        constraints: Constraints::default(),
     }
 }
 
@@ -600,6 +604,8 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 endpoints,
                 differing,
                 truncated,
+                registers,
+                constraints,
                 mut witnesses,
             } = state_witness()
             else {
@@ -614,6 +620,8 @@ fn a_confirmed_witness_against_a_proof_is_a_documented_scope_difference() {
                 differing,
                 truncated,
                 witnesses,
+                registers,
+                constraints,
             }
         },
     );
@@ -790,7 +798,11 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
         None,
         &options(),
         &|parsed, pair, limits| match lec::formal_lec_checker(parsed, pair, limits) {
-            Report::NonEquivalent { endpoints, .. } => Report::Equivalent { endpoints },
+            Report::NonEquivalent { endpoints, .. } => Report::Equivalent {
+                endpoints,
+                registers: Default::default(),
+                constraints: Constraints::default(),
+            },
             report => report,
         },
     );
@@ -829,13 +841,317 @@ fn a_checker_that_reports_the_wrong_verdict_fails_the_check_and_names_the_pair()
                     .into_iter()
                     .collect(),
                     state: [].into_iter().collect(),
+                    gate_state: Default::default(),
+                    gate_endpoint: None,
+                    black_boxes: Default::default(),
                     gold: "8'b00000001".to_owned(),
                     gate: "8'b00000000".to_owned(),
                 }],
+                registers: Default::default(),
+                constraints: Constraints::default(),
             }
         },
     );
     print(&hallucinated);
     assert!(!hallucinated.passed);
     assert!(hallucinated.failures()[0].starts_with("adder8: disagree"));
+}
+
+#[test]
+fn with_yosys_present_an_open_state_output_replays_as_an_omitted_one() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    // `.QN()` leaves the pin as open as omitting it does, so the witness of
+    // either spelling is confirmed.
+    let cells = r#"library (l) {
+        cell (DFF) {
+            ff (IQ, IQN) { next_state : "D"; clocked_on : "CK"; }
+            pin (D) { direction : input; }
+            pin (CK) { direction : input; clock : true; }
+            pin (Q) { direction : output; function : "IQ"; }
+            pin (QN) { direction : output; function : "IQN"; }
+        }
+        cell (AND2) {
+            pin (A) { direction : input; } pin (B) { direction : input; }
+            pin (Y) { direction : output; function : "A & B"; }
+        }
+        cell (OR2) {
+            pin (A) { direction : input; } pin (B) { direction : input; }
+            pin (Y) { direction : output; function : "A | B"; }
+        }
+    }"#;
+    let pairs: Vec<MappedPair> = ["", ", .QN()"]
+        .into_iter()
+        .map(|open| {
+            let side = |gate: &str| Side {
+                module: "m".to_owned(),
+                source: format!(
+                    "module m (input d, input clk, output y);\n  wire q;\n  \
+                     DFF r (.D(d), .CK(clk), .Q(q){open});\n  \
+                     {gate} g (.A(q), .B(d), .Y(y));\nendmodule\n"
+                ),
+                liberty: cells.to_owned(),
+            };
+            MappedPair {
+                name: format!("open{open}"),
+                gold: side("AND2"),
+                gate: side("OR2"),
+            }
+        })
+        .collect();
+    let report = lec::check(
+        &pairs,
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+        assert_eq!(entry.witness_replay, Some(WitnessReplay::Confirmed));
+    }
+}
+
+#[test]
+fn with_yosys_present_concatenated_assignments_agree_with_the_oracle() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    let side = |body: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input [7:0] a, input [0:3] b, input c,\n  \
+             output [3:0] y, output [0:3] z, output [4:0] w);\n{body}\nendmodule\n"
+        ),
+        liberty: "library (l) { cell (BUF) { pin (A) { direction : input; } \
+                  pin (Y) { direction : output; function : \"A\"; } } }"
+            .to_owned(),
+    };
+    // Nesting on both sides, both range directions, a right side that is
+    // cut and one that is extended.
+    let gold = side(
+        "  assign { y[3:2], {z[0:1], y[1:0]} } = { c, a[7:6], {b[1:2], {1'b1, c}}, a[0] };\n  \
+         assign { z[2:3], w } = ~{ b[0], {a[5:4]} };",
+    );
+    // The same function, one bit at a time.
+    let bits = "  assign y[3] = a[6];\n  assign y[2] = b[1];\n  assign z[0] = b[2];\n  \
+                assign z[1] = 1'b1;\n  assign y[1] = c;\n  assign y[0] = a[0];\n  \
+                assign z[2] = 1'b1;\n  assign z[3] = 1'b1;\n  assign w[4] = 1'b1;\n  \
+                assign w[3] = 1'b1;\n  assign w[2] = ~b[0];\n  assign w[1] = ~a[5];\n  \
+                wire n;\n  assign n = ~a[4];\n  BUF u (.A(n), .Y(w[0]));";
+    let pair = |name: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: gold.clone(),
+        gate: side(gate),
+    };
+    let swapped = bits
+        .replace("y[1] = c;", "y[1] = a[0];")
+        .replace("y[0] = a[0];", "y[0] = c;");
+    assert_ne!(swapped, bits);
+    let report = lec::check(
+        &[pair("concat", bits), pair("concat_swapped", &swapped)],
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+    }
+    assert!(matches!(
+        report.entries[0].checker,
+        Some(Report::Equivalent { .. })
+    ));
+    assert!(matches!(
+        report.entries[1].checker,
+        Some(Report::NonEquivalent { .. })
+    ));
+    assert_eq!(
+        report.entries[1].witness_replay,
+        Some(WitnessReplay::Confirmed)
+    );
+    assert!(report.passed, "{:?}", report.failures());
+}
+
+const REGISTER_CELLS: &str = r#"library ( registers ) {
+    cell ( DFF ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+        pin ( QN ) { direction : output; function : "IQN"; }
+    }
+    cell ( DFFP ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+        pin ( QN ) { direction : output; function : "!Q"; }
+    }
+    cell ( DFFR ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; clear : "!RN"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( RN ) { direction : input; }
+        pin ( Q ) { direction : output; function : "IQ"; }
+    }
+    cell ( DFFS ) {
+        ff ( IQ, IQN ) { next_state : "D"; clocked_on : "CK"; preset : "!SN"; }
+        pin ( D ) { direction : input; } pin ( CK ) { direction : input; }
+        pin ( SN ) { direction : input; }
+        pin ( QN ) { direction : output; function : "IQN"; }
+    }
+}"#;
+
+/// The production check replays a witness at the paired register of the
+/// netlist under test, in its own polarity.
+#[test]
+fn with_yosys_present_witnesses_of_renamed_and_complemented_pairs_replay() {
+    let Some(yosys) = live_yosys() else { return };
+    let side = |register: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input d, input r, input clk, output q);\n  {register}\nendmodule\n"
+        ),
+        liberty: REGISTER_CELLS.to_owned(),
+    };
+    let pair = |name: &str, gold: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: side(gold),
+        gate: side(gate),
+    };
+    let plain = "DFF _1_ (.D(d), .CK(clk), .Q(q));";
+    let pairs = [
+        pair("renamed", plain, "DFF _7_ (.D(1'b0), .CK(clk), .Q(q));"),
+        pair("complemented", plain, "DFF _7_ (.D(d), .CK(clk), .QN(q));"),
+        pair(
+            "through_a_pin",
+            plain,
+            "DFFP _7_ (.D(d), .CK(clk), .QN(q));",
+        ),
+        // The clear of one side is the preset of the other.
+        pair(
+            "clear_to_preset",
+            "DFFR _1_ (.D(d), .CK(clk), .RN(r), .Q(q));",
+            "wire n; assign n = ~d; DFFS _7_ (.D(n), .CK(clk), .SN(1'b1), .QN(q));",
+        ),
+        // The netlist under test has no preset to read.
+        pair(
+            "clear_to_nothing",
+            "DFFR _1_ (.D(d), .CK(clk), .RN(r), .Q(q));",
+            "wire n; assign n = ~d; DFF _7_ (.D(n), .CK(clk), .QN(q));",
+        ),
+    ];
+    let report = lec::check(
+        &pairs,
+        Some(&yosys),
+        None,
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), pairs.len());
+    for entry in &report.entries {
+        assert!(
+            matches!(entry.checker, Some(Report::NonEquivalent { .. })),
+            "{}",
+            entry.identity()
+        );
+        assert_eq!(
+            entry.witness_replay,
+            Some(WitnessReplay::Confirmed),
+            "{}: {}",
+            entry.identity(),
+            entry.reason
+        );
+        assert!(
+            matches!(entry.class, Class::Agree | Class::ScopeDifference),
+            "{}: {}",
+            entry.identity(),
+            entry.reason
+        );
+    }
+}
+
+/// Concatenations of expressions, replications and conditionals against the
+/// same function one bitwise operator at a time, and against a mutant of one
+/// bit, under Yosys and, when it is present, ABC `cec`.
+#[test]
+fn with_yosys_present_structural_expressions_agree_with_the_oracles() {
+    let Some(yosys) = live_yosys() else {
+        return;
+    };
+    let abc = live_abc();
+    let side = |body: &str| Side {
+        module: "m".to_owned(),
+        source: format!(
+            "module m (input s, input [1:0] b, input [2:0] v, input a,\n  \
+             output [3:0] y, output [3:0] z, output [3:0] w);\n{body}\nendmodule\n"
+        ),
+        liberty: "library (l) { cell (BUF) { pin (A) { direction : input; } \
+                  pin (Y) { direction : output; function : \"A\"; } } }"
+            .to_owned(),
+    };
+    let gold = side(
+        "  assign y = v ? ~a : b;\n  assign z = {2{s ^ a, b[0] ~^ b[1]}};\n  \
+         assign w = {a & s, ~b, s ? a : b[1]};",
+    );
+    let bits = "  wire t, p, q;\n  assign t = v[2] | v[1] | v[0];\n  \
+                assign y[3] = t;\n  assign y[2] = t;\n  assign y[1] = t | b[1];\n  \
+                assign y[0] = t & ~a | ~t & b[0];\n  assign p = s & ~a | ~s & a;\n  \
+                assign q = b[0] & b[1] | ~b[0] & ~b[1];\n  assign z[3] = p;\n  \
+                assign z[2] = q;\n  assign z[1] = p;\n  assign z[0] = q;\n  \
+                assign w[3] = a & s;\n  assign w[2] = ~b[1];\n  assign w[1] = ~b[0];\n  \
+                assign w[0] = s & a | ~s & b[1];";
+    let mutant = bits.replace("y[1] = t | b[1];", "y[1] = t | ~b[1];");
+    assert_ne!(mutant, bits);
+    let pair = |name: &str, gate: &str| MappedPair {
+        name: name.to_owned(),
+        gold: gold.clone(),
+        gate: side(gate),
+    };
+    let report = lec::check(
+        &[pair("structural", bits), pair("structural_mutant", &mutant)],
+        Some(&yosys),
+        abc.as_ref(),
+        &options(),
+        &lec::formal_lec_checker,
+    );
+    print(&report);
+    assert_eq!(report.entries.len(), 2);
+    for entry in &report.entries {
+        assert_eq!(entry.class, Class::Agree, "{}", entry.identity());
+        if abc.is_some() {
+            let outcome = &entry.abc.as_ref().expect("ABC compares the pair").outcome;
+            assert!(
+                matches!(
+                    (outcome, &entry.checker),
+                    (
+                        AbcOutcome::Equivalent { .. },
+                        Some(Report::Equivalent { .. })
+                    ) | (
+                        AbcOutcome::Mismatch { .. },
+                        Some(Report::NonEquivalent { .. })
+                    )
+                ),
+                "{}: {outcome:?}",
+                entry.identity()
+            );
+        }
+    }
+    assert!(matches!(
+        report.entries[0].checker,
+        Some(Report::Equivalent { .. })
+    ));
+    assert!(matches!(
+        report.entries[1].checker,
+        Some(Report::NonEquivalent { .. })
+    ));
+    assert_eq!(
+        report.entries[1].witness_replay,
+        Some(WitnessReplay::Confirmed)
+    );
+    assert!(report.passed, "{:?}", report.failures());
 }

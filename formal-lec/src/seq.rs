@@ -3,7 +3,7 @@
 //! [`check`] compares a reference netlist (`gold`) with a netlist under test
 //! (`gate`) over time. Each side is lowered to a transition system, by the
 //! same reader and cell models as [`crate::lec`]: state variables, one per
-//! flip-flop, next-state functions, outputs and an initial state. Only the
+//! flip-flop or ordinary latch, next-state functions, outputs and an initial state. Only the
 //! primary inputs and outputs are matched between the sides, by name. The
 //! registers are not: two designs with different registers can be compared.
 //! The two systems are then unrolled cycle by cycle into one [`Aig`] and one
@@ -17,10 +17,15 @@
 //!
 //! # Cycles
 //!
-//! A trace is a sequence of cycles, numbered from 0. Cycle `n` has the
-//! primary inputs of that cycle and the values its registers show in it, and
-//! its outputs are a function of the two. The active clock edge that ends
-//! cycle `n` moves the registers to the values of cycle `n + 1`. A check to
+//! In cycle `n` (starting at 0), one input vector applies from just after
+//! the preceding active edge through the sample at the next active edge.
+//! First the clock is at its active level, then at its idle level. For a
+//! rising edge these are high then low, and for a falling edge low then high.
+//! At each level, transparent latches and asynchronous controls settle.
+//! Outputs are compared at the end of the idle phase. Each flip-flop reads
+//! its settled data and controls at that same sample and updates at the edge
+//! ending the cycle. The next cycle starts with these flip-flop values and
+//! the latch values held at the sample. A check to
 //! depth `d` compares the outputs of cycles `0` to `d`, those in which the
 //! reset is held included, and a difference is reported at the first cycle
 //! in which an output differs. So a pair that first differs at cycle `N` is
@@ -29,9 +34,9 @@
 //!
 //! # What is compared
 //!
-//! Every primary output, in every cycle from the first. The clock port is not
-//! an input of the trace: it is the time reference, and it toggles once in
-//! each cycle by definition.
+//! Every primary output, in every cycle from the first, and every input pin
+//! of every [black box](#black-boxes) instance. The clock port is not an
+//! input of the trace. Its two levels and one active edge define each cycle.
 //!
 //! # Reset and the initial state
 //!
@@ -46,6 +51,22 @@
 //! reported as such: that is what an unknown initial value means, and the
 //! witness shows the two initial values. Without a reset, and with a reset
 //! held for no cycle, every register starts free.
+//!
+//! # Held inputs and ignored ports
+//!
+//! A netlist after scan insertion equals the one it came from only while
+//! the scan enable is low, and it has ports the other lacks. As for
+//! [`crate::lec`], [`Options::held`] holds input bits, or whole inputs, at
+//! a constant, and [`Options::ignored`] leaves ports out: a held input is
+//! held in every cycle of every trace, a held input may exist on one side
+//! alone, an ignored output is not compared, and an ignored input is a free
+//! input of each side that has it. A verdict made under a hold or an ignore
+//! is a statement about the netlists with it, and every report that gives
+//! one states them in its [`Constraints`]; the witness of a difference
+//! shows a held input at its constant in every cycle, and a port one netlist
+//! has alone as `gold.x` or `gate.x`. The clock port can be neither held
+//! nor ignored, and the reset is held by [`Options::reset`] alone: a hold
+//! that names either is a [`DiagnosticKind::HeldInput`] diagnostic.
 //!
 //! # Flip-flops
 //!
@@ -67,6 +88,23 @@
 //! [`DiagnosticKind::ClearAndPreset`] diagnostic and no verdict is given;
 //! when they cannot, as with a preset tied inactive, the register is compared
 //! like any other.
+//!
+//! # Ordinary latches
+//!
+//! A Liberty `latch` can use the single one-bit primary clock or its
+//! complement as its enable. Either side's flip-flops may supply the
+//! reference edge. A high-transparent latch follows `data_in` while the
+//! clock is high and holds its last value while low. A low-transparent
+//! latch does the reverse. Asynchronous clear and preset override both
+//! transparency and hold. Other logic sees the forced value immediately,
+//! and a closed latch retains it after release. A loop through data or
+//! controls that must settle at the same level gives
+//! [`DiagnosticKind::CombinationalLoop`]. Opposite-phase latches can
+//! break such a loop. These are digital levels with no propagation delays.
+//!
+//! The initial state precedes both phases of cycle 0. The reset rules above
+//! apply to latches too. A free latch gets its own bit in the witness's
+//! initial state on its side, even if it opens before an output reads it.
 //!
 //! # Clock gates
 //!
@@ -94,14 +132,14 @@
 //! diagnostic that names the failed condition: an enable that no latch
 //! holds or a gate of another function is a [`DiagnosticKind::GatedClock`]
 //! diagnostic of the flip-flop, and a latch with a `clear` or a `preset`,
-//! one transparent on the other phase, one whose value is read as data or
-//! one through which no flip-flop is clocked is a
+//! one transparent on the wrong phase for its gate, or a gate latch whose
+//! value is also read as data is a
 //! [`DiagnosticKind::ClockGate`] diagnostic of the latch.
 //!
 //! ```
 //! use formal_lec::frontend::liberty::Library;
 //! use formal_lec::frontend::verilog::Design;
-//! use formal_lec::lec::Netlist;
+//! use formal_lec::lec::{Constraints, Netlist};
 //! use formal_lec::seq::{check, Options, Polarity, Report, Reset};
 //!
 //! let library = Library::parse(
@@ -158,8 +196,39 @@
 //!     reset: Some(Reset { input: "rst_n", polarity: Polarity::ActiveLow, cycles: 1 }),
 //!     ..Options::default()
 //! };
-//! assert_eq!(check(&side(&gold), &side(&gate), &options), Report::BoundedEquivalent { depth: 8 });
+//! assert_eq!(
+//!     check(&side(&gold), &side(&gate), &options),
+//!     Report::BoundedEquivalent { depth: 8, constraints: Constraints::default() }
+//! );
 //! ```
+//!
+//! # Black boxes
+//!
+//! [`Options::black_boxes`] names cells or modules whose instances are
+//! compared by their pins alone, with the matching, the pins and the
+//! diagnostics of [`crate::lec`] ([Black
+//! boxes](crate::lec#black-boxes)). Each output bit of an instance is a
+//! free variable the two sides share, fresh in every cycle, since nothing
+//! says a macro holds its value; each input pin is compared in every
+//! cycle like an output, and a difference at one is reported with
+//! `output` as `instance.pin`. The witness of such a difference carries,
+//! per cycle, the value of every output pin of every instance under
+//! `black_boxes`, by `instance.pin`, which replaying it on the netlists
+//! needs; the VCD trace of [`trace::vcd`] shows the nets they drive.
+//!
+//! A black box input may read the clock port, which no output or
+//! register control may: a macro has a clock pin. The two sides read the
+//! clock port alike there, so a clock pin driven alike compares equal,
+//! and one driven by another port or through an inverter differs in the
+//! first cycle and never lets the pair be `equivalent`.
+//!
+//! The proof by [`induction`] takes the input pins of the black boxes
+//! into the property with the outputs: it proves that the outputs and
+//! those inputs agree in every cycle from reset, assuming in its step
+//! only that they agreed in the cycles before, which the base case
+//! checks from reset. A pair whose inputs agree in the cycles of reset
+//! and part later is found at that cycle by the base case and is never
+//! proved.
 //!
 //! # Supported designs
 //!
@@ -169,8 +238,8 @@
 //! port name and bit position from the left bound. A clock driven by other
 //! logic is a [`DiagnosticKind::GatedClock`] diagnostic, flip-flops on
 //! different input bits or edges a [`DiagnosticKind::MultipleClocks`]
-//! diagnostic, a latch that no clock gate is made of a
-//! [`DiagnosticKind::Latch`] or a [`DiagnosticKind::ClockGate`] diagnostic,
+//! diagnostic, a latch enabled by data or by a different port a
+//! [`DiagnosticKind::Latch`] diagnostic,
 //! a clock port that a compared function also reads as data a
 //! [`DiagnosticKind::ClockAsData`] diagnostic, and a reset port that is
 //! missing or wider than one bit a [`DiagnosticKind::ResetPort`] diagnostic.
@@ -252,10 +321,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::aig::{Aig, Lit, Node};
 use crate::frontend::liberty::{Expr, Sequential};
-use crate::frontend::verilog::{Bit, Net, Signal};
+use crate::frontend::verilog::{Bit, Direction, Net, Signal};
+use crate::lec::sweep::Incremental;
 use crate::lec::{
-    self, Diagnostic, DiagnosticKind, EndpointKind, Lowering, Netlist, Side, StateElement,
+    self, Constraints, Diagnostic, DiagnosticKind, EndpointKind, Held, Lowering, Netlist, Resolved,
+    Side, Solo,
 };
+use crate::limit::{Budget, Limit, Phase, Snapshot};
 use crate::sat::{self, Cnf, SolveResult, Solver};
 use crate::tseitin::Encoder;
 
@@ -304,16 +376,33 @@ pub struct Options<'a> {
     pub limits: Limits,
     /// The reset. `None` asserts none, so every register starts free.
     pub reset: Option<Reset<'a>>,
+    /// The inputs held at a constant in every cycle of every trace, as
+    /// [`Held`] gives them, for the whole comparison.
+    pub held: &'a [Held<&'a str>],
+    /// The ports left out of the comparison, by name: an output that is not
+    /// compared, and an input that each side reads as its own.
+    pub ignored: &'a [&'a str],
+    /// The cells or modules whose instances are black boxes
+    /// ([Black boxes](#black-boxes)), by name, as for [`crate::lec`]. Empty,
+    /// the default, gives every instance its library model.
+    pub black_boxes: &'a [&'a str],
+    /// The conflicts the whole run may spend. `None` for no limit. A budget
+    /// is one run's: what it has spent stays spent.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Default for Options<'_> {
-    /// The options of [`check`]: depth 0, the default [`Limits`], and no
-    /// reset.
+    /// The options of [`check`]: depth 0, the default [`Limits`], no
+    /// reset, nothing held, nothing ignored and no black box.
     fn default() -> Self {
         Self {
             depth: 0,
             limits: Limits::default(),
             reset: None,
+            held: &[],
+            ignored: &[],
+            black_boxes: &[],
+            budget: None,
         }
     }
 }
@@ -331,13 +420,18 @@ pub enum Report {
     BoundedEquivalent {
         /// The last cycle whose outputs were compared.
         depth: usize,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// An output differs, first at `cycle`.
     NonEquivalent {
         /// The first cycle in which an output differs.
         cycle: usize,
         /// The first output, in the reference netlist's port order, that
-        /// differs in that cycle.
+        /// differs in that cycle; or, when the outputs agree and a black
+        /// box input does not, that input pin, as `instance.pin`.
         output: String,
         /// The value of that output in the reference netlist.
         gold: String,
@@ -351,10 +445,22 @@ pub enum Report {
         initial_gate: InitialState,
         /// The inputs of every cycle from the first to the one that differs,
         /// each a value for every input port but the clock, most significant
-        /// bit first. The list is cut at [`Limits::cycles`].
+        /// bit first: the matched ports by name, with a held input at its
+        /// constant, then a port one netlist has alone as `gold.x` or
+        /// `gate.x`. The list is cut at [`Limits::cycles`].
         cycles: Vec<BTreeMap<String, String>>,
+        /// For each of those cycles, the value of every output pin of every
+        /// black box instance, by `instance.pin`: what the black boxes must
+        /// give for the two sides to take the values of the witness. Empty,
+        /// and left out of the JSON, without black boxes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        black_boxes: Vec<BTreeMap<String, String>>,
         /// Whether `cycles` leaves out some cycles.
         truncated: bool,
+        /// The inputs held and the ports ignored. Empty, and left out of
+        /// the JSON, when there are none.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
     /// The netlists could not be compared.
     Unknown {
@@ -364,10 +470,45 @@ pub enum Report {
         truncated: bool,
         /// The first diagnostics in sorted order.
         diagnostics: Vec<Diagnostic>,
+        /// The limit that stopped the check and how far it got. `None`, and
+        /// left out of the JSON, when no limit did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Stopped>,
+        /// The inputs held and the ports ignored, under which the progress
+        /// in `limit` was made. Empty, and left out of the JSON, when there
+        /// are none or no limit stopped the run.
+        #[serde(default, skip_serializing_if = "Constraints::is_empty")]
+        constraints: Constraints,
     },
 }
 
+/// How far a bounded check got when a limit stopped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The limit that was hit.
+    pub hit: Limit,
+    /// What the check was doing.
+    pub phase: Phase,
+    /// The depth that was asked for.
+    pub depth: usize,
+    /// The last cycle up to which the outputs were shown to agree in every
+    /// trace: no difference exists in cycles `0` to this one. `None`, `null`
+    /// in the JSON, when not even cycle 0 was settled.
+    pub equivalent_through: Option<usize>,
+}
+
 impl Report {
+    /// The `Unknown` report of a check a limit stopped.
+    pub fn stopped(limit: Stopped, constraints: Constraints) -> Self {
+        Self::Unknown {
+            total: 0,
+            truncated: false,
+            diagnostics: Vec::new(),
+            limit: Some(limit),
+            constraints,
+        }
+    }
+
     /// The report as compact JSON. Fields keep their declared order and maps
     /// are sorted by name, so equal reports give equal text.
     pub fn to_json(&self) -> String {
@@ -377,15 +518,39 @@ impl Report {
 
 /// Compares `gold` with `gate` over every trace up to the depth of `options`.
 pub fn check(gold: &Netlist<'_>, gate: &Netlist<'_>, options: &Options<'_>) -> Report {
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = Stopped {
+        hit: Limit::Conflicts,
+        phase: Phase::Build,
+        depth: options.depth,
+        equivalent_through: None,
+    };
+    let given = Constraints::given(options.held, options.ignored, options.black_boxes);
+    budget.publish(Snapshot::Seq(Report::stopped(stopped, given.clone())));
     let mut diagnostics = Vec::new();
-    match Product::build(gold, gate, options, Start::FromReset, &mut diagnostics) {
-        Some(product) => product.search(options),
+    let product = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    // Lowering asks the solver about controls: what it built on a stopped
+    // query is not to be relied on.
+    if budget.exhausted() {
+        return Report::stopped(stopped, given);
+    }
+    match product {
+        Some(product) => product.search(options, &budget),
         None => {
             let total = Diagnostic::bound(&mut diagnostics, options.limits.diagnostics);
             Report::Unknown {
                 total,
                 truncated: total > diagnostics.len(),
                 diagnostics,
+                limit: None,
+                constraints: Constraints::default(),
             }
         }
     }
@@ -414,23 +579,27 @@ enum Initial {
     Free,
 }
 
-/// One flip-flop of one side.
+/// A flip-flop or an ordinary latch of one side.
 struct Register {
     /// Its name: the instance, or `instance.symbol` when the cell holds
-    /// several groups. No two share one: the reader rejects a repeated
-    /// instance name and an escaped identifier, so no instance is named
-    /// with a `.`.
+    /// several groups. Below the compared module the instance is named by
+    /// its path, joined with a dot. No two share one: the reader rejects a
+    /// repeated name, and the flattening reports a path that an escaped
+    /// identifier of the compared module already spells the same way.
     name: String,
     /// Its state element.
     state: usize,
     /// The state element of the latch of the clock gate it is clocked
     /// through.
     gate: Option<usize>,
+    /// For an ordinary latch, the clock level at which its data passes through.
+    transparent_high: Option<bool>,
     /// Its value in cycle 0.
     initial: Initial,
 }
 
-/// The flip-flop expressions of one register, in one cycle.
+/// The cell expressions for one state element. For a latch, clock and
+/// next are its level-sensitive enable and data input.
 struct Controls {
     clock: Lit,
     next: Lit,
@@ -441,19 +610,28 @@ struct Controls {
     enable: Option<Lit>,
 }
 
+/// One level-sensitive update in a phase's topological order.
+struct PhaseUpdate {
+    state: usize,
+    transparent: bool,
+}
+
 /// One side lowered to a transition system.
 struct System<'a> {
     lowering: Lowering<'a>,
     registers: Vec<Register>,
-    /// The registers with a `clear` or a `preset`, each after every register
-    /// whose value its controls read, by register.
-    order: Vec<usize>,
+    /// State elements that can change without an edge, in dependency order.
+    /// The active phase is needed only on a side with ordinary latches.
+    active_order: Option<Vec<PhaseUpdate>>,
+    idle_order: Vec<PhaseUpdate>,
     /// The state element of the latch of each clock gate, in state element
     /// order.
     gates: Vec<usize>,
     clock: Option<Clock<'a>>,
-    /// The literal the clock port's bits are given in every cycle. A
-    /// compared function that reads the port is a diagnostic.
+    /// The literal a bit of the clock port takes in a cycle when the cycle
+    /// does not give it one: [`crate::seq::safety`], where no black box
+    /// reads the clock. A compared function that reads the port is a
+    /// diagnostic.
     idle_clock: Lit,
     /// The placeholder the analysis gave each input port bit of its first
     /// cycle, by bit index.
@@ -473,31 +651,60 @@ struct Cycle {
     /// The value each register holds at the start of the cycle, before its
     /// controls act on what it shows.
     state: Vec<Lit>,
-    /// The flip-flop expressions of each register, in register order.
+    /// Shown registers in the first half of a two-phase cycle (for replay).
+    active: Option<Vec<Lit>>,
+    /// The expressions of each register just before the edge, in register order.
     controls: Vec<Controls>,
     /// The output ports asked for, in the order they were asked for.
     outputs: Vec<Vec<Lit>>,
-    /// The value each register takes at the active edge.
+    /// Stored state for the next cycle, including the latches at closing.
     next: Vec<Lit>,
     /// The enable each clock gate's latch holds at the active edge, one per
     /// latch of [`System::gates`].
     latches: Vec<Lit>,
+    /// The input pins of the black boxes, in the order of [`Product::pins`]:
+    /// what this side puts on each.
+    pins: Vec<Vec<Lit>>,
 }
 
 /// The literals of one cycle.
 struct Frame {
     /// The input ports, in port order, and their bits.
     inputs: Vec<Vec<Lit>>,
+    /// Per side: the ports that side has alone, in the order of
+    /// [`Product::solo`] for that side, and their bits.
+    solo: [Vec<Vec<Lit>>; 2],
     /// Per side: the outputs in the order of the matched pairs, so that one
     /// index names the same port on both sides, and the next value of each
     /// register.
     outputs: Vec<Vec<Vec<Lit>>>,
     /// Per side: the value each register holds at the start of the cycle.
     state: Vec<Vec<Lit>>,
+    /// Shown registers before the return to the idle level, for VCD replay.
+    active: [Option<Vec<Lit>>; 2],
     next: Vec<Vec<Lit>>,
     /// Per side: the enable each clock gate's latch holds at the edge that
     /// ends the cycle.
     latches: Vec<Vec<Lit>>,
+    /// Per black box, in the order of [`Product::black_boxes`]: the free
+    /// variables of its output bits, which the two sides share.
+    black_boxes: Vec<Vec<Lit>>,
+    /// Per side: what the side puts on each black box input pin, in the
+    /// order of [`Product::pins`].
+    pins: [Vec<Vec<Lit>>; 2],
+}
+
+/// A black box instance of both sides, matched by name
+/// ([Black boxes](#black-boxes)): what the cycles read of it.
+struct BlackBox<'a> {
+    /// The instance, by its path.
+    name: String,
+    /// The output pins, in name order, each with its width: their bits, in
+    /// this order, are free variables the two sides share.
+    outputs: Vec<(&'a str, usize)>,
+    /// The input pins, in name order, each with its width: compared in
+    /// every cycle, after the matched outputs.
+    inputs: Vec<(&'a str, usize)>,
 }
 
 /// Where the first cycle of an unrolling starts.
@@ -515,15 +722,32 @@ enum Start {
 struct Product<'a> {
     aig: Aig,
     inputs: Vec<Port<'a>>,
+    /// The input ports that are matched by nothing: held by one side
+    /// alone, or ignored and read by each side that has it.
+    solo: Vec<Solo<'a>>,
     outputs: Vec<Port<'a>>,
     reset: Option<(usize, Polarity, usize)>,
     clock: Option<Clock<'a>>,
+    /// The literal of each bit of the clock port in every cycle, shared by
+    /// the two sides: no compared function reads it as data, but a black
+    /// box input may, and then the two sides read one clock. Empty without
+    /// a black box, when each side keeps its own idle literal.
+    idle: Vec<Lit>,
     systems: [System<'a>; 2],
     /// The free literal of each register of each side, in cycle 0.
     initial: Vec<Vec<Option<Lit>>>,
     start: Start,
+    /// The inputs held and the ports ignored, as resolved against the
+    /// modules.
+    constraints: Resolved<'a>,
+    /// The black boxes, by instance in name order.
+    black_boxes: Vec<BlackBox<'a>>,
     frames: Vec<Frame>,
 }
+
+/// The conflicts the bounded search gives a depth's query before it sweeps.
+/// A sweep reads the whole graph, which an easy query need not pay for.
+const UNSWEPT_CONFLICTS: u64 = 1_000;
 
 /// One formula under construction, its solver kept from call to call.
 struct Formula {
@@ -532,6 +756,8 @@ struct Formula {
     solver: Solver,
     /// How many of the formula's variables the solver has been given.
     synced: usize,
+    /// What every query of this formula draws on.
+    budget: Budget,
 }
 
 impl Default for Formula {
@@ -541,6 +767,7 @@ impl Default for Formula {
             encoder: Encoder::new(),
             solver: Solver::new(),
             synced: 0,
+            budget: Budget::default(),
         }
     }
 }
@@ -563,14 +790,57 @@ impl Formula {
         lit
     }
 
-    fn solve(&mut self, assumptions: &[sat::Lit]) -> SolveResult {
-        self.solver.solve_with_assumptions(assumptions)
+    fn on(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            ..Self::default()
+        }
     }
 
-    /// Whether any assignment sets every literal of `lits`.
-    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> bool {
+    /// Merges, in the solver, the nodes in the cones of `roots` that compute
+    /// one function under what it holds, so that a query over them need not
+    /// find that out. It changes no answer. `sink` sees every clause learnt.
+    /// `None` when the budget ran out.
+    fn sweep(
+        &mut self,
+        sweeper: &mut Incremental,
+        aig: &Aig,
+        roots: &[Lit],
+        alias: &BTreeMap<usize, Lit>,
+        sink: &mut impl FnMut(&[sat::Lit]),
+    ) -> Option<()> {
+        let finished = sweeper.sweep(
+            aig,
+            roots,
+            alias,
+            &mut self.encoder,
+            &mut self.cnf,
+            &mut self.solver,
+            sink,
+            &self.budget,
+        );
+        // The sweep gives the solver every variable it adds.
+        self.synced = self.cnf.num_vars();
+        finished
+    }
+
+    /// `None` when the budget ran out, which answers nothing.
+    fn solve(&mut self, assumptions: &[sat::Lit]) -> Option<SolveResult> {
+        self.solver.solve_limited(assumptions, &self.budget, |_| {})
+    }
+
+    /// [`Formula::solve`] that also gives up, with `None`, after `cap`
+    /// conflicts.
+    fn solve_capped(&mut self, assumptions: &[sat::Lit], cap: u64) -> Option<SolveResult> {
+        self.solver.solve_capped(assumptions, &self.budget, cap)
+    }
+
+    /// Whether any assignment sets every literal of `lits`, or `None` when
+    /// the budget ran out.
+    fn satisfiable(&mut self, aig: &Aig, lits: &[Lit]) -> Option<bool> {
         let assumptions: Vec<sat::Lit> = lits.iter().map(|&lit| self.push(aig, lit)).collect();
-        matches!(self.solve(&assumptions), SolveResult::Sat(_))
+        let result = self.solve(&assumptions)?;
+        Some(matches!(result, SolveResult::Sat(_)))
     }
 }
 
@@ -583,24 +853,53 @@ impl<'a> Product<'a> {
         gate: &Netlist<'a>,
         options: &Options<'_>,
         start: Start,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         // Read both sides before giving up, so that one report names the
         // problems of either.
-        let gold = Lowering::new(gold, Side::Gold, diagnostics);
-        let gate = Lowering::new(gate, Side::Gate, diagnostics);
+        let gold = Lowering::new(
+            gold,
+            Side::Gold,
+            lec::Hierarchy::Netlist(options.black_boxes),
+            diagnostics,
+        );
+        let gate = Lowering::new(
+            gate,
+            Side::Gate,
+            lec::Hierarchy::Netlist(options.black_boxes),
+            diagnostics,
+        );
         let (gold, gate) = (gold?, gate?);
+        // A hold or an ignore that cannot be applied is the whole report:
+        // the ports it names are then not matched, and to report them
+        // would hide the reason.
+        let constraints = lec::resolve(
+            options.held,
+            options.ignored,
+            options.black_boxes,
+            gold.module,
+            gate.module,
+            options.reset.map(|reset| reset.input),
+            diagnostics,
+        )?;
+        lec::match_black_boxes(options.black_boxes, &gold, &gate, diagnostics)?;
+        let mut solo = Vec::new();
         let mut inputs = lec::match_ports(
             DiagnosticKind::UnmatchedInput,
             gold.module.inputs(),
             gate.module.inputs(),
+            &constraints,
             diagnostics,
+            &mut solo,
         );
         let outputs = lec::match_ports(
             DiagnosticKind::UnmatchedOutput,
             gold.module.outputs(),
             gate.module.outputs(),
+            &constraints,
             diagnostics,
+            &mut Vec::new(),
         );
         if !diagnostics.is_empty() {
             return None;
@@ -641,15 +940,44 @@ impl<'a> Product<'a> {
                 (net, polarity)
             })
         };
-        let gold = System::analyse(gold, &mut aig, reset_of(0), diagnostics);
-        let gate = System::analyse(gate, &mut aig, reset_of(1), diagnostics);
+        // Analyse a side with flip-flops first. Its edge also gives a
+        // latch-only peer its two clock phases, in either comparison order.
+        let flip_flops = |lowering: &Lowering<'_>| {
+            lowering
+                .states
+                .iter()
+                .any(|s| matches!(s.model, Sequential::FlipFlop { .. }))
+        };
+        let mut analyse = |lowering, side, peer| {
+            System::analyse(
+                lowering,
+                &mut aig,
+                reset_of(side),
+                peer,
+                budget,
+                diagnostics,
+            )
+        };
+        let (gold, gate) = if !flip_flops(&gold) && flip_flops(&gate) {
+            let gate = analyse(gate, 1, None);
+            (analyse(gold, 0, gate.as_ref().and_then(|s| s.clock)), gate)
+        } else {
+            let gold = analyse(gold, 0, None);
+            let gate = analyse(gate, 1, gold.as_ref().and_then(|s| s.clock));
+            (gold, gate)
+        };
         let systems = [gold?, gate?];
         if let (Some(gold), Some(gate)) = (systems[0].clock, systems[1].clock) {
             if !gold.matches(gate) {
                 diagnostics.push(Diagnostic::new(
                     DiagnosticKind::MultipleClocks,
                     Some(Side::Gate),
-                    &systems[1].registers[0].name,
+                    &systems[1]
+                        .registers
+                        .iter()
+                        .find(|register| register.transparent_high.is_none())
+                        .expect("a latch-only side uses the peer's edge")
+                        .name,
                     format!(
                         "the gate netlist is clocked by {} and the gold netlist by {}",
                         gate.describe(),
@@ -661,6 +989,33 @@ impl<'a> Product<'a> {
         // The clock port is omitted from the witness, so compared functions
         // cannot depend on any bit of that port.
         let clock = systems.iter().find_map(|system| system.clock);
+        if let Some(clock) = clock {
+            let before = diagnostics.len();
+            let port = clock.port.name();
+            if constraints.is_ignored(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::IgnoredPort,
+                    None,
+                    port,
+                    "the port is the clock port, the time reference of every trace, and cannot be \
+                     ignored",
+                ));
+            }
+            if constraints.holds(port) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::HeldInput,
+                    None,
+                    port,
+                    "the port is the clock port, which must make an active edge in each cycle, \
+                     and cannot be held",
+                ));
+            }
+            // The clock port must stay a matched input, which the step
+            // below takes for granted: stop before it is looked up.
+            if diagnostics.len() > before {
+                return None;
+            }
+        }
         let clock_port = clock.map(|clock| {
             let index = inputs
                 .iter()
@@ -695,6 +1050,15 @@ impl<'a> Product<'a> {
         if !diagnostics.is_empty() {
             return None;
         }
+        let idle: Vec<Lit> = if systems[0].lowering.black_boxes.is_empty() {
+            Vec::new()
+        } else {
+            clock
+                .into_iter()
+                .flat_map(|clock| clock.port.bits())
+                .map(|_| aig.new_input())
+                .collect()
+        };
         let initial: Vec<Vec<Option<Lit>>> = systems
             .iter()
             .map(|system| system.free_values(&mut aig))
@@ -714,17 +1078,79 @@ impl<'a> Product<'a> {
                 })
                 .collect(),
         };
+        // The black boxes pair by position, both in name order; the pins
+        // are the reference's, which the matching found the same on both.
+        let black_boxes = systems[0]
+            .lowering
+            .black_box_pins()
+            .into_iter()
+            .zip(&systems[0].lowering.black_boxes)
+            .map(|(pins, black_box)| BlackBox {
+                name: pins.name,
+                outputs: pins.outputs,
+                inputs: black_box
+                    .pins
+                    .iter()
+                    .filter(|pin| pin.direction == Direction::Input)
+                    .map(|pin| (pin.name, pin.width))
+                    .collect(),
+            })
+            .collect();
         Some(Self {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
             clock,
+            idle,
             systems,
             initial,
             start,
+            constraints,
+            black_boxes,
             frames: Vec::new(),
         })
+    }
+
+    /// The compared functions of a cycle, in the order [`Product::difference`]
+    /// lists them: the matched outputs, then the input pins of the black
+    /// boxes, over the black boxes in name order and their input pins in
+    /// name order. Each is a name and a width.
+    fn compared(&self, index: usize) -> (String, usize) {
+        match self.outputs.get(index) {
+            Some((net, _)) => (net.name().to_owned(), net.width()),
+            None => self
+                .black_boxes
+                .iter()
+                .flat_map(|black_box| {
+                    std::iter::repeat_n(black_box.name.as_str(), black_box.inputs.len())
+                        .zip(black_box.inputs.iter())
+                })
+                .nth(index - self.outputs.len())
+                .map(|(instance, &(pin, width))| (format!("{instance}.{pin}"), width))
+                .expect("a compared function is counted"),
+        }
+    }
+
+    /// How many compared functions a cycle has.
+    fn compared_len(&self) -> usize {
+        self.outputs.len()
+            + self
+                .black_boxes
+                .iter()
+                .map(|black_box| black_box.inputs.len())
+                .sum::<usize>()
+    }
+
+    /// The compared function number `index` of `side` in the cycle `cycle`,
+    /// as a sized binary constant under `values`.
+    fn compared_value(&self, cycle: usize, side: usize, index: usize, values: &[bool]) -> String {
+        let frame = &self.frames[cycle];
+        match frame.outputs[side].get(index) {
+            Some(lits) => lec::constant(lits, values),
+            None => lec::constant(&frame.pins[side][index - frame.outputs[side].len()], values),
+        }
     }
 
     /// Lowers the cycle after those in `frames`.
@@ -732,15 +1158,21 @@ impl<'a> Product<'a> {
         let Product {
             aig,
             inputs,
+            solo,
             outputs,
             reset,
+            clock,
+            idle,
             systems,
             initial,
             start,
+            constraints,
+            black_boxes,
             frames,
             ..
         } = self;
-        // From any state the reset port is no special input.
+        // From any state the reset port is no special input; a held input
+        // is held in every cycle of either unrolling.
         let reset = match start {
             Start::FromReset => *reset,
             Start::AnyState => None,
@@ -749,18 +1181,71 @@ impl<'a> Product<'a> {
             aig,
             inputs.iter().map(|(gold, _)| *gold),
             reset,
+            constraints,
             frames.len(),
         );
+        // A held input one side has alone is its constant in the cycle, and
+        // an ignored input a variable of that side's own.
+        let mut frame_solo = |side: usize| {
+            solos(solo, side)
+                .map(|solo| {
+                    solo.net
+                        .bits()
+                        .enumerate()
+                        .map(|(position, _)| {
+                            if constraints.is_ignored(solo.net.name()) {
+                                aig.new_input()
+                            } else {
+                                lec::literal(constraints.constant(solo.net.name(), position).expect(
+                                    "an input one side has alone is held at every bit, or ignored",
+                                ))
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let frame_solo = [frame_solo(0), frame_solo(1)];
+        // The outputs of each black box are free variables of the cycle,
+        // which the two sides share: fresh in every cycle, since nothing
+        // says a black box holds its value.
+        let mut frame_black_boxes = Vec::with_capacity(black_boxes.len());
+        for (index, black_box) in black_boxes.iter().enumerate() {
+            let count: usize = black_box.outputs.iter().map(|&(_, width)| width).sum();
+            let word: Vec<Lit> = (0..count).map(|_| aig.new_input()).collect();
+            for system in systems.iter_mut() {
+                system.lowering.black_box_lits[index] = word.clone();
+            }
+            frame_black_boxes.push(word);
+        }
         let mut frame = Frame {
             inputs: frame_inputs,
+            solo: frame_solo,
             outputs: vec![Vec::new(); 2],
             state: vec![Vec::new(); 2],
+            active: [None, None],
             next: vec![Vec::new(); 2],
             latches: vec![Vec::new(); 2],
+            black_boxes: frame_black_boxes,
+            pins: [Vec::new(), Vec::new()],
         };
         for (side, system) in systems.iter_mut().enumerate() {
+            let alone = solos(solo, side).map(|solo| solo.net);
+            // The clock port of this side, at the shared idle literals, when
+            // a black box may read the clock.
+            let clock = clock.filter(|_| !idle.is_empty()).map(|clock| {
+                let port = system
+                    .lowering
+                    .module
+                    .net(clock.port.name())
+                    .expect("the clock port is a matched input");
+                (port, idle.as_slice())
+            });
             system.begin_cycle(
-                nets(inputs, side).zip(&frame.inputs),
+                nets(inputs, side)
+                    .zip(frame.inputs.iter().map(Vec::as_slice))
+                    .chain(alone.zip(frame.solo[side].iter().map(Vec::as_slice)))
+                    .chain(clock),
                 frames.last().map(|last| last.next[side].as_slice()),
                 &initial[side],
                 *start,
@@ -769,17 +1254,30 @@ impl<'a> Product<'a> {
             let cycle = system.lower_cycle(aig, diagnostics, &matched);
             frame.outputs[side] = cycle.outputs;
             frame.state[side] = cycle.state;
+            frame.active[side] = cycle.active;
             frame.next[side] = cycle.next;
             frame.latches[side] = cycle.latches;
+            frame.pins[side] = cycle.pins;
         }
         frames.push(frame);
     }
 
     /// Asks at each depth whether an output differs, and reports the first.
-    fn search(mut self, options: &Options<'_>) -> Report {
-        let mut formula = Formula::default();
+    fn search(mut self, options: &Options<'_>, budget: &Budget) -> Report {
+        let mut formula = Formula::on(budget);
+        let mut sweeper = Incremental::default();
         let mut diagnostics = Vec::new();
         for depth in 0..=options.depth {
+            let stopped = Report::stopped(
+                Stopped {
+                    hit: Limit::Conflicts,
+                    phase: Phase::Search,
+                    depth: options.depth,
+                    equivalent_through: depth.checked_sub(1),
+                },
+                self.constraints.given.clone(),
+            );
+            budget.publish(Snapshot::Seq(stopped.clone()));
             self.lower_frame(&mut diagnostics);
             assert!(
                 diagnostics.is_empty(),
@@ -787,17 +1285,38 @@ impl<'a> Product<'a> {
             );
             let found = {
                 let (differs, any) = self.difference();
-                let any = formula.push(&self.aig, any);
-                match formula.solve(&[any]) {
-                    SolveResult::Sat(model) => {
-                        Some(self.first_differing(&mut formula, &differs, model))
+                let query = formula.push(&self.aig, any);
+                let mut answer = formula.solve_capped(&[query], UNSWEPT_CONFLICTS);
+                // A hard query, or a budget that ran out: then the sweep or
+                // the query after it says so.
+                if answer.is_none() {
+                    let swept = formula.sweep(
+                        &mut sweeper,
+                        &self.aig,
+                        &[any],
+                        &BTreeMap::new(),
+                        &mut |_| {},
+                    );
+                    if swept.is_none() {
+                        return stopped;
+                    }
+                    answer = formula.solve(&[query]);
+                }
+                match answer {
+                    Some(SolveResult::Sat(model)) => {
+                        let Some(found) = self.first_differing(&mut formula, &differs, model)
+                        else {
+                            return stopped;
+                        };
+                        Some(found)
                     }
                     // The formula defines every gate, so it implies the
                     // negation of what it cannot satisfy.
-                    SolveResult::Unsat => {
-                        formula.solver.add_clause(&[!any]);
+                    Some(SolveResult::Unsat) => {
+                        formula.solver.add_clause(&[!query]);
                         None
                     }
+                    None => return stopped,
                 }
             };
             if let Some((output, model)) = found {
@@ -806,19 +1325,22 @@ impl<'a> Product<'a> {
         }
         Report::BoundedEquivalent {
             depth: options.depth,
+            constraints: self.constraints.given.clone(),
         }
     }
 
-    /// For the last cycle lowered: per matched output, the literal that is 1
-    /// when that output differs between the sides, and the literal that is 1
-    /// when any does.
+    /// For the last cycle lowered: per compared function, the literal that
+    /// is 1 when it differs between the sides, and the literal that is 1
+    /// when any does. The matched outputs come first, then the input pins
+    /// of the black boxes.
     fn difference(&mut self) -> (Vec<Lit>, Lit) {
         let frame = self.frames.last().expect("a cycle was lowered");
         let differs: Vec<Lit> = frame.outputs[0]
             .iter()
-            .zip(&frame.outputs[1])
+            .chain(&frame.pins[0])
+            .zip(frame.outputs[1].iter().chain(&frame.pins[1]))
             .map(|(gold, gate)| {
-                debug_assert_eq!(gold.len(), gate.len(), "matched ports are as wide");
+                debug_assert_eq!(gold.len(), gate.len(), "compared pins are as wide");
                 gold.iter()
                     .zip(gate)
                     .fold(Lit::ZERO, |any, (&gold, &gate)| {
@@ -836,26 +1358,24 @@ impl<'a> Product<'a> {
     /// The first output, in the gold netlist's port order, that differs under
     /// some model of `differs`, with that model. `differs` is what
     /// [`Product::difference`] returned for the last cycle lowered, whose
-    /// disjunction has the model `model`.
+    /// disjunction has the model `model`. `None` when the budget ran out.
     fn first_differing(
         &mut self,
         formula: &mut Formula,
         differs: &[Lit],
         model: sat::Model,
-    ) -> (usize, sat::Model) {
+    ) -> Option<(usize, sat::Model)> {
         // A single output is the one that did.
-        (differs.len() == 1)
-            .then_some((0, model))
-            .or_else(|| {
-                differs.iter().enumerate().find_map(|(index, differs)| {
-                    let differs = formula.push(&self.aig, *differs);
-                    match formula.solve(&[differs]) {
-                        SolveResult::Sat(model) => Some((index, model)),
-                        SolveResult::Unsat => None,
-                    }
-                })
-            })
-            .expect("a cycle whose outputs differ has an output that differs")
+        if differs.len() == 1 {
+            return Some((0, model));
+        }
+        for (index, differs) in differs.iter().enumerate() {
+            let differs = formula.push(&self.aig, *differs);
+            if let SolveResult::Sat(model) = formula.solve(&[differs])? {
+                return Some((index, model));
+            }
+        }
+        unreachable!("a cycle whose outputs differ has an output that differs")
     }
 
     /// The value each register of `side` holds at the start of cycle `cycle`,
@@ -888,27 +1408,59 @@ impl<'a> Product<'a> {
                 .collect()
         };
         let span = cycle + 1;
-        let cycles: Vec<BTreeMap<String, String>> = self.frames[..span]
+        let frames = &self.frames[..span.min(limits.cycles)];
+        let values = values.as_slice();
+        let black_boxes = if self.black_boxes.is_empty() {
+            Vec::new()
+        } else {
+            frames
+                .iter()
+                .map(|frame| {
+                    frame
+                        .black_boxes
+                        .iter()
+                        .zip(&self.black_boxes)
+                        .flat_map(|(word, black_box)| {
+                            let mut at = 0;
+                            black_box.outputs.iter().map(move |&(pin, width)| {
+                                let value = lec::constant(&word[at..at + width], values);
+                                at += width;
+                                (format!("{}.{pin}", black_box.name), value)
+                            })
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let cycles = frames
             .iter()
-            .take(limits.cycles)
             .map(|frame| {
                 frame
                     .inputs
                     .iter()
                     .zip(&self.inputs)
                     .map(|(lits, (gold, _))| (gold.name().to_owned(), word(lits)))
+                    .chain((0..2).flat_map(|side| {
+                        solos(&self.solo, side)
+                            .zip(&frame.solo[side])
+                            .map(|(solo, lits)| {
+                                (lec::solo_name(solo.side, solo.net.name()), word(lits))
+                            })
+                    }))
                     .collect()
             })
             .collect();
         Report::NonEquivalent {
             cycle,
-            output: self.outputs[output].0.name().to_owned(),
-            gold: word(&self.frames[cycle].outputs[0][output]),
-            gate: word(&self.frames[cycle].outputs[1][output]),
+            output: self.compared(output).0,
+            gold: self.compared_value(cycle, 0, output, values),
+            gate: self.compared_value(cycle, 1, output, values),
             initial_gold: initial(0),
             initial_gate: initial(1),
             cycles,
+            black_boxes,
             truncated: span > limits.cycles,
+            constraints: self.constraints.given.clone(),
         }
     }
 }
@@ -973,13 +1525,15 @@ impl<'a> Clock<'a> {
 }
 
 /// The literals of the input ports in cycle `cycle`: a new variable for
-/// every bit, but the asserting level for the reset port while it is held.
-/// `reset` is the reset port as an index into `ports`, its polarity and the
-/// number of cycles it is held.
+/// every bit, but the asserting level for the reset port while it is held,
+/// and the constant of every bit that `constraints` holds. `reset` is the
+/// reset port as an index into `ports`, its polarity and the number of
+/// cycles it is held.
 fn cycle_inputs<'a>(
     aig: &mut Aig,
     ports: impl Iterator<Item = &'a Net>,
     reset: Option<(usize, Polarity, usize)>,
+    constraints: &Resolved<'a>,
     cycle: usize,
 ) -> Vec<Vec<Lit>> {
     ports
@@ -989,7 +1543,11 @@ fn cycle_inputs<'a>(
                 .filter(|(index, _, cycles)| *index == port && cycle < *cycles)
                 .map(|(_, polarity, _)| lec::literal(polarity == Polarity::ActiveHigh));
             net.bits()
-                .map(|_| held.unwrap_or_else(|| aig.new_input()))
+                .enumerate()
+                .map(|(position, _)| {
+                    held.or_else(|| constraints.constant(net.name(), position).map(lec::literal))
+                        .unwrap_or_else(|| aig.new_input())
+                })
                 .collect()
         })
         .collect()
@@ -1018,7 +1576,9 @@ impl<'a> System<'a> {
     }
 
     /// Restarts the lowering on one cycle. `inputs` gives the literals of the
-    /// input ports; the clock port's bits are left at the idle literal.
+    /// input ports; the clock port's bits are given too when a black box
+    /// may read them, at the idle literals the two sides share, and
+    /// otherwise are left at `idle_clock`.
     /// Each register holds at its start its value in
     /// `previous`, what the cycle before gave it, or, in the first cycle,
     /// its value in the initial state: with `free` for those that are free
@@ -1027,12 +1587,12 @@ impl<'a> System<'a> {
     /// holds nothing until [`System::lower_cycle`] gives it its enable.
     fn begin_cycle<'n>(
         &mut self,
-        inputs: impl Iterator<Item = (&'n Net, &'n Vec<Lit>)>,
+        inputs: impl Iterator<Item = (&'n Net, &'n [Lit])>,
         previous: Option<&[Lit]>,
         free: &[Option<Lit>],
         start: Start,
     ) {
-        let mut given = vec![None; self.lowering.module.bit_count() as usize];
+        let mut given = vec![None; self.lowering.flat.bit_count() as usize];
         for (net, lits) in inputs {
             for (bit, lit) in net.bits().zip(lits) {
                 given[bit.index() as usize] = Some(*lit);
@@ -1165,16 +1725,33 @@ impl<'a> System<'a> {
         diagnostics: &mut Vec<Diagnostic>,
         outputs: &[&Net],
     ) -> Cycle {
-        let raw = self.shown();
-        // An asynchronous control reads the value its predecessors show
-        // this cycle. Only after settling them all can outputs, next-state
-        // functions and watched bits share one set of cached values.
-        for &controlled in &self.order {
-            let state = self.registers[controlled].state;
-            let [clear, preset] = self.lowering.asynchronous(aig, diagnostics, state);
-            let shown = mux(aig, clear, preset, raw[controlled]);
-            self.lowering.settle_state(state, shown);
-        }
+        let state = self.shown();
+        let active = self.settle_active(aig, diagnostics);
+        self.sample(aig, diagnostics, outputs, state, active)
+    }
+
+    fn settle_active(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Vec<Lit>> {
+        let order = self.active_order.as_ref()?;
+        settle_phase(&mut self.lowering, aig, diagnostics, order);
+        Some(self.shown())
+    }
+
+    /// Settle the idle level, sample the outputs and compute the state on
+    /// the far side of the active edge. Keep the lowering at the sample so
+    /// induction candidates and watched property nets read that phase too.
+    fn sample(
+        &mut self,
+        aig: &mut Aig,
+        diagnostics: &mut Vec<Diagnostic>,
+        outputs: &[&Net],
+        state: Vec<Lit>,
+        active: Option<Vec<Lit>>,
+    ) -> Cycle {
+        settle_phase(&mut self.lowering, aig, diagnostics, &self.idle_order);
         // The latch of a clock gate is transparent while the clock is idle
         // before the edge, so the value it holds at the edge is the enable
         // of the cycle: it stands for the latch, and the gate's function
@@ -1182,8 +1759,9 @@ impl<'a> System<'a> {
         let latches: Vec<Lit> = (0..self.gates.len())
             .map(|index| {
                 let latch = self.gates[index];
-                let enable = self.enable(aig, diagnostics, latch);
-                self.lowering.state_lits[latch] = enable;
+                let enable = controls_of(&mut self.lowering, aig, diagnostics, latch).next;
+                // What was lowered before now may have read the latch.
+                self.lowering.settle_state(latch, enable);
                 enable
             })
             .collect();
@@ -1206,6 +1784,9 @@ impl<'a> System<'a> {
             .iter()
             .zip(&controls)
             .map(|(register, control)| {
+                if register.transparent_high.is_some() {
+                    return self.lowering.state_lits[register.state];
+                }
                 // A gated register loads when the latched enable is true, and
                 // otherwise holds the value it shows.
                 let next = control.enable.map_or(control.next, |enable| {
@@ -1219,23 +1800,28 @@ impl<'a> System<'a> {
                 mux(aig, control.clear, control.preset, next)
             })
             .collect();
+        // What this side puts on each black box input pin, over the black
+        // boxes in name order and their input pins in name order.
+        let mut pins = Vec::new();
+        for black_box in 0..self.lowering.black_boxes.len() {
+            for input in 0..self.lowering.black_boxes[black_box].inputs.len() {
+                let bits = self.lowering.black_boxes[black_box].inputs[input].1.clone();
+                pins.push(
+                    bits.into_iter()
+                        .map(|signal| self.lowering.lower_signal(aig, diagnostics, signal))
+                        .collect(),
+                );
+            }
+        }
         Cycle {
-            state: raw,
+            state,
+            active,
             controls,
             outputs,
             next,
             latches,
+            pins,
         }
-    }
-
-    /// The `data_in` of the latch `latch` in the cycle being lowered.
-    fn enable(&mut self, aig: &mut Aig, diagnostics: &mut Vec<Diagnostic>, latch: usize) -> Lit {
-        self.lowering
-            .controls(aig, diagnostics, latch)
-            .into_iter()
-            .find(|(kind, _)| *kind == EndpointKind::DataIn)
-            .and_then(|(_, lit)| lit)
-            .expect("a latch of a clock gate holds both `data_in` and `enable`")
     }
 
     /// Lowers the module of `lowering` once, over one placeholder for every
@@ -1247,25 +1833,31 @@ impl<'a> System<'a> {
         mut lowering: Lowering<'a>,
         aig: &mut Aig,
         reset: Option<(&'a Net, Polarity)>,
+        peer: Option<Clock<'a>>,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
         let side = lowering.side();
         let before = diagnostics.len();
         let states = lowering.states.len();
+        // A black-box output is a free signal in both phases. In particular
+        // it may prevent a latch enable from reducing to the clock.
+        for word in &mut lowering.black_box_lits {
+            for lit in word {
+                *lit = aig.new_input();
+            }
+        }
         let state_ph: Vec<Lit> = (0..states).map(|_| aig.new_input()).collect();
         lowering.state_lits.clone_from(&state_ph);
         let port_ph = placeholders(&mut lowering, aig);
 
-        // The latches a clock gate could be made of, those reported for a
-        // `clear` or a `preset`, and whether a gate, recognised or not, is
-        // made of each.
-        let mut faulty = vec![false; states];
-        let latches: Vec<Option<Latch<'a>>> = (0..states)
-            .map(|state| {
-                let (latch, reported) = Latch::of(&mut lowering, aig, &port_ph, state, diagnostics);
-                faulty[state] = reported;
-                latch
-            })
+        let controls: Vec<_> = (0..states)
+            .map(|state| controls_of(&mut lowering, aig, diagnostics, state))
+            .collect();
+        let latches: Vec<_> = controls
+            .iter()
+            .enumerate()
+            .map(|(state, control)| Latch::of(&lowering, &port_ph, state, control, diagnostics))
             .collect();
         let mut gated = vec![false; states];
         // Whether a latch has been reported for failing the pattern.
@@ -1273,19 +1865,6 @@ impl<'a> System<'a> {
         // The clock gate each flip-flop is clocked through, by state element.
         let mut gates = vec![None; states];
 
-        // The control graph uses state-element indices, including while
-        // diagnosing a netlist that contains unsupported latches.
-        let controlled: BTreeMap<Lit, usize> = lowering
-            .states
-            .iter()
-            .enumerate()
-            .filter(|(_, element)| {
-                matches!(element.model, Sequential::FlipFlop { .. })
-                    && (element.model.clear().is_some() || element.model.preset().is_some())
-            })
-            .map(|(state, _)| (state_ph[state], state))
-            .collect();
-        let mut dependencies = vec![BTreeSet::new(); states];
         let mut clocks = Vec::new();
         // The functions that may read no latch of a clock gate: the outputs,
         // and every expression of a state element but a `clocked_on`. They
@@ -1295,22 +1874,12 @@ impl<'a> System<'a> {
             let model = lowering.states[state].model;
             let instance = lowering.states[state].instance;
             let cell_name = lowering.instances[instance].cell_name;
-            let instance_name = lowering.instances[instance].name;
             let name = lowering.states[state].name.clone();
+            let control = &controls[state];
+            roots.extend(control.lits().into_iter().map(|lit| (name.clone(), lit)));
             let Sequential::FlipFlop { clocked_on, .. } = model else {
-                // A latch clocks nothing.
                 continue;
             };
-            let control = controls_of(&mut lowering, aig, diagnostics, state);
-            roots.extend(
-                [
-                    (name.clone(), Some(control.next)),
-                    (name.clone(), control.clear),
-                    (name, control.preset),
-                ]
-                .into_iter()
-                .filter_map(|(name, lit)| lit.map(|lit| (name, lit))),
-            );
             if let Some(expr) = clocked_on {
                 if let Some(clock) = Clock::on_port(&lowering, &port_ph, control.clock) {
                     clocks.push((state, clock));
@@ -1368,31 +1937,10 @@ impl<'a> System<'a> {
                     ));
                 }
             }
-            for (attribute, lit) in [("clear", control.clear), ("preset", control.preset)]
-                .into_iter()
-                .filter_map(|(attribute, lit)| lit.map(|lit| (attribute, lit)))
-            {
-                for node in aig.cone_of_influence(lit) {
-                    if node == state_ph[state] {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticKind::UnsupportedCell,
-                            Some(side),
-                            instance_name,
-                            format!(
-                                "the `{attribute}` of cell `{cell_name}` reads the state of its own cell"
-                            ),
-                        ));
-                    } else if let Some(&other) = controlled.get(&node) {
-                        dependencies[state].insert(other);
-                    }
-                }
-            }
         }
-        // The outputs and the latch data are read only for a design with a
-        // latch, so that any other is lowered, and diagnosed, as without
-        // clock gates. A fault found on the way is left to the lowering of
+        // Check output cones for forbidden reads of a clock-gate latch. A fault found on the way is left to the lowering of
         // the first cycle, which reads these functions again and reports it.
-        if latches.iter().any(Option::is_some) {
+        if gated.contains(&true) {
             let mut repeated = Vec::new();
             lowering.restart(|bit| {
                 port_ph[bit.index() as usize].expect("a port bit has a placeholder")
@@ -1402,22 +1950,19 @@ impl<'a> System<'a> {
                 let lits = lowering.lower_net(aig, &mut repeated, net);
                 roots.extend(std::iter::repeat_n(net.name().to_owned(), lits.len()).zip(lits));
             }
-            for state in 0..states {
-                if latches[state].is_some() {
-                    let lit = lowering
-                        .controls(aig, &mut repeated, state)
-                        .into_iter()
-                        .find(|(kind, _)| *kind == EndpointKind::DataIn)
-                        .and_then(|(_, lit)| lit);
-                    let name = lowering.states[state].name.clone();
-                    roots.extend(lit.map(|lit| (name, lit)));
-                }
-            }
         }
-        // A latch transparent on the port bit the flip-flops are clocked by
-        // is there to gate their clock, and must be a gate: one a flip-flop
-        // is clocked through, and one its gate alone reads.
-        let clock = clocks.first().map(|&(_, clock)| clock);
+        let clock = clocks.first().map(|&(_, clock)| clock).or_else(|| {
+            // Use a local port for the peer's reference edge.
+            let peer = peer?;
+            latches
+                .iter()
+                .flatten()
+                .find(|latch| latch.enable.same_bit(peer))
+                .map(|latch| Clock {
+                    falling: peer.falling,
+                    ..latch.enable
+                })
+        });
         // A function that reads a latch and the clock port, as one that reads
         // a gated clock does, is reported as reading the clock as data. It is
         // kept as it reads here: with the enable in place of the latch it may
@@ -1438,21 +1983,38 @@ impl<'a> System<'a> {
             };
             let element = &lowering.states[state];
             let cell = lowering.instances[element.instance].cell_name;
-            if faulty[state] {
+            if !gated[state] {
+                if !clock
+                    .is_some_and(|clock| latch.enable.same_bit(clock) && clock.port.width() == 1)
+                {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::Latch,
+                        Some(side),
+                        &element.name,
+                        format!(
+                            "the enable of cell `{cell}` resolves to {}. An ordinary latch needs \
+                             the one-bit primary clock of a flip-flop in the comparison",
+                            latch.enable.bit_name()
+                        ),
+                    ));
+                }
                 continue;
             }
-            if !gated[state] && !clock.is_some_and(|clock| latch.enable.same_bit(clock)) {
+            if let Some(attribute) = ["clear", "preset"]
+                .into_iter()
+                .zip([controls[state].clear, controls[state].preset])
+                .find_map(|(name, lit)| lit.map(|_| name))
+            {
                 diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::Latch,
+                    DiagnosticKind::ClockGate,
                     Some(side),
                     &element.name,
                     format!(
-                        "cell `{cell}` holds a latch enabled by the input port {}, which no \
-                         flip-flop is clocked by, and only the latch of a clock gate is modelled",
-                        latch.enable.bit_name()
+                        "cell `{cell}` gives latch `{}` a `{attribute}`, and the latch of a \
+                         clock gate has neither a `clear` nor a `preset`",
+                        element.name
                     ),
                 ));
-                continue;
             }
             let mut readers = BTreeSet::new();
             for (name, lit) in &roots {
@@ -1468,18 +2030,6 @@ impl<'a> System<'a> {
             }
             if !readers.is_empty() {
                 diagnostics.push(latch_read(&lowering, state, readers));
-            } else if !gated[state] {
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::ClockGate,
-                    Some(side),
-                    &element.name,
-                    format!(
-                        "latch `{}` of cell `{cell}` is enabled by the clock {}, but no flip-flop \
-                         is clocked through a clock gate made of it, and no other latch is modelled",
-                        element.name,
-                        latch.enable.bit_name()
-                    ),
-                ));
             }
         }
         if let Some(&(first, first_clock)) = clocks.first() {
@@ -1499,114 +2049,55 @@ impl<'a> System<'a> {
                 }
             }
         }
-        let order = dependency_order(
-            controlled.into_values(),
-            &dependencies,
-            &lowering.states,
-            side,
-            diagnostics,
-        );
         if diagnostics.len() > before {
             return None;
         }
-
-        // Every state element of an accepted design is a flip-flop or the
-        // latch of a clock gate.
-        let registers: Vec<Register> = lowering
+        let registers: Vec<_> = lowering
             .states
             .iter()
             .enumerate()
-            .filter(|(_, element)| matches!(element.model, Sequential::FlipFlop { .. }))
+            .filter(|(state, _)| !gated[*state])
             .map(|(state, element)| Register {
                 name: element.name.clone(),
                 state,
                 gate: gates[state],
+                transparent_high: latches[state].as_ref().map(|latch| !latch.enable.falling),
                 initial: Initial::Free,
             })
             .collect();
-        let order = order
-            .into_iter()
-            .map(|state| {
-                registers
-                    .iter()
-                    .position(|register| register.state == state)
-                    .expect("a controlled state element is a register")
-            })
-            .collect();
-        let gates: Vec<usize> = (0..states)
-            .filter(|&state| latches[state].is_some())
-            .collect();
+        let has_latches = registers.iter().any(|r| r.transparent_high.is_some());
+        let idle_high = clock.is_some_and(|clock| clock.falling);
+        let mut order = |high| {
+            phase_order(
+                &registers,
+                &controls,
+                &state_ph,
+                high,
+                &lowering,
+                aig,
+                diagnostics,
+            )
+        };
+        let active_order = has_latches.then(|| order(!idle_high));
+        let idle_order = order(idle_high);
+        if diagnostics.len() > before {
+            return None;
+        }
+        let gates = (0..states).filter(|&state| gated[state]).collect();
         let mut system = Self {
             lowering,
             registers,
-            order,
+            active_order,
+            idle_order,
             gates,
             clock,
             idle_clock: aig.new_input(),
             port_placeholders: Vec::new(),
             analysed_ports: port_ph,
-            analysed_states: state_ph.clone(),
+            analysed_states: state_ph,
             roots: Vec::new(),
         };
-        // The first cycle as the search lowers it, controls applied, to ask
-        // what the reset sets and which functions read the clock port.
-        system.lowering.state_lits.clone_from(&state_ph);
-        system.port_placeholders = placeholders(&mut system.lowering, aig);
-        let ports: Vec<&Net> = system.lowering.module.outputs().collect();
-        let cycle = system.lower_cycle(aig, diagnostics, &ports);
-        let mut scratch = Formula::default();
-        let asserted = reset.map(|(net, polarity)| {
-            let bit = net.bits().next().expect("a reset port is one bit");
-            let placeholder = system.port_placeholders[bit.index() as usize]
-                .expect("a port bit has a placeholder");
-            match polarity {
-                Polarity::ActiveHigh => placeholder,
-                Polarity::ActiveLow => !placeholder,
-            }
-        });
-        for (index, register) in system.registers.iter_mut().enumerate() {
-            let control = &cycle.controls[index];
-            let cell_name = system.lowering.instances
-                [system.lowering.states[register.state].instance]
-                .cell_name;
-            let (clear, preset) = (control.clear, control.preset);
-            if let (Some(clear), Some(preset)) = (clear, preset) {
-                if scratch.satisfiable(aig, &[clear, preset]) {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticKind::ClearAndPreset,
-                        Some(side),
-                        &register.name,
-                        format!(
-                            "cell `{cell_name}` gives both a `clear` and a `preset`, and they can \
-                             be active together, when the value of the register is undefined"
-                        ),
-                    ));
-                }
-            }
-            // The reset sets a register whose control it makes active,
-            // whatever the inputs and the other registers hold.
-            if let Some(asserted) = asserted {
-                if clear.is_some_and(|clear| !scratch.satisfiable(aig, &[asserted, !clear])) {
-                    register.initial = Initial::Reset(Lit::ZERO);
-                } else if preset
-                    .is_some_and(|preset| !scratch.satisfiable(aig, &[asserted, !preset]))
-                {
-                    register.initial = Initial::Reset(Lit::ONE);
-                }
-            }
-        }
-        system.roots = ports
-            .iter()
-            .map(|net| net.name().to_owned())
-            .zip(cycle.outputs.iter().cloned())
-            .chain(
-                system
-                    .registers
-                    .iter()
-                    .zip(&cycle.controls)
-                    .map(|(register, control)| (register.name.clone(), control.lits())),
-            )
-            .collect();
+        system.analyse_cycle(aig, &controls, reset, budget, diagnostics);
         for (name, lit) in clocked_reads {
             match system.roots.iter_mut().find(|(root, _)| *root == name) {
                 Some((_, lits)) => lits.push(lit),
@@ -1614,6 +2105,99 @@ impl<'a> System<'a> {
             }
         }
         Some(system)
+    }
+
+    /// Run a symbolic cycle from independent state and input bits. Check
+    /// both phases for undefined asynchronous controls. Initialisation uses
+    /// the first phase because even a latch overwritten before the sample
+    /// can be read by a transparent successor earlier in the cycle.
+    fn analyse_cycle(
+        &mut self,
+        aig: &mut Aig,
+        raw_controls: &[Controls],
+        reset: Option<(&Net, Polarity)>,
+        budget: &Budget,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.port_placeholders = placeholders(&mut self.lowering, aig);
+        let state = self.shown();
+        let active = self.settle_active(aig, diagnostics);
+        let active_controls = active.as_ref().map(|_| {
+            self.registers
+                .iter()
+                .map(|register| self.lowering.asynchronous(aig, diagnostics, register.state))
+                .collect::<Vec<_>>()
+        });
+        let ports: Vec<&Net> = self.lowering.module.outputs().collect();
+        let cycle = self.sample(aig, diagnostics, &ports, state, active);
+        let mut scratch = Formula::on(budget);
+        let asserted = reset.map(|(net, polarity)| {
+            let bit = net.bits().next().expect("a reset port is one bit");
+            let placeholder =
+                self.port_placeholders[bit.index() as usize].expect("a port bit has a placeholder");
+            match polarity {
+                Polarity::ActiveHigh => placeholder,
+                Polarity::ActiveLow => !placeholder,
+            }
+        });
+        for (index, register) in self.registers.iter_mut().enumerate() {
+            let control = &cycle.controls[index];
+            let cell_name =
+                self.lowering.instances[self.lowering.states[register.state].instance].cell_name;
+            let idle = [control.clear, control.preset];
+            let first = active_controls
+                .as_ref()
+                .map_or(idle, |controls| controls[index]);
+            let mut conflict = |[clear, preset]: [Option<Lit>; 2]| {
+                clear.zip(preset).is_some_and(|(clear, preset)| {
+                    scratch.satisfiable(aig, &[clear, preset]) == Some(true)
+                })
+            };
+            if conflict(first) || (first != idle && conflict(idle)) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::ClearAndPreset,
+                    Some(self.lowering.side()),
+                    &register.name,
+                    format!(
+                        "cell `{cell_name}` gives both a `clear` and a `preset`, and they can \
+                         be active together, when the value of the register is undefined"
+                    ),
+                ));
+            }
+            let [clear, preset] = first;
+            // The reset sets a register whose control it makes active,
+            // whatever the inputs and the other registers hold.
+            if let Some(asserted) = asserted {
+                if clear.is_some_and(|clear| {
+                    scratch.satisfiable(aig, &[asserted, !clear]) == Some(false)
+                }) {
+                    register.initial = Initial::Reset(Lit::ZERO);
+                } else if preset.is_some_and(|preset| {
+                    scratch.satisfiable(aig, &[asserted, !preset]) == Some(false)
+                }) {
+                    register.initial = Initial::Reset(Lit::ONE);
+                }
+            }
+        }
+        self.roots = ports
+            .iter()
+            .map(|net| net.name().to_owned())
+            .zip(cycle.outputs.iter().cloned())
+            .chain(
+                self.registers
+                    .iter()
+                    .zip(&cycle.controls)
+                    .map(|(register, control)| {
+                        let mut lits = control.lits();
+                        // An idle-phase substitution may mask a clock-as-data
+                        // read that still affects the active phase.
+                        if self.active_order.is_some() {
+                            lits.extend(raw_controls[register.state].lits());
+                        }
+                        (register.name.clone(), lits)
+                    }),
+            )
+            .collect();
     }
 }
 
@@ -1644,80 +2228,41 @@ fn latch_read(lowering: &Lowering<'_>, latch: usize, mut readers: BTreeSet<&str>
     )
 }
 
-/// A latch a clock gate could be made of: one with neither a `clear` nor a
-/// `preset`, whose enable is a primary input bit.
+/// A level-sensitive latch whose transparency is a primary clock level.
 struct Latch<'a> {
-    /// The bit it is transparent on. `falling` says it is transparent while
-    /// the bit is low.
     enable: Clock<'a>,
 }
 
 impl<'a> Latch<'a> {
-    /// The latch of the state element `state` of `lowering`, or `None` with
-    /// a diagnostic that says why it is none, and whether that diagnostic
-    /// is a condition of the clock gate pattern.
     fn of(
-        lowering: &mut Lowering<'a>,
-        aig: &mut Aig,
+        lowering: &Lowering<'a>,
         port_ph: &[Option<Lit>],
         state: usize,
+        control: &Controls,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (Option<Self>, bool) {
+    ) -> Option<Self> {
         let element = &lowering.states[state];
         let Sequential::Latch {
             data_in, enable, ..
         } = element.model
         else {
-            return (None, false);
+            return None;
+        };
+        let detail = if data_in.is_none() || enable.is_none() {
+            "without both `data_in` and `enable`"
+        } else if let Some(enable) = Clock::on_port(lowering, port_ph, control.clock) {
+            return Some(Self { enable });
+        } else {
+            "whose enable does not resolve to a primary clock bit or its complement"
         };
         let cell = lowering.instances[element.instance].cell_name;
-        let (name, side) = (element.name.clone(), lowering.side());
-        let unsupported = |diagnostics: &mut Vec<Diagnostic>, detail: &str| {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::Latch,
-                Some(side),
-                &name,
-                format!(
-                    "cell `{cell}` holds a latch {detail}, and only the latch of a clock gate is \
-                     modelled"
-                ),
-            ));
-        };
-        if data_in.is_none() || enable.is_none() {
-            unsupported(diagnostics, "without both `data_in` and `enable`");
-            return (None, false);
-        }
-        let controls = lowering.controls(aig, diagnostics, state);
-        let lit = |kind| {
-            controls
-                .iter()
-                .find(|(found, _)| *found == kind)
-                .and_then(|(_, lit)| *lit)
-        };
-        let Some(enable) =
-            lit(EndpointKind::Enable).and_then(|lit| Clock::on_port(lowering, port_ph, lit))
-        else {
-            unsupported(diagnostics, "whose enable is not a primary input bit");
-            return (None, false);
-        };
-        for (attribute, kind) in [
-            ("clear", EndpointKind::Clear),
-            ("preset", EndpointKind::Preset),
-        ] {
-            if lit(kind).is_some() {
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::ClockGate,
-                    Some(side),
-                    &name,
-                    format!(
-                        "cell `{cell}` gives latch `{name}` a `{attribute}`, and the latch of a \
-                         clock gate has neither a `clear` nor a `preset`"
-                    ),
-                ));
-                return (None, true);
-            }
-        }
-        (Some(Self { enable }), false)
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::Latch,
+            Some(lowering.side()),
+            &element.name,
+            format!("cell `{cell}` holds a latch {detail}"),
+        ));
+        None
     }
 }
 
@@ -1910,6 +2455,13 @@ fn derive<'a>(
             detail,
         ),
     };
+    let element = &lowering.states[latch_state];
+    if element.model.clear().is_some() || element.model.preset().is_some() {
+        return other(
+            Some(latch_state),
+            format!("{reads}, whose clock-gate latch `{latch_name}` has asynchronous controls"),
+        );
+    }
     if !model.enable.same_bit(clock) {
         return at_latch(format!(
             "it is transparent while {} is {transparent}, and the gate {} that clocks \
@@ -1969,7 +2521,7 @@ fn derive<'a>(
 /// Gives every input port bit of `lowering` a fresh placeholder variable,
 /// and returns them by bit index.
 fn placeholders(lowering: &mut Lowering<'_>, aig: &mut Aig) -> Vec<Option<Lit>> {
-    let bits = lowering.module.bit_count() as usize;
+    let bits = lowering.flat.bit_count() as usize;
     let mut placeholders = vec![None; bits];
     lowering.restart(|bit| {
         let lit = aig.new_input();
@@ -1989,7 +2541,7 @@ impl Controls {
     }
 }
 
-/// The flip-flop expressions of the state element `state` in the cycle being
+/// The clock, data and asynchronous controls of the state element `state` in the cycle being
 /// lowered. An expression the cell does not give is absent.
 fn controls_of(
     lowering: &mut Lowering<'_>,
@@ -2006,14 +2558,107 @@ fn controls_of(
     };
     for (kind, lit) in lowering.controls(aig, diagnostics, state) {
         match kind {
-            EndpointKind::ClockedOn => controls.clock = lit.unwrap_or(Lit::ZERO),
-            EndpointKind::NextState => controls.next = lit.unwrap_or(Lit::ZERO),
+            EndpointKind::ClockedOn | EndpointKind::Enable => {
+                controls.clock = lit.unwrap_or(Lit::ZERO)
+            }
+            EndpointKind::NextState | EndpointKind::DataIn => {
+                controls.next = lit.unwrap_or(Lit::ZERO)
+            }
             EndpointKind::Clear => controls.clear = lit,
             EndpointKind::Preset => controls.preset = lit,
-            EndpointKind::Output | EndpointKind::DataIn | EndpointKind::Enable => {}
+            EndpointKind::Output | EndpointKind::BlackBoxInput => {}
         }
     }
     controls
+}
+
+/// Apply asynchronous controls to the held or transparent value. The next
+/// phase starts with the results, including asynchronous changes to closed latches.
+fn settle_phase(
+    lowering: &mut Lowering<'_>,
+    aig: &mut Aig,
+    diagnostics: &mut Vec<Diagnostic>,
+    order: &[PhaseUpdate],
+) {
+    for update in order {
+        let state = update.state;
+        let (value, clear, preset) = if update.transparent {
+            let control = controls_of(lowering, aig, diagnostics, state);
+            (control.next, control.clear, control.preset)
+        } else {
+            let [clear, preset] = lowering.asynchronous(aig, diagnostics, state);
+            (lowering.state_lits[state], clear, preset)
+        };
+        lowering.settle_state(state, mux(aig, clear, preset, value));
+    }
+}
+
+/// Order the asynchronous controls and transparent data paths of one clock
+/// level. An opaque latch with no controls is a source in this graph.
+fn phase_order(
+    registers: &[Register],
+    controls: &[Controls],
+    placeholders: &[Lit],
+    high: bool,
+    lowering: &Lowering<'_>,
+    aig: &Aig,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<PhaseUpdate> {
+    let mut changing = BTreeMap::new();
+    for (index, register) in registers.iter().enumerate() {
+        let control = &controls[register.state];
+        if control.clear.is_some()
+            || control.preset.is_some()
+            || register.transparent_high == Some(high)
+        {
+            changing.insert(placeholders[register.state], index);
+        }
+    }
+    let mut dependencies = vec![BTreeSet::new(); registers.len()];
+    for &index in changing.values() {
+        let register = &registers[index];
+        let control = &controls[register.state];
+        let data = (register.transparent_high == Some(high)).then_some(control.next);
+        for (attribute, lit) in [
+            ("clear", control.clear),
+            ("preset", control.preset),
+            ("data_in", data),
+        ] {
+            for node in lit.into_iter().flat_map(|lit| aig.cone_of_influence(lit)) {
+                if attribute != "data_in" && node == placeholders[register.state] {
+                    let element = &lowering.states[register.state];
+                    let instance = &lowering.instances[element.instance];
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::UnsupportedCell,
+                        Some(lowering.side()),
+                        &instance.name,
+                        format!(
+                            "the `{attribute}` of cell `{}` reads the state of its own cell",
+                            instance.cell_name
+                        ),
+                    ));
+                } else if let Some(&other) = changing.get(&node) {
+                    dependencies[index].insert(other);
+                }
+            }
+        }
+    }
+    dependency_order(
+        changing.into_values(),
+        &dependencies,
+        registers,
+        lowering.side(),
+        diagnostics,
+    )
+    .into_iter()
+    .map(|index| {
+        let register = &registers[index];
+        PhaseUpdate {
+            state: register.state,
+            transparent: register.transparent_high == Some(high),
+        }
+    })
+    .collect()
 }
 
 /// The registers with a control, each after every register whose shown value
@@ -2022,7 +2667,7 @@ fn controls_of(
 fn dependency_order(
     controlled: impl Iterator<Item = usize>,
     dependencies: &[BTreeSet<usize>],
-    states: &[StateElement<'_>],
+    states: &[Register],
     side: Side,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<usize> {
@@ -2051,7 +2696,7 @@ fn dependency_order(
                             Some(side),
                             &states[current].name,
                             format!(
-                                "its `clear` or `preset` reads the shown value of `{}`, which \
+                                "its level-sensitive function reads the shown value of `{}`, which \
                                  reads it back through no state element",
                                 states[other].name
                             ),
@@ -2073,8 +2718,8 @@ fn dependency_order(
 
 /// The pin the clock expression of a flip-flop reads, and the net it is
 /// tied to, when the expression is a pin alone that reads a net.
-fn clock_pin<'b>(
-    lowering: &Lowering<'b>,
+fn clock_pin<'a, 'b>(
+    lowering: &'b Lowering<'a>,
     instance: usize,
     expr: &'b Expr,
 ) -> Option<(&'b str, &'b str)> {
@@ -2086,7 +2731,7 @@ fn clock_pin<'b>(
     let Signal::Net(bit) = instance.pins.get(name)? else {
         return None;
     };
-    let (net, _) = lowering.module.location(*bit)?;
+    let (net, _) = lowering.flat.location(*bit)?;
     Some((name, net.name()))
 }
 
@@ -2102,7 +2747,7 @@ fn clock_detail(lowering: &Lowering<'_>, instance: usize, expr: &Expr) -> String
                 "the clock pin `{name}` of cell `{cell}` is tied to the constant 1'b{}",
                 u8::from(*value)
             ),
-            Some(Signal::Net(bit)) => match lowering.module.location(*bit) {
+            Some(Signal::Net(bit)) => match lowering.flat.location(*bit) {
                 Some((net, Some(index))) => format!(
                     "the clock pin `{name}` of cell `{cell}` reads `{net}[{index}]`, and only a \
                      primary input or a clock gate can clock a flip-flop",
@@ -2133,6 +2778,12 @@ fn nets<'a>(ports: &'a [Port<'a>], side: usize) -> impl Iterator<Item = &'a Net>
         .map(move |&port| if side == 0 { port.0 } else { port.1 })
 }
 
+/// The input ports that are matched by nothing and that the side `side`
+/// has, in the order the product lists them.
+fn solos<'a>(solo: &'a [Solo<'a>], side: usize) -> impl Iterator<Item = &'a Solo<'a>> + 'a {
+    solo.iter().filter(move |solo| solo.side.index() == side)
+}
+
 /// The value a register takes at the edge when it is clocked through a gate
 /// that holds `enable`: `load` when the enable is true, and otherwise the
 /// `hold` it shows.
@@ -2147,4 +2798,47 @@ fn enabled(aig: &mut Aig, enable: Lit, load: Lit, hold: Lit) -> Lit {
 fn mux(aig: &mut Aig, clear: Option<Lit>, preset: Option<Lit>, value: Lit) -> Lit {
     let value = clear.map_or(value, |clear| aig.and(value, !clear));
     preset.map_or(value, |preset| aig.or(value, preset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::liberty::Library;
+    use crate::frontend::verilog::Design;
+    use crate::lec::sweep::INCREMENTAL_SWEEPS;
+
+    #[test]
+    fn a_bounded_search_of_easy_queries_does_not_sweep() {
+        let library = |source| Library::parse(source).unwrap();
+        let gold_library = library(include_str!("../fixtures/lec/gold_cells.lib"));
+        let gate_library = library(include_str!("../fixtures/lec/gate_cells.lib"));
+        let design = |source| Design::parse(source).unwrap();
+        let gold = design(include_str!("../fixtures/lec/counter_gold.v"));
+        let gate = design(include_str!("../fixtures/lec/counter_gate.v"));
+        let side = |design, library| Netlist {
+            design,
+            library,
+            top: None,
+        };
+        let options = Options {
+            depth: 64,
+            reset: Some(Reset {
+                input: "rst_n",
+                polarity: Polarity::ActiveLow,
+                cycles: 1,
+            }),
+            ..Options::default()
+        };
+        let before = INCREMENTAL_SWEEPS.get();
+        let report = check(
+            &side(&gold, &gold_library),
+            &side(&gate, &gate_library),
+            &options,
+        );
+        assert!(matches!(
+            report,
+            Report::BoundedEquivalent { depth: 64, .. }
+        ));
+        assert_eq!(INCREMENTAL_SWEEPS.get(), before);
+    }
 }

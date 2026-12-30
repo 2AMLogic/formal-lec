@@ -12,7 +12,9 @@
 //! # Conditions
 //!
 //! A [`Condition`] is one bit of a net of the top module, an internal net or
-//! a port, with a value. [`Options::require`] lists those that must hold in
+//! a port, with a value. The netlist is read as [`crate::lec`] reads it,
+//! with every instance of a module expanded, so a net below the compared
+//! module is named by its path. [`Options::require`] lists those that must hold in
 //! every cycle and [`Options::assume`] those that are taken to hold in every
 //! cycle. A condition reads the value the net has within its cycle.
 //!
@@ -74,13 +76,16 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{cycle_inputs, Clock, Formula, InitialState, Polarity, Reset, Start, System};
 use crate::aig::{Aig, Lit};
 use crate::frontend::verilog::{Bit, Direction, Module, Net};
+use crate::lec::Resolved;
 use crate::lec::{self, Diagnostic, DiagnosticKind, Lowering, Netlist, Side};
+use crate::limit::Budget;
 use crate::sat::{self, SolveResult};
 
 /// One bit of a net of the top module and the value it is to have.
@@ -222,9 +227,15 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
         .map(|condition| (condition.net, condition.bit))
         .collect();
     let mut diagnostics = Vec::new();
-    let Some(mut unrolling) =
-        Unrolling::build(netlist, options.reset, &watch, None, &mut diagnostics)
-    else {
+    // This check has no limit: its queries always end.
+    let budget = Budget::default();
+    let Some(mut unrolling) = Unrolling::build(
+        netlist,
+        options.reset,
+        Observations::Nets(&watch),
+        &budget,
+        &mut diagnostics,
+    ) else {
         // There is one netlist, so no diagnostic is about a side.
         for diagnostic in &mut diagnostics {
             diagnostic.side = None;
@@ -250,10 +261,10 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
             .map(|lit| !lit)
             .collect();
         let assumed: Vec<_> = holds.collect();
-        if !unrolling.assume(&assumed) {
+        if !unrolling.assume(&assumed).expect(ENDS) {
             return Report::ContradictoryAssumptions { cycle };
         }
-        if let Some((index, model)) = unrolling.first_true(failures.iter().copied()) {
+        if let Some((index, model)) = unrolling.first_true(failures.iter().copied()).expect(ENDS) {
             let condition = &options.require[index];
             return unrolling.witness(
                 cycle,
@@ -273,6 +284,8 @@ pub fn check(netlist: &Netlist<'_>, options: &Options<'_>) -> Report {
     }
 }
 
+const ENDS: &str = "a query without a limit ends";
+
 /// The literals of one cycle.
 pub(crate) struct Frame {
     /// The input ports but the clock, in port order, and their bits.
@@ -282,6 +295,8 @@ pub(crate) struct Frame {
     /// The value each register shows in the cycle, after its controls act,
     /// in register order.
     pub(crate) state: Vec<Lit>,
+    /// Shown registers at the active level on a side with ordinary latches.
+    pub(crate) active: Option<Vec<Lit>>,
     /// The enable each clock gate's latch holds at the edge that ends the
     /// cycle, per latch in state element order.
     pub(crate) latches: Vec<Lit>,
@@ -319,24 +334,42 @@ pub(crate) struct Trace {
     pub(crate) truncated: bool,
 }
 
+/// Resolves, against the netlist with its hierarchy expanded, the clock a
+/// property check samples on when the netlist has no flip-flop: the name of
+/// a one-bit input, or of a clock external to the module, and whether its
+/// edge is falling. `None` declares no clock.
+pub(crate) type SamplingClock<'a> = &'a dyn Fn(&Module) -> Option<(String, bool)>;
+
+pub(crate) enum Observations<'a> {
+    Nets(&'a [(&'a str, Option<i32>)]),
+    Properties(Option<SamplingClock<'a>>),
+}
+
 impl<'a> Unrolling<'a> {
     /// Lowers `netlist` to a transition system and checks that it can be
     /// unrolled with the net bits of `watch` read in every cycle, each given
     /// as in a [`Condition`]. A combinational netlist may be sampled on
-    /// an input clock or on a clock external to the module.
+    /// an input clock or on a clock external to the module: `sampling_clock`
+    /// resolves that clock against the expanded netlist, or is `None` for
+    /// no declared clock.
     pub(crate) fn build(
         netlist: &Netlist<'a>,
         reset: Option<Reset<'_>>,
-        watch: &[(&str, Option<i32>)],
-        sampling_clock: Option<(&str, bool)>,
+        observations: Observations<'_>,
+        budget: &Budget,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let lowering = Lowering::new(netlist, Side::Gold, diagnostics)?;
-        let module: &'a Module = lowering.module;
+        let (hierarchy, watch, sampling_clock) = match observations {
+            Observations::Nets(watch) => (lec::Hierarchy::Netlist(&[]), watch, None),
+            Observations::Properties(clock) => (lec::Hierarchy::Sva, &[][..], clock),
+        };
+        let lowering = Lowering::new(netlist, Side::Gold, hierarchy, diagnostics)?;
+        // A net below the compared module is watched by its path.
         let watched: Vec<(String, Bit)> = watch
             .iter()
-            .filter_map(|&(net, bit)| find_bit(module, net, bit, diagnostics))
+            .filter_map(|&(net, bit)| find_bit(&lowering.flat, net, bit, diagnostics))
             .collect();
+        let module: &'a Module = lowering.module;
         let mut inputs: Vec<&'a Net> = module.inputs().collect();
         let reset = reset.and_then(|reset| {
             let port = inputs
@@ -361,14 +394,16 @@ impl<'a> Unrolling<'a> {
         let held = reset
             .filter(|(_, _, cycles)| *cycles > 0)
             .map(|(port, polarity, _)| (inputs[port], polarity));
-        let mut system = System::analyse(lowering, &mut aig, held, diagnostics)?;
-        if let Some((name, falling)) = sampling_clock {
+        let mut system = System::analyse(lowering, &mut aig, held, None, budget, diagnostics)?;
+        if let Some((name, falling)) =
+            sampling_clock.and_then(|resolve| resolve(&system.lowering.flat))
+        {
             // Use the inferred clock on a sequential netlist. Otherwise a
             // declared input or an external event can supply the ticks.
             let port = system
                 .clock
                 .map(|clock| clock.port)
-                .or_else(|| module.net(name));
+                .or_else(|| module.net(&name));
             if let Some(port) = port {
                 if port.direction() != Some(Direction::Input) || port.width() != 1 {
                     diagnostics.push(Diagnostic::new(
@@ -416,7 +451,7 @@ impl<'a> Unrolling<'a> {
             watched: Vec::new(),
             initial,
             frames: Vec::new(),
-            formula: Formula::default(),
+            formula: Formula::on(budget),
         };
         unrolling.watch(&watched, diagnostics)?;
         diagnostics.is_empty().then_some(unrolling)
@@ -437,8 +472,17 @@ impl<'a> Unrolling<'a> {
     }
 
     /// The input ports but the clock, in port order.
+    /// The netlist with its hierarchy expanded, as the unrolling lowers it.
+    pub(crate) fn module(&self) -> Rc<Module> {
+        Rc::clone(&self.system.lowering.flat)
+    }
+
     pub(crate) fn inputs(&self) -> &[&'a Net] {
         &self.inputs
+    }
+
+    pub(crate) fn gates(&self) -> &[usize] {
+        &self.system.gates
     }
 
     /// The name of each register, in register order.
@@ -511,10 +555,14 @@ impl<'a> Unrolling<'a> {
             &mut self.aig,
             self.inputs.iter().copied(),
             self.reset,
+            &Resolved::default(),
             self.frames.len(),
         );
         self.system.begin_cycle(
-            self.inputs.iter().copied().zip(&inputs),
+            self.inputs
+                .iter()
+                .copied()
+                .zip(inputs.iter().map(Vec::as_slice)),
             self.frames.last().map(|last| last.next.as_slice()),
             &self.initial,
             Start::FromReset,
@@ -541,6 +589,7 @@ impl<'a> Unrolling<'a> {
             inputs,
             watched,
             state: self.system.shown(),
+            active: cycle.active,
             latches: cycle.latches,
             next: cycle.next,
         });
@@ -549,12 +598,19 @@ impl<'a> Unrolling<'a> {
 
     /// Add this cycle's assumptions permanently. Without a new assumption
     /// every trace so far extends by a cycle.
-    pub(crate) fn assume(&mut self, assumed: &[Lit]) -> bool {
+    ///
+    /// Whether some trace still meets them all, or `None` when the budget
+    /// ran out before that was settled.
+    pub(crate) fn assume(&mut self, assumed: &[Lit]) -> Option<bool> {
         for &lit in assumed {
             let lit = self.formula.push(&self.aig, lit);
             self.formula.solver.add_clause(&[lit]);
         }
-        assumed.is_empty() || matches!(self.formula.solve(&[]), SolveResult::Sat(_))
+        if assumed.is_empty() {
+            return Some(true);
+        }
+        let result = self.formula.solve(&[])?;
+        Some(matches!(result, SolveResult::Sat(_)))
     }
 
     /// The first literal that can be 1 under the assumptions, with a model
@@ -562,30 +618,37 @@ impl<'a> Unrolling<'a> {
     pub(crate) fn first_true(
         &mut self,
         lits: impl ExactSizeIterator<Item = Lit> + Clone,
-    ) -> Option<(usize, sat::Model)> {
+    ) -> Option<Option<(usize, sat::Model)>> {
+        // The outer `None` is a budget that ran out, which answers nothing.
         // A single query suffices when no condition can fail. Only a
         // satisfiable disjunction needs a search in item or start order.
         if lits.len() > 1 {
             let any = lits
                 .clone()
                 .fold(Lit::ZERO, |any, lit| self.aig.or(any, lit));
-            self.solve_for(any)?;
+            if self.solve_for(any)?.is_none() {
+                return Some(None);
+            }
         }
-        lits.enumerate()
-            .find_map(|(index, lit)| self.solve_for(lit).map(|model| (index, model)))
+        for (index, lit) in lits.enumerate() {
+            if let Some(model) = self.solve_for(lit)? {
+                return Some(Some((index, model)));
+            }
+        }
+        Some(None)
     }
 
-    fn solve_for(&mut self, lit: Lit) -> Option<sat::Model> {
+    fn solve_for(&mut self, lit: Lit) -> Option<Option<sat::Model>> {
         if lit == Lit::ZERO {
-            return None;
+            return Some(None);
         }
         let lit = self.formula.push(&self.aig, lit);
-        match self.formula.solve(&[lit]) {
-            SolveResult::Sat(model) => Some(model),
+        match self.formula.solve(&[lit])? {
+            SolveResult::Sat(model) => Some(Some(model)),
             SolveResult::Unsat => {
                 // Later assumptions can only narrow the set of traces.
                 self.formula.solver.add_clause(&[!lit]);
-                None
+                Some(None)
             }
         }
     }

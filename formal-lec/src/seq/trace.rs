@@ -9,9 +9,15 @@
 //!
 //! One scope per side, `gold` and `gate`. Each holds every named net of its
 //! module, in declaration order, as a `wire`: the input ports, the clock, the
-//! outputs and the internal wires. Then every register, as a `reg` named as
-//! the reports name it: by its instance, or `instance.symbol` when its cell
-//! holds several state groups. A bus keeps its declared range, `[3:0]` or
+//! outputs and the internal wires. A netlist with a hierarchy is read as
+//! [`crate::lec`] reads it, with every instance of a module expanded, so a
+//! net below the compared module is a wire under its path, `u0.c.nxt`.
+//! A name the format cannot hold, such as the escaped identifier `$a`, or
+//! one that starts with a backslash, is written after a backslash, with `%`
+//! and any byte that is not printable ASCII as `%` and two hexadecimal digits.
+//!
+//! Then every register, as a `reg` named as the reports name it: by its
+//! instance, or `instance.symbol` when its cell holds several state groups. A bus keeps its declared range, `[3:0]` or
 //! `[0:3]`, and is written most significant bit first, which is its left
 //! bound. The inputs are the same nets on both sides and carry the same
 //! values. The latch of a clock gate is no register and has no `reg`: its
@@ -21,13 +27,11 @@
 //! # Time
 //!
 //! One cycle takes 10 time units ([`CYCLE`]), and cycle `n` starts at time
-//! `10 * n`. The active clock edge is at the start of the cycle: a register
-//! takes there the value it shows in the cycle, and the inputs of the cycle
-//! appear there too. The outputs of the cycle are what the file shows from
-//! `10 * n` on, so the difference of cycle `c` is at time `10 * c`. At
-//! `10 * n + 5` the clock returns to its idle level, and the nets derived from
-//! it, the output of a clock inverter for example, take their other value
-//! there. For a design clocked on the rising edge the clock is high from
+//! `10 * n` with the new inputs and flip-flop state. The file shows the
+//! settled active phase there and the settled idle phase at `10 * n + 5`.
+//! An ordinary latch has a `reg` and its output nets follow these phases.
+//! The compared output value of cycle `n` is the idle sample at `10 * n + 5`.
+//! For a design clocked on the rising edge the clock is high from
 //! `10 * n` to `10 * n + 5` and low until `10 * n + 10`; for one clocked on
 //! the falling edge, the other way round. A pair without a clock port has no
 //! second time in a cycle. The unit of the time scale names no physical time:
@@ -38,7 +42,7 @@
 //! active in cycle `n + 1`. Its output shows the enable of the cycle before
 //! at `10 * n`, the enable of the cycle at `10 * n + 5`, and the gated clock
 //! is the clock and that value: it rises at `10 * n` exactly when the
-//! register loads. No witness says what a latch held before the first cycle,
+//! register loads. No witness says what a gate latch held before the first cycle,
 //! so its output, and the gated clock derived from it, are `x` at time 0.
 //!
 //! # What is `x`
@@ -143,10 +147,9 @@ use std::fmt;
 
 use super::{InitialState, Options, Polarity, Product, Report, Start};
 use crate::aig::{Aig, Lit, Node};
-use crate::frontend::liberty::Sequential;
-use crate::frontend::verilog::{Bit, Net};
+use crate::frontend::verilog::{Bit, Module, Net};
 use crate::lec::{self, Diagnostic, Lowering, Netlist, Side};
-use crate::vcd::{Dump, Type, Value, Variable, Writer};
+use crate::vcd::{reference, Dump, Type, Value, Variable, Writer};
 
 /// The time units one cycle of a trace takes. Cycle `n` starts at time
 /// `CYCLE * n`, and the clock returns to its idle level at `CYCLE * n +
@@ -188,13 +191,12 @@ pub enum Error {
         /// The cycle the report names.
         cycle: usize,
     },
-    /// The witness gives no value for `name`: an input of cycle `cycle`, or,
-    /// when `cycle` is `None`, a register that starts free.
+    /// The witness is missing an input port or black box output in cycle
+    /// `cycle`, or an initial value for a register that starts free.
     Missing {
-        /// The cycle of the input, and `None` for the value in cycle 0 of a
-        /// register.
+        /// The cycle, or `None` for a free initial register value.
         cycle: Option<usize>,
-        /// The input port or the register.
+        /// The input port, black box output, or register.
         name: String,
     },
     /// The witness gives `name` the value `value`, which is not a sized
@@ -225,6 +227,9 @@ pub enum Error {
     },
     /// The witness replays, but not to the difference the report names.
     Replay(Replay),
+    /// The conflicts of [`Options::budget`] ran out while the netlists were
+    /// lowered for the replay.
+    Stopped,
     /// The file cannot be written.
     Format(crate::vcd::Error),
 }
@@ -266,6 +271,7 @@ pub enum Replay {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped => write!(f, "the conflict limit stopped the replay"),
             Self::NoWitness => {
                 write!(
                     f,
@@ -310,7 +316,7 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "the witness gives no value for the input `{name}` in cycle {cycle}"
+                    "the witness gives no value for `{name}` in cycle {cycle}"
                 )
             }
             Self::Value { name, value, width } => write!(
@@ -377,7 +383,9 @@ pub fn vcd(
         initial_gold,
         initial_gate,
         cycles,
+        black_boxes: reported_boxes,
         truncated,
+        ..
     } = report
     else {
         return Err(Error::NoWitness);
@@ -406,18 +414,29 @@ pub fn vcd(
     }
 
     let mut diagnostics = Vec::new();
-    let Some(product) = Product::build(gold, gate, options, Start::FromReset, &mut diagnostics)
-    else {
+    // Lowering may ask the solver about controls, on the run's budget.
+    let budget = options.budget.cloned().unwrap_or_default();
+    let stopped = budget.stopped_queries();
+    let product = Product::build(
+        gold,
+        gate,
+        options,
+        Start::FromReset,
+        &budget,
+        &mut diagnostics,
+    );
+    if budget.stopped_queries() != stopped {
+        return Err(Error::Stopped);
+    }
+    let Some(product) = product else {
         return Err(unknown(diagnostics, options.limits.diagnostics));
     };
-    let index = product
-        .outputs
-        .iter()
-        .position(|(net, _)| net.name() == output)
+    let index = (0..product.compared_len())
+        .find(|&index| product.compared(index).0 == *output)
         .ok_or_else(|| Error::Output {
             name: output.to_owned(),
         })?;
-    let width = product.outputs[index].0.width();
+    let width = product.compared(index).1;
     for value in [gold_value, gate_value] {
         if bits(value, width).is_none() {
             return Err(Error::Value {
@@ -427,8 +446,19 @@ pub fn vcd(
             });
         }
     }
-    let witness = Witness::read(&product, [initial_gold, initial_gate], cycles)?;
-    let mut trace = Trace::new(product, [gold, gate], &witness, options.limits.diagnostics)?;
+    let witness = Witness::read(
+        &product,
+        [initial_gold, initial_gate],
+        cycles,
+        reported_boxes,
+    )?;
+    let mut trace = Trace::new(
+        product,
+        [gold, gate],
+        options.black_boxes,
+        &witness,
+        options.limits.diagnostics,
+    )?;
     let expected = Expected {
         cycle,
         index,
@@ -460,16 +490,26 @@ struct Witness {
     /// Per cycle, per matched input port but the clock, its bits, most
     /// significant first.
     inputs: Vec<Vec<Vec<bool>>>,
+    /// Per side, per cycle, per port that side has alone, its bits, most
+    /// significant first: the ports the product lists for that side, in
+    /// its order.
+    solo: [Vec<Vec<Vec<bool>>>; 2],
+    /// Per cycle, per black box of the product, in its order: the bits of
+    /// its output pins, most significant first over the pins in name order.
+    /// There is one entry per cycle, even when there are no black boxes.
+    black_boxes: Vec<Vec<Vec<bool>>>,
 }
 
 impl Witness {
     /// Reads the initial states and the cycles of the witness of a report
-    /// that was found on `product`. The reset port has its asserted level in
-    /// every cycle the options hold it.
+    /// that was found on `product`, with the black box outputs `black_boxes`
+    /// gives per cycle. The reset port has its asserted level in every cycle
+    /// the options hold it.
     fn read(
         product: &Product<'_>,
         initial: [&InitialState; 2],
         cycles: &[BTreeMap<String, String>],
+        black_boxes: &[BTreeMap<String, String>],
     ) -> Result<Self, Error> {
         let mut starts = [Vec::new(), Vec::new()];
         for side in 0..2 {
@@ -496,6 +536,20 @@ impl Witness {
                 starts[side].push(value);
             }
         }
+        let read_word = |cycle, values: Option<&BTreeMap<String, String>>, name: String, width| {
+            let value =
+                values
+                    .and_then(|values| values.get(&name))
+                    .ok_or_else(|| Error::Missing {
+                        cycle: Some(cycle),
+                        name: name.clone(),
+                    })?;
+            bits(value, width).ok_or_else(|| Error::Value {
+                name,
+                value: value.clone(),
+                width,
+            })
+        };
         let inputs = cycles
             .iter()
             .enumerate()
@@ -504,15 +558,45 @@ impl Witness {
                     .inputs
                     .iter()
                     .map(|(net, _)| {
-                        let value = values.get(net.name()).ok_or_else(|| Error::Missing {
-                            cycle: Some(cycle),
-                            name: net.name().to_owned(),
-                        })?;
-                        bits(value, net.width()).ok_or_else(|| Error::Value {
-                            name: net.name().to_owned(),
-                            value: value.clone(),
-                            width: net.width(),
+                        read_word(cycle, Some(values), net.name().to_owned(), net.width())
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let solo = std::array::from_fn(|side| {
+            cycles
+                .iter()
+                .enumerate()
+                .map(|(cycle, values)| {
+                    super::solos(&product.solo, side)
+                        .map(|solo| {
+                            read_word(
+                                cycle,
+                                Some(values),
+                                lec::solo_name(solo.side, solo.net.name()),
+                                solo.net.width(),
+                            )
                         })
+                        .collect::<Result<Vec<_>, Error>>()
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        });
+        let solo = match solo {
+            [gold, gate] => [gold?, gate?],
+        };
+        let black_boxes = (0..cycles.len())
+            .map(|cycle| {
+                let values = black_boxes.get(cycle);
+                product
+                    .black_boxes
+                    .iter()
+                    .map(|black_box| {
+                        let mut word = Vec::new();
+                        for &(pin, width) in &black_box.outputs {
+                            let name = format!("{}.{pin}", black_box.name);
+                            word.extend(read_word(cycle, values, name, width)?);
+                        }
+                        Ok(word)
                     })
                     .collect::<Result<Vec<_>, Error>>()
             })
@@ -531,6 +615,8 @@ impl Witness {
         Ok(Self {
             initial: starts,
             inputs,
+            solo,
+            black_boxes,
         })
     }
 }
@@ -560,12 +646,55 @@ struct Trace<'a> {
     variables: [Variables; 2],
 }
 
-/// The variables of one side of the file.
-struct Variables {
+/// The VCD variables for one module scope.
+pub(crate) struct Variables {
     /// One per named net of the module, in declaration order.
     nets: Vec<Variable>,
     /// One per register, in register order.
     registers: Vec<Variable>,
+}
+
+impl Variables {
+    /// Declares the module's nets in declaration order, then its registers
+    /// in the order used by the samples.
+    pub(crate) fn declare<'a>(
+        writer: &mut Writer,
+        scope: &str,
+        module: &Module,
+        register_names: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, crate::vcd::Error> {
+        writer.scope(&reference(scope))?;
+        let nets = module
+            .nets()
+            .iter()
+            .map(|net| {
+                let range = net.range().map(|range| (range.msb(), range.lsb()));
+                writer.variable(Type::Wire, &reference(net.name()), range)
+            })
+            .collect::<Result<_, _>>()?;
+        let registers = register_names
+            .map(|name| writer.variable(Type::Reg, &reference(name), None))
+            .collect::<Result<_, _>>()?;
+        writer.upscope()?;
+        Ok(Self { nets, registers })
+    }
+
+    /// Writes the net and register values from one evaluation of `nets`.
+    pub(crate) fn write(
+        &self,
+        dump: &mut Dump,
+        nets: &Nets,
+        sample: &[Value],
+    ) -> Result<(), crate::vcd::Error> {
+        for (variable, lits) in self.nets.iter().zip(&nets.lits) {
+            let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, sample)).collect();
+            dump.change(*variable, &bits)?;
+        }
+        for (variable, lit) in self.registers.iter().zip(&nets.registers) {
+            dump.change(*variable, &[sample[lit.node_id()]])?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Trace<'a> {
@@ -574,6 +703,7 @@ impl<'a> Trace<'a> {
     fn new(
         product: Product<'a>,
         netlists: [&Netlist<'a>; 2],
+        black_boxes: &[&str],
         witness: &Witness,
         diagnostics_limit: usize,
     ) -> Result<Self, Error> {
@@ -582,10 +712,13 @@ impl<'a> Trace<'a> {
             Nets::new(
                 netlists[index],
                 side,
-                super::nets(&product.inputs, index),
+                super::nets(&product.inputs, index)
+                    .chain(super::solos(&product.solo, index).map(|solo| solo.net)),
                 product
                     .clock
                     .map(|clock| (clock.port.name(), clock.offset())),
+                &product.systems[index].gates,
+                lec::Hierarchy::Netlist(black_boxes),
                 &mut diagnostics,
             )
         };
@@ -604,27 +737,15 @@ impl<'a> Trace<'a> {
         }
 
         let mut writer = Writer::new();
-        let sides: [Result<Variables, Error>; 2] = std::array::from_fn(|side| {
-            let module = product.systems[side].lowering.module;
-            writer.scope(if side == 0 { "gold" } else { "gate" })?;
-            let nets = module
-                .nets()
-                .iter()
-                .map(|net| {
-                    let range = net.range().map(|range| (range.msb(), range.lsb()));
-                    writer.variable(Type::Wire, net.name(), range)
-                })
-                .collect::<Result<_, _>>()?;
-            let registers = product.systems[side]
+        let mut declare = |side: usize, scope| {
+            let system = &product.systems[side];
+            let names = system
                 .registers
                 .iter()
-                .map(|register| writer.variable(Type::Reg, &register.name, None))
-                .collect::<Result<_, _>>()?;
-            writer.upscope()?;
-            Ok(Variables { nets, registers })
-        });
-        let [gold_side, gate_side] = sides;
-        let variables = [gold_side?, gate_side?];
+                .map(|register| register.name.as_str());
+            Variables::declare(&mut writer, scope, &system.lowering.flat, names)
+        };
+        let variables = [declare(0, "gold")?, declare(1, "gate")?];
         let dump = writer.end_definitions()?;
         Ok(Self {
             product,
@@ -660,6 +781,22 @@ impl<'a> Trace<'a> {
                 }
             }
         }
+        for side in 0..2 {
+            for (lits, value) in frame.solo[side].iter().zip(&witness.solo[side][cycle]) {
+                for (&lit, &bit) in lits.iter().zip(value) {
+                    if lit.node_id() != 0 {
+                        self.assignment[lit.node_id()] = bit != lit.is_complemented();
+                    }
+                }
+            }
+        }
+        // The outputs of the black boxes, as the witness gives them.
+        let black_boxes = &witness.black_boxes[cycle];
+        for (word, value) in frame.black_boxes.iter().zip(black_boxes) {
+            for (&lit, &bit) in word.iter().zip(value) {
+                self.assignment[lit.node_id()] = bit != lit.is_complemented();
+            }
+        }
         // The clock port of the product, which no function reads as data.
         let clock = self.product.clock.map(|clock| !clock.falling);
         let start = CYCLE * cycle as u64;
@@ -681,21 +818,33 @@ impl<'a> Trace<'a> {
         if cycle == 0 {
             self.dump.dumpvars()?;
         }
+        // The ports of each side in the order its graph reads them: the
+        // matched ones, then those it has alone.
+        let inputs: [Vec<bool>; 2] = std::array::from_fn(|side| {
+            witness.inputs[cycle]
+                .iter()
+                .flatten()
+                .chain(witness.solo[side][cycle].iter().flatten())
+                .copied()
+                .collect()
+        });
         self.write(
-            &witness.inputs[cycle],
+            [&inputs[0], &inputs[1]],
             clock,
             &values,
             [&before[0], &before[1]],
+            black_boxes,
         )?;
         if let Some(active) = clock {
             self.dump.time(start + CYCLE / 2)?;
             // While the clock is idle the latch is transparent and shows
             // the enable of the cycle, which it holds at the next edge.
             self.write(
-                &witness.inputs[cycle],
+                [&inputs[0], &inputs[1]],
                 Some(!active),
                 &values,
                 [&held[0], &held[1]],
+                black_boxes,
             )?;
         }
         Ok(())
@@ -706,28 +855,39 @@ impl<'a> Trace<'a> {
     /// showing `held`, per side.
     fn write(
         &mut self,
-        inputs: &[Vec<bool>],
+        inputs: [&[bool]; 2],
         clock: Option<bool>,
         values: &[bool],
         held: [&[Lit]; 2],
+        black_boxes: &[Vec<bool>],
     ) -> Result<(), Error> {
-        for side in 0..2 {
+        for (side, enables) in held.into_iter().enumerate() {
             let nets = &self.nets[side];
             let variables = &self.variables[side];
             let shown = self.product.systems[side].shown();
-            let registers = shown.iter().map(|lit| lit.eval(values));
-            let latches: Vec<Value> = held[side]
+            let frame = self
+                .product
+                .frames
+                .last()
+                .expect("the current cycle was lowered");
+            let phase = if clock == self.product.clock.map(|clock| !clock.falling) {
+                frame.active[side].as_deref().unwrap_or(&shown)
+            } else {
+                &shown
+            };
+            let registers = phase.iter().map(|lit| lit.eval(values));
+            let latches: Vec<Value> = enables
                 .iter()
                 .map(|lit| Value::from(lit.eval(values)))
                 .collect();
-            let sample = nets.evaluate(inputs, clock, registers, &latches);
-            for (variable, lits) in variables.nets.iter().zip(&nets.lits) {
-                let bits: Vec<Value> = lits.iter().map(|&lit| value(lit, &sample)).collect();
-                self.dump.change(*variable, &bits)?;
-            }
-            for (variable, lit) in variables.registers.iter().zip(&nets.registers) {
-                self.dump.change(*variable, &[sample[lit.node_id()]])?;
-            }
+            let sample = nets.evaluate_slice(
+                inputs[side].iter().copied(),
+                clock,
+                registers,
+                &latches,
+                black_boxes,
+            );
+            variables.write(&mut self.dump, nets, &sample)?;
         }
         Ok(())
     }
@@ -735,22 +895,25 @@ impl<'a> Trace<'a> {
     /// Whether the outputs of the cycle last lowered agree with `expected`
     /// under `values`.
     fn check(&self, cycle: usize, values: &[bool], expected: &Expected<'_>) -> Result<(), Replay> {
-        let frame = self.product.frames.last().expect("the cycle was lowered");
-        let value = |side: usize, index: usize| lec::constant(&frame.outputs[side][index], values);
-        // Before the reported cycle every output is compared; in it, the
-        // reported output and those before it in port order.
+        // Before the reported cycle every compared function is compared; in
+        // it, the reported one and those before it in the order of the
+        // product: the outputs in port order, then the black box inputs.
         let last = if cycle == expected.cycle {
             expected.index
         } else {
-            frame.outputs[0].len() - 1
+            self.product.compared_len() - 1
         };
-        for (index, (net, _)) in self.product.outputs.iter().enumerate().take(last + 1) {
-            let (gold, gate) = (value(0, index), value(1, index));
+        for index in 0..last + 1 {
+            let name = self.product.compared(index).0;
+            let (gold, gate) = (
+                self.product.compared_value(cycle, 0, index, values),
+                self.product.compared_value(cycle, 1, index, values),
+            );
             if cycle < expected.cycle || index < expected.index {
                 if gold != gate {
                     return Err(Replay::Differs {
                         cycle,
-                        output: net.name().to_owned(),
+                        output: name,
                         gold,
                         gate,
                     });
@@ -773,27 +936,32 @@ pub(crate) struct Nets {
     /// Matched input ports in witness order, most significant bit first.
     pub(crate) inputs: Vec<Lit>,
     pub(crate) clock: Option<Lit>,
-    /// The placeholder of each flip-flop's state, in state element order.
+    /// Placeholders for the flip-flops and ordinary latches, in register order.
     pub(crate) registers: Vec<Lit>,
-    /// The placeholder of each latch's state, in state element order: every
-    /// latch of a design that unrolls is the latch of a clock gate.
+    /// Placeholders for the clock-gate latches, in state element order.
     pub(crate) latches: Vec<Lit>,
     /// One word per named net in declaration order, most significant bit first.
     pub(crate) lits: Vec<Vec<Lit>>,
+    /// Per black box instance, in name order: the placeholder of each of
+    /// its output bits, over its output pins in name order.
+    pub(crate) black_boxes: Vec<Vec<Lit>>,
 }
 
 impl Nets {
     /// Lowers `netlist` over placeholders for the bits of `ports`, in order,
     /// the clock bit `clock` names, a `port` name and the bit's offset from
-    /// the port's left bound, and each state element.
+    /// the port's left bound, each state element and each output bit of the
+    /// black boxes `black_boxes` names.
     pub(crate) fn new<'a>(
         netlist: &Netlist<'a>,
         side: Side,
         ports: impl Iterator<Item = &'a Net>,
         clock: Option<(&str, usize)>,
+        gates: &[usize],
+        hierarchy: lec::Hierarchy<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<Self> {
-        let mut lowering = Lowering::new(netlist, side, diagnostics)?;
+        let mut lowering = Lowering::new(netlist, side, hierarchy, diagnostics)?;
         let mut aig = Aig::for_ternary_simulation();
         let placeholders = super::placeholders(&mut lowering, &mut aig);
         let port_bit =
@@ -812,18 +980,28 @@ impl Nets {
             *lit = aig.new_input();
         }
         let (mut registers, mut latches) = (Vec::new(), Vec::new());
-        for (element, &lit) in lowering.states.iter().zip(&lowering.state_lits) {
-            match element.model {
-                Sequential::FlipFlop { .. } => registers.push(lit),
-                Sequential::Latch { .. } => latches.push(lit),
+        for (state, &lit) in lowering.state_lits.iter().enumerate() {
+            if gates.binary_search(&state).is_ok() {
+                latches.push(lit);
+            } else {
+                registers.push(lit);
             }
         }
-        let lits = lowering
-            .module
-            .nets()
-            .iter()
-            .map(|net| lowering.lower_net(&mut aig, diagnostics, net))
+        let black_boxes = lowering
+            .black_box_lits
+            .iter_mut()
+            .map(|word| {
+                word.iter_mut()
+                    .map(|lit| {
+                        *lit = aig.new_input();
+                        *lit
+                    })
+                    .collect()
+            })
             .collect();
+        // Every net of the flattened module, those below the compared
+        // module included, named by their path.
+        let lits = lowering.lower_nets(&mut aig, diagnostics);
         Some(Self {
             aig,
             inputs,
@@ -831,6 +1009,7 @@ impl Nets {
             registers,
             latches,
             lits,
+            black_boxes,
         })
     }
 
@@ -842,9 +1021,31 @@ impl Nets {
         clock: Option<bool>,
         registers: impl Iterator<Item = bool>,
         latches: &[Value],
+        black_boxes: &[Vec<bool>],
+    ) -> Vec<Value> {
+        self.evaluate_slice(
+            inputs.iter().flatten().copied(),
+            clock,
+            registers,
+            latches,
+            black_boxes,
+        )
+    }
+
+    /// As [`Nets::evaluate`], over the flat sequence of input bits
+    /// `inputs`: those of the witness ports, in order. `black_boxes` gives
+    /// the bits of the output pins of each black box, in the order the
+    /// placeholders were made.
+    pub(crate) fn evaluate_slice(
+        &self,
+        inputs: impl IntoIterator<Item = bool>,
+        clock: Option<bool>,
+        registers: impl Iterator<Item = bool>,
+        latches: &[Value],
+        black_boxes: &[Vec<bool>],
     ) -> Vec<Value> {
         let mut values = vec![Value::Unknown; self.aig.nodes().len()];
-        for (lit, &bit) in self.inputs.iter().zip(inputs.iter().flatten()) {
+        for (lit, bit) in self.inputs.iter().zip(inputs) {
             values[lit.node_id()] = Value::from(bit);
         }
         if let Some((lit, level)) = self.clock.zip(clock) {
@@ -855,6 +1056,11 @@ impl Nets {
         }
         for (lit, value) in self.latches.iter().zip(latches) {
             values[lit.node_id()] = *value;
+        }
+        for (word, bits) in self.black_boxes.iter().zip(black_boxes) {
+            for (lit, &bit) in word.iter().zip(bits) {
+                values[lit.node_id()] = Value::from(bit);
+            }
         }
         for (id, &node) in self.aig.nodes().iter().enumerate() {
             values[id] = match node {
