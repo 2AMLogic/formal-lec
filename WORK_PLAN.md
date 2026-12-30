@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T00:59:06Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T01:27:26Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,7 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#153**: Add solver limits so long runs return a bounded `unknown` in JSON
+_None._
 
 ## Ready
 
@@ -44,17 +44,12 @@ Issues currently being built (`loom:building`).
 
 - **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI
 - **#120**: Prove a SystemVerilog assertion for every cycle by k-induction, with a checked certificate
-- **#153**: Add solver limits so long runs return a bounded `unknown` in JSON
-- **#159**: Accept zero-lower-bound, goto and non-consecutive SVA repetitions ([*0:n], [->m:n], [=m:n])
-- **#161**: Read inline concurrent SVA assertions, assumptions and covers from Verilog/SystemVerilog modules
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#156**: Add --max-conflicts and --timeout so long runs return a bounded unknown
-- **#163**: feat(sva): accept zero-lower-bound, goto and non-consecutive repetitions
-- **#165**: feat(sva): read inline concurrent assertions from Verilog modules
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -68,13 +63,14 @@ Issues carrying `loom:curated`.
 
 - **#78**: Run the Yosys, ABC, SAT and DRAT oracle tests in CI *(curated)*
 - **#120**: Prove a SystemVerilog assertion for every cycle by k-induction, with a checked certificate *(curated)*
-- **#153**: Add solver limits so long runs return a bounded `unknown` in JSON *(curated)*
-- **#159**: Accept zero-lower-bound, goto and non-consecutive SVA repetitions ([*0:n], [->m:n], [=m:n]) *(curated)*
-- **#161**: Read inline concurrent SVA assertions, assumptions and covers from Verilog/SystemVerilog modules *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#184**: Share inline JSON field removal across CLI and bounded SVA tests *(hermit)*
+- **#185**: Share the trace-evaluator helpers between the composed and temporal SVA suites *(hermit)*
+- **#189**: Reuse AbcOracle::compare for mapped BLIF networks *(hermit)*
+- **#191**: Reuse lec::black_box_values for sequential counterexamples *(hermit)*
+- **#196**: Stop sending raw JSON alongside parsed workbench results *(hermit)*
 
 ## Epics
 
@@ -86,13 +82,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 5 |
-| Architect / Hermit proposals | 0 |
+| Curated | 2 |
+| Architect / Hermit proposals | 5 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
