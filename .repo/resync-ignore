@@ -1,0 +1,7 @@
+# Repo Skills paths this repo owns: installs and resyncs leave them alone.
+#
+# The handoff reader carries patches/repo-skills/0001-handoff-eligibility.patch,
+# which stock v0.31.19 lacks. Without this pin, a refresh from a stock source
+# brings back announcements of unignored and non-Git notes.
+# Remove the pin and the patch once the installed release includes the fix.
+.claude/skills/repo/hooks/session-start-handoff.sh
