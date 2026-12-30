@@ -90,7 +90,7 @@ Resolution order: `REPO_*` env var (wins) → legacy `LOOM_*` env var → `guard
 2. `.claude/skills/repo/config.json` — copy-mode's own home.
 3. `.loom/config.json` — legacy.
 
-Exception: `guards.engine` is not yet read from `.repo/config.json` unless another tier file also contains the text `"engine"` (the engine switch's trigger scan skips `.repo/config.json`, #1182). In a linked install, select the engine with `REPO_GUARD_ENGINE`.
+`guards.engine` / `REPO_GUARD_ENGINE` picks the implementation: `bash` (default), or the opt-in `rust` / `shadow` ([guard-config.md](references/guard-config.md)).
 
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|
@@ -113,11 +113,11 @@ Only an explicit `false` disables on-by-default guards; opt-in guards are the in
 { "guards": { "sqlDdl": false, "cloudCli": true, "forceScope": "protected" } }
 ```
 
-For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable policy, see `.claude/skills/repo/references/guard-config.md` (or `.agents/skills/repo/references/guard-config.md`).
+For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable and cd-following policy (a relative `rm` is judged where a preceding `cd` puts it), see `.claude/skills/repo/references/guard-config.md` (or `.agents/skills/repo/references/guard-config.md`).
 
 ## Handoff-note hook (SessionStart)
 
-`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `.claude/skills/repo/references/guard-config.md` or `.agents/skills/repo/references/guard-config.md`).
+`session-start-handoff.sh` runs on `SessionStart` (`startup`, `resume`) and injects `.claude/handoff.md` via `hookSpecificOutput.additionalContext` (full body up to `MAX_BODY_BYTES` 10 KB, outline above; staleness warning past 7 days). Only the operator's own untracked note is pending: one git tracks, or one reached through a symlink, is not announced, and the Antigravity bridge receives the note's path and age only. It is read-only, silent when absent, fails open (exit 0), and skips `/clear`. From a linked worktree with no note of its own it reads the main checkout's note, where `/repo-handoff` writes one so that it survives the worktree's removal. Export `REPO_HANDOFF_SIBLING_ROOT=<dir>` to list sibling repos with handoff notes when the current repo has none (see `.claude/skills/repo/references/guard-config.md` or `.agents/skills/repo/references/guard-config.md`).
 
 ## Refreshing this install (`resync-installed.sh`)
 

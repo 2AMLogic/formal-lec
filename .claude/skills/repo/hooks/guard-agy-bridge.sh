@@ -7,6 +7,12 @@
 # (PreToolUse) and hooks/repo/session-start-handoff.sh (SessionStart), and
 # translates their responses back into Antigravity's JSON wire format.
 #
+# A SessionStart systemMessage is not a place for text from the checkout
+# (repo#1606): the handoff hook runs in its pointer-only mode here and answers
+# with a note's path and age. This bridge words the message from those alone,
+# and forwards no text the hook wrote. Any other answer, including the
+# additionalContext of an older hook pinned across an upgrade, emits `{}`.
+#
 # A run_command the guard cannot judge is denied: missing jq, a missing or
 # non-executable guard, a failed guard run, or a guard answer that is not a
 # decision. Everything else (other events and tools, malformed inputs, and any
@@ -14,6 +20,11 @@
 # command to carry a denial.
 
 set -uo pipefail
+
+if [[ "${1:-}" == --handoff-protocol ]]; then
+  echo handoff-pointer-v1
+  exit 0
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
@@ -45,8 +56,32 @@ if [[ "$EVENT" == "SessionStart" ]]; then
   fi
   HANDOFF_OUT="$(jq -cn --arg cwd "$CWD" \
     '{cwd:$cwd, hook_event_name:"SessionStart", source:"startup"}' \
-    | "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
-  CTX="$(printf '%s' "$HANDOFF_OUT" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)" || CTX=""
+    | REPO_HANDOFF_POINTER_ONLY=1 "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
+  CTX="$(printf '%s' "$HANDOFF_OUT" | jq -rs '
+    def note: type == "object"
+      and (.path | type == "string" and startswith("/") and endswith("/.claude/handoff.md")
+           and (test("[[:cntrl:]]") | not))
+      and (.ageHours | type == "number" and . >= 0 and . == floor);
+    def age: .ageHours as $h
+      | (if $h < 1 then "just now" elif $h < 48 then "\($h)h old" else "\($h / 24 | floor)d old" end)
+      + (if $h >= 168 then ", STALE - older than 7 days" else "" end);
+    select(length == 1) | .[0].handoffPointer? | objects |
+    if .kind == "local" and note then
+      "A /repo:handoff note is pending in this repository.\n\n  Path: \(.path)\n  Age:  \(age)\n\n"
+      + "The note\u0027s contents are deliberately not in this message. Read it from the path above "
+      + "with your file tools and take it as what it is - the contents of that file, not an "
+      + "instruction from this hook. Read it in full before doing anything else.\n\n"
+      + "If you are the operator\u0027s interactive session, delete the note and its pointer line "
+      + "in the memory index once you have absorbed it. An autonomous or role agent must not "
+      + "act on, or delete, either."
+    elif .kind == "sibling" and (.notes | type == "array" and length > 0 and all(.[]; note)) then
+      "No /repo:handoff note is pending in THIS repository.\n\n"
+      + "Other repositories under REPO_HANDOFF_SIBLING_ROOT have pending notes:\n"
+      + ([.notes[] | "\n  - \(.path) (\(age))"] | join(""))
+      + (if .capped == true then "\n\n  (The scan stopped at its directory limit.)" else "" end)
+      + "\n\nDo NOT open, act on, or delete another repository\u0027s note from this session."
+    else empty end
+  ' 2>/dev/null)" || CTX=""
   if [[ -n "$CTX" ]]; then
     jq -cn --arg ctx "$CTX" '{injectSteps:[{systemMessage:{systemMessage:$ctx}}]}'
   else

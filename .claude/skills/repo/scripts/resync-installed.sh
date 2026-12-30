@@ -545,6 +545,7 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   plan "hooks/repo/guard-destructive.sh"      ".claude/skills/repo/hooks/guard-destructive.sh"  1
 fi
 plan "hooks/repo/session-start-handoff.sh"  ".claude/skills/repo/hooks/session-start-handoff.sh" 1
+plan "hooks/repo/agy-handoff.sh"       ".claude/skills/repo/hooks/agy-handoff.sh"      1
 plan "hooks/repo/guard-agy-bridge.sh"       ".claude/skills/repo/hooks/guard-agy-bridge.sh"      1
 plan "scripts/repo/repo-scrub-forks.sh"     ".claude/skills/repo/scripts/repo-scrub-forks.sh" 1
 plan "scripts/repo/repo-org-policy.py"      ".claude/skills/repo/scripts/repo-org-policy.py" 1

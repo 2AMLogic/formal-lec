@@ -24,6 +24,20 @@ The canonical guard uses `guards.positionalMaskAllowlist` (empty by default, ins
 - Opt-in JSONL decision-telemetry log (`guards.decisionLog` / `REPO_GUARD_DECISION_LOG`).
 - Hook fires under `--dangerously-skip-permissions` (skipped under `--permission-mode bypassPermissions`).
 
+## Guard engine: `guards.engine` / `REPO_GUARD_ENGINE` (`#1628`)
+
+| Value | Who answers |
+|-------|-------------|
+| `bash` or unset (default) | The bash guard alone. |
+| `shadow` | The bash guard. The `loom-guard` binary runs detached and disagreements go to `guard-shadow.log`. |
+| `rust` | The `loom-guard` binary, when it completes a verdict; else the bash guard. |
+
+Set `guards.engine` in `.repo/config.json` (copy and linked installs) or `.claude/skills/repo/config.json` (copy installs); `REPO_GUARD_ENGINE` outranks both. **`bash` restores the bash guard's behaviour** in every install mode. Only a copy install's `install.sh --guard-engine=rust` fetches the binary; a linked install uses one from `REPO_GUARD_BIN` or `PATH`.
+
+`bash` stays the default because the pinned release answers weaker than the bash guard (`docs/guard-shadow-comparison.md` in the Repo Skills repository). Selecting `rust` also leaves the guard settings in the two files above unread: the binary reads the environment and `.loom/config.json`.
+
+The hook verifies the executable digest against the pinned release, including for `REPO_GUARD_BIN` and `PATH`. An allow counts only when `loom-guard --verdict` reports that it parsed the command. An ask or deny requires a string reason. A missing, unsupported or unrunnable binary, non-zero exit, signal, timeout (`REPO_GUARD_BIN_TIMEOUT`, default 2 s), absent or invalid verdict, or unparsed allow is answered by the bash guard.
+
 ## `tmpfsScratch`: mount-type classification & ambient resolution (`#454`, `#462`)
 
 A build/scratch dir on `tmpfs` writes build output into RAM and persists until deleted (e.g., `rjwalters/loom#8512` left 6.2 GB in `/dev/shm`, causing OOM kills).
@@ -41,11 +55,21 @@ A build/scratch dir on `tmpfs` writes build output into RAM and persists until d
 - **Affected caller (`#245`):** All four `rm` calls in `commands/repo/sudo.md` (`sudo rm -f "$DROPIN"` and `rm -f "$TMP"`) have root-unresolved targets and trigger `guards.rmScope=repo` denials regardless of Loom worktree presence; see the "Guard note" in `commands/repo/sudo.md`.
 - With `guards.rmScope` set to `off` or `permissive`, legacy CWD-relative behavior applies.
 
+## `rmScope`: the directory a relative operand is judged against (`#1624`)
+
+Under `guards.rmScope=repo` a relative operand (`rm -rf important`) is joined to the directory the `rm` runs in. `extract_rm_targets()` follows the `cd` commands of the same command text and hands each operand that directory when it is statically known; the catastrophic floor (`/`, `$HOME`, a top-level directory) reads the same directory, in every mode.
+
+- **Known:** an absolute or relative `cd` with a literal operand, bare `cd` and `cd ~` (both `$HOME`); a chain joined by `&&`, `;` or a newline; a subshell `( … )`, a brace group `{ … }`; an assignment in front of the `cd`. `cd /opt/vendor && rm -rf important` denies as `rm -rf /opt/vendor/important` does; `cd hooks && rm -rf ../x` is inside the repository.
+- **Not known keeps the old verdict** (the hook cwd, as before): `cd "$D"`, `cd -`, `cd "$(mktemp -d)"`, an unsupported `cd` option, a negated `cd`, a `cd` that may not have run — after `||`, in a pipe stage, in a list that `&` backgrounds, past the close of an `if`, a loop or a `case` that holds a `cd`. A subshell's `cd` does not outlive it: `(cd /opt/vendor); rm -rf important` is judged at the hook cwd.
+- **Functions:** an `rm` directly inside a function defined at the top level of the command is judged where the function is **called**, not where it is defined, and only when the call sits in the same `&&`/`||` list as the definition and the body is written on one line: `cd /usr && finish() { rm -f local-note; } && finish` denies, `finish() { rm -f local-note; }; cd /tmp && finish` is `/tmp`. A `cd` to an absolute path inside the body is judged at every call (`probe() { cd /usr && rm -rf lib; }; probe`). An `rm` under an `if`, a loop or a `case` inside the body, and an `rm` inside a function defined inside another body, keep the old verdict.
+
 See `hooks/repo/guard-destructive.sh` for the full stable interface (JSON I/O contract, exit semantics, env names) and `hooks/repo/tests/test-guard-destructive.sh` for pinned cases.
 
 ## Handoff-note hook (`session-start-handoff.sh`) details
 
+- **Pending notes.** The hook looks for the operator's untracked, regular-file `.claude/handoff.md`. It checks the Git index regardless of ignore rules, including tracked spellings that resolve to the same file on a case-insensitive volume. The reader uses Python 3 to open the note relative to its directory, refuse symlink traversal, and verify the nonblocking descriptor is a regular file. It stays silent if the directory or file changes identity during the read. It skips symlinks at the file or directory and a `.claude/` that is itself a Git checkout. A Git discovery or index error suppresses the local announcement. Outside Git, the hook looks for the note under the session's working directory. From a linked worktree with no eligible note of its own, it applies the same checks to the note in the main checkout.
 - **Size cap:** Notes at or under `MAX_BODY_BYTES` (10 KB) inline their full body into `hookSpecificOutput.additionalContext`; oversized notes fall back to an outline of `#`/`##` headers plus an explicit oversize warning.
+- **Antigravity CLI:** `guard-agy-bridge.sh` runs the hook with `REPO_HANDOFF_POINTER_ONLY=1`, so the `SessionStart` `systemMessage` carries the note's path and age and never its body or headers, at any size; the agent reads the file itself. The bridge words that message from the hook's path and age metadata. The installed SessionStart entry and reader preflight both check the bridge and handoff hook for pointer protocol support. An incompatible pin on either side suppresses the announcement and fails preflight. To restore announcements, update the pinned hook or remove its pin and reinstall.
 - **Sibling visibility (opt-in):** Export `REPO_HANDOFF_SIBLING_ROOT=<dir of checkouts>` to list sibling repos under that root (`"$ROOT"/*/.claude/handoff.md`, capped at `MAX_SIBLING_DIRS=64`) that hold a handoff note when the current repo has none (**path and age only, never the body**). Read-only, never `cd`s into siblings, fails open on missing/unreadable root.
 - **Disable:** Remove the `SessionStart` entries from `.claude/settings.json` or run `uninstall.sh`.
 

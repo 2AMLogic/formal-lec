@@ -11,7 +11,7 @@ Read it before proposing or planning work. `WORK_PLAN.md` is a generated
 snapshot of the tracker, not direction.
 
 <!-- BEGIN REPO-SKILLS -->
-This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.31.11 installed —
+This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.31.19 installed —
 general repository hygiene and environment workflows invoked as `/repo-<command>` in
 Antigravity CLI (`agy`) or `$repo-<command>` in Codex CLI. Run `/repo-help` (`$repo-help`
 in Codex) for the command list, or see `.agents/skills/repo/SKILL.md` for the full guide.

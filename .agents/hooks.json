@@ -22,7 +22,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "../.claude/skills/repo/hooks/guard-agy-bridge.sh"
+        "command": "../.claude/skills/repo/hooks/agy-handoff.sh"
       }
     ]
   }
