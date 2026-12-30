@@ -12,6 +12,38 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
+- **PR #197**: feat: elaborate bound checker modules in SVA hierarchies
+- **PR #195**: sva: consecutive repetition of parenthesized and named sequences (#193)
+- **PR #192**: sva: module-inline declarations, default clocking and default disable iff
+- **PR #188**: seq: finish on the full SKY130 probe block by sweeping the unrollings
+- **PR #187**: Accept open-ended delays and repetitions in the SVA checker (#182)
+- **PR #186**: Support single-clock latches in sequential equivalence checks
+- **PR #183**: Read statetable clock gating cells in Liberty
+- **PR #165**: feat(sva): read inline concurrent assertions from Verilog modules
+- **PR #178**: Share the simulator bit digit helper across VCD trace tests
+- **PR #177**: Share the clock-gate fixtures between the two oracle suites
+- **PR #176**: Follow assign aliases in register matching and support black-box cut-points in lec and seq
+- **PR #175**: feat(sva): containment, first_match and conditional properties
+- **PR #170**: Accept replications, expression concatenation items and ?: in continuous assigns
+- **PR #171**: Support SVA sequence and property composition (and, or, intersect, not)
+- **PR #163**: feat(sva): accept zero-lower-bound, goto and non-consecutive repetitions
+- **PR #156**: Add --max-conflicts and --timeout so long runs return a bounded unknown
+- **Issue #194** (closed): Support SystemVerilog bind directives to attach SVA checker modules to netlist modules and instances
+- **Issue #193** (closed): Support consecutive repetition on parenthesized sequences in SVA ((seq)[*m:n] and open bounds)
+- **Issue #190** (closed): Support module-inline sequence/property declarations, default clocking, and default disable iff in formal_lec::sva::inline
+- **Issue #181** (closed): Make the sequential checker finish on the full SKY130 probe block
+- **Issue #182** (closed): Accept open-ended delays and repetitions (##[m:$], [*m:$]) in the SVA checker
+- **Issue #180** (closed): Support latches as state elements in the sequential checker
+- **Issue #179** (closed): Read SKY130 integrated clock gating cells: statetable and state_function in Liberty
+- **Issue #161** (closed): Read inline concurrent SVA assertions, assumptions and covers from Verilog/SystemVerilog modules
+- **Issue #172** (closed): Share the simulator bit digit helper across VCD trace tests
+- **Issue #167** (closed): Share the clock-gate fixtures and helpers between the two clock-gate oracle suites
+- **Issue #174** (closed): Follow continuous-assign aliases in register key-point matching and support black-box macro cut-points in formal_lec::lec and formal_lec::seq
+- **Issue #173** (closed): Support SVA sequence containment (throughout, within, first_match) and conditional properties (if-else, implies, iff) with Yosys oracle checks
+- **Issue #169** (closed): Accept replications, expression items in concatenations, ~^, and conditional ?: in continuous assign statements of formal_lec::frontend::verilog
+- **Issue #168** (closed): Support SVA sequence and property composition operators (and, or, intersect, not) with parenthesized sequences and Yosys oracle checks
+- **Issue #159** (closed): Accept zero-lower-bound, goto and non-consecutive SVA repetitions ([*0:n], [->m:n], [=m:n])
+- **Issue #153** (closed): Add solver limits so long runs return a bounded `unknown` in JSON
 - **PR #162**: feat(sva): relational operators and unsigned width extension
 - **PR #164**: fix(lec): make comb finish on the full SKY130 probe block
 - **Issue #160** (closed): Support IEEE 1800 unsigned width extension and relational comparisons (<, <=, >, >=) in SVA expressions
