@@ -3217,3 +3217,134 @@ fn a_parenthesis_of_a_string_or_an_escaped_identifier_does_not_delimit_an_assert
         assert_eq!((error.line, error.message.as_str()), (2, message), "{text}");
     }
 }
+
+#[test]
+fn attributes_leave_the_complete_design_unchanged() {
+    let plain = "module m(input a, b, output y);
+        wire w;
+        and g(w, a, b);
+        assign y = w;
+        leaf u(.B(b), .Z(), .A(a));
+        cell_t v(, a, , b,);
+        leaf empty();
+    endmodule
+    module leaf(A, B, Z);
+        input A, B;
+        output Z;
+    endmodule";
+    let attributed = r#"(* keep, top = 1, gain = -1.25e+2, bits = {2{4'sh3, 'bx}},
+       sel = FLAG ? fn1(P[0+:2], 3) : (2:3:4) *) (* src = "foo\", *) bar.v:7" *)
+    module m((* keep *) input a, b, (* width = (1 + 2 * 3) *) output y);
+        (* keep = 1'b1 /* , *) */, // , *)
+           mark *) wire w;
+        (* strength = 4'hA *) and g(w, a, b);
+        (* keep *) assign y = w;
+        (* keep *) leaf u((* b *) .B(b), (* empty *) .Z(), .A(a));
+        cell_t v((* first *), (* second *) a, (* open *), b, (* last *));
+        leaf empty((* open *));
+    endmodule
+    (* keep *) module leaf(A, B, Z);
+        (* keep *) input A, B;
+        (* keep *) output Z;
+    endmodule"#;
+    assert_eq!(
+        Design::parse(attributed).unwrap(),
+        Design::parse(plain).unwrap()
+    );
+}
+
+#[test]
+fn attribute_errors_report_the_opening_or_offending_line() {
+    for (source, line, message) in [
+        ("\n(* keep\n", 2, "unterminated attribute instance"),
+        (
+            "\n(* src = \"*)\"\nmodule m; endmodule",
+            2,
+            "unterminated attribute instance",
+        ),
+        ("(* keep,\n = 1 *)", 2, "expected an attribute name"),
+        ("(* src =\n *)", 2, "expected an attribute value"),
+        ("(* src = 2 +\n *)", 2, "expected an attribute value"),
+        ("(* src = 1\n keep *)", 2, "expected `,`"),
+        (
+            "(* bits =\n 3'b2 *)",
+            2,
+            "invalid digits in an attribute constant",
+        ),
+        ("(* keep,\n *)", 2, "expected an attribute name"),
+    ] {
+        let err = diagnostic(source);
+        assert_eq!(
+            (err.line, err.message.as_str()),
+            (line, message),
+            "{source}"
+        );
+    }
+    for ending in ["\n", "\r", "\r\n"] {
+        let source = [
+            "(* top = 1,",
+            "   src = \"test.v\" *)",
+            "module m;",
+            "always @(*) ;",
+            "endmodule",
+        ]
+        .join(ending);
+        let err = diagnostic(&source);
+        assert_eq!(
+            (err.line, err.message.as_str()),
+            (4, "`always` is not part of a structural netlist")
+        );
+    }
+}
+
+#[test]
+fn misplaced_attributes_are_rejected() {
+    for source in [
+        "module m; wire a(* keep *)b; endmodule",
+        "module (* keep *) m; endmodule",
+        "module m; wire (* keep *) a; endmodule",
+        "module m(input a); leaf u(.A((* keep *) a)); endmodule",
+        "module m; (* keep *) endmodule",
+    ] {
+        assert!(Design::parse(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn attribute_size_and_nesting_are_bounded() {
+    let source = |bytes| {
+        let padding = " ".repeat(bytes - "(*keep*)".len());
+        format!("(*keep{padding}*) module m; endmodule")
+    };
+    Design::parse(&source(65536)).unwrap();
+    let err = diagnostic(&source(65537));
+    assert_eq!(err.line, 1);
+    assert!(err.message.contains("65536"), "{err}");
+
+    let nested = format!(
+        "(* n = {}1{} *) module m; endmodule",
+        "f(".repeat(257),
+        ")".repeat(257)
+    );
+    assert!(diagnostic(&nested).message.contains("nesting"));
+}
+
+#[test]
+fn attribute_names_do_not_turn_cell_instances_into_sva_items() {
+    let plain = "module m(input a);
+        assert property (a);
+        sequence s(.A(a));
+        property p(a);
+        leaf other();
+    endmodule";
+    let attributed = "module m(input a);
+        assert property (a);
+        sequence s((* marker *) .A(a));
+        property p((* keep *) a);
+        (* endsequence, endproperty *) leaf other();
+    endmodule";
+    assert_eq!(
+        Design::parse(attributed).unwrap(),
+        Design::parse(plain).unwrap()
+    );
+}

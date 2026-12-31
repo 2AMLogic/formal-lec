@@ -101,11 +101,11 @@ $prepass
 abc -liberty lib.lib
 hilomap -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO
 opt_clean -purge
-write_verilog -noattr $name.unnamed.v
+write_verilog $name.unnamed.v
 read_liberty -lib -ignore_miss_func lib.lib
 rename -wire -suffix _reg t:sky130_fd_sc_hd__df*
 tee -o $name.stat stat -liberty lib.lib
-write_verilog -noattr $name.v
+write_verilog $name.v
 YS
     stage "map-$name" "$yosys" -s "$name.ys"
     [[ $STATUS == 0 ]] || die "mapping $name failed; see $run/map-$name.log"

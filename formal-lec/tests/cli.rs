@@ -292,6 +292,20 @@ fn an_equivalent_pair_exits_with_0_and_prints_its_certificate() {
     // No file was asked for, and none is reported.
     assert!(json.get("files").is_none());
 
+    let attributed = launch(
+        &comparison(
+            "comb",
+            "adder8_gold.v",
+            "adder8_gate_attr.v",
+            "gate_cells.lib",
+        ),
+        &[],
+    );
+    assert_eq!(attributed.code, 0, "{}", attributed.stderr);
+    let attributed = attributed.json();
+    assert_eq!(attributed["verdict"], "equivalent");
+    assert_eq!(attributed["certificate"], json["certificate"]);
+
     // A netlist compared with itself needs no solver: structural hashing
     // settles every endpoint.
     let run = launch(
