@@ -20,6 +20,8 @@ use formal_lec::seq::{self, trace, Options, Polarity, Reset};
 use formal_lec::sva::{self, bounded};
 use serde_json::Value;
 
+#[path = "common/inline_json.rs"]
+mod inline_json;
 #[path = "common/vcd.rs"]
 mod vcd;
 
@@ -3536,23 +3538,6 @@ fn counter_inline(statements: &str) -> String {
         .replacen("endmodule", &format!("{statements}\nendmodule"), 1)
 }
 
-/// A JSON value without the `inline` object of each result, which is the
-/// one thing a check of inline items says more than a check of the same
-/// items of a properties file.
-#[allow(dead_code)]
-fn without_inline(json: &Value) -> Value {
-    match json {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "inline")
-                .map(|(key, value)| (key.clone(), without_inline(value)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(without_inline).collect()),
-        value => value.clone(),
-    }
-}
-
 /// The arguments of a check of the netlist at `path`, in the gate cells,
 /// with the reset options and depth of `counter`, and no properties file.
 fn inline_check(path: &str, depth: &str, held: &str, more: &[&str]) -> Vec<String> {
@@ -3595,7 +3580,10 @@ fn the_assertions_of_the_netlist_are_checked_without_a_properties_file() {
     // The items of the file stand at other lines, and name no instance.
     let on_file = launch(&file, &[]).json();
     let normalize = |json: &Value| {
-        let mut json = without_inline(json);
+        // The `inline` object of each result is what a check of inline items
+        // says more than a check of the same items of a properties file.
+        let mut json = json.clone();
+        inline_json::strip(&mut json);
         json["checked"] = Value::Null;
         for assumption in json["assumptions"].as_array_mut().unwrap() {
             assumption.as_object_mut().unwrap().remove("instance");
