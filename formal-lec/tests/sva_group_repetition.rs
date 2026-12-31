@@ -3,52 +3,17 @@
 //! on hand-computed traces and against the same sequences written out, and the
 //! bounded check against the trace evaluator over every short trace.
 
-use std::collections::BTreeMap;
+#[path = "common/bounded.rs"]
+mod bounded;
 
-use formal_lec::frontend::liberty::Library;
-use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{DiagnosticKind, Netlist};
-use formal_lec::sva::bounded::{
-    check, trace, Antecedent, Assertion, Cover, Limits, Options, Report,
-};
+use formal_lec::sva::bounded::{trace, Antecedent, Assertion, Cover, Options};
 use formal_lec::sva::{
     parse, Construct, Directive, ErrorKind, Item, Trace, Verdict, MAX_EXPANSION,
 };
 
+use bounded::{covers, fails, first, items, netlist, options, results, run, source, witness};
 use Verdict::{Holds, Pending, Vacuous};
-
-fn fails(tick: usize) -> Verdict {
-    Verdict::Fails { tick }
-}
-
-fn source(body: &str) -> String {
-    format!("assert property (@(posedge clk) {body});")
-}
-
-fn items(source: &str) -> Vec<Item> {
-    parse(source).unwrap_or_else(|error| panic!("{source}: {error}"))
-}
-
-/// A trace from one string of `0` and `1` per net.
-fn traced(nets: &[(&str, &str)]) -> Trace {
-    let mut trace = Trace::new(nets[0].1.len());
-    for (name, values) in nets {
-        let values: Vec<bool> = values.bytes().map(|byte| byte == b'1').collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
-}
-
-fn judge(body: &str, nets: &[(&str, &str)]) -> Vec<Verdict> {
-    items(&source(body))[0]
-        .property
-        .evaluate(&traced(nets))
-        .unwrap()
-}
-
-fn first(body: &str, nets: &[(&str, &str)]) -> Verdict {
-    judge(body, nets)[0]
-}
 
 /// The trace whose bit `n * t + i` is input `i` at tick `t`.
 fn numbered(names: &[&str], bits: u64, ticks: usize) -> Trace {
@@ -317,68 +282,6 @@ fn copies_are_held_to_the_expansion_limit() {
         let error = parse(&text).expect_err(body);
         assert_eq!(error.kind, ErrorKind::Limit, "{body}: {error}");
     }
-}
-
-/// Free inputs `a`, `b` and `c`, sampled on an external clock.
-fn netlist() -> (Design, Library) {
-    (
-        Design::parse(
-            "module m(input wire a, input wire b, input wire c, output wire q); \
-             assign q = a; endmodule",
-        )
-        .unwrap(),
-        Library::parse("library (empty) { }").unwrap(),
-    )
-}
-
-fn options(depth: usize) -> Options<'static> {
-    Options {
-        depth,
-        limits: Limits {
-            cycles: usize::MAX,
-            ..Limits::default()
-        },
-        ..Options::default()
-    }
-}
-
-fn run(items: &[Item], options: &Options<'_>) -> Report {
-    let (design, library) = netlist();
-    let netlist = Netlist {
-        design: &design,
-        library: &library,
-        top: None,
-    };
-    check(&netlist, items, options)
-}
-
-fn results(report: &Report) -> &[Assertion] {
-    match report {
-        Report::Checked { results, .. } => results,
-        other => panic!("expected results: {other:?}"),
-    }
-}
-
-fn covers(report: &Report) -> &[Cover] {
-    match report {
-        Report::Checked {
-            covers: Some(covers),
-            ..
-        } => &covers.results,
-        other => panic!("expected covers: {other:?}"),
-    }
-}
-
-fn witness(cycles: &[BTreeMap<String, String>]) -> Trace {
-    let mut trace = Trace::new(cycles.len());
-    for name in ["a", "b", "c"] {
-        let values: Vec<bool> = cycles
-            .iter()
-            .map(|cycle| cycle.get(name).is_some_and(|value| value == "1'b1"))
-            .collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
 }
 
 /// The inputs that stand as whole words in `text`, and `a` and `b`.
