@@ -14,6 +14,14 @@
 //! several items apart by commas. A line ends at a line feed, a carriage
 //! return or the two together.
 //!
+//! Attribute instances (IEEE Std 1364-2005, 3.8) may prefix a module,
+//! an ANSI port declaration, a module item or a named or positional port
+//! connection. Consecutive instances are allowed. Each `(* ... *)` contains
+//! one or more comma-separated `name [= constant_expression]` entries.
+//! Values may use integer and real literals, strings, names, operators, parentheses,
+//! calls, selects, concatenations and replications. Names and values are
+//! discarded without resolving names or evaluating expressions.
+//!
 //! An escaped identifier (IEEE Std 1364-2005, 3.7.1) is a
 //! backslash, one or more characters that are not white space, and the
 //! white space that ends it. The name is the characters between the two, so
@@ -129,6 +137,9 @@
 //! A source is rejected, at its line and before anything of the rejected size
 //! is allocated, when it passes one of these:
 //!
+//! * an attribute instance occupies at most 65,536 source bytes, including
+//!   its delimiters, comments and white space. Nested attribute operands
+//!   are limited to 256 levels;
 //! * no concatenation or replication on the right side of an assignment or
 //!   in a pin connection is wider than 2^20 bits, whatever reads it. A
 //!   concatenation on the left of an assignment has no bound of its own: it
@@ -185,6 +196,7 @@
 //! assert_eq!(*inputs, [Signal::Net(a)]);
 //! ```
 
+mod attribute;
 mod bind;
 use bind::BindPlan;
 pub(crate) use bind::{read_bind, Bind};
@@ -1875,13 +1887,7 @@ pub(crate) fn constant_bits(size: &str, based: &str) -> Result<Vec<bool>, String
         .ok_or_else(|| {
             format!("the size of the constant {text} is not between 1 and {MAX_NET_WIDTH}")
         })? as usize;
-    let radix: u32 = match base.as_bytes()[1].to_ascii_lowercase() {
-        b'b' => 2,
-        b'o' => 8,
-        b'd' => 10,
-        b'h' => 16,
-        _ => return Err(malformed()),
-    };
+    let radix = base_radix(base.as_bytes()[1]).ok_or_else(malformed)?;
     if digits.contains(['x', 'X', 'z', 'Z', '?']) {
         return Err(format!(
             "the constant {text} has an unknown or high-impedance bit"
@@ -1963,6 +1969,9 @@ enum TokenKind {
     Number,
     /// The base and the digits of a sized constant, such as `'b0`.
     Based,
+    Real,
+    String,
+    Attribute,
     Op,
     Punct,
     Eof,
@@ -2003,8 +2012,14 @@ fn operator(bytes: &[u8]) -> Option<&'static str> {
         .find(|operator| bytes.starts_with(operator.as_bytes()))
 }
 
-fn is_base(byte: u8) -> bool {
-    matches!(byte, b'b' | b'o' | b'd' | b'h' | b'B' | b'O' | b'D' | b'H')
+fn base_radix(byte: u8) -> Option<u32> {
+    match byte.to_ascii_lowercase() {
+        b'b' => Some(2),
+        b'o' => Some(8),
+        b'd' => Some(10),
+        b'h' => Some(16),
+        _ => None,
+    }
 }
 
 fn is_based_digit(byte: u8) -> bool {
@@ -2027,6 +2042,8 @@ struct Lexer<'a> {
     /// Whether the last token was an unsigned number: the size that the base
     /// of a constant may follow, after any white space and comments.
     sized: bool,
+    /// Reading the value syntax inside a bounded attribute instance.
+    in_attribute: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -2057,7 +2074,18 @@ impl<'a> Lexer<'a> {
                     let line = self.line;
                     self.block_comment(line)?;
                 }
-                Some(&byte) if is_identifier_start(byte) => {
+                Some(b'(') if !self.in_attribute && self.opens_attribute(self.pos) => {
+                    return self.attribute();
+                }
+                Some(b'"') if self.in_attribute => {
+                    let (start, line) = (self.pos, self.line);
+                    self.string_literal()?;
+                    return Ok(Token {
+                        line,
+                        ..self.token(TokenKind::String, start)
+                    });
+                }
+                Some(&byte) if is_identifier_start(byte) || (self.in_attribute && byte == b'$') => {
                     let start = self.pos;
                     while matches!(self.bytes.get(self.pos), Some(&byte) if is_identifier_byte(byte))
                     {
@@ -2065,10 +2093,19 @@ impl<'a> Lexer<'a> {
                     }
                     return Ok(self.token(TokenKind::Ident, start));
                 }
+                Some(b'+' | b'-')
+                    if self.in_attribute && self.bytes.get(self.pos + 1) == Some(&b':') =>
+                {
+                    let start = self.pos;
+                    self.pos += 2;
+                    return Ok(self.token(TokenKind::Punct, start));
+                }
+                Some(&byte) if self.in_attribute && byte.is_ascii_digit() => {
+                    return self.attribute_number()
+                }
                 Some(&byte) if byte.is_ascii_digit() => return Ok(self.number()),
                 Some(b'\'')
-                    if self.sized
-                        && matches!(self.bytes.get(self.pos + 1), Some(&byte) if is_base(byte)) =>
+                    if (self.sized || self.in_attribute) && self.base_offset().is_some() =>
                 {
                     return Ok(self.based())
                 }
@@ -2230,6 +2267,15 @@ impl<'a> Lexer<'a> {
         self.token(TokenKind::Number, start)
     }
 
+    fn base_offset(&self) -> Option<usize> {
+        let signed = self.in_attribute && matches!(self.bytes.get(self.pos + 1), Some(b's' | b'S'));
+        let offset = if signed { 2 } else { 1 };
+        self.bytes
+            .get(self.pos + offset)
+            .and_then(|&b| base_radix(b))
+            .map(|_| offset)
+    }
+
     /// Reads the base and the digits of a sized constant, such as `'b0` or
     /// `'h a5`, at the apostrophe of a base.
     ///
@@ -2240,7 +2286,7 @@ impl<'a> Lexer<'a> {
     /// a comment. The digits themselves hold no space.
     fn based(&mut self) -> Token<'a> {
         let (start, line) = (self.pos, self.line);
-        self.pos += 2;
+        self.pos += self.base_offset().expect("base after apostrophe") + 1;
         while matches!(self.bytes.get(self.pos), Some(byte) if byte.is_ascii_whitespace()) {
             self.line += usize::from(self.at_line_end());
             self.pos += 1;
@@ -2297,9 +2343,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Looks ahead across module items. An attribute may itself name
+    /// `endproperty` or `endsequence`; neither ends a declaration there.
+    fn module_piece(&mut self) -> Result<Option<&'a str>, VerilogError> {
+        loop {
+            let piece = self.piece()?;
+            if piece != Some("(") || !self.opens_attribute(self.pos - 1) {
+                return Ok(piece);
+            }
+            self.pos -= 1;
+            self.attribute()?;
+        }
+    }
+
     /// Whether the word `end` follows before any of [`OUTSIDE_DECLARATIONS`].
     fn end_follows(mut self, end: &str) -> bool {
-        while let Ok(Some(piece)) = self.piece() {
+        while let Ok(Some(piece)) = self.module_piece() {
             if piece == end {
                 return true;
             }
@@ -2431,6 +2490,9 @@ fn pin_list_follows(mut lexer: Lexer<'_>) -> bool {
         let Ok(token) = lexer.next() else {
             return false;
         };
+        if token.kind == TokenKind::Attribute {
+            continue;
+        }
         let word = token.kind == TokenKind::Ident;
         match token.text {
             "." if first && !token.escaped => return true,
@@ -3017,12 +3079,17 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str) -> Result<Self, VerilogError> {
+        Self::at_line(text, 1, false)
+    }
+
+    fn at_line(text: &'a str, line: usize, in_attribute: bool) -> Result<Self, VerilogError> {
         let mut lexer = Lexer {
             text,
             bytes: text.as_bytes(),
             pos: 0,
-            line: 1,
+            line,
             sized: false,
+            in_attribute,
         };
         let token = lexer.next()?;
         Ok(Self {
@@ -3094,6 +3161,7 @@ impl<'a> Parser<'a> {
                 self.expect(";")?;
                 continue;
             }
+            self.attributes()?;
             if !self.at_keyword("module") {
                 return Err(self.error("expected `module`"));
             }
@@ -3116,9 +3184,15 @@ impl<'a> Parser<'a> {
         if self.at("#") {
             return Err(self.error("a module parameter list is not supported"));
         }
-        let mut builder = ModuleBuilder::new(name, self.ansi_header());
-        if self.at("(") {
-            self.port_list(&mut builder)?;
+        let header = self.eat("(")?;
+        let ansi = header && (self.is_direction() || self.token.kind == TokenKind::Attribute);
+        let mut builder = ModuleBuilder::new(name, ansi);
+        if header && !self.eat(")")? {
+            if ansi {
+                self.ansi_ports(&mut builder)?;
+            } else {
+                self.plain_ports(&mut builder)?;
+            }
         }
         self.expect(";")?;
         while !self.at_keyword("endmodule") {
@@ -3132,35 +3206,6 @@ impl<'a> Parser<'a> {
             return Err(self.error("a label after `endmodule` is not supported"));
         }
         builder.finish()
-    }
-
-    /// Whether the port list after `(` declares its ports, as an ANSI
-    /// header does, rather than only naming them.
-    fn ansi_header(&self) -> bool {
-        if !self.at("(") {
-            return false;
-        }
-        matches!(
-            self.lexer.clone().next(),
-            Ok(Token {
-                kind: TokenKind::Ident,
-                text: "input" | "output" | "inout",
-                escaped: false,
-                ..
-            })
-        )
-    }
-
-    fn port_list(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
-        self.expect("(")?;
-        if self.eat(")")? {
-            return Ok(());
-        }
-        if builder.ansi {
-            self.ansi_ports(builder)
-        } else {
-            self.plain_ports(builder)
-        }
     }
 
     /// Reads the port names of a plain header; their directions follow in
@@ -3179,6 +3224,7 @@ impl<'a> Parser<'a> {
 
     fn ansi_ports(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
         loop {
+            self.attributes()?;
             let line = self.token.line;
             let direction = self.direction()?;
             self.net_type()?;
@@ -3193,7 +3239,7 @@ impl<'a> Parser<'a> {
                 if !self.eat(",")? {
                     return self.expect(")").map(|_| ());
                 }
-                if self.is_direction() {
+                if self.is_direction() || self.token.kind == TokenKind::Attribute {
                     break;
                 }
             }
@@ -3311,6 +3357,7 @@ impl<'a> Parser<'a> {
     }
 
     fn item(&mut self, builder: &mut ModuleBuilder<'a>) -> Result<(), VerilogError> {
+        self.attributes()?;
         if self.token.kind != TokenKind::Ident {
             return Err(self.error("expected a declaration, an instance or `assign`"));
         }
@@ -3391,7 +3438,7 @@ impl<'a> Parser<'a> {
         let Ok(first) = lexer.next() else {
             return false;
         };
-        if matches!(first.text, "." | ")") {
+        if first.kind == TokenKind::Attribute || matches!(first.text, "." | ")") {
             return false;
         }
         // A pin list has a comma between two terms.
@@ -3409,13 +3456,16 @@ impl<'a> Parser<'a> {
             let Ok(token) = rest.next() else {
                 return false;
             };
+            if token.kind == TokenKind::Attribute {
+                return false;
+            }
             text = if token.escaped { "name" } else { token.text };
         }
         *builder.has_declarations.get_or_insert_with(|| {
             // Those read so far, and then the rest of the module.
             let mut ahead = self.lexer.clone();
             let mut before = "";
-            while let Ok(Some(piece)) = ahead.piece() {
+            while let Ok(Some(piece)) = ahead.module_piece() {
                 match (before, piece) {
                     (_, "endmodule") => break,
                     (_, "endsequence" | "endproperty") | ("default", "clocking" | "disable") => {
@@ -3521,8 +3571,15 @@ impl<'a> Parser<'a> {
                 if !pin_list_follows(ahead.clone()) {
                     return true;
                 }
-                // A formal argument never starts with a dot.
-                if matches!(ahead.clone().next(), Ok(Token { text: ".", .. })) {
+                // Only a pin connection starts with a dot or an attribute.
+                if matches!(
+                    ahead.clone().next(),
+                    Ok(Token { text: ".", .. }
+                        | Token {
+                            kind: TokenKind::Attribute,
+                            ..
+                        })
+                ) {
                     return false;
                 }
                 ahead.end_follows(end)
@@ -4250,6 +4307,7 @@ impl<'a> Parser<'a> {
         }
         self.instance_parameters()?;
         self.expect("(")?;
+        self.attributes()?;
         if self.eat(")")? {
             builder.connections.push(Connection::Instance {
                 name: name.to_owned(),
@@ -4307,6 +4365,7 @@ impl<'a> Parser<'a> {
             if !self.eat(",")? {
                 break;
             }
+            self.attributes()?;
         }
         self.expect(")")?;
         builder.connections.push(Connection::Instance {
@@ -4344,6 +4403,7 @@ impl<'a> Parser<'a> {
             if !self.eat(",")? {
                 break;
             }
+            self.attributes()?;
         }
         self.expect(")")?;
         builder.connections.push(Connection::Positional {
