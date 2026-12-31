@@ -3,6 +3,9 @@
 //! bounded check against the trace evaluator over every trace of two
 //! netlists.
 
+#[path = "common/sva_eval.rs"]
+mod sva_eval;
+
 use std::collections::BTreeMap;
 
 use formal_lec::frontend::liberty::Library;
@@ -12,36 +15,9 @@ use formal_lec::sva::bounded::{
     check, trace, Antecedent, Assertion, Cover, Limits, Options, Report,
 };
 use formal_lec::sva::{parse, Construct, Directive, ErrorKind, Item, Trace, Verdict};
+use sva_eval::{fails, item, judge, legal, numbered, source};
 
 use Verdict::{Holds, Pending, Vacuous};
-
-fn source(body: &str) -> String {
-    format!("assert property (@(posedge clk) {body});")
-}
-
-fn item(body: &str) -> Item {
-    parse(&source(body))
-        .unwrap_or_else(|error| panic!("{body}: {error}"))
-        .remove(0)
-}
-
-fn fails(tick: usize) -> Verdict {
-    Verdict::Fails { tick }
-}
-
-/// A trace from one string of `0` and `1` per net.
-fn traced(nets: &[(&str, &str)]) -> Trace {
-    let mut trace = Trace::new(nets[0].1.len());
-    for (name, values) in nets {
-        let values: Vec<bool> = values.bytes().map(|byte| byte == b'1').collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
-}
-
-fn judge(body: &str, nets: &[(&str, &str)]) -> Vec<Verdict> {
-    item(body).property.evaluate(&traced(nets)).unwrap()
-}
 
 fn first(body: &str, nets: &[(&str, &str)]) -> Verdict {
     judge(body, nets)[0]
@@ -417,18 +393,6 @@ fn run(circuit: Circuit, items: &[Item], depth: usize) -> Report {
     check(&netlist, items, &options(depth))
 }
 
-/// The trace in which bit `3 * t + i` of `bits` is input `i` at tick `t`.
-fn numbered(bits: u32, ticks: usize) -> Trace {
-    let mut trace = Trace::new(ticks);
-    for (input, name) in ["a", "b", "r"].iter().enumerate() {
-        let values: Vec<bool> = (0..ticks)
-            .map(|tick| bits >> (3 * tick + input) & 1 == 1)
-            .collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
-}
-
 /// Whether the circuit can run the trace.
 fn runs(circuit: Circuit, bits: u32, ticks: usize) -> bool {
     circuit == Circuit::Wires
@@ -464,15 +428,6 @@ fn witness(
     trace.add_bit("b", &b).unwrap();
     trace.add_bit("r", &read("r")).unwrap();
     trace
-}
-
-fn legal(assumptions: &[Item], trace: &Trace) -> bool {
-    assumptions.iter().all(|item| {
-        let verdicts = item.property.evaluate(trace).unwrap();
-        !verdicts
-            .iter()
-            .any(|verdict| matches!(verdict, Verdict::Fails { .. }))
-    })
 }
 
 /// Compares the check of an assertion and of a cover of `body` at every depth
