@@ -3,100 +3,15 @@
 //! evaluator over every short trace, the pending indicator of a bounded pass,
 //! and the step limit of open-range matching.
 
-use std::collections::BTreeMap;
+#[path = "common/bounded.rs"]
+mod bounded;
 
-use formal_lec::frontend::liberty::Library;
-use formal_lec::frontend::verilog::Design;
 use formal_lec::lec::{DiagnosticKind, Netlist};
-use formal_lec::sva::bounded::{
-    check, trace, Assertion, Cover, Limits, Options, Report, MAX_OPEN_RANGE_STEPS,
-};
-use formal_lec::sva::{parse, Directive, ErrorKind, Item, Trace, Verdict};
+use formal_lec::sva::bounded::{trace, Assertion, Cover, Options, Report, MAX_OPEN_RANGE_STEPS};
+use formal_lec::sva::{parse, Directive, ErrorKind, Trace, Verdict};
 
+use bounded::{covers, fails, first, items, netlist, options, results, run, source, witness};
 use Verdict::{Holds, Pending, Vacuous};
-
-fn fails(tick: usize) -> Verdict {
-    Verdict::Fails { tick }
-}
-
-fn source(body: &str) -> String {
-    format!("assert property (@(posedge clk) {body});")
-}
-
-fn items(source: &str) -> Vec<Item> {
-    parse(source).unwrap_or_else(|error| panic!("{source}: {error}"))
-}
-
-/// A trace from one string of `0` and `1` per net.
-fn traced(nets: &[(&str, &str)]) -> Trace {
-    let mut trace = Trace::new(nets[0].1.len());
-    for (name, values) in nets {
-        let values: Vec<bool> = values.bytes().map(|byte| byte == b'1').collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
-}
-
-fn judge(body: &str, nets: &[(&str, &str)]) -> Vec<Verdict> {
-    items(&source(body))[0]
-        .property
-        .evaluate(&traced(nets))
-        .unwrap()
-}
-
-fn first(body: &str, nets: &[(&str, &str)]) -> Verdict {
-    judge(body, nets)[0]
-}
-
-/// Free inputs `a`, `b` and `c`, sampled on an external clock.
-fn netlist() -> (Design, Library) {
-    (
-        Design::parse(
-            "module m(input wire a, input wire b, input wire c, output wire q); \
-             assign q = a; endmodule",
-        )
-        .unwrap(),
-        Library::parse("library (empty) { }").unwrap(),
-    )
-}
-
-fn options(depth: usize) -> Options<'static> {
-    Options {
-        depth,
-        limits: Limits {
-            cycles: usize::MAX,
-            ..Limits::default()
-        },
-        ..Options::default()
-    }
-}
-
-fn run(items: &[Item], options: &Options<'_>) -> Report {
-    let (design, library) = netlist();
-    let netlist = Netlist {
-        design: &design,
-        library: &library,
-        top: None,
-    };
-    check(&netlist, items, options)
-}
-
-fn results(report: &Report) -> &[Assertion] {
-    match report {
-        Report::Checked { results, .. } => results,
-        other => panic!("expected results: {other:?}"),
-    }
-}
-
-fn covers(report: &Report) -> &[Cover] {
-    match report {
-        Report::Checked {
-            covers: Some(covers),
-            ..
-        } => &covers.results,
-        other => panic!("expected covers: {other:?}"),
-    }
-}
 
 fn pending_of(source: &str, depth: usize) -> Option<bool> {
     let report = run(&items(source), &options(depth));
@@ -230,18 +145,6 @@ fn numbered(bits: u32, ticks: usize) -> Trace {
     for (input, name) in ["a", "b", "c"].iter().enumerate() {
         let values: Vec<bool> = (0..ticks)
             .map(|tick| bits >> (3 * tick + input) & 1 == 1)
-            .collect();
-        trace.add_bit(name, &values).unwrap();
-    }
-    trace
-}
-
-fn witness(cycles: &[BTreeMap<String, String>]) -> Trace {
-    let mut trace = Trace::new(cycles.len());
-    for name in ["a", "b", "c"] {
-        let values: Vec<bool> = cycles
-            .iter()
-            .map(|cycle| cycle.get(name).is_some_and(|value| value == "1'b1"))
             .collect();
         trace.add_bit(name, &values).unwrap();
     }
