@@ -2271,7 +2271,9 @@ impl<'a> Product<'a> {
                     },
                     black_boxes: black_boxes
                         .iter()
-                        .flat_map(|(pins, word)| black_box_values(pins, word, &values))
+                        .flat_map(|(pins, word)| {
+                            black_box_values(&pins.name, &pins.outputs, word, &values)
+                        })
                         .collect(),
                 });
                 // One assignment may separate several endpoints: it is a witness
@@ -2381,19 +2383,21 @@ struct Formula<'a> {
     black_boxes: Vec<(BlackBoxPins<'a>, Vec<Lit>)>,
 }
 
-/// The value of each output pin of a black box under `values`, by
-/// `instance.pin`. `word` is the literal of each of its output bits, over
-/// the output pins in name order.
-fn black_box_values<'p>(
-    pins: &'p BlackBoxPins<'_>,
+/// The value of each output pin of the black box instance `name` under
+/// `values`, by `instance.pin`. `outputs` is the output pins in name order,
+/// each with its width, and `word` is the literal of each of their bits, in
+/// that order.
+pub(crate) fn black_box_values<'p>(
+    name: &'p str,
+    outputs: &'p [(&str, usize)],
     word: &'p [Lit],
     values: &'p [bool],
 ) -> impl Iterator<Item = (String, String)> + 'p {
     let mut at = 0;
-    pins.outputs.iter().map(move |&(pin, width)| {
+    outputs.iter().map(move |&(pin, width)| {
         let value = constant(&word[at..at + width], values);
         at += width;
-        (BlackBoxInstance::endpoint(&pins.name, pin), value)
+        (BlackBoxInstance::endpoint(name, pin), value)
     })
 }
 

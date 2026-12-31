@@ -1421,12 +1421,7 @@ impl<'a> Product<'a> {
                         .iter()
                         .zip(&self.black_boxes)
                         .flat_map(|(word, black_box)| {
-                            let mut at = 0;
-                            black_box.outputs.iter().map(move |&(pin, width)| {
-                                let value = lec::constant(&word[at..at + width], values);
-                                at += width;
-                                (format!("{}.{pin}", black_box.name), value)
-                            })
+                            lec::black_box_values(&black_box.name, &black_box.outputs, word, values)
                         })
                         .collect()
                 })
