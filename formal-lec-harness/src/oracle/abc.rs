@@ -209,10 +209,19 @@ impl AbcOracle {
                 run_dir.path.display()
             ));
         }
-        self.compare(pair, &run_dir)
+        self.compare(&run_dir, |pattern, diagnostics| {
+            confirm_witness(pair, pattern, diagnostics)
+        })
     }
 
-    fn compare(&self, pair: &Pair, run_dir: &RunDir) -> AbcOutcome {
+    /// Convert both sides of a prepared run directory to BLIF, compare the
+    /// networks with `cec` and read its verdict. Only a reported input pattern
+    /// reaches `on_mismatch`, which decides whether it is a witness.
+    pub(super) fn compare(
+        &self,
+        run_dir: &RunDir,
+        on_mismatch: impl FnOnce(InputPattern, Vec<Diagnostics>) -> AbcOutcome,
+    ) -> AbcOutcome {
         let mut diagnostics = Vec::new();
         for side in [Side::Gold, Side::Gate] {
             if let Err(failed) = self.convert(run_dir, side, &mut diagnostics) {
@@ -241,7 +250,7 @@ impl AbcOracle {
         }
         match parse_cec(&cec.stdout.text) {
             CecReading::Equivalent => AbcOutcome::Equivalent { diagnostics },
-            CecReading::Mismatch(pattern) => confirm_witness(pair, pattern, diagnostics),
+            CecReading::Mismatch(pattern) => on_mismatch(pattern, diagnostics),
             CecReading::Refuted => AbcOutcome::Failed {
                 reason: "the cec phase refutes the comparison but prints no input pattern"
                     .to_string(),
@@ -367,7 +376,7 @@ impl Side {
 }
 
 /// Whether Yosys wrote a network to `path`: a non-empty file.
-pub(super) fn is_network(path: &Path) -> bool {
+fn is_network(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 

@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::abc::{is_network, parse_cec, CecReading};
 use super::yosys::{self, ScriptError};
 use super::{
     exited, is_executable, AbcOracle, AbcOutcome, Bound, Diagnostics, OracleOutcome, Phase, RunDir,
@@ -547,94 +546,37 @@ impl AbcOracle {
                 run_dir.path.display()
             ));
         }
-        let mut diagnostics = Vec::new();
-        for (phase, netlist) in [(Phase::ConvertGold, "gold"), (Phase::ConvertGate, "gate")] {
-            let run = match self.invoke(
-                &self.converter,
-                &["-s", &format!("{netlist}.ys")],
-                phase,
-                &run_dir,
-                &mut diagnostics,
-            ) {
-                Ok(run) => run,
-                Err(failed) => return failed,
-            };
-            if let Some(unfinished) = self.unfinished(&run, phase, &diagnostics) {
-                return unfinished;
-            }
-            if !is_network(&run_dir.path.join(format!("{netlist}.blif"))) {
-                return AbcOutcome::Failed {
-                    reason: format!(
-                        "the {} wrote no BLIF network to {netlist}.blif",
-                        phase.name()
-                    ),
-                    diagnostics: diagnostics.clone(),
-                };
-            }
-        }
-        let comparison = "cec gold.blif gate.blif";
-        let cec = match self.invoke(
-            &self.program,
-            &["-s", "-c", comparison],
-            Phase::Cec,
-            &run_dir,
-            &mut diagnostics,
-        ) {
-            Ok(run) => run,
-            Err(failed) => return failed,
-        };
-        if let Some(unfinished) = self.unfinished(&cec, Phase::Cec, &diagnostics) {
-            return unfinished;
-        }
-        if !cec.stdout.capture_complete {
-            return AbcOutcome::Failed {
-                reason: "the cec stdout exceeded the verdict capture limit".to_string(),
-                diagnostics,
-            };
-        }
-        match parse_cec(&cec.stdout.text) {
-            CecReading::Equivalent => AbcOutcome::Equivalent { diagnostics },
-            CecReading::Mismatch(pattern) => {
-                let ports: Vec<(&str, usize)> = target
-                    .inputs
-                    .iter()
-                    .map(|(name, width)| (name.as_str(), *width))
-                    .collect();
-                match partial_pattern_witness(&ports, pattern) {
-                    Err(reason) => AbcOutcome::Failed {
-                        reason,
+        self.compare(&run_dir, |pattern, diagnostics| {
+            let ports: Vec<(&str, usize)> = target
+                .inputs
+                .iter()
+                .map(|(name, width)| (name.as_str(), *width))
+                .collect();
+            match partial_pattern_witness(&ports, pattern) {
+                Err(reason) => AbcOutcome::Failed {
+                    reason,
+                    diagnostics,
+                },
+                Ok(witness) => match replay(&witness) {
+                    Ok(Some(counterexample)) => AbcOutcome::Mismatch {
+                        counterexample,
                         diagnostics,
                     },
-                    Ok(witness) => match replay(&witness) {
-                        Ok(Some(counterexample)) => AbcOutcome::Mismatch {
-                            counterexample,
-                            diagnostics,
-                        },
-                        Ok(None) => AbcOutcome::Failed {
-                            reason: "the input pattern does not produce a differing output under \
-                                     the independent evaluator"
-                                .to_string(),
-                            diagnostics,
-                        },
-                        Err(reason) => AbcOutcome::Failed {
-                            reason: format!(
-                                "the independent evaluator rejected the input pattern: {reason}"
-                            ),
-                            diagnostics,
-                        },
+                    Ok(None) => AbcOutcome::Failed {
+                        reason: "the input pattern does not produce a differing output under \
+                                 the independent evaluator"
+                            .to_string(),
+                        diagnostics,
                     },
-                }
+                    Err(reason) => AbcOutcome::Failed {
+                        reason: format!(
+                            "the independent evaluator rejected the input pattern: {reason}"
+                        ),
+                        diagnostics,
+                    },
+                },
             }
-            CecReading::Refuted => AbcOutcome::Failed {
-                reason: "the cec phase refutes the comparison but prints no input pattern"
-                    .to_string(),
-                diagnostics,
-            },
-            CecReading::Unrecognized => AbcOutcome::Failed {
-                reason: "the cec phase printed no recognizable verdict".to_string(),
-                diagnostics,
-            },
-        }
+        })
     }
 }
 
