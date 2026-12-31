@@ -9,6 +9,8 @@
 //! free initial value and every input sequence, each trace judged by the
 //! evaluator under the rules the module documentation states.
 
+#[path = "common/inline_json.rs"]
+mod inline_json;
 #[path = "common/simulator.rs"]
 mod simulator;
 
@@ -3956,18 +3958,8 @@ fn inline_items(source: &str) -> Vec<Item> {
 /// the one difference between a report on inline items and one on the same
 /// items of a properties file.
 fn json_without_inline(value: &impl serde::Serialize) -> serde_json::Value {
-    fn strip(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                map.remove("inline");
-                map.values_mut().for_each(strip);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
     let mut json = serde_json::to_value(value).expect("the report serializes");
-    strip(&mut json);
+    inline_json::strip(&mut json);
     json
 }
 
