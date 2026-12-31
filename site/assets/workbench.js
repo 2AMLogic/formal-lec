@@ -438,8 +438,7 @@ const state = {
   activePresetIndex: 0,
   activeTab: "proof",
   ecoMutated: false,
-  lastResponse: null,
-  lastRawJson: "{}"
+  lastResponse: null
 };
 
 const els = {};
@@ -687,9 +686,8 @@ async function runProof() {
   };
 
   try {
-    const { response, rawJson, wallMs } = await callWorker("solve", { request });
+    const { response, wallMs } = await callWorker("solve", { request });
     state.lastResponse = response;
-    state.lastRawJson = rawJson;
     setEngineStatus(`WASM · READY (${formatKb(state.wasmBytes)})`, "status-ready");
     renderResponse(response, wallMs);
   } catch (err) {
@@ -1379,7 +1377,7 @@ async function boot() {
   els.copyJsonBtn.addEventListener("click", () => {
     const payload = state.lastResponse
       ? JSON.stringify(state.lastResponse, null, 2)
-      : state.lastRawJson;
+      : "{}";
     copyText(els.copyJsonBtn, payload, "Copy JSON");
   });
 

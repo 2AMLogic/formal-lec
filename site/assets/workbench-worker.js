@@ -4,7 +4,7 @@
  * Protocol:
  *   main -> worker: { id, type: "init", wasmUrl } | { id, type: "solve", request }
  *   worker -> main: { id, type: "ready", wasmBytes }
- *                 | { id, type: "result", response, rawJson, wallMs }
+ *                 | { id, type: "result", response, wallMs }
  *                 | { id, type: "error", error }
  */
 "use strict";
@@ -191,7 +191,7 @@ async function runSolve(wasmUrl, requestObj) {
     const stderrText = decoder.decode(concatChunks(stderrChunks)).trim();
     throw new Error(stderrText || "WASM engine produced empty output");
   }
-  return { response: JSON.parse(rawJson), rawJson, wallMs };
+  return { response: JSON.parse(rawJson), wallMs };
 }
 
 let defaultWasmUrl = new URL("./wasm/formal_lec_wasm.wasm", self.location.href).href;
@@ -207,8 +207,8 @@ self.onmessage = async (ev) => {
       return;
     }
     if (msg.type === "solve") {
-      const { response, rawJson, wallMs } = await runSolve(defaultWasmUrl, msg.request);
-      self.postMessage({ id, type: "result", response, rawJson, wallMs });
+      const { response, wallMs } = await runSolve(defaultWasmUrl, msg.request);
+      self.postMessage({ id, type: "result", response, wallMs });
       return;
     }
   } catch (err) {
