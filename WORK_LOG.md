@@ -10,6 +10,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #201**: feat(verilog): read attribute instances in structural netlists
+- **Issue #200** (closed): Read Verilog attribute instances (* ... *) in the structural netlist reader
+
+### 2026-12-30
+
+- **PR #127**: Bump Repo Skills 0.29.29 -> 0.31.19
+
 ### 2026-12-29
 
 - **PR #197**: feat: elaborate bound checker modules in SVA hierarchies
