@@ -782,26 +782,54 @@ impl SequenceExpr {
     }
 }
 
-/// Writes an implication or a followed-by.
+/// Where the rightmost branch of a property is printed. A bare `if` can
+/// absorb a following operator, or an `else` if it lacks one.
+#[derive(Clone, Copy)]
+enum Position {
+    End,
+    BeforeElse,
+    Operand,
+}
+
+/// Writes an implication or a followed-by. Arrows group to the right.
 fn suffix(
     f: &mut fmt::Formatter<'_>,
-    group: bool,
+    position: Position,
     antecedent: &SequenceExpr,
     arrow: &str,
     consequent: &PropertyExpr,
 ) -> fmt::Result {
-    grouped(f, group, |f| {
-        antecedent.write(f, OR)?;
-        write!(f, " {arrow} ")?;
-        // Arrows group to the right. Extra parentheses would charge the
-        // parser twice per arrow when it reads a long chain back.
-        consequent.write(f, 0)
-    })
+    antecedent.write(f, OR)?;
+    write!(f, " {arrow} ")?;
+    consequent.write(f, 0, position)
 }
 
 impl PropertyExpr {
-    fn write(&self, f: &mut fmt::Formatter<'_>, level: u8) -> fmt::Result {
-        match self {
+    fn operand(&self, f: &mut fmt::Formatter<'_>, level: u8) -> fmt::Result {
+        self.write(f, level, Position::Operand)
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, level: u8, position: Position) -> fmt::Result {
+        use Position::{BeforeElse, End, Operand};
+
+        // Extra groups cost parser depth. Both branches, arrow consequents
+        // and the right operands of `implies` and `iff` accept a bare `if`.
+        let group = match self {
+            Self::Sequence(_) => false, // The sequence handles its own precedence.
+            Self::Implication { .. } | Self::FollowedBy { .. } => level > 0,
+            Self::If { otherwise, .. } => match position {
+                End => false,
+                BeforeElse => otherwise.is_none(),
+                Operand => true,
+            },
+            Self::Implies(..) => IMPLIES < level,
+            Self::Iff(..) => IFF < level,
+            Self::Not(_) => NOT < level,
+            Self::And(_) => AND < level,
+            Self::Or(_) => OR < level,
+        };
+        let position = if group { End } else { position };
+        grouped(f, group, |f| match self {
             Self::Sequence(sequence) => sequence.write(f, level),
             Self::Implication {
                 antecedent,
@@ -809,7 +837,7 @@ impl PropertyExpr {
                 consequent,
             } => {
                 let arrow = if *overlapping { "|->" } else { "|=>" };
-                suffix(f, level > 0, antecedent, arrow, consequent)
+                suffix(f, position, antecedent, arrow, consequent)
             }
             Self::FollowedBy {
                 antecedent,
@@ -817,42 +845,40 @@ impl PropertyExpr {
                 consequent,
             } => {
                 let arrow = if *overlapping { "#-#" } else { "#=#" };
-                suffix(f, level > 0, antecedent, arrow, consequent)
+                suffix(f, position, antecedent, arrow, consequent)
             }
             Self::If {
                 condition,
                 then,
                 otherwise,
-            } => grouped(f, level > 0, |f| {
+            } => {
                 write!(f, "if (")?;
                 condition.write(f, OR)?;
                 write!(f, ") ")?;
-                // A bare `if` here would take the `else` that follows.
-                then.write(f, IMPLIES)?;
+                then.write(f, 0, if otherwise.is_some() { BeforeElse } else { End })?;
                 if let Some(otherwise) = otherwise {
                     write!(f, " else ")?;
-                    otherwise.write(f, 0)?;
+                    otherwise.write(f, 0, position)?;
                 }
                 Ok(())
-            }),
-            // Both group to the right.
-            Self::Implies(a, b) => grouped(f, IMPLIES < level, |f| {
-                a.write(f, IMPLIES + 1)?;
+            }
+            Self::Implies(a, b) => {
+                a.operand(f, IMPLIES + 1)?;
                 write!(f, " implies ")?;
-                b.write(f, IMPLIES)
-            }),
-            Self::Iff(a, b) => grouped(f, IFF < level, |f| {
-                a.write(f, IFF + 1)?;
+                b.write(f, IMPLIES, position)
+            }
+            Self::Iff(a, b) => {
+                a.operand(f, IFF + 1)?;
                 write!(f, " iff ")?;
-                b.write(f, IFF)
-            }),
-            Self::Not(inner) => grouped(f, NOT < level, |f| {
+                b.write(f, IFF, position)
+            }
+            Self::Not(inner) => {
                 write!(f, "not ")?;
-                inner.write(f, NOT + 1)
-            }),
-            Self::And(of) => grouped(f, AND < level, |f| operands(f, of, "and", AND, Self::write)),
-            Self::Or(of) => grouped(f, OR < level, |f| operands(f, of, "or", OR, Self::write)),
-        }
+                inner.operand(f, NOT)
+            }
+            Self::And(of) => operands(f, of, "and", AND, Self::operand),
+            Self::Or(of) => operands(f, of, "or", OR, Self::operand),
+        })
     }
 }
 
@@ -864,7 +890,7 @@ impl fmt::Display for SequenceExpr {
 
 impl fmt::Display for PropertyExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write(f, 0)
+        self.write(f, 0, Position::End)
     }
 }
 

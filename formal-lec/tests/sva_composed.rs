@@ -737,6 +737,46 @@ fn nested_ranges_share_consequent_attempts() {
 }
 
 #[test]
+fn conditional_arrows_round_trip_at_the_depth_limit() {
+    // Each pair uses two levels, leaving two for the final sequence.
+    let pairs = (MAX_COMPOSITION_DEPTH - 2) / 2;
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let chain = format!("if (a) b {arrow} ").repeat(pairs);
+        for branch in ["", " else a", " else (if (b) c)"] {
+            let body = format!("{chain}a{}", branch.repeat(pairs));
+            let items = parse(&format!("assume property (@(posedge clk) {body});")).unwrap();
+            let printed = items[0].to_string();
+            assert_eq!(parse(&printed).unwrap(), items, "{printed}");
+        }
+    }
+
+    // The right operand of `implies` or `iff` can also start with `if`.
+    for prefix in ["a |-> b implies if (a) ", "a #=# b iff if (a) "] {
+        // A run of `not` at the end also needs just one level per operator.
+        let count = (MAX_COMPOSITION_DEPTH - 2) / 4;
+        let body = format!(
+            "{}{}a{}",
+            prefix.repeat(count),
+            "not ".repeat(count),
+            " else b".repeat(count)
+        );
+        let read = item(&body);
+        assert_eq!(parse(&read.to_string()).unwrap(), [read]);
+    }
+
+    // An inner `if` must not take the outer `else` or the next operator.
+    for body in [
+        "if (a) (b |-> c #=# if (d) e) else f",
+        "if (a) b |=> if (c) d else (e #-# if (f) g) else h",
+        "if (a) b |-> c implies (if (d) e) else f",
+        "a #=# (b iff (if (c) d)) implies e",
+    ] {
+        let read = item(body);
+        assert_eq!(parse(&read.to_string()).unwrap(), [read], "{body}");
+    }
+}
+
+#[test]
 fn nested_arrows_share_the_composition_limits() {
     // The final property and its sequence occupy two levels.
     let deep = |count| format!("{}a", "a #-# ".repeat(count));
