@@ -738,25 +738,15 @@ impl SequenceExpr {
     /// `level` is expected.
     fn write(&self, f: &mut Spelling<'_>, level: u8) -> fmt::Result {
         let own = match self {
-            Self::Chain(sequence) => {
-                let plain = sequence
-                    .terms
-                    .first()
-                    .is_none_or(|term| term.repetition == Repetition::ONCE)
-                    && is_one_term(sequence);
-                if plain {
-                    CONCAT + 1
-                } else {
-                    CONCAT
-                }
-            }
-            Self::Concat(_) | Self::Repeat(..) => CONCAT,
+            // Each of these is already one term of a concatenation.
+            Self::Chain(sequence) if is_one_term(sequence) => CONCAT + 1,
+            Self::FirstMatch(_) | Self::Repeat(..) => CONCAT + 1,
+            Self::Chain(_) | Self::Concat(_) => CONCAT,
             Self::Intersect(_) => INTERSECT,
             Self::And(_) => AND,
             Self::Or(_) => OR,
             Self::Within(..) => WITHIN,
             Self::Throughout(..) => THROUGHOUT,
-            Self::FirstMatch(_) => CONCAT + 1,
         };
         grouped(f, own < level, |f| match self {
             Self::Chain(sequence) => write!(f, "{sequence}"),
@@ -767,14 +757,7 @@ impl SequenceExpr {
                     } else if delay.max != Some(0) {
                         write!(f, "{delay} ")?;
                     }
-                    // Only a single term stands bare: a longer chain in
-                    // parentheses is an operand of its own.
-                    match part {
-                        Self::Chain(sequence) if is_one_term(sequence) => write!(f, "{sequence}")?,
-                        // Its own parentheses make it a term.
-                        part @ Self::Repeat(..) => part.write(f, OR)?,
-                        part => grouped(f, true, |f| part.write(f, OR))?,
-                    }
+                    part.write(f, CONCAT + 1)?;
                 }
                 Ok(())
             }

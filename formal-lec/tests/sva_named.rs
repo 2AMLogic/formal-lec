@@ -10,7 +10,7 @@ use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::{
     parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_COMPOSITION_DEPTH, MAX_CONSTANT_BITS,
-    MAX_DEPTH, MAX_EXPANDED_SIZE,
+    MAX_DEPTH, MAX_EXPANDED_SIZE, MAX_TOKENS,
 };
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -368,6 +368,45 @@ fn the_limits_apply_to_the_expanded_property() {
         Limit,
         2,
     );
+}
+
+#[test]
+fn the_token_limit_counts_the_whole_expanded_statement() {
+    // 1008 copies of 63 tokens, joined by two-token delays, take 65,518
+    // tokens. The statement and clock take ten, leaving eight for the
+    // arrows and their antecedents.
+    let expr = vec!["a"; 32].join(" && ");
+    let chain = vec!["s"; MAX_TOKENS / 65].join(" ##1 ");
+    let declare = |antecedent: &str| {
+        format!(
+            "sequence s; {expr}; endsequence\n\
+             property p; {antecedent} |-> {chain}; endproperty\n"
+        )
+    };
+    let assume = |body: &str| format!("assume property (@(posedge clk) {body});");
+    let declarations = declare("a && a && a && a");
+    let exact = items(&format!("{declarations}{}", assume("p")));
+    assert_eq!(parse(&exact[0].to_string()).unwrap(), exact);
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let body = format!("b {arrow}\n p");
+        let error = parse(&format!("{declarations}{}", assume(&body))).unwrap_err();
+        assert_eq!((error.kind, error.line), (ErrorKind::Limit, 4));
+        assert!(error.message.contains("expanded statement"), "{error}");
+    }
+
+    // Move two tokens outside the name. The outer arrow just fits, but
+    // one unary operator, a label or a default disable would overflow.
+    let shorter = declare("a && a && a");
+    let nested = assume("b |->\n p");
+    let exact = items(&format!("{shorter}{nested}"));
+    assert_eq!(parse(&exact[0].to_string()).unwrap(), exact);
+    for statement in [
+        assume("!b |->\n p"),
+        format!("label: {nested}"),
+        format!("default disable iff (r); {nested}"),
+    ] {
+        rejects(&format!("{shorter}{statement}"), ErrorKind::Limit, 4);
+    }
 }
 
 #[test]

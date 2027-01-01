@@ -14,7 +14,7 @@ use super::{
 };
 use crate::frontend::verilog::{constant_bits, read_bind, Bind, Design};
 
-/// The most tokens a source may hold.
+/// The most tokens a source or one expanded statement may hold.
 pub const MAX_TOKENS: usize = 1 << 16;
 
 /// The most bits the constants of a source may hold together.
@@ -152,10 +152,35 @@ fn lex(text: &str, first_line: usize) -> Result<Vec<Token<'_>>, SvaError> {
 fn lex_file<'a>(
     text: &'a str,
     first_line: usize,
-    mut binds: Option<&mut Vec<Bind>>,
+    binds: Option<&mut Vec<Bind>>,
 ) -> Result<Vec<Token<'a>>, SvaError> {
+    let mut tokens = Vec::new();
+    scan(text, first_line, "source", binds, |token| {
+        tokens.push(token)
+    })?;
+    Ok(tokens)
+}
+
+/// Apply the reader's token limit to exactly what an item prints, including
+/// its label, clock and disable condition. Every token takes at least one
+/// byte. Only longer spellings need a scan, and we need not keep the tokens.
+pub(super) fn check_item_tokens(item: &Item) -> Result<(), SvaError> {
+    let text = item.to_string();
+    if text.len() > MAX_TOKENS {
+        scan(&text, item.line, "expanded statement", None, |_| {})?;
+    }
+    Ok(())
+}
+
+fn scan<'a>(
+    text: &'a str,
+    first_line: usize,
+    subject: &str,
+    mut binds: Option<&mut Vec<Bind>>,
+    mut emit: impl FnMut(Token<'a>),
+) -> Result<(), SvaError> {
     let bytes = text.as_bytes();
-    let mut tokens: Vec<Token> = Vec::new();
+    let mut count = 0;
     let (mut pos, mut line) = (0, first_line);
     // A carriage return, a line feed or the two together end a line.
     let line_end = |pos: usize| {
@@ -238,14 +263,15 @@ fn lex_file<'a>(
                 format!("unexpected character U+{:04X}", u32::from(character)),
             ));
         };
-        if tokens.len() == MAX_TOKENS {
+        if count == MAX_TOKENS {
             return Err(error(
                 first_line,
                 ErrorKind::Limit,
-                format!("the source holds more than {MAX_TOKENS} tokens"),
+                format!("the {subject} holds more than {MAX_TOKENS} tokens"),
             ));
         }
-        tokens.push(Token {
+        count += 1;
+        emit(Token {
             kind,
             text: if kind == Kind::Bind {
                 "bind"
@@ -255,12 +281,12 @@ fn lex_file<'a>(
             line: first_line,
         });
     }
-    tokens.push(Token {
+    emit(Token {
         kind: Kind::Eof,
         text: "",
         line,
     });
-    Ok(tokens)
+    Ok(())
 }
 
 /// What a properties file holds.

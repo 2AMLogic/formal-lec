@@ -309,7 +309,7 @@ pub(super) fn expand(
                 format!("the expanded constants hold more than {MAX_CONSTANT_BITS} bits"),
             ));
         }
-        items.push(Item {
+        let item = Item {
             line,
             label: statement.label,
             directive: statement.directive,
@@ -322,7 +322,10 @@ pub(super) fn expand(
             },
             inline: None,
             expansion: None,
-        });
+        };
+        super::parse::check_item_tokens(&item)
+            .map_err(|found| expander.expansion_error(&statement.spec, line, found))?;
+        items.push(item);
     }
     Ok((items, copied))
 }

@@ -737,6 +737,26 @@ fn nested_ranges_share_consequent_attempts() {
 }
 
 #[test]
+fn first_match_in_a_chain_round_trips_at_the_depth_limit() {
+    // Each layer costs three levels for `not`, the group and the right
+    // operand. Only the parentheses of `first_match` itself still fit.
+    let count = (MAX_COMPOSITION_DEPTH - 1) / 3;
+    for op in ["implies", "iff", "|->", "|=>", "#-#", "#=#"] {
+        let prefix = format!("not (a {op} ").repeat(count);
+        for tail in ["a ##1 first_match(b)", "first_match(b) ##1 a[*2]"] {
+            let body = format!("{prefix}{tail}{}", ")".repeat(count));
+            let read = item(&body);
+            let printed = read.to_string();
+            assert_eq!(printed, source(&body));
+            assert_eq!(parse(&printed).unwrap(), [read]);
+        }
+    }
+    // Repeating the match still requires a group around it.
+    let repeated = "a ##1 (first_match(b))[*2]";
+    assert_eq!(item(repeated).to_string(), source(repeated));
+}
+
+#[test]
 fn conditional_arrows_round_trip_at_the_depth_limit() {
     // Each pair uses two levels, leaving two for the final sequence.
     let pairs = (MAX_COMPOSITION_DEPTH - 2) / 2;

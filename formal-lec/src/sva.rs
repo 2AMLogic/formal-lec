@@ -557,8 +557,9 @@
 //! A property built in Rust is held to the same limits when it is evaluated
 //! or checked.
 //!
-//! Those limits hold for a property as expanded; the constants of the
-//! expanded items together also stay within [`MAX_CONSTANT_BITS`]. A chain of
+//! Each expanded statement, including its label, clock and disable condition,
+//! must also fit in [`MAX_TOKENS`] tokens so it can be read back. The constants
+//! of the expanded items together stay within [`MAX_CONSTANT_BITS`]. A chain of
 //! declarations each using the next is at most [`MAX_DEPTH`] references long,
 //! and what the uses of names copy is bounded by [`MAX_EXPANDED_SIZE`].
 //!
