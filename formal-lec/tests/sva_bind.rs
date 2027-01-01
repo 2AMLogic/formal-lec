@@ -60,6 +60,46 @@ fn with_netlist(source: &str, run: impl FnOnce(Netlist<'_>)) {
 }
 
 #[test]
+fn a_named_consequent_works_in_both_explicit_and_bound_instances() {
+    let source = "
+module top(input clk, input req, input ack);
+    checks direct (clk, req, ack);
+endmodule
+module checks(input clk, input req, input ack);
+    property response(x, y); x |=> y; endproperty
+    p: assert property (@(posedge clk) req |=> response(ack, req));
+endmodule
+bind top checks bound (.*);";
+    with_netlist(source, |netlist| {
+        let items = inline::read(&netlist, &[]).unwrap();
+        let mut names: Vec<_> = items.iter().map(|item| item.name()).collect();
+        names.sort();
+        assert_eq!(names, ["bound.p", "direct.p"]);
+        let settings = Options {
+            depth: 2,
+            ..Options::default()
+        };
+        let Report::Checked { results, .. } = check(&netlist, &items, &settings) else {
+            panic!("expected assertion results");
+        };
+        assert_eq!(results.len(), 2);
+        for result in &results {
+            let Assertion::Violated {
+                cycle: 2,
+                start: 0,
+                property_name: Some(name),
+                ..
+            } = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!(name, "response");
+            trace::vcd(&netlist, &items, &settings, result).unwrap();
+        }
+    });
+}
+
+#[test]
 fn paths_and_lists_bind_only_the_named_instances_in_their_own_scopes() {
     let source = "
 module top(input clk, input [3:0] x);

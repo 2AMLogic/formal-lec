@@ -57,7 +57,6 @@ pub enum PropertyExpr {
         antecedent: SequenceExpr,
         /// `true` for `|->`, `false` for `|=>`.
         overlapping: bool,
-        /// Holds no implication.
         consequent: Box<PropertyExpr>,
     },
     Not(Box<PropertyExpr>),
@@ -68,7 +67,6 @@ pub enum PropertyExpr {
         antecedent: SequenceExpr,
         /// `true` for `#-#`, `false` for `#=#`.
         overlapping: bool,
-        /// Holds no implication and no followed-by.
         consequent: Box<PropertyExpr>,
     },
     /// `if (condition) then else otherwise` (16.12.6).
@@ -348,10 +346,6 @@ impl PropertyExpr {
         terms_under(Node::Property(self))
     }
 
-    pub(super) fn line(&self) -> usize {
-        self.terms().first().map_or(1, |term| term.expr.line())
-    }
-
     /// Whether every evaluation of the property is nonvacuous (16.14.8),
     /// whatever its expressions read: a sequence used as a property is, and
     /// an implication, a followed-by or `implies` need not be.
@@ -371,18 +365,6 @@ impl PropertyExpr {
                         .is_some_and(|otherwise| otherwise.always_nonvacuous())
             }
         }
-    }
-
-    /// Whether `|->`, `|=>`, `#-#` or `#=#` stands anywhere in the property.
-    pub(super) fn has_implication(&self) -> bool {
-        let mut found = false;
-        walk(Node::Property(self), |node, _| {
-            found |= matches!(
-                node,
-                Node::Property(Self::Implication { .. } | Self::FollowedBy { .. })
-            );
-        });
-        found
     }
 
     /// Whether a delay or a repetition anywhere in the property has no upper
@@ -450,16 +432,6 @@ impl PropertyExpr {
                 SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of),
             ) => empty |= of.is_empty(),
             Node::Property(PropertyExpr::And(of) | PropertyExpr::Or(of)) => empty |= of.is_empty(),
-            Node::Property(
-                PropertyExpr::Implication { consequent, .. }
-                | PropertyExpr::FollowedBy { consequent, .. },
-            ) if delays.is_ok() && consequent.has_implication() => {
-                delays = Err(error(
-                    consequent.line(),
-                    ErrorKind::Unsupported(super::Construct::Other),
-                    "a nested implication is not supported",
-                ));
-            }
             Node::Sequence(SequenceExpr::Throughout(condition, _)) if delays.is_ok() => {
                 delays = require_condition(condition);
             }
@@ -821,7 +793,9 @@ fn suffix(
     grouped(f, group, |f| {
         antecedent.write(f, OR)?;
         write!(f, " {arrow} ")?;
-        consequent.write(f, IMPLIES)
+        // Arrows group to the right. Extra parentheses would charge the
+        // parser twice per arrow when it reads a long chain back.
+        consequent.write(f, 0)
     })
 }
 

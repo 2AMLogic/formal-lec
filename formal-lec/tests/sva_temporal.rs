@@ -14,7 +14,7 @@ use formal_lec::lec::Netlist;
 use formal_lec::sva::bounded::{
     check, trace, Antecedent, Assertion, Cover, Limits, Options, Report,
 };
-use formal_lec::sva::{parse, Construct, Directive, ErrorKind, Item, Trace, Verdict};
+use formal_lec::sva::{parse, Construct, Directive, ErrorKind, Trace, Verdict};
 use sva_eval::{fails, item, judge, legal, numbered, source};
 
 use Verdict::{Holds, Pending, Vacuous};
@@ -168,6 +168,7 @@ fn named_forms_say_what_the_direct_ones_do() {
         ("e(a, b)", "a iff b"),
         ("o(a, b)", "a #-# b"),
         ("n(a, b)", "a #=# b"),
+        ("d |=> o(a, b)", "d |=> (a #-# b)"),
         ("d |-> p(a, b, c)", "d |-> if (a) b else c"),
         ("not i(a, b)", "not (a implies b)"),
     ] {
@@ -209,10 +210,6 @@ fn invalid_operands_and_empty_matches_are_refused_at_their_line() {
         ("(a #-# b) ##1 c", other),
         ("if (a ##1 b) c", other),
         ("a ##1 if (b) c", other),
-        ("a |-> (b #-# c)", other),
-        ("a #-# (b |-> c)", other),
-        ("a #=# b #=# c", other),
-        ("a |-> if (b) (c |-> d)", other),
         ("first_match(a[*0:1])", syntax),
         ("a throughout b[*0:1]", syntax),
         ("if (a) b[*0:1]", syntax),
@@ -226,6 +223,10 @@ fn invalid_operands_and_empty_matches_are_refused_at_their_line() {
         let error = parse(&text).expect_err(body);
         assert_eq!((error.kind, error.line), (kind, 2), "{body}: {error}");
     }
+    for body in ["a |-> (b\n|-> c) |=> d", "a #=# (b\n#-# c) ##1 d"] {
+        let error = parse(&source(body)).expect_err(body);
+        assert_eq!((error.kind, error.line), (other, 2), "{body}: {error}");
+    }
     // As after `|=>`, an empty match may stand before `#=#`.
     item("a[*0] #=# b");
     let nested = format!("{}a", "if (a) ".repeat(200));
@@ -237,6 +238,35 @@ fn invalid_operands_and_empty_matches_are_refused_at_their_line() {
     assert_eq!(
         parse(&source(&chain)).expect_err("too deep").kind,
         ErrorKind::Limit
+    );
+}
+
+#[test]
+fn nested_arrows_group_to_the_right() {
+    let arrows = ["|->", "|=>", "#-#", "#=#"];
+    for outer in arrows {
+        for inner in arrows {
+            let chain = item(&format!("a {outer} b {inner} c"));
+            assert_eq!(chain, item(&format!("a {outer} (b {inner} c)")));
+            assert_eq!(parse(&chain.to_string()).unwrap(), [chain]);
+        }
+    }
+    let nets = [("a", "1110"), ("b", "0111"), ("c", "0101"), ("d", "0000")];
+    assert_eq!(
+        judge("a |-> (b #-# c)", &nets),
+        [fails(0), Holds, fails(2), Vacuous]
+    );
+    assert_eq!(
+        judge("a #-# (b |-> c)", &nets),
+        [Vacuous, Holds, fails(2), fails(3)]
+    );
+    assert_eq!(
+        judge("a #=# b #=# c", &nets),
+        [fails(2), Holds, Pending, fails(3)]
+    );
+    assert_eq!(
+        judge("a |-> if (b) (c |-> d)", &nets),
+        [Vacuous, fails(1), Vacuous, Vacuous]
     );
 }
 
@@ -331,6 +361,8 @@ fn unfinished_attempts_are_pending_and_disable_aborts_them() {
         "a iff ##2 b",
         "a #-# ##2 b",
         "a #=# ##1 b",
+        "a |=> a |=> b",
+        "a #-# a #=# ##[1:$] b",
     ] {
         let nets = [("a", "11"), ("b", "00"), ("c", "00"), ("r", "00")];
         assert_eq!(first(body, &nets), Pending, "{body}");
@@ -383,16 +415,6 @@ fn options(depth: usize) -> Options<'static> {
     }
 }
 
-fn run(circuit: Circuit, items: &[Item], depth: usize) -> Report {
-    let (design, library) = netlist(circuit);
-    let netlist = Netlist {
-        design: &design,
-        library: &library,
-        top: None,
-    };
-    check(&netlist, items, &options(depth))
-}
-
 /// Whether the circuit can run the trace.
 fn runs(circuit: Circuit, bits: u32, ticks: usize) -> bool {
     circuit == Circuit::Wires
@@ -436,8 +458,8 @@ fn witness(
 /// assumptions do not reach, and the vacuity of a pass.
 ///
 /// `trigger` fails on a trace exactly where an attempt of the body is
-/// nonvacuous; a body whose attempts always are has none. Vacuity is
-/// compared only when there is no disable condition.
+/// nonvacuous. A body whose attempts always are has none. Where a disable
+/// condition is given, the inputs always allow an enabled attempt.
 fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable: &str) {
     let all = parse(&format!(
         "{assumed} assert property (@(posedge clk) {disable}{body});"
@@ -446,8 +468,14 @@ fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable
     let (assertion, assumptions) = all.split_last().unwrap();
     let mut cover = all.clone();
     cover.last_mut().unwrap().directive = Directive::Cover;
-    let trigger = trigger.map(item);
+    let trigger = trigger.map(|body| item(&format!("{disable}{body}")));
     for circuit in CIRCUITS {
+        let (design, library) = netlist(circuit);
+        let netlist = Netlist {
+            design: &design,
+            library: &library,
+            top: None,
+        };
         let mut violated = None;
         let mut reached = None;
         let mut unreachable = None;
@@ -475,7 +503,8 @@ fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable
                 unreachable = unreachable.or(Some(depth));
             }
 
-            let report = run(circuit, &all, depth);
+            let options = options(depth);
+            let report = check(&netlist, &all, &options);
             let result = match &report {
                 Report::Checked { results, .. } => {
                     assert_eq!(unreachable, None, "{at}: {report:?}");
@@ -500,31 +529,49 @@ fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable
                 ) => {
                     assert_eq!((*cycle, *start), expected, "{at}");
                     let trace = witness(circuit, initial, cycles);
+                    assert!(legal(assumptions, &trace), "{at}");
                     assert_eq!(
                         assertion.property.evaluate(&trace).unwrap()[*start],
                         fails(*cycle),
                         "{at}"
                     );
+                    trace::vcd(&netlist, &all, &options, result)
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
                 }
-                (Assertion::BoundedPass { antecedent, .. }, None) => {
+                (
+                    Assertion::BoundedPass {
+                        antecedent,
+                        pending,
+                        ..
+                    },
+                    None,
+                ) => {
                     assert_eq!(unreachable, None, "{at}");
-                    if disable.is_empty() {
-                        let expected = match &trigger {
-                            None => Antecedent::None,
-                            Some(trigger) => {
-                                let matched = traces.iter().any(|trace| {
-                                    let verdicts = trigger.property.evaluate(trace).unwrap();
-                                    verdicts.iter().any(|v| matches!(v, Verdict::Fails { .. }))
-                                });
-                                if matched {
-                                    Antecedent::Matches
-                                } else {
-                                    Antecedent::NeverMatches
-                                }
+                    let expected = match &trigger {
+                        None => Antecedent::None,
+                        Some(trigger) => {
+                            let matched = traces.iter().any(|trace| {
+                                let verdicts = trigger.property.evaluate(trace).unwrap();
+                                verdicts.iter().any(|v| matches!(v, Verdict::Fails { .. }))
+                            });
+                            if matched {
+                                Antecedent::Matches
+                            } else {
+                                Antecedent::NeverMatches
                             }
-                        };
-                        assert_eq!(*antecedent, expected, "{at}");
-                    }
+                        }
+                    };
+                    assert_eq!(*antecedent, expected, "{at}");
+                    let expected = body.contains(":$").then(|| {
+                        traces.iter().any(|trace| {
+                            assertion
+                                .property
+                                .evaluate(trace)
+                                .unwrap()
+                                .contains(&Pending)
+                        })
+                    });
+                    assert_eq!(*pending, expected, "{at}");
                 }
                 (Assertion::ContradictoryAssumptions { .. }, None) => {
                     assert_ne!(unreachable, None, "{at}");
@@ -532,7 +579,7 @@ fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable
                 (found, expected) => panic!("{at}: {found:?}, expected {expected:?}"),
             }
 
-            let report = run(circuit, &cover, depth);
+            let report = check(&netlist, &cover, &options);
             let covers = match &report {
                 Report::Checked {
                     covers: Some(covers),
@@ -557,11 +604,14 @@ fn against_every_trace(assumed: &str, body: &str, trigger: Option<&str>, disable
                 ) => {
                     assert_eq!((*cycle, *start), expected, "cover {at}");
                     let trace = witness(circuit, initial, cycles);
+                    assert!(legal(assumptions, &trace), "cover {at}");
                     assert_eq!(
                         assertion.property.evaluate(&trace).unwrap()[*start],
                         Holds,
                         "cover {at}"
                     );
+                    trace::cover_vcd(&netlist, &cover, &options, &covers.results[0])
+                        .unwrap_or_else(|error| panic!("cover {at}: {error}"));
                 }
                 (Cover::NotReached { .. }, None) => assert_eq!(unreachable, None, "{at}"),
                 (Cover::ContradictoryAssumptions { .. }, None) => {
@@ -668,6 +718,75 @@ fn followed_by_matches_an_exhaustive_search() {
         ("a #-# (a iff b)", Some("a |-> 1'b0")),
         ("a #=# if (b) a", Some("a ##1 b |-> 1'b0")),
     ]);
+}
+
+#[test]
+fn nested_implications_and_followed_by_match_an_exhaustive_search() {
+    exhaustive(&[
+        ("a |-> ##1 b |-> ##1 a", Some("a ##1 b |-> 1'b0")),
+        (
+            "a |=> b |=> a |=> b |=> !a",
+            Some("a ##1 b ##1 a ##1 b |-> 1'b0"),
+        ),
+        ("a |=> b #=# a", Some("a ##1 b |-> 1'b0")),
+        (
+            "a ##[0:1] b #-# (a |=> !b)",
+            Some("a ##[0:1] b && a |-> 1'b0"),
+        ),
+        ("1'b1 #=# b #-# a", Some("##1 b |-> 1'b0")),
+        ("1'b1 #=# a |=> b", Some("##1 a |-> 1'b0")),
+        (
+            "a[*1:2] |=> ##[0:1] b |=> !a",
+            Some("a[*1:2] ##[1:2] b |-> 1'b0"),
+        ),
+        ("a |-> if (b) (a |=> b) else (a #=# b)", Some("a |-> 1'b0")),
+        (
+            "a |-> not (b |-> a) or (b #=# a) and (a |=> b)",
+            Some("a |-> 1'b0"),
+        ),
+        (
+            "a |-> ((b |=> a) implies (b #-# a)) iff (a |=> b)",
+            Some("a |-> 1'b0"),
+        ),
+    ]);
+}
+
+#[test]
+fn nested_open_ranges_match_an_exhaustive_search() {
+    exhaustive(&[
+        ("a |=> b |-> ##[1:$] a", Some("a ##1 b |-> 1'b0")),
+        ("a |-> b[*1:$] |-> b", Some("a && b |-> 1'b0")),
+        ("a |-> ##[1:$] b |=> a", Some("a ##[1:$] b |-> 1'b0")),
+    ]);
+    // No trace can start the wait, so the pass is vacuous and not pending.
+    against_every_trace(
+        "assume property (@(posedge clk) a |-> !b);",
+        "a |-> b |-> ##[1:$] a",
+        Some("a && b |-> 1'b0"),
+        "",
+    );
+}
+
+#[test]
+fn nested_assumptions_match_an_exhaustive_search() {
+    // Require the response, exclude the inner match, or rule out every
+    // trace at cycle 2. Disabling the assumption lets a failure through.
+    for assumption in [
+        "a |=> b |=> !a",
+        "1'b1 #-# a |=> !b",
+        "1'b1 #=# 1'b1 |=> 1'b0",
+        "disable iff (r) a |=> b |=> !a",
+    ] {
+        against_every_trace(
+            &format!(
+                "property response(x, y); x |=> !y; endproperty
+                      assume property (@(posedge clk) {assumption});"
+            ),
+            "a |=> response(b, a)",
+            Some("a ##1 b |-> 1'b0"),
+            "",
+        );
+    }
 }
 
 #[test]

@@ -377,8 +377,6 @@ fn bits_in(expr: &Expr) -> usize {
 struct Around<'a> {
     clock: &'a Option<Clock>,
     other_clocks: &'a mut Vec<Clock>,
-    /// The property the consequent of the body names.
-    property_name: &'a mut Option<String>,
 }
 
 fn property_of(body: Body) -> PropertyExpr {
@@ -557,33 +555,30 @@ impl Expander<'_, '_> {
                 let mut around = Around {
                     clock: &clock,
                     other_clocks: &mut other_clocks,
-                    property_name: &mut property_name,
                 };
                 match &spec.body {
                     node if !property => PropertyExpr::Sequence(self.sequence(node)?).into_body(),
-                    // The consequent of the whole body gives its name.
                     Node::Implication {
                         antecedent,
                         overlapping,
                         followed_by,
                         consequent,
-                        line,
-                    } => self
-                        .implication(
+                        ..
+                    } => {
+                        // Only the outermost consequent can name the item.
+                        if let Node::Chain(chain) = consequent.as_ref() {
+                            property_name = self.property_use(chain).map(|used| used.name.clone());
+                        }
+                        self.implication(
                             antecedent,
-                            (*overlapping, *followed_by),
+                            *overlapping,
+                            *followed_by,
                             consequent,
-                            *line,
                             &mut around,
                         )?
-                        .into_body(),
-                    node => {
-                        let found = self.node(node, &mut around)?;
-                        // Only a consequent names the property of an
-                        // implication.
-                        property_name = None;
-                        found.into_body()
+                        .into_body()
                     }
+                    node => self.node(node, &mut around)?.into_body(),
                 }
             }
         };
@@ -612,34 +607,13 @@ impl Expander<'_, '_> {
     fn implication(
         &mut self,
         antecedent: &Node,
-        (overlapping, followed_by): (bool, bool),
+        overlapping: bool,
+        followed_by: bool,
         consequent: &Node,
-        line: usize,
         around: &mut Around<'_>,
     ) -> Result<PropertyExpr, SvaError> {
         let antecedent = self.sequence(antecedent)?;
-        let used = match consequent {
-            Node::Chain(chain) => self.property_use(chain),
-            _ => None,
-        };
-        // An error about a named consequent is at the line of its use.
-        let line = used.map_or(line, |used| used.line);
-        let name = used.map(|used| used.name.clone());
-        let found = self.node(consequent, around)?;
-        if found.has_implication() {
-            return Err(error(
-                line,
-                ErrorKind::Unsupported(Construct::Other),
-                match name {
-                    Some(name) => {
-                        format!("a nested implication is not supported: {name} is an implication")
-                    }
-                    None => "a nested implication is not supported".to_string(),
-                },
-            ));
-        }
-        *around.property_name = name;
-        let consequent = Box::new(found);
+        let consequent = Box::new(self.node(consequent, around)?);
         Ok(if followed_by {
             PropertyExpr::FollowedBy {
                 antecedent,
@@ -721,18 +695,8 @@ impl Expander<'_, '_> {
                 overlapping,
                 followed_by,
                 consequent,
-                line,
-            } => {
-                // The name kept is that of the consequent of the whole body.
-                let mut property_name = None;
-                let mut inner = Around {
-                    clock: around.clock,
-                    other_clocks: around.other_clocks,
-                    property_name: &mut property_name,
-                };
-                let kind = (*overlapping, *followed_by);
-                self.implication(antecedent, kind, consequent, *line, &mut inner)?
-            }
+                ..
+            } => self.implication(antecedent, *overlapping, *followed_by, consequent, around)?,
             Node::If {
                 condition,
                 then,

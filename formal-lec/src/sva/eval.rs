@@ -16,13 +16,13 @@ use super::{
 /// The verdict on the attempt that starts at one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// The property is true and the attempt is nonvacuous.
     Holds,
-    /// The antecedent did not match, or the attempt is disabled.
+    /// The attempt is disabled or true vacuously, including when every
+    /// match of an implication starts a vacuous consequent.
     Vacuous,
-    /// A required term was false at `tick`.
-    Fails {
-        tick: usize,
-    },
+    /// The property was decided false at `tick`.
+    Fails { tick: usize },
     /// The trace ended before the attempt was decided.
     Pending,
 }

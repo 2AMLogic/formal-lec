@@ -41,8 +41,9 @@
 //!   `throughout` are sequences: they hold no property operator;
 //! - the left operand of `throughout` and the condition of `if` are Boolean
 //!   expressions, not sequences or names of them;
-//! - the consequent of an implication or a followed-by holds neither
-//!   (`a |-> (b |-> c)` and `a #-# b #-# c` are not accepted);
+//! - the consequent of `|->`, `|=>`, `#-#` or `#=#` may be any property.
+//!   These operators group to the right (Table 16-3), so `a |-> b #=# c`
+//!   means `a |-> (b #=# c)`.
 //! - `if` as an operand of `not`, `and` or `or` is written in parentheses;
 //! - `first_match` takes no match items;
 //! - a parenthesized sequence, or a named one that is more than one Boolean,
@@ -163,11 +164,10 @@
 //!   with `s` the sequence `##1 b`, never matches, while the two delays
 //!   written out as one would.
 //! - A property stands as the whole body of a statement or declaration, as
-//!   the consequent of an implication, or as an operand of `not`, `and` or
-//!   `or`. Anywhere but as the whole body, a `disable iff` of its own is an
-//!   error, and a clocking event of its own has to be the one already written
-//!   around it: `disable iff` is not nested (16.12), and one property has one
-//!   clock. A property with an implication is not used as a consequent.
+//!   the consequent of an implication or followed-by, or as an operand of
+//!   a property operator. Only a property used as the whole body may
+//!   supply its own `disable iff` (16.12). A clocking event on a nested
+//!   property must agree with the surrounding clock.
 //! - A named sequence, and a named property that is a sequence, can be an
 //!   operand of the sequence operators.
 //! - Recursion, direct or mutual, is not supported.
@@ -302,11 +302,11 @@
 //! - Every match of `r` starts its own attempt of `s`, and each must hold
 //!   (16.12.7): the attempt of the property fails at the earliest tick at
 //!   which one of them fails, is pending while one of them is, and holds
-//!   when all of them do. So an antecedent with a range is vacuous only
-//!   when none of its alternatives can match; one whose last alternative
-//!   lies past the end of the trace keeps the attempt pending. A range
-//!   repetition `b[*2:3]` matches at the second and again at the third of
-//!   three ticks of `b`, and each match is an obligation of its own.
+//!   when all of them do and no further match can come. An alternative
+//!   that can still match past the end of the trace keeps an otherwise
+//!   successful attempt pending. A range repetition `b[*2:3]` matches at
+//!   the second and again at the third of three ticks of `b`, and each
+//!   match is an obligation of its own.
 //!
 //! # Ranges without an upper bound
 //!
@@ -418,8 +418,12 @@
 //!   once both are, at the later.
 //! - `p or q` is true once either is, and false once both are, at the later.
 //! - Vacuity passes through them (16.14.8). The evaluation of a sequence is
-//!   always nonvacuous; that of an implication when a match of its antecedent
-//!   has started the consequent; that of `not`, `and` or `or` when an operand
+//!   always nonvacuous. An implication is nonvacuous when some match of
+//!   its antecedent starts a nonvacuous evaluation of its consequent
+//!   (16.14.8(d)). For example, `req |=> gnt |=> done` is vacuous if
+//!   `req` matches but `gnt` is false on the next tick. If both match,
+//!   `done` is required one tick after `gnt`.
+//!   An evaluation of `not`, `and` or `or` is nonvacuous when an operand
 //!   is. A true attempt is [`Verdict::Holds`] when nonvacuous and
 //!   [`Verdict::Vacuous`] otherwise, and a false one is [`Verdict::Fails`]
 //!   either way. So with `a` false, `not (a |-> b)` fails, `not not (a |->
@@ -505,12 +509,10 @@
 //!
 //! One attempt starts at every tick (16.14). Its [`Verdict`] is:
 //!
-//! - [`Verdict::Holds`]: the sequence matched, or the antecedent and then
-//!   every consequent it started did;
-//! - [`Verdict::Vacuous`]: every alternative of the antecedent has a false
-//!   term, so there is no match of it and the implication is true (16.12.7,
-//!   16.14.8), even if later terms would lie past the end of the trace; or
-//!   the attempt is disabled;
+//! - [`Verdict::Holds`] means the attempt is true and nonvacuous.
+//! - [`Verdict::Vacuous`] means the attempt is disabled or true only
+//!   vacuously. An implication can be vacuous because its antecedent
+//!   never matches or because every consequent it starts is vacuous.
 //! - [`Verdict::Fails`]: a term of the sequence, or of the consequent after a
 //!   match of the antecedent, is false at that tick and no alternative is
 //!   left;
@@ -674,8 +676,8 @@ pub struct Item {
     pub line: usize,
     pub label: Option<String>,
     pub directive: Directive,
-    /// The named property the statement uses, when it uses one. `property`
-    /// is its expansion.
+    /// The name used for the whole body or its outermost consequent, if
+    /// either is a named property. `property` holds the expanded body.
     pub property_name: Option<String>,
     pub property: Property,
     /// Where the item was read from the body of a module of the netlist;

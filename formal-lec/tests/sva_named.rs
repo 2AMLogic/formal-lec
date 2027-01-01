@@ -74,6 +74,10 @@ fn declarations_expand_to_the_property_written_out() {
     );
     // A property in a property, and as a consequent.
     same(
+        &format!("property i; a |-> b; endproperty {}", asserted("a |-> i")),
+        &asserted("a |-> (a |-> b)"),
+    );
+    same(
         &format!("{p}property q; p; endproperty {}", asserted("q")),
         &asserted("a |-> b"),
     );
@@ -158,6 +162,7 @@ fn the_named_property_of_a_statement_is_kept() {
          property q; p; endproperty
          one: assert property (@(posedge clk) q);
          assert property (@(posedge clk) b |-> p);
+         assert property (@(posedge clk) a |-> b |-> p);
          assert property (@(posedge clk) s);",
     );
     let names: Vec<_> = found
@@ -166,7 +171,12 @@ fn the_named_property_of_a_statement_is_kept() {
         .collect();
     assert_eq!(
         names,
-        [(Some("one"), Some("q")), (None, Some("p")), (None, None)]
+        [
+            (Some("one"), Some("q")),
+            (None, Some("p")),
+            (None, None),
+            (None, None)
+        ]
     );
 }
 
@@ -198,7 +208,7 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
         ("##1 p", BadReference),
         ("p ##1 a", BadReference),
         ("p[*2]", BadReference),
-        ("a |-> i", Unsupported(Other)),
+        ("i |-> a", BadReference),
         ("a |-> d", Unsupported(DisableIff)),
         ("disable iff (q) d", Unsupported(DisableIff)),
         ("a |-> k", Unsupported(Other)),
