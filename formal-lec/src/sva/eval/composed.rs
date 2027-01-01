@@ -371,9 +371,13 @@ fn term_ends(holds: &[Option<bool>], repetition: Repetition, from: u64, horizon:
 /// true, and the tick that decided it.
 type Decision = Option<(bool, u64)>;
 
+/// A consequent, its start and the horizon set by the trace or disable.
+type Attempt = (*const PropertyExpr, u64, u64);
+
 struct Judge<'p> {
     samples: Samples,
     property: &'p PropertyExpr,
+    consequents: RefCell<BTreeMap<Attempt, (Decision, bool)>>,
 }
 
 impl Judge<'_> {
@@ -390,6 +394,24 @@ impl Judge<'_> {
             }
         }
         low
+    }
+
+    /// Several paths through nested ranges can start the same consequent.
+    /// Judge its truth and vacuity once, including when it is still pending.
+    fn consequent(&self, property: &PropertyExpr, start: u64, horizon: u64) -> (Decision, bool) {
+        if start >= horizon {
+            return (None, property.always_nonvacuous());
+        }
+        let key = (property as *const PropertyExpr, start, horizon);
+        if let Some(&found) = self.consequents.borrow().get(&key) {
+            return found;
+        }
+        let found = (
+            self.decide(property, start, horizon),
+            self.nonvacuous(property, start, horizon),
+        );
+        self.consequents.borrow_mut().insert(key, found);
+        found
     }
 
     fn decide(&self, property: &PropertyExpr, start: u64, horizon: u64) -> Decision {
@@ -415,7 +437,7 @@ impl Judge<'_> {
                 overlapping,
                 consequent,
             } => self.implication(antecedent, *overlapping, start, horizon, |from| {
-                self.decide(consequent, from, horizon)
+                self.consequent(consequent, from, horizon).0
             }),
             // `r #-# p` is `not (r |-> not p)` (16.12.9).
             PropertyExpr::FollowedBy {
@@ -424,7 +446,7 @@ impl Judge<'_> {
                 consequent,
             } => negated(
                 self.implication(antecedent, *overlapping, start, horizon, |from| {
-                    negated(self.decide(consequent, from, horizon))
+                    negated(self.consequent(consequent, from, horizon).0)
                 }),
             ),
             PropertyExpr::Not(inner) => negated(self.decide(inner, start, horizon)),
@@ -533,12 +555,7 @@ impl Judge<'_> {
                 .filter(|&after| !*overlapping || after > start)
                 .any(|after| {
                     let from = after - u64::from(*overlapping);
-                    // A consequent that starts past the ticks read.
-                    if from >= horizon {
-                        consequent.always_nonvacuous()
-                    } else {
-                        self.nonvacuous(consequent, from, horizon)
-                    }
+                    self.consequent(consequent, from, horizon).1
                 }),
             PropertyExpr::Not(inner) => of(inner),
             PropertyExpr::And(parts) | PropertyExpr::Or(parts) => parts.iter().any(of),
@@ -598,7 +615,11 @@ pub(super) fn judge<'p>(
 ) -> Result<Attempts<'p>, SvaError> {
     let mut samples = Samples::default();
     samples.add(property, trace)?;
-    let judge = Judge { samples, property };
+    let judge = Judge {
+        samples,
+        property,
+        consequents: RefCell::default(),
+    };
     Ok(Box::new(move |start: usize, end: usize| {
         let (start, horizon) = (start as u64, end as u64);
         let (value, tick) = judge.decide(judge.property, start, horizon)?;

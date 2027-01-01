@@ -466,6 +466,7 @@ fn the_step_limit_is_exact_and_names_what_it_left() {
     // step and one more for each later one.
     let simple = fewest_steps(&source("a |-> ##[1:$] b"), 6);
     assert_eq!(simple, fewest_steps(&source("a |-> ##[1:$] b"), 6));
+    fewest_steps(&source("a |=> b |-> ##[1:$] c"), 6);
     // Alternatives of a composed expression multiply: the same depth takes
     // many times the steps.
     // An antecedent with no consequent to fail keeps every attempt open.

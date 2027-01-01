@@ -9,8 +9,8 @@ use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::{
-    parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
-    MAX_EXPANDED_SIZE,
+    parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_COMPOSITION_DEPTH, MAX_CONSTANT_BITS,
+    MAX_DEPTH, MAX_EXPANDED_SIZE, MAX_TOKENS,
 };
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -73,6 +73,10 @@ fn declarations_expand_to_the_property_written_out() {
         &asserted("a"),
     );
     // A property in a property, and as a consequent.
+    same(
+        &format!("property i; a |-> b; endproperty {}", asserted("a |-> i")),
+        &asserted("a |-> (a |-> b)"),
+    );
     same(
         &format!("{p}property q; p; endproperty {}", asserted("q")),
         &asserted("a |-> b"),
@@ -158,6 +162,7 @@ fn the_named_property_of_a_statement_is_kept() {
          property q; p; endproperty
          one: assert property (@(posedge clk) q);
          assert property (@(posedge clk) b |-> p);
+         assert property (@(posedge clk) a |-> b |-> p);
          assert property (@(posedge clk) s);",
     );
     let names: Vec<_> = found
@@ -166,7 +171,12 @@ fn the_named_property_of_a_statement_is_kept() {
         .collect();
     assert_eq!(
         names,
-        [(Some("one"), Some("q")), (None, Some("p")), (None, None)]
+        [
+            (Some("one"), Some("q")),
+            (None, Some("p")),
+            (None, None),
+            (None, None)
+        ]
     );
 }
 
@@ -198,7 +208,7 @@ fn uses_that_do_not_expand_are_typed_errors_at_their_line() {
         ("##1 p", BadReference),
         ("p ##1 a", BadReference),
         ("p[*2]", BadReference),
-        ("a |-> i", Unsupported(Other)),
+        ("i |-> a", BadReference),
         ("a |-> d", Unsupported(DisableIff)),
         ("disable iff (q) d", Unsupported(DisableIff)),
         ("a |-> k", Unsupported(Other)),
@@ -358,6 +368,81 @@ fn the_limits_apply_to_the_expanded_property() {
         Limit,
         2,
     );
+}
+
+#[test]
+fn the_token_limit_counts_the_whole_expanded_statement() {
+    // 1008 copies of 63 tokens, joined by two-token delays, take 65,518
+    // tokens. The statement and clock take ten, leaving eight for the
+    // arrows and their antecedents.
+    let expr = vec!["a"; 32].join(" && ");
+    let chain = vec!["s"; MAX_TOKENS / 65].join(" ##1 ");
+    let declare = |antecedent: &str| {
+        format!(
+            "sequence s; {expr}; endsequence\n\
+             property p; {antecedent} |-> {chain}; endproperty\n"
+        )
+    };
+    let assume = |body: &str| format!("assume property (@(posedge clk) {body});");
+    let declarations = declare("a && a && a && a");
+    let exact = items(&format!("{declarations}{}", assume("p")));
+    assert_eq!(parse(&exact[0].to_string()).unwrap(), exact);
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let body = format!("b {arrow}\n p");
+        let error = parse(&format!("{declarations}{}", assume(&body))).unwrap_err();
+        assert_eq!((error.kind, error.line), (ErrorKind::Limit, 4));
+        assert!(error.message.contains("expanded statement"), "{error}");
+    }
+
+    // Move two tokens outside the name. The outer arrow just fits, but
+    // one unary operator, a label or a default disable would overflow.
+    let shorter = declare("a && a && a");
+    let nested = assume("b |->\n p");
+    let exact = items(&format!("{shorter}{nested}"));
+    assert_eq!(parse(&exact[0].to_string()).unwrap(), exact);
+    for statement in [
+        assume("!b |->\n p"),
+        format!("label: {nested}"),
+        format!("default disable iff (r); {nested}"),
+    ] {
+        rejects(&format!("{shorter}{statement}"), ErrorKind::Limit, 4);
+    }
+}
+
+#[test]
+fn required_groups_count_toward_the_depth_of_a_named_consequent() {
+    // Each layer costs three levels for the arrow, `not` and the group.
+    // One more arrow can fit either inside the name or around its use.
+    let count = (MAX_COMPOSITION_DEPTH - 1) / 3;
+    let assume = |body: &str| format!("assume property (@(posedge clk) {body});");
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let prefix = format!("a {arrow} not (").repeat(count);
+        let shorter = format!("{prefix}a and b{}", ")".repeat(count));
+        same(
+            &format!(
+                "property p; {shorter}; endproperty\n{}",
+                assume(&format!("a {arrow} p"))
+            ),
+            &assume(&format!("a {arrow} {shorter}")),
+        );
+
+        let inner = format!("{prefix}a {arrow} b{}", ")".repeat(count));
+        let declaration = format!("property p; {inner}; endproperty\n");
+        same(&format!("{declaration}{}", assume("p")), &assume(&inner));
+
+        let over = format!("a {arrow}\n p");
+        for use_site in [assume(&over), format!("property q; {over}; endproperty")] {
+            rejects(&format!("{declaration}{use_site}"), ErrorKind::Limit, 3);
+        }
+        rejects(
+            &format!(
+                "sequence s; a; endsequence\n{declaration}{}",
+                assume(&format!("s {arrow}\n p"))
+            ),
+            ErrorKind::Limit,
+            4,
+        );
+    }
 }
 
 #[test]

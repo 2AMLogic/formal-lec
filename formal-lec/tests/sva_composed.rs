@@ -17,7 +17,7 @@ use formal_lec::sva::bounded::{
 };
 use formal_lec::sva::{
     parse, Body, Construct, Delay, Directive, ErrorKind, Item, PropertyExpr, SequenceExpr, Trace,
-    Verdict, MAX_COMPOSED_TERMS,
+    Verdict, MAX_COMPOSED_TERMS, MAX_COMPOSITION_DEPTH,
 };
 use sva_eval::{fails, item, judge, legal, numbered, source, traced};
 
@@ -126,6 +126,7 @@ fn named_sequences_and_properties_stand_in_composed_expressions() {
         ("n(c) or d", "not (c ##1 c) or d"),
         ("not i", "not (a |-> b)"),
         ("i and i", "(a |-> b) and (a |-> b)"),
+        ("a |-> (i and b)", "a |-> ((a |-> b) and b)"),
         ("d |-> n(c)", "d |-> not (c ##1 c)"),
         ("k and d", "c and d"),
     ] {
@@ -135,11 +136,6 @@ fn named_sequences_and_properties_stand_in_composed_expressions() {
     }
     let line = declarations.lines().count() + 1;
     for (more, body, kind) in [
-        (
-            "",
-            "a |-> (i and b)",
-            ErrorKind::Unsupported(Construct::Other),
-        ),
         ("", "i |-> b", ErrorKind::BadReference),
         ("", "a ##1 (i)", ErrorKind::BadReference),
         ("", "t[->2]", ErrorKind::Unsupported(Construct::Repetition)),
@@ -178,7 +174,6 @@ fn operators_outside_the_subset_and_misplaced_ones_keep_typed_errors() {
         ("(a |-> b) |-> c", other),
         ("(a |-> b) intersect c", other),
         ("##1 (a |-> b)", other),
-        ("a |-> (b |-> c)", other),
         ("!(a or b)", other),
         ("(a or b) && c", other),
         ("(a or b)[0]", other),
@@ -244,6 +239,11 @@ fn every_end_of_a_composed_antecedent_is_an_obligation() {
 
 #[test]
 fn vacuity_passes_through_the_property_operators() {
+    let nested = [("a", "111"), ("b", "011"), ("c", "001")];
+    assert_eq!(
+        judge("a |-> (b |-> c)", &nested),
+        [Vacuous, fails(1), Holds]
+    );
     let nets = [("a", "0"), ("b", "0"), ("c", "1")];
     let at = |body: &str| judge(body, &nets)[0];
     // A vacuous implication is true, so its negation fails.
@@ -722,6 +722,111 @@ fn composition_counts_toward_the_expansion_limit() {
     }
     let error = parse(&(chained + &source("p79"))).expect_err("too deep");
     assert_eq!(error.kind, ErrorKind::Limit);
+}
+
+#[test]
+fn nested_ranges_share_consequent_attempts() {
+    // Every run of ones has many ways to reach the same inner start.
+    // The final zero closes every range, and no innermost antecedent matches.
+    let chain = format!("{}b |-> a", "a[*1:$] |-> ".repeat(20));
+    let nets = [
+        ("a", "111111111111111111110"),
+        ("b", "000000000000000000000"),
+    ];
+    assert_eq!(judge(&chain, &nets), [Vacuous; 21]);
+}
+
+#[test]
+fn first_match_in_a_chain_round_trips_at_the_depth_limit() {
+    // Each layer costs three levels for `not`, the group and the right
+    // operand. Only the parentheses of `first_match` itself still fit.
+    let count = (MAX_COMPOSITION_DEPTH - 1) / 3;
+    for op in ["implies", "iff", "|->", "|=>", "#-#", "#=#"] {
+        let prefix = format!("not (a {op} ").repeat(count);
+        for tail in ["a ##1 first_match(b)", "first_match(b) ##1 a[*2]"] {
+            let body = format!("{prefix}{tail}{}", ")".repeat(count));
+            let read = item(&body);
+            let printed = read.to_string();
+            assert_eq!(printed, source(&body));
+            assert_eq!(parse(&printed).unwrap(), [read]);
+        }
+    }
+    // Repeating the match still requires a group around it.
+    let repeated = "a ##1 (first_match(b))[*2]";
+    assert_eq!(item(repeated).to_string(), source(repeated));
+}
+
+#[test]
+fn conditional_arrows_round_trip_at_the_depth_limit() {
+    // Each pair uses two levels, leaving two for the final sequence.
+    let pairs = (MAX_COMPOSITION_DEPTH - 2) / 2;
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let chain = format!("if (a) b {arrow} ").repeat(pairs);
+        for branch in ["", " else a", " else (if (b) c)"] {
+            let body = format!("{chain}a{}", branch.repeat(pairs));
+            let items = parse(&format!("assume property (@(posedge clk) {body});")).unwrap();
+            let printed = items[0].to_string();
+            assert_eq!(parse(&printed).unwrap(), items, "{printed}");
+        }
+    }
+
+    // The right operand of `implies` or `iff` can also start with `if`.
+    for prefix in ["a |-> b implies if (a) ", "a #=# b iff if (a) "] {
+        // A run of `not` at the end also needs just one level per operator.
+        let count = (MAX_COMPOSITION_DEPTH - 2) / 4;
+        let body = format!(
+            "{}{}a{}",
+            prefix.repeat(count),
+            "not ".repeat(count),
+            " else b".repeat(count)
+        );
+        let read = item(&body);
+        assert_eq!(parse(&read.to_string()).unwrap(), [read]);
+    }
+
+    // An inner `if` must not take the outer `else` or the next operator.
+    for body in [
+        "if (a) (b |-> c #=# if (d) e) else f",
+        "if (a) b |=> if (c) d else (e #-# if (f) g) else h",
+        "if (a) b |-> c implies (if (d) e) else f",
+        "a #=# (b iff (if (c) d)) implies e",
+    ] {
+        let read = item(body);
+        assert_eq!(parse(&read.to_string()).unwrap(), [read], "{body}");
+    }
+}
+
+#[test]
+fn nested_arrows_share_the_composition_limits() {
+    // The final property and its sequence occupy two levels.
+    let deep = |count| format!("{}a", "a #-# ".repeat(count));
+    let longest = item(&deep(MAX_COMPOSITION_DEPTH - 2));
+    assert_eq!(
+        longest.property.evaluate(&traced(&[("a", "1")])).unwrap(),
+        [Holds]
+    );
+    let Report::Checked { results, .. } = run(std::slice::from_ref(&longest), 0) else {
+        panic!("expected an assertion result");
+    };
+    assert!(matches!(results[0], Assertion::Violated { cycle: 0, .. }));
+    assert_eq!(parse(&longest.to_string()).unwrap(), [longest]);
+
+    let wide = |count| format!("a |=> b #-# {}", vec!["c"; count].join(" ##1 "));
+    item(&wide(MAX_COMPOSED_TERMS - 2));
+    // The two antecedents contribute 8 and 16 alternatives, the last sequence 8.
+    item("a[*1:8] |-> ##[1:16] b #=# c[*1:8]");
+    for (body, limit) in [
+        (deep(MAX_COMPOSITION_DEPTH + 1), "deep"),
+        (wide(MAX_COMPOSED_TERMS - 1), "terms"),
+        (
+            "a[*1:8] |-> ##[1:16] b #=# c[*1:9]".to_string(),
+            "alternatives",
+        ),
+    ] {
+        let error = parse(&source(&body)).expect_err(limit);
+        assert_eq!(error.kind, ErrorKind::Limit, "{error}");
+        assert!(error.message.contains(limit), "{error}");
+    }
 }
 
 #[test]

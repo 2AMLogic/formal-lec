@@ -1685,6 +1685,58 @@ const COMPOSED: &[Composed] = &[
         logic: "assign fail = count != 4'd0;",
         expected: Some(2),
     },
+    // The count can first be one in cycle 2. Only an enable one cycle
+    // later obliges the count in the cycle after that.
+    Composed {
+        property: "count == 4'd1 |-> ##1 en |-> ##1 count == 4'd3",
+        logic: "reg one = 1'b0, due = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd1;
+        due <= one & en;
+    end
+    assign fail = due & count != 4'd3;",
+        expected: Some(4),
+    },
+    Composed {
+        property: "count == 4'd1 |=> count == 4'd2 && en |=> count == 4'd3 || !rst_n",
+        logic: "reg one = 1'b0, due = 1'b0;
+    always @(posedge clk) begin
+        one <= count == 4'd1;
+        due <= one & count == 4'd2 & en;
+    end
+    assign fail = due & rst_n & count != 4'd3;",
+        expected: None,
+    },
+    // An inner followed-by requires its own match. A missing enable fails.
+    Composed {
+        property: "count == 4'd2 |=> (en #-# count == 4'd3)",
+        logic: "reg due = 1'b0;
+    always @(posedge clk) due <= count == 4'd2;
+    assign fail = due & (!en | count != 4'd3);",
+        expected: Some(4),
+    },
+    // A vacuously true inner implication satisfies the outer followed-by.
+    Composed {
+        property: "1'b1 #=# (count == 4'd1 |=> count != 4'd2)",
+        logic: "reg seen = 1'b0, due = 1'b0;
+    always @(posedge clk) begin
+        seen <= 1'b1;
+        due <= seen & count == 4'd1;
+    end
+    assign fail = due & count == 4'd2;",
+        expected: Some(3),
+    },
+    // Both choices of the outer end must fail, one cycle apart.
+    Composed {
+        property: "1'b1 ##[0:1] 1'b1 #-# 1'b1 #=# count != 4'd2",
+        logic: "reg seen = 1'b0, previous = 1'b0;
+    always @(posedge clk) begin
+        seen <= 1'b1;
+        previous <= seen & count == 4'd2;
+    end
+    assign fail = previous & count == 4'd2;",
+        expected: Some(4),
+    },
 ];
 
 #[test]

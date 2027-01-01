@@ -9,8 +9,8 @@ use super::{
     RepetitionKind, Sequence, SvaError, Term, MAX_EXPANSION,
 };
 
-/// The deepest nesting of parenthesized sequences and properties, `not` and
-/// implications, and the greatest height of a [`PropertyExpr`] tree.
+/// The maximum nesting of a sequence or property, both as written and
+/// after expanding names, and the greatest height of a [`PropertyExpr`] tree.
 pub const MAX_COMPOSITION_DEPTH: usize = 64;
 
 /// The most Boolean terms a composed property may hold.
@@ -57,7 +57,6 @@ pub enum PropertyExpr {
         antecedent: SequenceExpr,
         /// `true` for `|->`, `false` for `|=>`.
         overlapping: bool,
-        /// Holds no implication.
         consequent: Box<PropertyExpr>,
     },
     Not(Box<PropertyExpr>),
@@ -68,7 +67,6 @@ pub enum PropertyExpr {
         antecedent: SequenceExpr,
         /// `true` for `#-#`, `false` for `#=#`.
         overlapping: bool,
-        /// Holds no implication and no followed-by.
         consequent: Box<PropertyExpr>,
     },
     /// `if (condition) then else otherwise` (16.12.6).
@@ -348,10 +346,6 @@ impl PropertyExpr {
         terms_under(Node::Property(self))
     }
 
-    pub(super) fn line(&self) -> usize {
-        self.terms().first().map_or(1, |term| term.expr.line())
-    }
-
     /// Whether every evaluation of the property is nonvacuous (16.14.8),
     /// whatever its expressions read: a sequence used as a property is, and
     /// an implication, a followed-by or `implies` need not be.
@@ -371,18 +365,6 @@ impl PropertyExpr {
                         .is_some_and(|otherwise| otherwise.always_nonvacuous())
             }
         }
-    }
-
-    /// Whether `|->`, `|=>`, `#-#` or `#=#` stands anywhere in the property.
-    pub(super) fn has_implication(&self) -> bool {
-        let mut found = false;
-        walk(Node::Property(self), |node, _| {
-            found |= matches!(
-                node,
-                Node::Property(Self::Implication { .. } | Self::FollowedBy { .. })
-            );
-        });
-        found
     }
 
     /// Whether a delay or a repetition anywhere in the property has no upper
@@ -406,7 +388,6 @@ impl PropertyExpr {
     pub(super) fn height(&self) -> usize {
         let mut height = 0;
         walk(Node::Property(self), |_, depth| height = height.max(depth));
-        // The root property over its sequence is one level of source.
         height
     }
 
@@ -415,12 +396,11 @@ impl PropertyExpr {
     /// the alternatives together.
     pub(super) fn validate_expansion(&self) -> Result<(), SvaError> {
         // Nothing below may recurse before the height is known to be small.
-        let mut height = 0;
-        walk(Node::Property(self), |_, depth| height = height.max(depth));
+        let height = self.height();
         let terms = self.terms();
         let line = terms.first().map_or(1, |term| term.expr.line());
         let limit = |message: String| Err(error(line, ErrorKind::Limit, message));
-        if height > MAX_COMPOSITION_DEPTH {
+        if height > MAX_COMPOSITION_DEPTH || !self.fits_depth() {
             return limit(format!(
                 "the property is composed more than {MAX_COMPOSITION_DEPTH} deep"
             ));
@@ -450,16 +430,6 @@ impl PropertyExpr {
                 SequenceExpr::And(of) | SequenceExpr::Intersect(of) | SequenceExpr::Or(of),
             ) => empty |= of.is_empty(),
             Node::Property(PropertyExpr::And(of) | PropertyExpr::Or(of)) => empty |= of.is_empty(),
-            Node::Property(
-                PropertyExpr::Implication { consequent, .. }
-                | PropertyExpr::FollowedBy { consequent, .. },
-            ) if delays.is_ok() && consequent.has_implication() => {
-                delays = Err(error(
-                    consequent.line(),
-                    ErrorKind::Unsupported(super::Construct::Other),
-                    "a nested implication is not supported",
-                ));
-            }
             Node::Sequence(SequenceExpr::Throughout(condition, _)) if delays.is_ok() => {
                 delays = require_condition(condition);
             }
@@ -700,14 +670,41 @@ const WITHIN: u8 = 7;
 const THROUGHOUT: u8 = 8;
 const CONCAT: u8 = 9;
 
+/// Follow the same grouping decisions when checking an expansion and when
+/// printing it. Checking skips all text, including the Boolean expressions
+/// whose nesting the reader counts separately.
+enum Spelling<'a> {
+    Print(&'a mut dyn fmt::Write),
+    Check(usize),
+}
+
+impl Spelling<'_> {
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        match self {
+            Self::Print(f) => f.write_fmt(args),
+            Self::Check(_) => Ok(()),
+        }
+    }
+
+    /// One level at each point where the reader calls `deeper`. Siblings
+    /// start at their parent's depth.
+    fn deeper(&mut self) -> Result<Spelling<'_>, fmt::Error> {
+        match self {
+            Self::Print(f) => Ok(Spelling::Print(*f)),
+            Self::Check(MAX_COMPOSITION_DEPTH) => Err(fmt::Error),
+            Self::Check(depth) => Ok(Spelling::Check(*depth + 1)),
+        }
+    }
+}
+
 /// Writes the operands of one operator, each in parentheses unless it binds
 /// tighter, so that what is printed is read back with the same grouping.
 fn operands<T>(
-    f: &mut fmt::Formatter<'_>,
+    f: &mut Spelling<'_>,
     of: &[T],
     word: &str,
     own: u8,
-    write: impl Fn(&T, &mut fmt::Formatter<'_>, u8) -> fmt::Result,
+    write: impl Fn(&T, &mut Spelling<'_>, u8) -> fmt::Result,
 ) -> fmt::Result {
     for (position, part) in of.iter().enumerate() {
         if position > 0 {
@@ -719,18 +716,16 @@ fn operands<T>(
 }
 
 fn grouped(
-    f: &mut fmt::Formatter<'_>,
+    f: &mut Spelling<'_>,
     group: bool,
-    write: impl FnOnce(&mut fmt::Formatter<'_>) -> fmt::Result,
+    write: impl FnOnce(&mut Spelling<'_>) -> fmt::Result,
 ) -> fmt::Result {
-    if group {
-        write!(f, "(")?;
+    if !group {
+        return write(f);
     }
-    write(f)?;
-    if group {
-        write!(f, ")")?;
-    }
-    Ok(())
+    write!(f, "(")?;
+    write(&mut f.deeper()?)?;
+    write!(f, ")")
 }
 
 /// A chain that reads the same as a term as it does in parentheses.
@@ -741,27 +736,17 @@ fn is_one_term(sequence: &Sequence) -> bool {
 impl SequenceExpr {
     /// Writes the sequence where an operator binding at least as tightly as
     /// `level` is expected.
-    fn write(&self, f: &mut fmt::Formatter<'_>, level: u8) -> fmt::Result {
+    fn write(&self, f: &mut Spelling<'_>, level: u8) -> fmt::Result {
         let own = match self {
-            Self::Chain(sequence) => {
-                let plain = sequence
-                    .terms
-                    .first()
-                    .is_none_or(|term| term.repetition == Repetition::ONCE)
-                    && is_one_term(sequence);
-                if plain {
-                    CONCAT + 1
-                } else {
-                    CONCAT
-                }
-            }
-            Self::Concat(_) | Self::Repeat(..) => CONCAT,
+            // Each of these is already one term of a concatenation.
+            Self::Chain(sequence) if is_one_term(sequence) => CONCAT + 1,
+            Self::FirstMatch(_) | Self::Repeat(..) => CONCAT + 1,
+            Self::Chain(_) | Self::Concat(_) => CONCAT,
             Self::Intersect(_) => INTERSECT,
             Self::And(_) => AND,
             Self::Or(_) => OR,
             Self::Within(..) => WITHIN,
             Self::Throughout(..) => THROUGHOUT,
-            Self::FirstMatch(_) => CONCAT + 1,
         };
         grouped(f, own < level, |f| match self {
             Self::Chain(sequence) => write!(f, "{sequence}"),
@@ -772,14 +757,7 @@ impl SequenceExpr {
                     } else if delay.max != Some(0) {
                         write!(f, "{delay} ")?;
                     }
-                    // Only a single term stands bare: a longer chain in
-                    // parentheses is an operand of its own.
-                    match part {
-                        Self::Chain(sequence) if is_one_term(sequence) => write!(f, "{sequence}")?,
-                        // Its own parentheses make it a term.
-                        part @ Self::Repeat(..) => part.write(f, OR)?,
-                        part => grouped(f, true, |f| part.write(f, OR))?,
-                    }
+                    part.write(f, CONCAT + 1)?;
                 }
                 Ok(())
             }
@@ -795,39 +773,75 @@ impl SequenceExpr {
             Self::Throughout(condition, body) => {
                 condition.write(f, CONCAT)?;
                 write!(f, " throughout ")?;
-                body.write(f, THROUGHOUT)
+                body.write(&mut f.deeper()?, THROUGHOUT)
             }
             Self::Repeat(inner, repetition) => {
                 grouped(f, true, |f| inner.write(f, OR))?;
                 write!(f, "{repetition}")
             }
             Self::FirstMatch(inner) => {
-                write!(f, "first_match(")?;
-                inner.write(f, OR)?;
-                write!(f, ")")
+                write!(f, "first_match")?;
+                grouped(f, true, |f| inner.write(f, OR))
             }
         })
     }
 }
 
-/// Writes an implication or a followed-by.
+/// Where the rightmost branch of a property is printed. A bare `if` can
+/// absorb a following operator, or an `else` if it lacks one.
+#[derive(Clone, Copy)]
+enum Position {
+    End,
+    BeforeElse,
+    Operand,
+}
+
+/// Writes an implication or a followed-by. Arrows group to the right.
 fn suffix(
-    f: &mut fmt::Formatter<'_>,
-    group: bool,
+    f: &mut Spelling<'_>,
+    position: Position,
     antecedent: &SequenceExpr,
     arrow: &str,
     consequent: &PropertyExpr,
 ) -> fmt::Result {
-    grouped(f, group, |f| {
-        antecedent.write(f, OR)?;
-        write!(f, " {arrow} ")?;
-        consequent.write(f, IMPLIES)
-    })
+    antecedent.write(f, OR)?;
+    write!(f, " {arrow} ")?;
+    consequent.write(&mut f.deeper()?, 0, position)
 }
 
 impl PropertyExpr {
-    fn write(&self, f: &mut fmt::Formatter<'_>, level: u8) -> fmt::Result {
-        match self {
+    /// An arrow under `not`, for example, needs a group that is absent
+    /// from the tree. Check the expanded spelling once the tree is bounded.
+    fn fits_depth(&self) -> bool {
+        self.write(&mut Spelling::Check(0), 0, Position::End)
+            .is_ok()
+    }
+
+    fn operand(&self, f: &mut Spelling<'_>, level: u8) -> fmt::Result {
+        self.write(f, level, Position::Operand)
+    }
+
+    fn write(&self, f: &mut Spelling<'_>, level: u8, position: Position) -> fmt::Result {
+        use Position::{BeforeElse, End, Operand};
+
+        // Extra groups cost parser depth. Both branches, arrow consequents
+        // and the right operands of `implies` and `iff` accept a bare `if`.
+        let group = match self {
+            Self::Sequence(_) => false, // The sequence handles its own precedence.
+            Self::Implication { .. } | Self::FollowedBy { .. } => level > 0,
+            Self::If { otherwise, .. } => match position {
+                End => false,
+                BeforeElse => otherwise.is_none(),
+                Operand => true,
+            },
+            Self::Implies(..) => IMPLIES < level,
+            Self::Iff(..) => IFF < level,
+            Self::Not(_) => NOT < level,
+            Self::And(_) => AND < level,
+            Self::Or(_) => OR < level,
+        };
+        let position = if group { End } else { position };
+        grouped(f, group, |f| match self {
             Self::Sequence(sequence) => sequence.write(f, level),
             Self::Implication {
                 antecedent,
@@ -835,7 +849,7 @@ impl PropertyExpr {
                 consequent,
             } => {
                 let arrow = if *overlapping { "|->" } else { "|=>" };
-                suffix(f, level > 0, antecedent, arrow, consequent)
+                suffix(f, position, antecedent, arrow, consequent)
             }
             Self::FollowedBy {
                 antecedent,
@@ -843,54 +857,53 @@ impl PropertyExpr {
                 consequent,
             } => {
                 let arrow = if *overlapping { "#-#" } else { "#=#" };
-                suffix(f, level > 0, antecedent, arrow, consequent)
+                suffix(f, position, antecedent, arrow, consequent)
             }
             Self::If {
                 condition,
                 then,
                 otherwise,
-            } => grouped(f, level > 0, |f| {
+            } => {
                 write!(f, "if (")?;
                 condition.write(f, OR)?;
                 write!(f, ") ")?;
-                // A bare `if` here would take the `else` that follows.
-                then.write(f, IMPLIES)?;
+                let f = &mut f.deeper()?;
+                then.write(f, 0, if otherwise.is_some() { BeforeElse } else { End })?;
                 if let Some(otherwise) = otherwise {
                     write!(f, " else ")?;
-                    otherwise.write(f, 0)?;
+                    otherwise.write(f, 0, position)?;
                 }
                 Ok(())
-            }),
-            // Both group to the right.
-            Self::Implies(a, b) => grouped(f, IMPLIES < level, |f| {
-                a.write(f, IMPLIES + 1)?;
+            }
+            Self::Implies(a, b) => {
+                a.operand(f, IMPLIES + 1)?;
                 write!(f, " implies ")?;
-                b.write(f, IMPLIES)
-            }),
-            Self::Iff(a, b) => grouped(f, IFF < level, |f| {
-                a.write(f, IFF + 1)?;
+                b.write(&mut f.deeper()?, IMPLIES, position)
+            }
+            Self::Iff(a, b) => {
+                a.operand(f, IFF + 1)?;
                 write!(f, " iff ")?;
-                b.write(f, IFF)
-            }),
-            Self::Not(inner) => grouped(f, NOT < level, |f| {
+                b.write(&mut f.deeper()?, IFF, position)
+            }
+            Self::Not(inner) => {
                 write!(f, "not ")?;
-                inner.write(f, NOT + 1)
-            }),
-            Self::And(of) => grouped(f, AND < level, |f| operands(f, of, "and", AND, Self::write)),
-            Self::Or(of) => grouped(f, OR < level, |f| operands(f, of, "or", OR, Self::write)),
-        }
+                inner.operand(&mut f.deeper()?, NOT)
+            }
+            Self::And(of) => operands(f, of, "and", AND, Self::operand),
+            Self::Or(of) => operands(f, of, "or", OR, Self::operand),
+        })
     }
 }
 
 impl fmt::Display for SequenceExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write(f, OR)
+        self.write(&mut Spelling::Print(f), OR)
     }
 }
 
 impl fmt::Display for PropertyExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write(f, 0)
+        self.write(&mut Spelling::Print(f), 0, Position::End)
     }
 }
 

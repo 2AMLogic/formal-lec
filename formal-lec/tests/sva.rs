@@ -169,6 +169,13 @@ fn overlapping_implication() {
 }
 
 #[test]
+fn chained_implication_needs_both_antecedents_for_a_nonvacuous_match() {
+    let nets = [("a", "0111"), ("b", "1011"), ("c", "1101")];
+    check("a |-> b |-> c", &nets, "V V F2 H");
+    check("a |-> ##1 b |-> ##1 c", &nets, "V H P P");
+}
+
+#[test]
 fn non_overlapping_implication() {
     // tick         0 1 2 3
     let ab: &[(&str, &str)] = &[("a", "0111"), ("b", "0010")];
@@ -485,7 +492,6 @@ fn unsupported_constructs_are_typed_errors_at_their_line() {
         ("a until b", Liveness),
         ("a |-> nexttime b", Liveness),
         ("strong(a ##1 b)", Liveness),
-        ("a |-> b |-> c", Other),
         ("a === b", Other),
         ("a.b", Other),
         ("$isunknown(a)", Other),

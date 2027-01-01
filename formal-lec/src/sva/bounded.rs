@@ -157,7 +157,7 @@
 //!   One whose every evaluation need not be nonvacuous, such as
 //!   implications alone, a followed-by, `implies` or an `if` without `else`,
 //!   reports [`Antecedent::Matches`] when some attempt can be nonvacuous
-//!   (for an implication, when its antecedent can match), and
+//!   (for an implication, when some match starts a nonvacuous consequent), and
 //!   [`Antecedent::NeverMatches`] when none can.
 //!
 //! All assertions are checked. The report includes the first
@@ -180,10 +180,9 @@
 //!
 //! - a sequence has a completed match, enabled from the start of the attempt
 //!   through `n`;
-//! - an implication has a match of its antecedent, every alternative of the
-//!   antecedent is decided, and the consequent of every match has matched,
-//!   all enabled through `n`. A vacuous attempt reaches nothing, nor does one
-//!   with a failed or a pending consequent.
+//! - an implication is enabled through `n`, every alternative of its
+//!   antecedent is decided, and all the consequents it started are true.
+//!   At least one must be nonvacuous, even when they are implications too.
 //!
 //! [`Cover::Reached`] gives the earliest such cycle in `0..=depth`, the
 //! earliest start that reaches it there, and a witness that meets every
@@ -378,24 +377,21 @@ impl Work {
     }
 }
 
-/// Whether the antecedent of an `assert` property can match within the
-/// depth of a bounded pass, or whether every attempt is disabled instead.
+/// Vacuity of a bounded pass under the assumptions through its full depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Antecedent {
-    /// The property is a sequence, and has no antecedent: each attempt is
-    /// judged on its body, unless it is disabled, which some attempt is not.
+    /// The property is nonvacuous in every enabled attempt, as a sequence
+    /// is, and at least one attempt is enabled.
     None,
     /// Every attempt within the depth is disabled by the `disable iff`
     /// condition, in every trace that meets the assumptions. No attempt is
     /// judged on its body, and the pass is vacuous.
     Disabled,
-    /// No trace that meets the assumptions matches the antecedent from an
-    /// attempt within the depth that is not disabled before the match. The
-    /// pass is vacuous.
+    /// No enabled attempt can be nonvacuous. For a nested implication,
+    /// even a match of the outer antecedent may leave the pass vacuous.
     NeverMatches,
-    /// Some trace that meets the assumptions matches it from such an
-    /// attempt.
+    /// Some enabled attempt can be nonvacuous.
     Matches,
 }
 
@@ -592,8 +588,7 @@ pub enum Assertion {
         inline: Option<Inline>,
         /// The last cycle checked.
         depth: usize,
-        /// Whether the antecedent could match under the full assumptions
-        /// from an attempt that is not disabled, or every attempt is.
+        /// Whether an enabled attempt could be nonvacuous.
         antecedent: Antecedent,
         /// For a property with a range without an upper bound, whether
         /// some enabled attempt can still be undecided at cycle `depth` on

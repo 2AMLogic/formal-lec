@@ -409,9 +409,11 @@ below.
   is `reached` with a witness that meets the assumptions through that cycle,
   `not_reached` to the depth, or cut short by contradictory assumptions.
   Covers change no assertion verdict or vacuity.
-- **Vacuity.** A bounded pass says, per assertion, whether some trace that
-  meets the assumptions through the full depth matched its antecedent
-  within that depth. A pass with an unreachable antecedent is vacuous.
+- **Vacuity.** A bounded pass says whether an attempt can be nonvacuous
+  on a trace meeting the assumptions through the full depth. For an
+  implication, some antecedent match must start a nonvacuous consequent.
+  In `req |=> gnt |=> done`, this requires `req` followed by `gnt` one
+  tick later. Only then is `done` required at the next tick.
 - **First cycle.** Before the first tick, nets are unknown and constants
   retain their values. In cycle 0, `$past(a)` is unknown for a one-bit
   net `a`, and `$past(1'b1)` is true. At that tick `$rose(a)` is true
@@ -456,8 +458,8 @@ below.
   concatenation or a constant included. A name the module lacks is a
   diagnostic, never a net of a module above. `comb` and `seq` skip the
   statements, a closed one outside the subset too.
-- A body that is a sequence, `sequence |-> property` or
-  `sequence |=> property`, where the consequent holds no implication.
+- A body that is a sequence or an implication of the form
+  `sequence |-> property` or `sequence |=> property`.
 - Sequence and property composition (#168): parenthesized sequences and
   properties, sequence `intersect`, `and` and `or` (IEEE Std 1800-2017,
   16.9.5 to 16.9.7), and property `not`, `and` and `or` (16.12). `##` binds
@@ -470,9 +472,12 @@ below.
   `iff`, and followed-by `#-#` and `#=#` (IEEE Std 1800-2017, 16.9 and
   16.12, with the precedence of Table 16-3). The left operand of
   `throughout` and the condition of `if` are Boolean expressions. The
-  consequent of an implication or a followed-by holds neither. The
   `formal_lec::sva` module documentation states the finite-trace verdicts,
   match ends and vacuity.
+- Nested implications and followed-by (#210). The consequent of `|->`,
+  `|=>`, `#-#` or `#=#` can be any accepted property, including a named
+  one. These operators group to the right, so `a |-> b #=# c` means
+  `a |-> (b #=# c)`. Their left operands remain sequences.
 - `##[m:$]`, `##[*]`, `##[+]`, `[*m:$]`, `[*]`, `[+]`, `[->m:$]` and
   `[=m:$]` (#182), wherever the forms with constant bounds below are
   accepted. Goto and non-consecutive repetition keep a lower bound of at
@@ -535,8 +540,7 @@ Parameter overrides and binds inside module bodies are outside this subset.
 
 **Left out**, each a typed error at its line: a goto or non-consecutive repetition with a
 zero lower bound (a choice of this subset) or of more than one Boolean, a
-repetition inside an expression, a nested implication or
-followed-by, a named sequence that can begin
+repetition inside an expression, a named sequence that can begin
 with an empty match where writing it out would change its meaning, local
 variables, typed or defaulted formal arguments, recursive sequences and
 properties, `cover sequence`, `restrict`, strong and liveness operators,
