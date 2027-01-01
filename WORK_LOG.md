@@ -10,9 +10,26 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2027-01-01
+
+- **PR #212**: Support nested implication and followed-by in SVA properties
+- **Issue #210** (closed): Support nested implication and followed-by operators (|->, |=>, #-#, #=#) in SVA properties
+
 ### 2026-12-31
 
+- **PR #207**: test(sva): share the trace-evaluator helpers between the composed and temporal suites
+- **PR #208**: refactor(seq): reuse lec::black_box_values for sequential counterexamples
+- **PR #206**: test: share inline JSON field removal across CLI and bounded SVA tests
+- **PR #203**: fix(site): stop sending raw JSON alongside parsed workbench results
+- **PR #204**: refactor(harness): reuse AbcOracle::compare for mapped BLIF networks
+- **PR #205**: test: share bounded-check helpers between the open-range and group-repetition SVA suites
 - **PR #201**: feat(verilog): read attribute instances in structural netlists
+- **Issue #185** (closed): Share the trace-evaluator helpers between the composed and temporal SVA suites
+- **Issue #191** (closed): Reuse lec::black_box_values for sequential counterexamples
+- **Issue #184** (closed): Share inline JSON field removal across CLI and bounded SVA tests
+- **Issue #196** (closed): Stop sending raw JSON alongside parsed workbench results
+- **Issue #189** (closed): Reuse AbcOracle::compare for mapped BLIF networks
+- **Issue #199** (closed): Share the bounded-check test helpers between the open-range and group-repetition SVA suites
 - **Issue #200** (closed): Read Verilog attribute instances (* ... *) in the structural netlist reader
 
 ### 2026-12-30
