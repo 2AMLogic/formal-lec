@@ -549,7 +549,9 @@
 //! property `and`, `or`, `implies`, `iff` or `if`. A
 //! sequence or a property with no range counts as 1, so `or` alone allows
 //! [`MAX_EXPANSION`] operands. It also holds at most [`MAX_COMPOSED_TERMS`]
-//! terms, and its syntax tree is at most [`MAX_COMPOSITION_DEPTH`] high.
+//! terms. Both the height of the syntax tree and the nesting of the
+//! expanded text, including required parentheses, are at most
+//! [`MAX_COMPOSITION_DEPTH`].
 //! The bounded checker computes sequence derivatives with a heap worklist,
 //! keeping call-stack depth independent of the number of terms in a chain.
 //! A property built in Rust is held to the same limits when it is evaluated

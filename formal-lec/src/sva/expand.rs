@@ -252,9 +252,8 @@ pub(super) fn expand(
         } else {
             expansion.body.validate_expansion()
         };
-        checked.map_err(|found| SvaError {
-            line: declaration.line,
-            ..found
+        checked.map_err(|found| {
+            expander.expansion_error(&declaration.spec, declaration.line, found)
         })?;
         expander.expanded[index] = Some(expansion);
     }
@@ -299,7 +298,7 @@ pub(super) fn expand(
         expansion
             .body
             .validate_terms()
-            .map_err(|found| SvaError { line, ..found })?;
+            .map_err(|found| expander.expansion_error(&statement.spec, line, found))?;
         for expr in expansion.disable.iter().chain(body_exprs(&expansion.body)) {
             constant_bits += bits_in(expr);
         }
@@ -439,6 +438,24 @@ impl Expander<'_, '_> {
     fn index(&self, instance: &Instance) -> usize {
         // The reader refuses a use of an undeclared name.
         self.names[instance.name.as_str()]
+    }
+
+    /// Expanded terms still carry their declaration's line. Report a limit
+    /// on a named property at its use, even with a named sequence on the
+    /// left. With several properties the limit belongs to the whole spec.
+    fn expansion_error(&self, spec: &Spec, line: usize, mut found: SvaError) -> SvaError {
+        found.line = line;
+        if found.kind == ErrorKind::Limit {
+            let mut uses = Vec::new();
+            instances(&spec.body, &mut uses);
+            let mut properties = uses
+                .iter()
+                .filter(|used| self.declarations[self.index(used)].property);
+            if let (Some(used), None) = (properties.next(), properties.next()) {
+                found.line = used.line;
+            }
+        }
+        found
     }
 
     /// The declarations, each after every one it uses. The walk keeps its own

@@ -9,8 +9,8 @@ use formal_lec::lec::Netlist;
 use formal_lec::seq::{Polarity, Reset};
 use formal_lec::sva::bounded::{check, Assertion, Cover, Options, Report};
 use formal_lec::sva::{
-    parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_CONSTANT_BITS, MAX_DEPTH,
-    MAX_EXPANDED_SIZE,
+    parse, Construct, ErrorKind, Item, Trace, Verdict, MAX_COMPOSITION_DEPTH, MAX_CONSTANT_BITS,
+    MAX_DEPTH, MAX_EXPANDED_SIZE,
 };
 
 const CELLS: &str = include_str!("../fixtures/lec/gate_cells.lib");
@@ -368,6 +368,42 @@ fn the_limits_apply_to_the_expanded_property() {
         Limit,
         2,
     );
+}
+
+#[test]
+fn required_groups_count_toward_the_depth_of_a_named_consequent() {
+    // Each layer costs three levels for the arrow, `not` and the group.
+    // One more arrow can fit either inside the name or around its use.
+    let count = (MAX_COMPOSITION_DEPTH - 1) / 3;
+    let assume = |body: &str| format!("assume property (@(posedge clk) {body});");
+    for arrow in ["|->", "|=>", "#-#", "#=#"] {
+        let prefix = format!("a {arrow} not (").repeat(count);
+        let shorter = format!("{prefix}a and b{}", ")".repeat(count));
+        same(
+            &format!(
+                "property p; {shorter}; endproperty\n{}",
+                assume(&format!("a {arrow} p"))
+            ),
+            &assume(&format!("a {arrow} {shorter}")),
+        );
+
+        let inner = format!("{prefix}a {arrow} b{}", ")".repeat(count));
+        let declaration = format!("property p; {inner}; endproperty\n");
+        same(&format!("{declaration}{}", assume("p")), &assume(&inner));
+
+        let over = format!("a {arrow}\n p");
+        for use_site in [assume(&over), format!("property q; {over}; endproperty")] {
+            rejects(&format!("{declaration}{use_site}"), ErrorKind::Limit, 3);
+        }
+        rejects(
+            &format!(
+                "sequence s; a; endsequence\n{declaration}{}",
+                assume(&format!("s {arrow}\n p"))
+            ),
+            ErrorKind::Limit,
+            4,
+        );
+    }
 }
 
 #[test]
