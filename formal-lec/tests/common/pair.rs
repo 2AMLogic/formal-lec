@@ -205,3 +205,26 @@ pub(super) fn scan_bank(gate: &str) -> Case {
         ..Case::new(REGBANK_GOLD, GOLD_CELLS, gate, GATE_CELLS)
     }
 }
+
+/// The memory clocked by the other clock, or by the complement of the
+/// clock the register takes.
+pub(super) fn memory_clocked(clock: &str) -> String {
+    let (wires, cells, pin) = match clock {
+        "clk" => ("wire q, r;", String::new(), "clk"),
+        "clk2" => ("wire q, r;", String::new(), "clk2"),
+        _ => (
+            "wire q, r, nclk;",
+            "INV i (.A(clk), .Y(nclk));".to_owned(),
+            "nclk",
+        ),
+    };
+    format!(
+        "module m (input clk, input clk2, input rst_n, input d, output y);
+            {wires}
+            DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
+            {cells}
+            RAM u (.CLK({pin}), .A(q), .Q(r));
+            assign y = r;
+        endmodule"
+    )
+}
