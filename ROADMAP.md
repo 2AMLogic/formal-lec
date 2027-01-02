@@ -12,8 +12,8 @@ or a deterministic JSON counterexample that replays, and every module is tested 
 differentially against Yosys, ABC and external SAT solvers run as black-box
 binaries ([`README.md` §Correctness](README.md#correctness)).
 
-Status as of 2026-12-24, `main` @ `b24e357`. This file orders the work. It is
-not the evidence: what has landed is in the code, its tests and
+Status as of 2027-01-02, `origin/main` @ `9d305dd`. This file orders the work.
+It is not the evidence: what has landed is in the code, its tests and
 [`WORK_LOG.md`](WORK_LOG.md); the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md). [`WORK_PLAN.md`](WORK_PLAN.md) is a
 generated snapshot of tracker labels, not direction.
@@ -45,7 +45,8 @@ Plan step 1, licence gate and differential harness: landed.
   #8, #1, #27). Optional SAT solver and DRAT checker oracles test the crate's
   solver and its proofs.
 - Not there: the oracle tests that need external tools skip when the tools are
-  absent, and the CI workflow has no step that installs any of them.
+  absent, and the CI workflow has no step that installs any of them (#78,
+  open; see Blocked and waiting).
   [`docs/specs/`](docs/specs/README.md) holds no specification and
   `docs/sources.md` does not exist; nothing has used the spec route yet.
 
@@ -65,6 +66,17 @@ Plan step 3, combinational LEC: landed (parent #3, closed).
 - [`formal-lec/src/frontend/`](formal-lec/src/frontend): Liberty cell pin
   functions and `ff` / `latch` state models (#10, #20), and structural Verilog
   parsed into bit-resolved netlists (#9).
+- Attribute instances, `(* name [= value], ... *)` (IEEE Std 1364-2005, 3.8),
+  are metadata that the structural reader parses and discards (#200;
+  [`formal-lec/src/frontend/verilog/attribute.rs`](formal-lec/src/frontend/verilog/attribute.rs)).
+  Consecutive instances may stand before a module, an ANSI port
+  declaration, a module item or a named or positional port connection. Each
+  entry is checked for syntax, then its name and value are dropped: no name
+  is resolved and no expression evaluated, so the parsed design is the same
+  with and without them, and a Yosys `write_verilog` export needs no
+  `-noattr`. An instance is at most 65,536 bytes; an unterminated one, a
+  malformed entry and an attribute in any other position are errors at
+  their line.
 - [`formal-lec/src/lec.rs`](formal-lec/src/lec.rs): key points matched by name,
   a SAT miter, and replayable JSON witnesses (#11). Registers are paired by
   the nets they drive through `assign` aliases, each name with its parity,
@@ -122,6 +134,11 @@ Plan step 4, sequential LEC: landed (#61, #62).
   `enable_gate.v`, `enable_icg.v`, `enable_bug.v` and `enable_fall_*.v` of
   `formal-lec/fixtures/lec/` hold the pairs, with the cells of
   `clock_gate_cells.lib`.
+- Both halves sweep the formulas they unroll, and the proof proposes first
+  the registers of one name on the two sides (#181), so `seq` gives a verdict
+  on the full block of the SKY130 HD probe: `BoundedEquivalent` from
+  `--depth`, which is no proof, and `Equivalent` from `--induction` (under
+  Unbounded proof by `k`-induction below).
 - The scope below covers single-clock designs, including the supported
   clock gates, ordinary single-clock latches (#180) and retiming proved by
   register-to-net equalities (#132).
@@ -136,7 +153,12 @@ and zero-lower-bound repetition (#159), delay ranges and repetitions
 without an upper bound (#182), and `cover property` is
 searched for to the same depth (#146). The properties may be written in the
 modules of the netlist, and are checked once per instance of their module,
-bound through what the instance joins the ports to (#161).
+bound through what the instance joins the ports to (#161). The scope below
+adds composition (#168), containment and conditions (#173), inline
+declarations and defaults (#190), repeated sequences (#193), bound checker
+modules (#194) and nested implications (#210). A proof for
+every cycle by induction is not there: #120 is open and its PR #122 is held
+(see Blocked and waiting), so `sva` on `main` checks to a depth.
 
 - [`formal-lec/src/sva.rs`](formal-lec/src/sva.rs): a reader for the subset in
   the section below, and an evaluator that judges a property on one finite
@@ -323,9 +345,12 @@ halves.
   candidates that hold from reset and that their own step proves under the
   whole set are kept. A candidate that a reachable trace refutes, or that
   no step proves, is dropped and counted. At most 1024 candidates are kept,
-  the register equalities first, and the report's `candidates_cut` says
-  when the limit cut some. With strengthening off, the check is plain
-  induction and reports no equality.
+  the register equalities before the nets and, ahead of them, the pairs of
+  registers of one name on the two sides (#181), which a limit must not cut:
+  when the limit cut the list, each `k` tries those pairs alone first and
+  takes them when the outputs follow, and otherwise goes on with the whole
+  list. The report's `candidates_cut` says when the limit cut some. With
+  strengthening off, the check is plain induction and reports no equality.
 - **Retiming fixtures** (#132). `retime_fwd_gold.v` against
   `retime_fwd_gate.v`, two enabled registers with the AND after them
   against one register holding the AND, and `retime_bwd_gold.v` against
@@ -336,6 +361,28 @@ halves.
   and `retime_bwd_bug.v` lost the enable of a register the retiming
   created, and are `NonEquivalent` at cycle 3 and at cycle 5 with a witness
   that replays.
+- **Sweeping** (#181). Each formula is swept as it grows, as `comb` is
+  ([`formal-lec/src/lec/sweep.rs`](formal-lec/src/lec/sweep.rs)):
+  simulation proposes pairs of nodes, the solver proves them, and what is
+  proved in one cycle stays for the queries and the cycles that follow. A
+  step is swept under what it assumes, and built again when that set
+  shrinks. The lemmas of a sweep open the refutations of the certificate,
+  which takes from them those each part rests on; `formal_lec::rup` still
+  checks every part. The bounded search sweeps a depth only when the query
+  of its outputs is not answered within 1,000 conflicts, so an easy depth
+  does not pay for reading the whole graph. A sweep changes no verdict.
+- **The full SKY130 probe block** (#181). Before the sweep, `seq` gave no
+  verdict within 600 s on the full block of
+  [`formal-lec-harness/probes/sky130`](formal-lec-harness/probes/sky130/README.md#seq-on-the-full-block-after-181),
+  mapping A against mapping B. Now `seq --depth 4` reports
+  `BoundedEquivalent` to depth 4, which is no proof, and `seq --induction 2`
+  proves `Equivalent` at `k = 1` with the certificate checked; both finish
+  within the limit of the probe, `scripts/sky130-probe.sh`. A mutant of the
+  full block is `NonEquivalent` at cycle 3 from `--depth 4`, and `Unknown`
+  from `--induction 2`: the difference first shows at cycle 3, past the
+  base case of that limit, so the bounded half refutes what the proof by
+  induction does not reach. The README gives the times as one run of
+  sources `42f41dd` on a shared Xeon 8488C host; they are not benchmarks.
 - **Verdicts.** `Equivalent` names `k` and the proved equalities, cut at a
   stated limit, each term with its kind, `register` or `net`. `NonEquivalent`
   carries the witness of the bounded check, which replays. `Unknown` names
@@ -556,42 +603,67 @@ action blocks are left out.
 
 ## Now
 
-Plan steps 1 to 5 have landed, and no issue of a plan step is open. The
-work that remains is under Later and under the open direction questions
-below.
+Plan steps 1 to 5 have landed. Two issues that extend the plan are open, and
+neither is scheduled: #78, the oracle tests in CI, behind draft PR #85, and
+#120, a proof of an assertion by induction, behind PR #122, which is held;
+both are under Blocked and waiting. The work that remains is under Later and
+under the open direction questions below.
 
 ## Next
 
-Nothing is scheduled. The candidates are under Later.
+Nothing is scheduled. A draft, a review or a hold does not make an item
+scheduled, so #78 and #120 stay under Blocked and waiting until their pull
+requests are ready for review. The candidates are under Later.
 
 ## Later
 
 In the order [`README.md` §The plan](README.md#the-plan) gives them.
 
-- **Sequential LEC (step 4), after #62.** "Latch/flip-flop state-correspondence
+- **Sequential LEC (step 4).** "Latch/flip-flop state-correspondence
   unrolling, reset initialization, and invariant induction across retimed or
-  clock-gated pipelines", by `k`-induction and bounded model checking. The
-  scope of what has landed and of #62 is written above; flip-flops behind a
-  clock gate of the one recognised pattern landed with #121, and invariant
-  induction across retimed pipelines with #132. Ordinary latches on the
-  reference clock are covered by #180.
-- **Bounded SVA safety property checker (step 5), after #83.** The checker
-  is `formal_lec::sva::bounded`, with VCD counterexample traces (#114) and
-  a command-line tool, the `sva` command (#114), delay ranges (#105),
-  consecutive repetition with constant bounds (#134), zero-lower-bound,
-  goto and non-consecutive repetition (#159), and properties written in the
-  modules of the netlist (#161), and ranges without an upper bound (#182).
-  An opt-in local test (#215) reads an `sva` and a `seq` counterexample trace
-  with [wavequery](https://github.com/2AMLogic/wavequery) and compares them
-  with their JSON witnesses
+  clock-gated pipelines", by `k`-induction and bounded model checking, has
+  landed as `formal_lec::seq` (#61) and `formal_lec::seq::induction` (#62),
+  both closed, and the scope above covers it: clock gates (#121), retiming
+  (#132), ordinary latches (#180) and the full SKY130 probe block (#181).
+  Nothing is queued, and no issue is open for what the scope lists as not
+  there: the equalities of the induction come from 64 random traces, and
+  retiming across a reset boundary or past a fan-out of several gates has
+  no fixture.
+- **Bounded SVA safety property checker (step 5).** The checker is
+  `formal_lec::sva::bounded` (#83), with VCD counterexample traces and the
+  `sva` command (#114); the scope above is what it accepts, including
+  composition (#168), containment and conditions (#173), inline
+  declarations and defaults (#190), repeated sequences (#193), bound
+  checkers (#194) and nested implications and followed-by (#210). An opt-in
+  local test (#215) reads an `sva` and a `seq` counterexample trace with
+  [wavequery](https://github.com/2AMLogic/wavequery) and compares them with
+  their JSON witnesses
   ([how to run it](formal-lec-harness/fixtures/README.md#wavequery-reader-check));
-  CI does not run it. Not started, and with neither an issue nor a scope:
-  strong and liveness operators, and a proof of a property by induction.
+  CI does not run it. Two items remain:
+  - a proof of a property by induction: #120, whose PR #122 is held (see
+    Blocked and waiting); until it merges, `formal-lec sva` checks to a
+    depth and proves nothing;
+  - strong and liveness operators: outside the current subset, with neither
+    an issue nor a scope.
 
 ## Blocked and waiting
 
-- #62 waits on #61. Step 3, which precedes
-  steps 4 and 5 in the README's ordering, has landed.
+Checked against the tracker on 2027-01-02.
+
+- #120 waits behind PR #122, the proof of an assertion by induction. The PR
+  carries `loom:changes-requested` and `loom:blocked`, and conflicts with
+  `main`. The critical-file hold on it waits for whoever owns the hold to
+  release it for a conflict fix and a re-review of the last head ([triage
+  note](https://github.com/2AMLogic/formal-lec/pull/122#issuecomment-8299133104)).
+- #78 waits behind PR #85, the oracle tests in CI. The PR is a draft,
+  carries no `loom:` label, and conflicts with `main`. What is left before
+  review is in [its triage
+  note](https://github.com/2AMLogic/formal-lec/pull/85#issuecomment-8288329231):
+  drop the head commit `14ee4a9`, which breaks a verdict on purpose as the
+  CI negative control; resolve the conflicts with `main`; and mark it ready.
+  Until it merges, the `test` job of
+  [`.github/workflows/ci.yml`](.github/workflows/ci.yml) installs no oracle
+  tool, so the oracle tests skip in CI.
 
 ## Not planned
 
