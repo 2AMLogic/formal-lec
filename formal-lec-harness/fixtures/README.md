@@ -405,3 +405,49 @@ formula and the proof as file arguments and print `s VERIFIED` or
 `s NOT VERIFIED`. A program that does not, such as a solver that prints its
 verdict without the `s` prefix or omits the model, is reported as `failed`,
 never as agreement.
+
+## wavequery reader check
+
+`formal-lec/tests/wavequery.rs` reads the VCD counterexamples of the program
+with `wq`, the command-line tool of the sibling
+[wavequery](https://github.com/2AMLogic/wavequery), run as an external process.
+It writes two fresh traces from the fixtures of `formal-lec/fixtures/lec/`: a
+violated assertion on `counter_gate.v`, and `regbank_gold.v` against
+`regbank_scan_bug.v` with the scan chain held off. For each, `wq signals` must
+list the expected qualified names and widths, and `wq slice` must give, at tick
+0 and at the settled sample `10 * n + 5` of every cycle `n` through the
+failure, the inputs the JSON witness of the same run prints. In the sequential
+trace the inputs are checked under both `gold` and `gate`, the four-bit `d`
+among them, and `q` of each side must be the value the report gives for that
+side at the failing cycle. The `sva` witness prints inputs alone, so the
+four-bit `count` is checked against the reset value and the value the assertion
+forbids.
+
+Two environment variables configure it:
+
+- `WQ_BIN` is the absolute path of the `wq` executable. Nothing is searched for
+  on `PATH`. Unset or empty, the two live checks print `SKIPPED ...` and pass.
+  Set, any failure to run it, a nonzero exit status, a malformed or truncated
+  document, a missing signal or sample and a wrong value fail the test.
+- `WQ_REQUIRE`, set to anything but the empty string or `0`, makes an unset
+  `WQ_BIN` a failure too.
+
+The check was run with wavequery at commit
+`b6fb5578fb1e06ee64b49f0f629a73aa075d37df`. To build that revision, in a
+directory outside this repository:
+
+    git clone https://github.com/2AMLogic/wavequery
+    cd wavequery
+    git checkout b6fb5578fb1e06ee64b49f0f629a73aa075d37df
+    cargo build --release --locked -p wavequery
+
+Then, in this repository, the skip, the failure for a missing executable and
+the successful run are:
+
+    env -u WQ_BIN -u WQ_REQUIRE cargo test -p formal-lec --test wavequery -- --nocapture
+    env -u WQ_BIN WQ_REQUIRE=1 cargo test -p formal-lec --test wavequery -- --nocapture
+    WQ_BIN=/path/to/wavequery/target/release/wq WQ_REQUIRE=1 \
+        cargo test -p formal-lec --test wavequery -- --nocapture
+
+CI sets neither variable and runs only the tests of the reading itself, which
+need no executable.

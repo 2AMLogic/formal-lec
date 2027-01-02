@@ -581,10 +581,12 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   consecutive repetition with constant bounds (#134), zero-lower-bound,
   goto and non-consecutive repetition (#159), and properties written in the
   modules of the netlist (#161), and ranges without an upper bound (#182).
-  Not started, and with neither an issue nor
-  a scope: the counterexample traces being read by
-  [wavequery](https://github.com/2AMLogic/wavequery), strong and liveness
-  operators, and a proof of a property by induction.
+  An opt-in local test (#215) reads an `sva` and a `seq` counterexample trace
+  with [wavequery](https://github.com/2AMLogic/wavequery) and compares them
+  with their JSON witnesses
+  ([how to run it](formal-lec-harness/fixtures/README.md#wavequery-reader-check));
+  CI does not run it. Not started, and with neither an issue nor a scope:
+  strong and liveness operators, and a proof of a property by induction.
 
 ## Blocked and waiting
 
