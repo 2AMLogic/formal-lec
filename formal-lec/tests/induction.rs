@@ -19,10 +19,10 @@ use formal_lec::seq::induction::{
 };
 use formal_lec::seq::{Polarity, Reset};
 use pair::{
-    on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE,
-    COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD, ENABLE_FALL_ICG,
-    ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
-    REGBANK_SCAN, REGBANK_SCAN_BUG,
+    memory_clocked, on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG,
+    COUNTER_GATE, COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD,
+    ENABLE_FALL_ICG, ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS,
+    GOLD_CELLS, REGBANK_SCAN, REGBANK_SCAN_BUG,
 };
 use simulator::{side_inputs, Simulator, Values};
 
@@ -1929,29 +1929,6 @@ const MEMORY_LATE: &str = "module m (input clk, input rst_n, input d, output y);
     RAM u (.CLK(clk), .A(q1), .Q(r));
     assign y = r;
 endmodule";
-
-/// The memory clocked by the other clock, or by the complement of the
-/// clock the register takes.
-fn memory_clocked(clock: &str) -> String {
-    let (wires, cells, pin) = match clock {
-        "clk" => ("wire q, r;", String::new(), "clk"),
-        "clk2" => ("wire q, r;", String::new(), "clk2"),
-        _ => (
-            "wire q, r, nclk;",
-            "INV i (.A(clk), .Y(nclk));".to_owned(),
-            "nclk",
-        ),
-    };
-    format!(
-        "module m (input clk, input clk2, input rst_n, input d, output y);
-            {wires}
-            DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
-            {cells}
-            RAM u (.CLK({pin}), .A(q), .Q(r));
-            assign y = r;
-        endmodule"
-    )
-}
 
 /// The proof of two netlists in the memory library, from the reset `rst_n`
 /// low for one cycle, with `RAM` a black box.

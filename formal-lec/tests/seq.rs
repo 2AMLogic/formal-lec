@@ -17,10 +17,10 @@ use formal_lec::lec::{
 };
 use formal_lec::seq::{check, Limits, Options, Polarity, Report, Reset};
 use pair::{
-    on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG, COUNTER_GATE,
-    COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD, ENABLE_FALL_ICG,
-    ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS, GOLD_CELLS,
-    REGBANK_SCAN, REGBANK_SCAN_BUG,
+    memory_clocked, on_clock, scan_bank, scan_off, Case, ADDER8_GATE, ADDER8_GOLD, COUNTER_BUG,
+    COUNTER_GATE, COUNTER_GOLD, COUNTER_LATE, ENABLE_BUG, ENABLE_FALL_GATE, ENABLE_FALL_GOLD,
+    ENABLE_FALL_ICG, ENABLE_GATE, ENABLE_GOLD, ENABLE_ICG, FSM_BINARY, FSM_ONEHOT, GATE_CELLS,
+    GOLD_CELLS, REGBANK_SCAN, REGBANK_SCAN_BUG,
 };
 use simulator::{side_inputs, Simulator, Values};
 
@@ -1872,29 +1872,6 @@ const MEMORY_TWO_CLOCKS: &str = "module m (input clk, input clk2, input rst_n, i
     RAM u (.CLK(clk), .A(q), .Q(r));
     assign y = r;
 endmodule";
-
-/// The memory clocked by the other clock, or by the complement of the
-/// clock the registers take.
-fn memory_clocked(clock: &str) -> String {
-    let (wires, cells, pin) = match clock {
-        "clk" => ("wire q, r;", String::new(), "clk"),
-        "clk2" => ("wire q, r;", String::new(), "clk2"),
-        _ => (
-            "wire q, r, nclk;",
-            "INV i (.A(clk), .Y(nclk));".to_owned(),
-            "nclk",
-        ),
-    };
-    format!(
-        "module m (input clk, input clk2, input rst_n, input d, output y);
-            {wires}
-            DFFR r0 (.D(d), .CK(clk), .RN(rst_n), .Q(q));
-            {cells}
-            RAM u (.CLK({pin}), .A(q), .Q(r));
-            assign y = r;
-        endmodule"
-    )
-}
 
 /// The options for the memory fixtures, from reset with `RAM` a black box.
 fn memory_options(depth: usize) -> Options<'static> {
