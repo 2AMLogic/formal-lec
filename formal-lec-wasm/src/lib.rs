@@ -900,42 +900,28 @@ fn build_miter_graph(
             let mut queue = VecDeque::new();
             queue.push_back(target.gold_lit.node_id());
             queue.push_back(target.gate_lit.node_id());
-            let mut visited = BTreeSet::new();
+            let mut extent = "Complete AIG cone";
             while let Some(id) = queue.pop_front() {
-                if !visited.insert(id) {
+                let AigNode::And(lhs, rhs) = nodes_slice[id] else {
+                    continue;
+                };
+                if set.contains(&id) {
                     continue;
                 }
-                if let AigNode::And(lhs, rhs) = nodes_slice[id] {
-                    if set.len() >= MAX_GRAPH_AND_NODES {
-                        continue;
-                    }
-                    set.insert(id);
-                    queue.push_back(lhs.node_id());
-                    queue.push_back(rhs.node_id());
+                if set.len() >= MAX_GRAPH_AND_NODES {
+                    extent = "Bounded AIG slice";
+                    break;
                 }
+                set.insert(id);
+                queue.push_back(lhs.node_id());
+                queue.push_back(rhs.node_id());
             }
-            let cone_ands = aig
-                .cone_of_influence(target.gold_lit)
-                .into_iter()
-                .chain(aig.cone_of_influence(target.gate_lit))
-                .map(AigLit::node_id)
-                .filter(|&id| matches!(nodes_slice[id], AigNode::And(..)))
-                .collect::<BTreeSet<_>>();
-            let label = if set.len() == cone_ands.len() {
-                format!(
-                    "Complete AIG cone of {} ({} of {} total AND nodes)",
-                    target.label,
-                    set.len(),
-                    total_aig_and_nodes
-                )
-            } else {
-                format!(
-                    "Bounded AIG slice of {} ({} of {} total AND nodes)",
-                    target.label,
-                    set.len(),
-                    total_aig_and_nodes
-                )
-            };
+            let label = format!(
+                "{extent} of {} ({} of {} total AND nodes)",
+                target.label,
+                set.len(),
+                total_aig_and_nodes
+            );
             (set, label, true)
         } else {
             (
@@ -1484,6 +1470,49 @@ endmodule
         assert_eq!(cex.revised_value.name, "_7_");
         assert_eq!(cex.revised_kind, EndpointKind::NextState);
         assert!(cex.revised_complemented);
+    }
+
+    #[test]
+    fn the_focus_label_tells_a_cone_that_fits_from_one_that_is_cut() {
+        let graph = |focus_ands: usize| {
+            let chain = |port: &str, ands: usize| {
+                let bits: Vec<String> = (0..=ands).map(|n| format!("{port}[{n}]")).collect();
+                bits.join(" & ")
+            };
+            let verilog = format!(
+                "module m (input [{focus_ands}:0] a, input [5:0] b, output focus, output other);
+                    assign focus = {};
+                    assign other = {};
+                endmodule",
+                chain("a", focus_ands),
+                chain("b", 5)
+            );
+            let resp = solve(&SolveRequest {
+                golden_verilog: verilog.clone(),
+                revised_verilog: verilog,
+                liberty: String::new(),
+                verify_rup: false,
+                sweep: false,
+            });
+            resp.miter_graph.expect("miter graph present")
+        };
+
+        let fits = graph(MAX_GRAPH_AND_NODES);
+        assert_eq!(
+            fits.focus_label,
+            "Complete AIG cone of focus (72 of 77 total AND nodes)"
+        );
+        assert_eq!(fits.shown_aig_and_nodes, MAX_GRAPH_AND_NODES);
+        // The other output's nodes are still left out of the graph.
+        assert!(fits.truncated);
+
+        let cut = graph(MAX_GRAPH_AND_NODES + 1);
+        assert_eq!(
+            cut.focus_label,
+            "Bounded AIG slice of focus (72 of 78 total AND nodes)"
+        );
+        assert_eq!(cut.shown_aig_and_nodes, MAX_GRAPH_AND_NODES);
+        assert!(cut.truncated);
     }
 
     fn one_literal_proof(len: usize) -> Proof {
