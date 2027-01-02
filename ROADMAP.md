@@ -606,10 +606,8 @@ action blocks are left out.
 Plan steps 1 to 5 have landed. Two issues that extend the plan are open, and
 neither is scheduled: #78, the oracle tests in CI, behind draft PR #85, and
 #120, a proof of an assertion by induction, behind PR #122, which is held;
-both are under Blocked and waiting. #215, the test that
-[wavequery](https://github.com/2AMLogic/wavequery) reads the counterexample
-traces, is open and being built, with no pull request yet. The work that
-remains is under Later and under the open direction questions below.
+both are under Blocked and waiting. The work that remains is under Later and
+under the open direction questions below.
 
 ## Next
 
@@ -636,11 +634,12 @@ In the order [`README.md` §The plan](README.md#the-plan) gives them.
   `sva` command (#114); the scope above is what it accepts, including
   composition (#168), containment and conditions (#173), inline
   declarations and defaults (#190), repeated sequences (#193), bound
-  checkers (#194) and nested implications and followed-by (#210). Three
-  items remain:
-  - that [wavequery](https://github.com/2AMLogic/wavequery) reads the SVA
-    and sequential counterexample traces: #215, open and being built, an
-    opt-in test of the sibling `wq` binary, with no pull request yet;
+  checkers (#194) and nested implications and followed-by (#210). An opt-in
+  local test (#215) reads an `sva` and a `seq` counterexample trace with
+  [wavequery](https://github.com/2AMLogic/wavequery) and compares them with
+  their JSON witnesses
+  ([how to run it](formal-lec-harness/fixtures/README.md#wavequery-reader-check));
+  CI does not run it. Two items remain:
   - a proof of a property by induction: #120, whose PR #122 is held (see
     Blocked and waiting); until it merges, `formal-lec sva` checks to a
     depth and proves nothing;
