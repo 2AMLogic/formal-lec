@@ -427,8 +427,10 @@ Two environment variables configure it:
 
 - `WQ_BIN` is the absolute path of the `wq` executable. Nothing is searched for
   on `PATH`. Unset or empty, the two live checks print `SKIPPED ...` and pass.
-  Set, any failure to run it, a nonzero exit status, a malformed or truncated
-  document, a missing signal or sample and a wrong value fail the test.
+  Set, a path that is not absolute, any failure to run it, a nonzero exit
+  status, a malformed or truncated document, a window other than the one asked
+  for, an initial value that the events at tick 0 contradict, a missing signal
+  or sample and a wrong value fail the test.
 - `WQ_REQUIRE`, set to anything but the empty string or `0`, makes an unset
   `WQ_BIN` a failure too.
 

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,6 +33,11 @@ const HINT: &str = "set WQ_BIN to the absolute path of a built `wq` executable";
 fn configured(bin: Option<OsString>, require: Option<OsString>) -> Result<Option<PathBuf>, String> {
     let required = require.is_some_and(|value| !value.is_empty() && value != "0");
     match bin.filter(|bin| !bin.is_empty()).map(PathBuf::from) {
+        // `Command` would search `PATH` for a bare name.
+        Some(wq) if !wq.is_absolute() => Err(format!(
+            "WQ_BIN is not an absolute path: {}; {HINT}",
+            wq.display()
+        )),
         Some(wq) if wq.is_file() => Ok(Some(wq)),
         Some(wq) => Err(format!("WQ_BIN is not a file: {}; {HINT}", wq.display())),
         None if required => Err(format!("WQ_REQUIRE is set and WQ_BIN is not; {HINT}")),
@@ -120,8 +126,13 @@ fn declares(document: &Value, expected: &[(&str, usize)]) -> Result<(), String> 
 struct Wave(BTreeMap<String, Vec<(u64, String)>>);
 
 impl Wave {
-    /// Reads the `slice` document of the signals `expected`.
-    fn read(document: &Value, expected: &[(&str, usize)]) -> Result<Wave, String> {
+    /// Reads the `slice` document of the signals `expected` from tick 0 to
+    /// tick `end`.
+    fn read(document: &Value, end: u64, expected: &[(&str, usize)]) -> Result<Wave, String> {
+        let window = (number(document, "start")?, number(document, "end")?);
+        if window != (0, end) {
+            return Err(format!("the window is {window:?}, not (0, {end})"));
+        }
         let mut wave: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
         for row in rows(document, "initial")? {
             let value = text(row, "value")?.to_owned();
@@ -135,10 +146,21 @@ impl Wave {
                 .get_mut(text(row, "signal")?)
                 .ok_or_else(|| format!("an event of a signal without an initial value: {row}"))?;
             let at = number(row, "at")?;
-            if changes.last().is_some_and(|(last, _)| *last > at) {
-                return Err(format!("an event out of order: {row}"));
+            if at > end || changes.last().is_some_and(|(last, _)| *last > at) {
+                return Err(format!("an event out of order or window: {row}"));
             }
             changes.push((at, text(row, "value")?.to_owned()));
+        }
+        // The initial value is the one tick 0 ends with, and the events of
+        // tick 0 are listed too.
+        for (name, changes) in &wave {
+            let settled = changes.iter().rfind(|(at, _)| *at == 0);
+            if settled != changes.first() {
+                return Err(format!(
+                    "`{name}` starts as {:?} and tick 0 ends with {settled:?}",
+                    changes.first()
+                ));
+            }
         }
         for (name, width) in expected {
             let changes = wave
@@ -175,7 +197,8 @@ impl Wave {
 fn read(wq: &Path, vcd: &Path, last: u64, expected: &[(&str, usize)]) -> Result<Wave, String> {
     declares(&query(wq, &["signals".as_ref(), vcd.as_ref()])?, expected)?;
     let names: Vec<&str> = expected.iter().map(|(name, _)| *name).collect();
-    let (names, end) = (names.join(","), (PERIOD * last + SETTLED).to_string());
+    let end = PERIOD * last + SETTLED;
+    let (names, until) = (names.join(","), end.to_string());
     let slice = query(
         wq,
         &[
@@ -186,10 +209,10 @@ fn read(wq: &Path, vcd: &Path, last: u64, expected: &[(&str, usize)]) -> Result<
             "--start".as_ref(),
             "0".as_ref(),
             "--end".as_ref(),
-            end.as_ref(),
+            until.as_ref(),
         ],
     )?;
-    Wave::read(&slice, expected)
+    Wave::read(&slice, end, expected)
 }
 
 /// Checks the clocks, and every input of the witness `cycles` under each
@@ -232,15 +255,29 @@ fn fixture(name: &str) -> String {
     format!("{}/fixtures/lec/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
-/// A path for the file `name` of this suite, with no file there.
-fn fresh(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wavequery");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
-    if path.exists() {
-        fs::remove_file(&path).unwrap();
+/// A new directory that no other test or process shares, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        // Creating the directory is what claims the name.
+        for number in 0.. {
+            let path = parent.join(format!("wavequery-{}-{number}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create {}: {error}", path.display()),
+            }
+        }
+        unreachable!("every name is taken")
     }
-    path
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The JSON of a run of the program that finds a counterexample from a reset
@@ -276,7 +313,8 @@ fn wavequery_reads_the_trace_of_a_violated_assertion() {
     let Some(wq) = wavequery("the trace of a violated assertion") else {
         return;
     };
-    let (vcd, properties) = (fresh("sva.vcd"), fresh("sva.sva"));
+    let scratch = Scratch::new();
+    let (vcd, properties) = (scratch.0.join("sva.vcd"), scratch.0.join("sva.sva"));
     fs::write(
         &properties,
         "three: assert property (@(posedge clk) count != 4'b0011);\n",
@@ -325,7 +363,8 @@ fn wavequery_reads_the_trace_of_a_sequential_difference() {
     let Some(wq) = wavequery("the trace of a sequential difference") else {
         return;
     };
-    let vcd = fresh("seq.vcd");
+    let scratch = Scratch::new();
+    let vcd = scratch.0.join("seq.vcd");
     let json = counterexample(
         &[
             "seq",
@@ -404,6 +443,22 @@ fn only_an_unset_executable_that_is_not_required_is_skipped() {
             Ok(Some(PathBuf::from(PROGRAM)))
         );
     }
+    // A file of the working directory, which `Command` would not run.
+    assert!(Path::new("Cargo.toml").is_file());
+    for relative in ["Cargo.toml", "./Cargo.toml", "wq"] {
+        let error = configured(set(relative), None).unwrap_err();
+        assert!(error.contains("not an absolute path") && error.contains(HINT));
+    }
+}
+
+#[test]
+fn a_scratch_directory_is_not_shared_and_is_removed() {
+    let (one, two) = (Scratch::new(), Scratch::new());
+    assert_ne!(one.0, two.0);
+    let (gone, kept) = (one.0.clone(), two.0.join("kept"));
+    fs::write(&kept, "").unwrap();
+    drop(one);
+    assert!(!gone.exists() && kept.exists());
 }
 
 #[test]
@@ -427,35 +482,48 @@ fn a_failed_or_partial_query_is_an_error() {
     assert!(declares(&listing, &[("t.b", 1)]).is_err());
 
     let slice = serde_json::json!({
-        "format": "vcd", "truncated": false,
+        "format": "vcd", "truncated": false, "start": 0, "end": 15,
         "initial": [{"signal": "t.a[1:0]", "value": "00"}],
-        "events": [{"at": 10, "signal": "t.a[1:0]", "value": "01"}],
+        "events": [
+            {"at": 0, "signal": "t.a[1:0]", "value": "xx"},
+            {"at": 0, "signal": "t.a[1:0]", "value": "00"},
+            {"at": 10, "signal": "t.a[1:0]", "value": "01"},
+        ],
     });
     let expected = [("t.a[1:0]", 2)];
-    let wave = Wave::read(&slice, &expected).unwrap();
+    let wave = Wave::read(&slice, 15, &expected).unwrap();
+    assert_eq!(wave.holds("t.a[1:0]", 0, &"2'b00".into()), Ok(()));
     assert_eq!(wave.holds("t.a[1:0]", 9, &"2'b00".into()), Ok(()));
     assert_eq!(wave.holds("t.a[1:0]", 10, &"2'b01".into()), Ok(()));
     assert!(wave.holds("t.a[1:0]", 10, &"2'b10".into()).is_err());
 
-    // Each of these leaves the slice truncated, malformed or incomplete.
+    // Each of these leaves the slice truncated, malformed, incomplete or at
+    // odds with itself.
     for (pointer, broken) in [
         ("/truncated", Value::from(true)),
         ("/truncated", Value::Null),
         ("/format", "fst".into()),
+        ("/start", 1.into()),
+        ("/start", Value::Null),
+        ("/end", 14.into()),
+        ("/end", Value::Null),
         ("/initial", Value::Null),
         ("/initial", serde_json::json!([])),
         ("/initial/0/value", Value::Null),
         ("/initial/0/value", "0".into()),
+        ("/initial/0/value", "10".into()),
         ("/initial/0/signal", "t.b".into()),
         ("/events", Value::Null),
-        ("/events/0/at", "10".into()),
-        ("/events/0/value", "1".into()),
-        ("/events/0/signal", "t.b".into()),
+        ("/events/1/value", "10".into()),
+        ("/events/2/at", "10".into()),
+        ("/events/2/at", 16.into()),
+        ("/events/2/value", "1".into()),
+        ("/events/2/signal", "t.b".into()),
     ] {
         let mut slice = slice.clone();
         *slice.pointer_mut(pointer).unwrap() = broken.clone();
         assert!(
-            Wave::read(&slice, &expected).is_err(),
+            Wave::read(&slice, 15, &expected).is_err(),
             "{pointer}: {broken}"
         );
     }
